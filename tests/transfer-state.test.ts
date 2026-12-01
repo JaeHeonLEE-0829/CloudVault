@@ -126,6 +126,19 @@ describe('transfer state', () => {
     expect(ids(moveToFront(s, 'u-done'))).toEqual(ids(s))
   })
 
+  it('moveToFront on the batch that is already first in its lane changes nothing', () => {
+    const s = stateOf(
+      batch('d1', 'waiting', 'down'),
+      batch('u-run', 'running', 'up'),
+      batch('u1', 'waiting', 'up'),
+      batch('d2', 'waiting', 'down'),
+      batch('u2', 'waiting', 'up')
+    )
+    expect(moveToFront(s, 'u1')).toBe(s)
+    expect(moveToFront(s, 'd1')).toBe(s)
+    expect(ids(s)).toEqual(['d1', 'u-run', 'u1', 'd2', 'u2'])
+  })
+
   it('clearFinished removes done, failed and cancelled batches only', () => {
     const s = stateOf(
       batch('w', 'waiting'),

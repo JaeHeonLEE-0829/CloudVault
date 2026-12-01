@@ -6,16 +6,20 @@
 // 'asking' until the user answers: 'replace' then overwrites exactly the files of the list they answered (a
 // file that conflicts only later is asked about again), 'skip' leaves them, 'keepBoth' sends each under a
 // free name beside the old one. The state lives in transfers.json; after a restart, interrupted batches run
-// again and what they sent before still counts as sent.
+// again and what they sent before still counts as sent. The user can cancel, retry, reorder and pause; an
+// expired Google sign-in or the daily upload limit makes lanes wait (blocks.ts), and a batch whose job rclone
+// lost (it went away and came back) runs again.
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { mkdirSync, readdirSync, rmSync, writeFileSync, type Dirent } from 'node:fs'
 import path from 'node:path'
 import { buildCopy, buildCopyFile, buildMkdir, type RcCommand } from '../rclone/commands'
 import { sleep, type JobStatus, type RcCaller } from '../rclone/client'
+import { FULL_MESSAGE, blockerOf, type Blocker } from './blocks'
+import { applyBwLimit } from './bwlimit'
 import { NameSet, freeName } from './names'
 import { pairKey, scanBatch, type ContentChecker, type ScanFile, type ScanGroup, type ScanResult } from './scan'
-import { loadTransferState, moveToFront, nextWaiting, resetInterrupted, saveTransferState } from './state'
+import { clearFinished, loadTransferState, moveToFront, nextWaiting, resetInterrupted, saveTransferState } from './state'
 import type { ConflictPolicy, TransferBatch, TransferDirection, TransferState } from '../../shared/types'
 
 export type TransferDeps = {
@@ -27,6 +31,8 @@ export type TransferDeps = {
   protectedRemotes: () => Promise<string[]>
   check: ContentChecker
   pollMs?: number
+  /** How long the upload lane waits after Google's daily upload limit before it tries again (default 1 hour). */
+  quotaWaitMs?: number
   /** Called once each time a batch becomes done, failed, cancelled or asking. */
   notify?: (b: TransferBatch) => void
 }
@@ -37,6 +43,8 @@ const MAX_FAILED_NAMES = 20
 const MAX_POLL_FAILURES = 5
 /** Progress numbers are saved at most this often; status changes are saved at once. */
 const PROGRESS_SAVE_MS = 5000
+/** As the migration queue: the daily limit is tried again every hour until it has passed. */
+const QUOTA_WAIT_MS = 60 * 60 * 1000
 
 const DIRECTIONS: TransferDirection[] = ['up', 'down']
 const POLICIES: readonly ConflictPolicy[] = ['replace', 'skip', 'keepBoth']
@@ -59,6 +67,12 @@ type Run = {
   countedBytes: number
   failedNames: Set<string>
   error?: string
+  /** An error that reaches beyond this run (blocks.ts). */
+  blocker?: Blocker
+  /** The run ended before its batch did: the batch was cancelled, the queue paused or the lane blocked. */
+  cut?: boolean
+  /** A job of the run could no longer be followed: rclone went away, and with it the job. */
+  lost?: boolean
   listFiles: string[]
 }
 
@@ -120,8 +134,15 @@ export class TransferQueue extends EventEmitter {
   private stopping = false
   /** Lanes waiting for a batch. */
   private idle = new Set<() => void>()
-  /** Waits that stop() cuts short: pauses between status reads, and pre-checks. */
+  /**
+   * Waits that end early when their run has to end (halted()): pauses between status reads, and pre-checks.
+   * Each one looks whether it is meant whenever interrupt() is called.
+   */
   private waits = new Set<() => void>()
+  /** Running batches the user cancelled; their runs end at their next look. */
+  private cancelling = new Set<string>()
+  /** Lifts the upload lane's wait for the daily limit at quotaRetryAt. */
+  private quotaTimer?: ReturnType<typeof setTimeout>
   /** When the state file was last written. */
   private savedAt = 0
   /** Every call asks for the current caller: the daemon can be started again. */
@@ -138,6 +159,7 @@ export class TransferQueue extends EventEmitter {
     this.state = resetInterrupted(loadTransferState(this.deps.statePath))
     clearOwnTempFiles(this.deps.tmpDir)
     this.changed()
+    this.armQuotaRetry()
     this.lanes = DIRECTIONS.map((dir) => this.lane(dir))
   }
 
@@ -169,7 +191,104 @@ export class TransferQueue extends EventEmitter {
     batch.status = 'waiting'
     this.state = moveToFront(this.state, id)
     this.changed()
-    for (const wake of [...this.idle]) wake()
+    this.wakeLanes()
+  }
+
+  /**
+   * [취소]. A waiting batch leaves the list. A batch that asks ends as cancelled at once; one that runs ends as
+   * cancelled once its job has stopped, with the numbers of what it sent. Nothing it sent is removed.
+   */
+  cancel(id: string): void {
+    const batch = this.state.batches.find((b) => b.id === id)
+    if (!batch) return
+    switch (batch.status) {
+      case 'waiting':
+        this.state.batches = this.state.batches.filter((b) => b !== batch)
+        this.changed()
+        break
+      case 'asking':
+        batch.finishedAt = Date.now()
+        this.settle(batch, 'cancelled')
+        break
+      case 'scanning':
+      case 'running':
+        this.cancelling.add(id)
+        this.interrupt()
+    }
+  }
+
+  /**
+   * [다시 시도] on a failed batch: it waits again, with its answer (policy, keepBothNames) as it was. Its failure
+   * numbers start from zero; the next run counts what earlier runs sent as sent, and sends only the rest.
+   */
+  retry(id: string): void {
+    const batch = this.state.batches.find((b) => b.id === id)
+    if (batch?.status !== 'failed') return
+    batch.status = 'waiting'
+    batch.failed = 0
+    batch.failedNames = []
+    delete batch.error
+    delete batch.finishedAt
+    this.wakeLanes()
+    this.changed()
+  }
+
+  /** [맨 앞으로]: a waiting batch runs next in its lane. The order is saved, so it holds after a restart. */
+  moveToFront(id: string): void {
+    const state = moveToFront(this.state, id)
+    if (state === this.state) return
+    this.state = state
+    this.changed()
+  }
+
+  /** [끝난 항목 지우기]: done, failed and cancelled batches leave the list. Their files stay where they are. */
+  clearFinished(): void {
+    const state = clearFinished(this.state)
+    if (state.batches.length === this.state.batches.length) return
+    this.state = state
+    this.changed()
+  }
+
+  /** [일시정지]: both lanes stop. Running batches stop their jobs and wait again. */
+  pause(): void {
+    if (this.state.paused) return
+    this.state.paused = true
+    this.interrupt()
+    this.changed()
+  }
+
+  /** [계속]: lifts the pause and every lane block (sign-in, daily limit), and tries again at once. */
+  resume(): void {
+    this.state.paused = false
+    this.state.blocked = {}
+    delete this.state.quotaRetryAt
+    this.armQuotaRetry()
+    this.wakeLanes()
+    this.changed()
+  }
+
+  /** The Google sign-in works again: the lanes that waited for it go on. A pause or the daily limit stays. */
+  loginRestored(): void {
+    const { blocked } = this.state
+    if (blocked.up !== 'needs-login' && blocked.down !== 'needs-login') return
+    for (const dir of DIRECTIONS) if (blocked[dir] === 'needs-login') delete blocked[dir]
+    this.wakeLanes()
+    this.changed()
+  }
+
+  /**
+   * Speed limits in MB/s, one per direction. They are kept in the state (the app applies them whenever it
+   * starts rclone) and applied to rclone now, which slows the transfers already running too. A value that is
+   * not a positive number means no limit.
+   */
+  async setLimits(l: { uploadMBps?: number; downloadMBps?: number }): Promise<void> {
+    const limiting = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0
+    const limits: TransferState['limits'] = {}
+    if (limiting(l.uploadMBps)) limits.uploadMBps = l.uploadMBps
+    if (limiting(l.downloadMBps)) limits.downloadMBps = l.downloadMBps
+    this.state.limits = limits
+    this.changed()
+    await applyBwLimit(this.rc, limits)
   }
 
   /**
@@ -178,7 +297,10 @@ export class TransferQueue extends EventEmitter {
    */
   async stop(): Promise<void> {
     this.stopping = true
-    for (const wake of [...this.idle, ...this.waits]) wake()
+    clearTimeout(this.quotaTimer)
+    this.quotaTimer = undefined
+    this.wakeLanes()
+    this.interrupt()
     await Promise.all(this.lanes)
     this.lanes = []
   }
@@ -219,8 +341,68 @@ export class TransferQueue extends EventEmitter {
     )
     this.state.batches.push(...batches)
     this.changed()
-    for (const wake of [...this.idle]) wake()
+    this.wakeLanes()
     return batches
+  }
+
+  private wakeLanes(): void {
+    for (const wake of [...this.idle]) wake()
+  }
+
+  /** Something that can end a run changed (halted()): every wait looks whether it is meant. */
+  private interrupt(): void {
+    for (const look of [...this.waits]) look()
+  }
+
+  /**
+   * Whether the run of `batch` has to end now: the app closes, the user cancelled the batch or paused the queue,
+   * or the batch's lane is blocked.
+   */
+  private halted(batch: TransferBatch): boolean {
+    return this.stopping || this.state.paused || !!this.state.blocked[batch.direction] || this.cancelling.has(batch.id)
+  }
+
+  private get quotaWaitMs(): number {
+    return this.deps.quotaWaitMs ?? QUOTA_WAIT_MS
+  }
+
+  /**
+   * Lanes stop for an error only time or the user can fix (blocks.ts), and the runs in them end at their next
+   * look. The caller saves the state.
+   */
+  private block(blocker: 'login' | 'quota'): void {
+    if (blocker === 'login') {
+      this.state.blocked = { up: 'needs-login', down: 'needs-login' }
+      delete this.state.quotaRetryAt
+    } else if (this.state.blocked.up !== 'needs-login') {
+      this.state.blocked.up = 'waiting-quota'
+      this.state.quotaRetryAt = Date.now() + this.quotaWaitMs
+    }
+    this.armQuotaRetry()
+    this.interrupt()
+  }
+
+  /** While the upload lane waits for the daily limit, a timer lifts the wait at quotaRetryAt. */
+  private armQuotaRetry(): void {
+    clearTimeout(this.quotaTimer)
+    this.quotaTimer = undefined
+    if (this.state.blocked.up !== 'waiting-quota') return
+    // A time further away than one wait (a state file written under another clock) counts as one wait.
+    const ms = Math.min(Math.max(0, (this.state.quotaRetryAt ?? 0) - Date.now()), this.quotaWaitMs)
+    this.quotaTimer = setTimeout(() => this.liftQuota(), ms)
+  }
+
+  private liftQuota(): void {
+    this.quotaTimer = undefined
+    if (this.state.blocked.up !== 'waiting-quota') return
+    delete this.state.blocked.up
+    delete this.state.quotaRetryAt
+    this.wakeLanes()
+    try {
+      this.changed()
+    } catch {
+      /* the next status change saves it */
+    }
   }
 
   /** A status change: saved at once and shown. A failure here ends the run; the lane survives it. */
@@ -258,6 +440,8 @@ export class TransferQueue extends EventEmitter {
           await this.run(batch)
         } catch (e) {
           this.runFailed(batch, e)
+        } finally {
+          this.cancelling.delete(batch.id)
         }
       } else
         await new Promise<void>((resolve) => {
@@ -303,47 +487,54 @@ export class TransferQueue extends EventEmitter {
     }
   }
 
-  /** Sleep that stop() cuts short. */
-  private nap(ms: number): Promise<void> {
-    if (this.stopping) return Promise.resolve()
+  /** Sleep that ends early when the run of `batch` has to end. */
+  private nap(ms: number, batch: TransferBatch): Promise<void> {
+    if (this.halted(batch)) return Promise.resolve()
     return new Promise((resolve) => {
       const wake = (): void => {
         clearTimeout(timer)
-        this.waits.delete(wake)
+        this.waits.delete(look)
         resolve()
       }
+      const look = (): void => {
+        if (this.halted(batch)) wake()
+      }
       const timer = setTimeout(wake, ms)
-      this.waits.add(wake)
+      this.waits.add(look)
     })
   }
 
   /**
-   * The work's result, or undefined as soon as stop() is called. Work that can not be cancelled (a
+   * The work's result, or undefined as soon as the run of `batch` has to end. Work that can not be cancelled (a
    * pre-check) is then abandoned: whatever it ends with is ignored, including a failure because rclone went
    * away while the app quits.
    */
-  private unlessStopped<T>(work: Promise<T>): Promise<T | undefined> {
+  private unlessHalted<T>(batch: TransferBatch, work: Promise<T>): Promise<T | undefined> {
     return new Promise((resolve, reject) => {
-      const wake = (): void => {
-        this.waits.delete(wake)
+      const look = (): void => {
+        if (!this.halted(batch)) return
+        this.waits.delete(look)
         resolve(undefined)
       }
       work.then(
         (value) => {
-          this.waits.delete(wake)
+          this.waits.delete(look)
           resolve(value)
         },
         (e) => {
-          this.waits.delete(wake)
+          this.waits.delete(look)
           reject(e)
         }
       )
-      if (this.stopping) wake()
-      else this.waits.add(wake)
+      this.waits.add(look)
+      look()
     })
   }
 
-  /** One run of a batch: the pre-check, then sending what it found new. Returns at once when stopping. */
+  /**
+   * One run of a batch: the pre-check, then sending what it found new. Returns at once when stopping. A run
+   * that has to end early (halted()) ends at its next look: the batch is then cancelled, or waits again.
+   */
   private async run(batch: TransferBatch): Promise<void> {
     batch.status = 'scanning'
     batch.startedAt ??= Date.now()
@@ -364,34 +555,45 @@ export class TransferQueue extends EventEmitter {
     /** Conflicts the run ends up asking about. */
     let ask: string[] = []
     try {
-      const scan = await this.unlessStopped(
+      const scan = await this.unlessHalted(
+        batch,
         scanBatch(this.rc, this.deps.vaultRemote, batch, this.deps.check, (done, total) => {
-          if (this.stopping || abandoned) return
+          if (abandoned || this.halted(batch)) return
           batch.checking = { done, total }
           this.progressed()
         })
       )
-      if (!scan || this.stopping) {
+      if (!scan || this.halted(batch)) {
         abandoned = true
-        return
-      }
-      delete batch.checking
-      this.plan(batch, scan)
-      if (scan.conflicts.length && !batch.policy) {
-        // Nothing of the batch is sent until the user answers (answer()).
-        ask = scan.conflicts
+        run.cut = true
       } else {
-        const routed = await this.route(batch, scan)
-        await this.send(batch, scan, run, routed)
-        // Everything else has been sent; what the answer does not cover is asked about now.
-        ask = routed.ask.map((f) => f.rel)
+        delete batch.checking
+        this.plan(batch, scan)
+        if (scan.conflicts.length && !batch.policy) {
+          // Nothing of the batch is sent until the user answers (answer()).
+          ask = scan.conflicts
+        } else {
+          const routed = await this.route(batch, scan)
+          await this.send(batch, scan, run, routed)
+          // Everything else has been sent; what the answer does not cover is asked about now.
+          ask = routed.ask.map((f) => f.rel)
+        }
       }
     } catch (e) {
       run.error = errorText(e)
+      run.blocker ??= blockerOf(batch.direction, run.error)
     } finally {
       for (const file of run.listFiles) rmSync(file, { force: true })
     }
+    if (this.cancelling.has(batch.id)) return this.cancelled(batch, run)
     if (this.stopping) return
+    // The next run sends what this one did not.
+    if (run.cut || run.lost) return this.requeue(batch)
+    if (run.blocker === 'login' || run.blocker === 'quota') {
+      this.block(run.blocker)
+      return this.requeue(batch)
+    }
+    if (run.blocker === 'full') run.error = FULL_MESSAGE
     if (!ask.length) return this.finish(batch, run)
     batch.conflicts = ask
     delete batch.policy
@@ -597,7 +799,10 @@ export class TransferQueue extends EventEmitter {
     }
     for (const g of scan.groups) {
       for (const dir of g.emptyDirs) {
-        if (this.stopping) return
+        if (this.halted(batch)) {
+          run.cut = true
+          return
+        }
         const cmd = buildMkdir({ fs: g.dstFs, remote: dir, protectedRemotes })
         await this.rc(cmd.path, cmd.params)
       }
@@ -608,7 +813,7 @@ export class TransferQueue extends EventEmitter {
    * Starts one job and follows it until it ends, as the migration's copyJob does: a few failed status reads
    * are tolerated, the batch's numbers come from the group's stats, and a job that succeeded with new errors
    * in its stats has failed. Whatever ends the following early, the job is stopped first: it never runs on
-   * unwatched.
+   * unwatched. 'stopped': the run sends nothing more (it has to end, or met an error that blocks; see run).
    */
   private async follow(
     batch: TransferBatch,
@@ -616,7 +821,10 @@ export class TransferQueue extends EventEmitter {
     cmd: RcCommand,
     overwriting = false
   ): Promise<'ok' | 'failed' | 'stopped'> {
-    if (this.stopping) return 'stopped'
+    if (this.halted(batch)) {
+      run.cut = true
+      return 'stopped'
+    }
     const { jobid } = await this.rc<{ jobid: number }>(cmd.path, cmd.params)
     try {
       return await this.watch(batch, run, jobid, overwriting)
@@ -636,8 +844,14 @@ export class TransferQueue extends EventEmitter {
     const errorsBefore = run.errors
     let failures = 0
     for (;;) {
-      if (this.stopping) {
+      if (this.halted(batch)) {
         await this.stopJob(jobid)
+        // A cancelled batch keeps the numbers of what it sent: they are read once more now the job has stopped.
+        if (!this.stopping) {
+          const stats = await this.rc<RcStats>('core/stats', { group: run.group }).catch(() => undefined)
+          if (stats) this.progress(batch, run, stats)
+        }
+        run.cut = true
         return 'stopped'
       }
       // The stats decide what was sent, so a round whose stats can not be read is read again: after the job
@@ -650,9 +864,11 @@ export class TransferQueue extends EventEmitter {
         failures = 0
       } catch (e) {
         if (++failures < MAX_POLL_FAILURES) {
-          await this.nap(pollMs)
+          await this.nap(pollMs, batch)
           continue
         }
+        // rclone went away (and maybe came back without its jobs): the batch runs again.
+        run.lost = true
         throw e
       }
       this.progress(batch, run, stats)
@@ -672,9 +888,11 @@ export class TransferQueue extends EventEmitter {
             : undefined
         if (!error) return 'ok'
         run.error = String(error)
-        return 'failed'
+        // Every further job would meet an error that blocks too.
+        run.blocker = blockerOf(batch.direction, st.error, stats.lastError)
+        return run.blocker ? 'stopped' : 'failed'
       }
-      await this.nap(pollMs)
+      await this.nap(pollMs, batch)
     }
   }
 
@@ -715,13 +933,35 @@ export class TransferQueue extends EventEmitter {
     this.settle(batch, run.error ? 'failed' : 'done')
   }
 
-  /** The batch reaches a status the user is told about. */
-  private settle(batch: TransferBatch, status: 'done' | 'failed' | 'asking'): void {
-    batch.status = status
+  /** The user cancelled the running batch: it ends here, and what it sent stays sent and counted. */
+  private async cancelled(batch: TransferBatch, run: Run): Promise<void> {
+    await this.rc('core/stats-delete', { group: run.group }).catch(() => undefined)
+    batch.finishedAt = Date.now()
+    this.settle(batch, 'cancelled')
+  }
+
+  /** The run ended before the batch did: it waits again, and its next run sends what is still missing. */
+  private requeue(batch: TransferBatch): void {
+    batch.status = 'waiting'
     batch.speed = 0
     batch.eta = null
     delete batch.checking
     this.changed()
-    this.deps.notify?.(batch)
+  }
+
+  /**
+   * The batch reaches a status the user is told about. They are told even when the state can not be saved or
+   * a listener fails (the failure then goes on to the lane, which saves again: runFailed).
+   */
+  private settle(batch: TransferBatch, status: 'done' | 'failed' | 'asking' | 'cancelled'): void {
+    batch.status = status
+    batch.speed = 0
+    batch.eta = null
+    delete batch.checking
+    try {
+      this.changed()
+    } finally {
+      this.deps.notify?.(batch)
+    }
   }
 }

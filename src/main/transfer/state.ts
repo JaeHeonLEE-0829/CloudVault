@@ -41,10 +41,13 @@ export function nextWaiting(s: TransferState, dir: TransferDirection): TransferB
   return s.batches.find((b) => b.direction === dir && b.status === 'waiting')
 }
 
-/** Puts a waiting batch before the first waiting batch of its direction. Anything else stays put. */
+/**
+ * Puts a waiting batch before the first waiting batch of its direction. Anything else stays put, and so does a
+ * batch that is already first: then the input itself is returned.
+ */
 export function moveToFront(s: TransferState, id: string): TransferState {
   const batch = s.batches.find((b) => b.id === id)
-  if (!batch || batch.status !== 'waiting') return s
+  if (!batch || batch.status !== 'waiting' || nextWaiting(s, batch.direction) === batch) return s
   const rest = s.batches.filter((b) => b.id !== id)
   const at = rest.findIndex((b) => b.direction === batch.direction && b.status === 'waiting')
   const batches = [...rest.slice(0, at < 0 ? rest.length : at), batch, ...rest.slice(at < 0 ? rest.length : at)]

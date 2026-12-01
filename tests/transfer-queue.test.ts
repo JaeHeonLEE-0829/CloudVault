@@ -1,11 +1,12 @@
 // Transfer queue against a real `rclone rcd` with the fake cloud and vault of transfer-fixture.ts. The content
 // check is the real cryptcheckChecker. What arrived is read back through rclone (the vault) or from the
 // local folder (downloads).
+import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
-import type { RcCaller } from '../src/main/rclone/client'
+import { RcError, type RcCaller } from '../src/main/rclone/client'
 import * as setup from '../src/main/setup'
 import { TransferQueue, type TransferDeps } from '../src/main/transfer/queue'
 import { cryptcheckChecker, type ContentChecker } from '../src/main/transfer/scan'
@@ -116,6 +117,107 @@ function jobRecordingRc(): { rc: RcCaller; jobs: number[] } {
     return r
   }) as RcCaller
   return { rc, jobs }
+}
+
+/**
+ * An rc on which the first `times` (default 1) copy jobs that `picks` chooses never run: rclone answers as if each
+ * had ended at once with `error`, and core/stats of its group carries `lastError` when that is given. Everything
+ * else is real. `starts` holds the time of every copy job `picks` chose, faked or real.
+ */
+function failingJobRc(
+  picks: (params: Record<string, unknown>) => boolean,
+  fail: { error: string; lastError?: string; times?: number }
+): { rc: RcCaller; starts: number[] } {
+  const starts: number[] = []
+  /** Faked job id -> its stats group. */
+  const faked = new Map<number, string>()
+  const lastErrors = new Map<string, string>()
+  let nextId = 1_000_000_000
+  const rc = (async (p: string, params: Record<string, unknown> = {}) => {
+    if ((p === 'sync/copy' || p === 'operations/copyfile') && picks(params)) {
+      starts.push(Date.now())
+      if (faked.size < (fail.times ?? 1)) {
+        const jobid = ++nextId
+        const group = String(params._group)
+        faked.set(jobid, group)
+        if (fail.lastError) lastErrors.set(group, fail.lastError)
+        return { jobid, executeId: 'faked' }
+      }
+    }
+    const jobid = params.jobid as number
+    if (p === 'job/status' && faked.has(jobid)) {
+      const now = new Date().toISOString()
+      return {
+        id: jobid,
+        executeId: 'faked',
+        group: faked.get(jobid),
+        finished: true,
+        success: false,
+        error: fail.error,
+        duration: 0,
+        startTime: now,
+        endTime: now,
+        output: null
+      }
+    }
+    if (p === 'job/stop' && faked.has(jobid)) return {}
+    const r = await fx.daemon.rc(p, params)
+    const lastError = p === 'core/stats' ? lastErrors.get(String(params.group)) : undefined
+    return lastError ? { ...r, errors: 1, lastError } : r
+  }) as RcCaller
+  return { rc, starts }
+}
+
+/**
+ * Holds a file open without sharing, as another program can, until the returned function is called. Node can not
+ * open a file that way: a PowerShell child process holds it.
+ */
+async function lockFile(file: string): Promise<() => Promise<void>> {
+  const holder = spawn(
+    'powershell.exe',
+    [
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      "$f = [IO.File]::Open($env:LOCK_PATH, 'Open', 'Read', 'None'); [Console]::Out.WriteLine('locked'); [Console]::Out.Flush(); [void][Console]::In.ReadLine()"
+    ],
+    { env: { ...process.env, LOCK_PATH: file }, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true }
+  )
+  const exited = new Promise<void>((resolve) => holder.once('exit', () => resolve()))
+  await new Promise<void>((resolve, reject) => {
+    let out = ''
+    holder.stdout.on('data', (d: Buffer) => {
+      out += String(d)
+      if (out.includes('locked')) resolve()
+    })
+    void exited.then(() => reject(new Error(`the lock holder exited: ${out}`)))
+  })
+  return async () => {
+    if (holder.exitCode === null) holder.kill()
+    await exited
+  }
+}
+
+/** A batch as the state file holds it, for tests that write the state file themselves. */
+function savedBatch(id: string, status: TransferBatch['status']): TransferBatch {
+  return {
+    id,
+    direction: 'up',
+    sources: [path.join(tmp, id)],
+    target: '',
+    name: id,
+    status,
+    plannedFiles: 0,
+    plannedBytes: 0,
+    doneFiles: 0,
+    doneBytes: 0,
+    skipped: 0,
+    failed: 0,
+    failedNames: [],
+    speed: 0,
+    eta: null,
+    createdAt: 1
+  }
 }
 
 /** Folders as 'rel/', files as 'rel size sha1' (sorted), under a local folder. */
@@ -905,11 +1007,12 @@ describe('transfer queue', () => {
       [ba.id, 'done'],
       [bx.id, 'done']
     ])
+    // bx was already first in its lane when answered, so it kept its place; only ba moved, ahead of it.
     const saved = JSON.parse(fs.readFileSync(path.join(tmp, 'q30.json'), 'utf8')) as TransferState
     expect(saved.batches.map((y) => [y.id, y.policy])).toEqual([
-      [bb.id, undefined],
       [ba.id, 'skip'],
-      [bx.id, 'skip']
+      [bx.id, 'skip'],
+      [bb.id, undefined]
     ])
   }, 60000)
 
@@ -1462,5 +1565,505 @@ describe('transfer queue', () => {
     expect(fs.readdirSync(outs.keepBoth).sort()).toEqual(['report (2).txt', 'report.txt'])
     expect(text(outs.keepBoth, 'report.txt')).toBe('pc version')
     expect(text(outs.keepBoth, 'report (2).txt')).toBe('the vault version, longer')
+  }, 60000)
+
+  it('cancel removes a waiting batch; cancelling a running batch stops it, marks it cancelled and keeps the files already sent', async () => {
+    const folder = path.join(tmp, 'pc50', 'album')
+    for (let i = 1; i <= 3; i++) put(path.join(folder, `photo${i}.jpg`), `photo number ${i}`)
+    put(path.join(folder, 'video.mp4'), Buffer.alloc(3_000_000, 2))
+    const later = put(path.join(tmp, 'pc50', 'later.txt'), 'later')
+    const { rc, jobs } = jobRecordingRc()
+    const { q, notified } = newQueue('q50', { rc: () => rc })
+    q.start()
+    await fx.daemon.rc('core/bwlimit', { rate: '300k' })
+    const [running] = q.enqueueUpload([folder], 'up50')
+    const [waiting] = q.enqueueUpload([later], 'up50')
+    await waitFor(q, running.id, (b) => b.status === 'running' && b.doneFiles === 3)
+
+    q.cancel(waiting.id)
+
+    expect(q.state.batches.map((b) => b.id)).toEqual([running.id])
+    const saved = JSON.parse(fs.readFileSync(path.join(tmp, 'q50.json'), 'utf8')) as TransferState
+    expect(saved.batches.map((b) => b.id)).toEqual([running.id])
+
+    q.cancel(running.id)
+    const end = await settled(q, running.id)
+
+    expect(end.status).toBe('cancelled')
+    expect([end.plannedFiles, end.doneFiles, end.skipped, end.failed]).toEqual([4, 3, 0, 0])
+    expect(end.finishedAt).toBeGreaterThan(0)
+    expect(jobs).toHaveLength(1)
+    expect((await fx.daemon.rc<{ finished: boolean }>('job/status', { jobid: jobs[0] })).finished).toBe(true)
+    // What was sent stays; the big file did not arrive, and the removed batch never ran.
+    expect(await vaultEntries('up50')).toEqual(['album/', 'album/photo1.jpg', 'album/photo2.jpg', 'album/photo3.jpg'])
+    expect(notified.map((b) => [b.id, b.status])).toEqual([[running.id, 'cancelled']])
+  }, 60000)
+
+  it('cancelling a batch that waits for an answer ends it as cancelled and sends nothing', async () => {
+    const dir = path.join(tmp, 'pc51')
+    const doc = put(path.join(dir, 'doc.txt'), 'my newer, longer text')
+    const fresh = put(path.join(dir, 'fresh.txt'), 'fresh')
+    await fx.inVault('up51/doc.txt', 'old text')
+    const { rc, calls } = recordingRc()
+    const { q, notified } = newQueue('q51', { rc: () => rc })
+    q.start()
+    const [b] = q.enqueueUpload([doc, fresh], 'up51')
+    expect((await settled(q, b.id)).status).toBe('asking')
+
+    q.cancel(b.id)
+
+    const end = q.state.batches.find((x) => x.id === b.id)!
+    expect(end.status).toBe('cancelled')
+    expect(end.finishedAt).toBeGreaterThan(0)
+    expect(notified.map((x) => x.status)).toEqual(['asking', 'cancelled'])
+    // An answer that comes too late changes nothing.
+    q.answer(b.id, 'replace')
+    await new Promise((r) => setTimeout(r, 300))
+    expect(q.state.batches.find((x) => x.id === b.id)!.status).toBe('cancelled')
+    expect(calls.filter((c) => WRITES.includes(c))).toEqual([])
+    expect(await vaultEntries('up51')).toEqual(['doc.txt'])
+    expect(await vaultText('up51/doc.txt')).toBe('old text')
+  }, 60000)
+
+  it('retry runs a failed batch again and only the missing files are sent', async () => {
+    await fx.inVault('dl52/report.txt', 'the vault version, longer')
+    await fx.inVault('dl52/ok.txt', 'fine')
+    const out = path.join(tmp, 'pc52-out')
+    const report = put(path.join(out, 'report.txt'), 'pc version')
+    const { rc, lists } = listRecordingRc()
+    const { q, notified } = newQueue('q52', { rc: () => rc })
+    q.start()
+    const [b] = q.enqueueDownload(
+      [
+        { path: 'dl52/report.txt', isDir: false },
+        { path: 'dl52/ok.txt', isDir: false }
+      ],
+      out
+    )
+    expect((await settled(q, b.id)).conflicts).toEqual(['report.txt'])
+    // The answer is to replace, but another program holds the PC's file open while that runs.
+    const unlock = await lockFile(report)
+    let failed: TransferBatch
+    try {
+      q.answer(b.id, 'replace')
+      failed = await settled(q, b.id)
+    } finally {
+      await unlock()
+    }
+    expect([failed.status, failed.doneFiles, failed.failed, failed.failedNames]).toEqual(['failed', 1, 1, ['report.txt']])
+    lists.length = 0
+
+    q.retry(b.id)
+    const end = await settled(q, b.id)
+
+    // The answer still holds: the file is replaced without a second question, and nothing else is sent.
+    expect(end.status).toBe('done')
+    expect(end.policy).toBe('replace')
+    expect([end.plannedFiles, end.doneFiles, end.skipped, end.failed]).toEqual([2, 2, 0, 0])
+    expect(end.failedNames).toEqual([])
+    expect(end.error).toBeUndefined()
+    expect(end.doneBytes).toBe(end.plannedBytes)
+    expect(lists.map((l) => l.lines)).toEqual([['report.txt']])
+    expect(fs.readFileSync(report, 'utf8')).toBe('the vault version, longer')
+    expect(fs.readFileSync(path.join(out, 'ok.txt'), 'utf8')).toBe('fine')
+    expect(notified.map((x) => x.status)).toEqual(['asking', 'failed', 'done'])
+  }, 60000)
+
+  it('retry keeps the names keepBoth chose, so no third copy appears', async () => {
+    const dir = path.join(tmp, 'pc65')
+    const a = put(path.join(dir, 'a.txt'), 'my a, longer')
+    const b = put(path.join(dir, 'b.txt'), 'my b, longer')
+    await fx.inVault('up65/a.txt', 'old a')
+    await fx.inVault('up65/b.txt', 'old b')
+    const { q } = newQueue('q65')
+    q.start()
+    const [batch] = q.enqueueUpload([a, b], 'up65')
+    expect((await settled(q, batch.id)).conflicts).toEqual(['a.txt', 'b.txt'])
+    // b.txt can not be read while it is sent: only a.txt arrives beside the old one.
+    const unlock = await lockFile(b)
+    let failed: TransferBatch
+    try {
+      q.answer(batch.id, 'keepBoth')
+      failed = await settled(q, batch.id)
+    } finally {
+      await unlock()
+    }
+    expect([failed.status, failed.doneFiles, failed.failedNames]).toEqual(['failed', 1, ['b.txt']])
+    const names = { 'a.txt': 'a (2).txt', 'b.txt': 'b (2).txt' }
+    expect(failed.keepBothNames).toEqual(names)
+
+    q.retry(batch.id)
+    const end = await settled(q, batch.id)
+
+    expect([end.status, end.policy, end.doneFiles, end.failed]).toEqual(['done', 'keepBoth', 2, 0])
+    expect(end.keepBothNames).toEqual(names)
+    expect(await vaultEntries('up65')).toEqual(['a (2).txt', 'a.txt', 'b (2).txt', 'b.txt'])
+    expect(await vaultText('up65/b (2).txt')).toBe('my b, longer')
+    expect(await vaultText('up65/b.txt')).toBe('old b')
+  }, 60000)
+
+  it('retry starts from clean failure numbers', async () => {
+    await fx.inVault('dl53/docs/a.txt', 'alpha')
+    await fx.inVault('dl53/ok.txt', 'fine')
+    const out = path.join(tmp, 'pc53-out')
+    // A file holds the name of the folder the download needs.
+    put(path.join(out, 'docs'), 'a file, not a folder')
+    const { q } = newQueue('q53')
+    q.start()
+    const [b] = q.enqueueDownload(
+      [
+        { path: 'dl53/docs', isDir: true },
+        { path: 'dl53/ok.txt', isDir: false }
+      ],
+      out
+    )
+    const failed = await settled(q, b.id)
+    expect([failed.status, failed.failed, failed.failedNames]).toEqual(['failed', 1, ['docs/a.txt']])
+    expect(failed.error).toBeTruthy()
+    expect(failed.finishedAt).toBeGreaterThan(0)
+    // Before it is tried again the folder is there, with another a.txt in it: the second run asks about that.
+    fs.rmSync(path.join(out, 'docs'))
+    put(path.join(out, 'docs', 'a.txt'), 'my own a, longer')
+    const seen: [string, number, string[], string | undefined, number | undefined][] = []
+    q.on('update', (s: TransferState) => {
+      const x = s.batches.find((y) => y.id === b.id)!
+      seen.push([x.status, x.failed, [...x.failedNames], x.error, x.finishedAt])
+    })
+
+    q.retry(b.id)
+    const asked = await settled(q, b.id)
+
+    expect(asked.status).toBe('asking')
+    expect(asked.conflicts).toEqual(['docs/a.txt'])
+    expect(new Set(seen.map((x) => x[0]))).toEqual(new Set(['waiting', 'scanning', 'asking']))
+    for (const [, n, names, error, finishedAt] of seen) expect([n, names, error, finishedAt]).toEqual([0, [], undefined, undefined])
+  }, 60000)
+
+  it('moveToFront changes which waiting batch runs next, and the order survives a restart', async () => {
+    const dir = path.join(tmp, 'pc54')
+    const files = ['one', 'two', 'three'].map((n) => put(path.join(dir, `${n}.txt`), n))
+    // Not started: the batches wait.
+    const first = newQueue('q54')
+    const [one, two, three] = files.map((f) => first.q.enqueueUpload([f], 'up54')[0])
+
+    first.q.moveToFront(three.id)
+
+    expect(first.q.state.batches.map((b) => b.id)).toEqual([three.id, one.id, two.id])
+    // A new queue on the same state file = the app started again.
+    const second = newQueue('q54')
+    second.q.start()
+    await settled(second.q, two.id)
+    await until(() => second.notified.length === 3, 'all three batches to end')
+    expect(second.notified.map((b) => [b.id, b.status])).toEqual([
+      [three.id, 'done'],
+      [one.id, 'done'],
+      [two.id, 'done']
+    ])
+  }, 60000)
+
+  it('clearFinished takes the finished batches off the list, in the state file too', async () => {
+    const statePath = path.join(tmp, 'q55.json')
+    const statuses: TransferBatch['status'][] = ['done', 'waiting', 'failed', 'asking', 'cancelled']
+    const state: TransferState = {
+      batches: statuses.map((s) => savedBatch(`b-${s}`, s)),
+      paused: false,
+      blocked: {},
+      limits: {}
+    }
+    fs.writeFileSync(statePath, JSON.stringify(state))
+    const { q } = newQueue('q55')
+
+    q.clearFinished()
+
+    expect(q.state.batches.map((b) => b.id)).toEqual(['b-waiting', 'b-asking'])
+    const saved = JSON.parse(fs.readFileSync(statePath, 'utf8')) as TransferState
+    expect(saved.batches.map((b) => b.id)).toEqual(['b-waiting', 'b-asking'])
+  })
+
+  it('pause stops both lanes and puts the running batch back to waiting; resume continues to completion', async () => {
+    const big = put(path.join(tmp, 'pc56', 'big.bin'), Buffer.alloc(3_000_000, 5))
+    await fx.inVault('dl56/large.bin', Buffer.alloc(3_000_000, 6))
+    const out = path.join(tmp, 'pc56-out')
+    const { rc, jobs } = jobRecordingRc()
+    const { q, notified } = newQueue('q56', { rc: () => rc })
+    q.start()
+    await fx.daemon.rc('core/bwlimit', { rate: '300k' })
+    const [up] = q.enqueueUpload([big], 'up56')
+    const [down] = q.enqueueDownload([{ path: 'dl56/large.bin', isDir: false }], out)
+    await Promise.all([up, down].map((b) => waitFor(q, b.id, (x) => x.status === 'running' && x.doneBytes > 0)))
+
+    q.pause()
+
+    await Promise.all([up, down].map((b) => waitFor(q, b.id, (x) => x.status === 'waiting')))
+    expect(jobs).toHaveLength(2)
+    for (const jobid of jobs) expect((await fx.daemon.rc<{ finished: boolean }>('job/status', { jobid })).finished).toBe(true)
+    // Nothing starts while the queue is paused.
+    await new Promise((r) => setTimeout(r, 500))
+    expect(q.state.batches.map((b) => b.status)).toEqual(['waiting', 'waiting'])
+    expect(jobs).toHaveLength(2)
+    const saved = JSON.parse(fs.readFileSync(path.join(tmp, 'q56.json'), 'utf8')) as TransferState
+    expect(saved.paused).toBe(true)
+    expect(saved.batches.map((b) => b.status)).toEqual(['waiting', 'waiting'])
+    await fx.daemon.rc('core/bwlimit', { rate: 'off' })
+
+    q.resume()
+
+    const [upEnd, downEnd] = await Promise.all([settled(q, up.id), settled(q, down.id)])
+    expect([upEnd.status, upEnd.doneFiles, upEnd.failed]).toEqual(['done', 1, 0])
+    expect([downEnd.status, downEnd.doneFiles, downEnd.failed]).toEqual(['done', 1, 0])
+    expect(q.state.paused).toBe(false)
+    expect(notified.map((b) => b.status)).toEqual(['done', 'done'])
+    expect((await vaultList('up56')).map((e) => [e.Path, e.Size])).toEqual([['big.bin', 3_000_000]])
+    expect(fs.statSync(path.join(out, 'large.bin')).size).toBe(3_000_000)
+  }, 60000)
+
+  it('a daily upload limit blocks only the upload lane and is tried again after quotaWaitMs; downloads keep going', async () => {
+    const LIMIT = 'googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded'
+    const WAIT = 3000
+    const file = put(path.join(tmp, 'pc57', 'photo.jpg'), 'photo')
+    await fx.inVault('dl57/doc.txt', 'doc')
+    const out = path.join(tmp, 'pc57-out')
+    // The first two upload jobs meet Google's daily limit; after that it has passed.
+    const { rc, starts } = failingJobRc((params) => String(params.dstFs).startsWith('gcrypt:'), { error: LIMIT, times: 2 })
+    const { q, notified } = newQueue('q57', { rc: () => rc, quotaWaitMs: WAIT })
+    q.start()
+    const [up] = q.enqueueUpload([file], 'up57')
+    await waitFor(q, up.id, (b) => b.status === 'waiting' && starts.length === 1, 20000)
+    const retryAt = q.state.quotaRetryAt!
+    expect(q.state.blocked).toEqual({ up: 'waiting-quota' })
+    expect(retryAt - starts[0]).toBeGreaterThanOrEqual(WAIT)
+    expect(retryAt - starts[0]).toBeLessThan(WAIT + 1000)
+
+    const [down] = q.enqueueDownload([{ path: 'dl57/doc.txt', isDir: false }], out)
+
+    expect((await settled(q, down.id)).status).toBe('done')
+    expect(fs.readFileSync(path.join(out, 'doc.txt'), 'utf8')).toBe('doc')
+    expect(q.state.batches.find((b) => b.id === up.id)!.status).toBe('waiting')
+    expect(q.state.blocked.up).toBe('waiting-quota')
+    const saved = JSON.parse(fs.readFileSync(path.join(tmp, 'q57.json'), 'utf8')) as TransferState
+    expect([saved.blocked, saved.quotaRetryAt]).toEqual([{ up: 'waiting-quota' }, retryAt])
+    // Once the wait is over the batch is tried again on its own; the limit is still there, so the lane waits again.
+    await waitFor(q, up.id, (b) => b.status === 'waiting' && starts.length === 2)
+    expect(starts[1]).toBeGreaterThanOrEqual(retryAt)
+    expect(q.state.blocked).toEqual({ up: 'waiting-quota' })
+    expect(q.state.quotaRetryAt).toBeGreaterThanOrEqual(starts[1] + WAIT)
+
+    // [계속] does not wait for the next try.
+    q.resume()
+
+    const end = await settled(q, up.id)
+    expect(end.status).toBe('done')
+    expect(starts[2] - starts[1]).toBeLessThan(WAIT)
+    expect([end.doneFiles, end.failed, end.error]).toEqual([1, 0, undefined])
+    expect(q.state.blocked).toEqual({})
+    expect(q.state.quotaRetryAt).toBeUndefined()
+    expect(await vaultText('up57/photo.jpg')).toBe('photo')
+    expect(notified.map((b) => [b.id, b.status])).toEqual([
+      [down.id, 'done'],
+      [up.id, 'done']
+    ])
+  }, 60000)
+
+  it('an expired Google sign-in blocks both lanes until loginRestored()', async () => {
+    const EXPIRED =
+      'couldn\'t list directory: couldn\'t fetch token: invalid_grant: maybe token expired? - try refreshing with "rclone config reconnect gdrive:"'
+    await fx.inVault('dl58/large.bin', Buffer.alloc(3_000_000, 7))
+    const file = put(path.join(tmp, 'pc58', 'photo.jpg'), 'photo')
+    const out = path.join(tmp, 'pc58-out')
+    // Google refuses the upload's first look at the vault.
+    let refused = false
+    const rc = ((p: string, params?: Record<string, unknown>) => {
+      if (!refused && p === 'operations/stat' && params?.remote === 'up58') {
+        refused = true
+        return Promise.reject(new RcError(EXPIRED, 500, p))
+      }
+      return fx.daemon.rc(p, params)
+    }) as RcCaller
+    const { q, notified } = newQueue('q58', { rc: () => rc })
+    q.start()
+    await fx.daemon.rc('core/bwlimit', { rate: '300k' })
+    const [down] = q.enqueueDownload([{ path: 'dl58/large.bin', isDir: false }], out)
+    await waitFor(q, down.id, (b) => b.status === 'running' && b.doneBytes > 0)
+
+    const [up] = q.enqueueUpload([file], 'up58')
+
+    // Both lanes stop: the running download waits again too.
+    await waitFor(q, down.id, (b) => b.status === 'waiting', 20000)
+    expect(refused).toBe(true)
+    expect(q.state.blocked).toEqual({ up: 'needs-login', down: 'needs-login' })
+    expect(q.state.batches.find((b) => b.id === up.id)!.status).toBe('waiting')
+    await new Promise((r) => setTimeout(r, 500))
+    expect(q.state.batches.map((b) => b.status)).toEqual(['waiting', 'waiting'])
+    const saved = JSON.parse(fs.readFileSync(path.join(tmp, 'q58.json'), 'utf8')) as TransferState
+    expect(saved.blocked).toEqual({ up: 'needs-login', down: 'needs-login' })
+    await fx.daemon.rc('core/bwlimit', { rate: 'off' })
+
+    q.loginRestored()
+
+    const [downEnd, upEnd] = await Promise.all([settled(q, down.id), settled(q, up.id)])
+    expect([downEnd.status, downEnd.doneFiles, downEnd.failed]).toEqual(['done', 1, 0])
+    expect([upEnd.status, upEnd.doneFiles, upEnd.failed]).toEqual(['done', 1, 0])
+    expect(q.state.blocked).toEqual({})
+    expect(notified.map((b) => b.status)).toEqual(['done', 'done'])
+    expect(fs.statSync(path.join(out, 'large.bin')).size).toBe(3_000_000)
+    expect(await vaultText('up58/photo.jpg')).toBe('photo')
+  }, 60000)
+
+  it('a full drive fails the batch with a message and does not block the lane', async () => {
+    const FULL = "googleapi: Error 403: The user's Drive storage quota has been exceeded., storageQuotaExceeded"
+    const dir = path.join(tmp, 'pc59')
+    const a = put(path.join(dir, 'a.txt'), 'a')
+    const b = put(path.join(dir, 'b.txt'), 'b')
+    const c = put(path.join(dir, 'next', 'c.txt'), 'c')
+    // The job's own error only says that it failed; what failed is in core/stats' lastError.
+    const { rc } = failingJobRc((params) => String(params.dstFs).startsWith('gcrypt:'), {
+      error: 'failed to copy 2 files',
+      lastError: FULL
+    })
+    const { q, notified } = newQueue('q59', { rc: () => rc })
+    q.start()
+
+    const [full] = q.enqueueUpload([a, b], 'up59')
+    const [next] = q.enqueueUpload([c], 'up59')
+
+    const end = await settled(q, full.id)
+    expect(end.status).toBe('failed')
+    expect(end.error).toBe('Google Drive 저장 공간이 부족합니다.')
+    expect([end.plannedFiles, end.doneFiles, end.failed]).toEqual([2, 0, 2])
+    expect((await settled(q, next.id)).status).toBe('done')
+    expect(q.state.blocked).toEqual({})
+    expect(await vaultEntries('up59')).toEqual(['c.txt'])
+    expect(notified.map((x) => [x.id, x.status])).toEqual([
+      [full.id, 'failed'],
+      [next.id, 'done']
+    ])
+  }, 60000)
+
+  it('a locked local file fails alone and its name is in failedNames; the other files arrive', async () => {
+    const folder = path.join(tmp, 'pc60', 'docs')
+    put(path.join(folder, 'a.txt'), 'alpha')
+    const locked = put(path.join(folder, 'locked.txt'), 'held by another program')
+    put(path.join(folder, 'sub', 'b.txt'), 'beta')
+    const unlock = await lockFile(locked)
+    let end: TransferBatch
+    try {
+      const { q } = newQueue('q60')
+      q.start()
+      end = await settled(q, q.enqueueUpload([folder], 'up60')[0].id)
+    } finally {
+      await unlock()
+    }
+
+    expect(end.status).toBe('failed')
+    expect([end.plannedFiles, end.doneFiles, end.skipped, end.failed]).toEqual([3, 2, 0, 1])
+    expect(end.failedNames).toEqual(['docs/locked.txt'])
+    expect(await vaultEntries('up60')).toEqual(['docs/', 'docs/a.txt', 'docs/sub/', 'docs/sub/b.txt'])
+    expect(await vaultText('up60/docs/sub/b.txt')).toBe('beta')
+  }, 60000)
+
+  it('a locked file in the local download folder fails alone and keeps its old content', async () => {
+    await fx.inVault('dl61/docs/report.txt', 'the vault version, longer')
+    await fx.inVault('dl61/docs/a.txt', 'alpha')
+    await fx.inVault('dl61/docs/sub/b.txt', 'beta')
+    const out = path.join(tmp, 'pc61-out')
+    const report = put(path.join(out, 'docs', 'report.txt'), 'pc version')
+    const { q } = newQueue('q61')
+    q.start()
+    const [b] = q.enqueueDownload([{ path: 'dl61/docs', isDir: true }], out)
+    expect((await settled(q, b.id)).conflicts).toEqual(['docs/report.txt'])
+    const unlock = await lockFile(report)
+    let end: TransferBatch
+    try {
+      q.answer(b.id, 'replace')
+      end = await settled(q, b.id)
+    } finally {
+      await unlock()
+    }
+
+    expect(end.status).toBe('failed')
+    expect([end.plannedFiles, end.doneFiles, end.skipped, end.failed]).toEqual([3, 2, 0, 1])
+    expect(end.failedNames).toEqual(['docs/report.txt'])
+    expect(fs.readFileSync(report, 'utf8')).toBe('pc version')
+    expect(tree(out)).toEqual(
+      [
+        'docs/',
+        `docs/a.txt 5 ${createHash('sha1').update('alpha').digest('hex').slice(0, 12)}`,
+        `docs/report.txt 10 ${createHash('sha1').update('pc version').digest('hex').slice(0, 12)}`,
+        'docs/sub/',
+        `docs/sub/b.txt 4 ${createHash('sha1').update('beta').digest('hex').slice(0, 12)}`
+      ].sort()
+    )
+  }, 60000)
+
+  it('a batch whose job can no longer be followed because rclone restarted is run again, not failed', async () => {
+    const big = put(path.join(tmp, 'pc62', 'big.bin'), Buffer.alloc(3_000_000, 4))
+    const { rc, jobs } = jobRecordingRc()
+    const { q, notified } = newQueue('q62', { rc: () => rc })
+    q.start()
+    await fx.daemon.rc('core/bwlimit', { rate: '300k' })
+    const [b] = q.enqueueUpload([big], 'up62')
+    await waitFor(q, b.id, (x) => x.status === 'running' && x.doneBytes > 0)
+
+    // rclone goes away and comes back (as the app restarts it after a crash); its jobs went with it.
+    await fx.daemon.restart()
+
+    const end = await settled(q, b.id)
+    expect([end.status, end.doneFiles, end.failed, end.error]).toEqual(['done', 1, 0, undefined])
+    expect(jobs).toHaveLength(2)
+    expect(notified.map((x) => x.status)).toEqual(['done'])
+    expect((await vaultList('up62')).map((e) => [e.Path, e.Size])).toEqual([['big.bin', 3_000_000]])
+  }, 60000)
+
+  it('setLimits applies the rate to rclone and keeps it in the state', async () => {
+    const { q } = newQueue('q63')
+    const statePath = path.join(tmp, 'q63.json')
+
+    await q.setLimits({ uploadMBps: 3, downloadMBps: 7 })
+
+    const set = await fx.daemon.rc<{ bytesPerSecondTx: number; bytesPerSecondRx: number }>('core/bwlimit')
+    expect([set.bytesPerSecondTx, set.bytesPerSecondRx]).toEqual([3 * 1024 * 1024, 7 * 1024 * 1024])
+    expect(q.state.limits).toEqual({ uploadMBps: 3, downloadMBps: 7 })
+    expect((JSON.parse(fs.readFileSync(statePath, 'utf8')) as TransferState).limits).toEqual({ uploadMBps: 3, downloadMBps: 7 })
+
+    // A value that limits nothing is no limit, and is not kept as one.
+    await q.setLimits({ uploadMBps: 0, downloadMBps: Number.NaN })
+
+    const off = await fx.daemon.rc<{ bytesPerSecondTx: number; bytesPerSecondRx: number }>('core/bwlimit')
+    expect(off.bytesPerSecondTx).toBeLessThan(0)
+    expect(off.bytesPerSecondRx).toBeLessThan(0)
+    expect(q.state.limits).toEqual({})
+    expect((JSON.parse(fs.readFileSync(statePath, 'utf8')) as TransferState).limits).toEqual({})
+  })
+
+  it('a batch still tells the user it ended when saving its final state fails', async () => {
+    const dir = path.join(tmp, 'pc64')
+    const one = put(path.join(dir, 'one.txt'), 'one')
+    const two = put(path.join(dir, 'two.txt'), 'two')
+    const { q, notified } = newQueue('q64')
+    const [first] = q.enqueueUpload([one], 'up64')
+    const [second] = q.enqueueUpload([two], 'up64')
+    const blocker = path.join(tmp, 'q64.json.tmp')
+    q.on('update', (s: TransferState) => {
+      const [a, b] = s.batches
+      // The first batch's final state reaches a listener that throws, as webContents.send does once the window is gone.
+      if (a.status === 'done' && b.status === 'waiting') throw new Error('window is gone')
+      // From the moment the second batch sends, every save fails (a folder sits where the temporary copy goes).
+      if (b.status === 'running' && !fs.existsSync(blocker)) fs.mkdirSync(blocker)
+    })
+    try {
+      q.start()
+
+      await until(() => notified.length === 2, 'both batches to tell they ended', 15000)
+      await new Promise((r) => setTimeout(r, 300))
+
+      expect(notified.map((b) => [b.id, b.status])).toEqual([
+        [first.id, 'done'],
+        [second.id, 'done']
+      ])
+      expect(fs.existsSync(blocker)).toBe(true)
+    } finally {
+      fs.rmSync(blocker, { recursive: true, force: true })
+    }
+    expect(await vaultEntries('up64')).toEqual(['one.txt', 'two.txt'])
   }, 60000)
 })
