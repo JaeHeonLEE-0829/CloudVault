@@ -156,14 +156,14 @@
 ### Task 4: 큐 — 묶음 넣기, 두 줄, 진행·결과, 재시작
 
 **Files:**
-- Modify: `src/main/rclone/commands.ts` (`CopyOptions` 에 `filesFromRaw?: string`, `group?: string`; `buildCopyFile` 에 `group?: string`; 새 `buildMkdir`)
+- Modify: `src/main/rclone/commands.ts` (`CopyOptions` 에 `filesFromRaw?: string`, `group?: string`, `ignoreExisting?: boolean`; `buildCopyFile` 에 `group?: string`, `ignoreExisting?: boolean`; 새 `buildMkdir`)
 - Create: `src/main/transfer/queue.ts`
 - Test: `tests/commands.test.ts`(추가), `tests/transfer-queue.test.ts`
 
 **Interfaces:**
 - Consumes: Task 1 의 자료형과 state 함수, Task 3 의 `scanBatch`·`ScanResult`(`groups`·`newFiles`·`identical`·`conflicts`·`existing`·`missing`·`totalFiles`·`totalBytes`)·`ContentChecker`·`cryptcheckChecker(rc, tmpDir)`, `buildCopy`·`buildCopyFile`·`joinFs` (`commands.ts`), `RcCaller`·`JobStatus`·`sleep` (`client.ts`)
 - Produces:
-  - commands.ts: `buildCopy` 의 `filesFromRaw` → `params._filter.FilesFromRaw = [그 경로]`, `group` → `params._group`. `buildCopyFile` 의 `group` → `params._group`. `buildMkdir(o: { fs: string; remote: string; protectedRemotes: string[] }): RcCommand` → `{ path: 'operations/mkdir', params: { fs, remote } }`, `assertWritable(o.fs, o.protectedRemotes)` 를 거친다.
+  - commands.ts: `buildCopy` 의 `filesFromRaw` → `params._filter.FilesFromRaw = [그 경로]`, `group` → `params._group`. `buildCopyFile` 의 `group` → `params._group`. 둘 다 `ignoreExisting: true` → `params._config.IgnoreExisting = true` (받는 쪽에 이미 있는 이름은 건드리지 않는다). `buildMkdir(o: { fs: string; remote: string; protectedRemotes: string[] }): RcCommand` → `{ path: 'operations/mkdir', params: { fs, remote } }`, `assertWritable(o.fs, o.protectedRemotes)` 를 거친다.
   - `type TransferDeps = { rc: () => RcCaller; statePath: string; tmpDir: string; vaultRemote: string; protectedRemotes: () => Promise<string[]>; check: ContentChecker; pollMs?: number; notify?: (b: TransferBatch) => void }`
   - `class TransferQueue extends EventEmitter` (`'update'` 이벤트에 `TransferState`):
     - `state: TransferState`
@@ -174,7 +174,7 @@
   - `notify(b)` 는 묶음이 `done`·`failed`·`cancelled`·`asking` 이 될 때 한 번씩 부른다.
 
 - [ ] **Step 1: 실패하는 테스트**
-  - `tests/commands.test.ts`: `buildCopy passes filesFromRaw and group through, and still refuses a protected destination` · `buildMkdir refuses a protected remote`
+  - `tests/commands.test.ts`: `buildCopy passes filesFromRaw and group through, and still refuses a protected destination` · `buildMkdir refuses a protected remote` · `buildCopy and buildCopyFile pass ignoreExisting through`
   - `tests/transfer-queue.test.ts` (실제 rclone rcd, `tests/transfer-scan.test.ts` 와 같은 준비; `check` 는 실제 `cryptcheckChecker`):
     - `uploads a dropped folder and counts what it sent` → `done`, `plannedFiles === doneFiles`, `skipped === 0`, `failed === 0`, 보관함에서 내려받은 내용 = 원본, 빈 하위 폴더도 보관함에 있다
     - `the same folder again is all skipped and no copy job is started` (rc 를 감싸 `sync/copy` 호출 수를 센다 → 0; `skipped === plannedFiles`)
@@ -187,7 +187,14 @@
     - `a batch with conflicts stops at asking with the conflicting names and overwrites nothing`
     - `a download lands in the chosen local folder with the same bytes`
     - `downloads run while an upload is still running` (올리기를 느리게 만든 동안 내려받기 묶음이 `done`)
-    - `a batch interrupted while running is run again after a restart: no duplicates, and what was sent before counts as sent, not skipped` (Review Focus 4 — 진행 중 `stop()` → 같은 `statePath` 로 새 큐 `start()` → `done`, `doneFiles === plannedFiles`, `skipped === 0`, 보관함 파일 수 = 원본 수)
+    - `a batch interrupted while running is run again after a restart: no duplicates, and what was sent before counts as sent, not skipped` (Review Focus 4 — 진행 중 `stop()` → 같은 `statePath` 로 새 큐 `start()` → `done`, `doneFiles === plannedFiles`, `skipped === 0`, 보관함 파일 수 = 원본 수; 두 번째 실행의 보낼 목록에는 아직 안 간 파일만 있다)
+    - `a file that appears on the receiving side after the pre-check is not overwritten; it is counted as failed and named` (사전 확인과 복사 사이에 받는 쪽에 같은 이름의 파일을 만들어 둔다 → 그 파일 내용은 그대로, 묶음은 `failed`, `failedNames` 에 그 이름)
+    - `a failing state save or update listener neither leaves a copy job running unwatched nor stops the lane` (진행 중 `'update'` 리스너가 던지게 한다 → 실행 중인 rclone 작업이 남지 않고(`job/list` 로 확인), 같은 줄의 다음 묶음이 끝난다)
+    - `one failed read of the final statistics does not turn a complete batch into a failed one` (rc 를 감싸 작업이 끝난 직후의 `core/stats` 한 번을 실패시킨다 → `done`, `failed === 0`)
+    - `a batch of tiny uploads is not shown as fully sent before its files are` (작은 파일 여러 개를 느리게 올리는 중간에 `doneBytes < plannedBytes` 이고, 끝나면 `doneBytes === plannedBytes`)
+    - `an NFD-named new file arrives under exactly its NFD name` (Review Focus 1)
+    - `a picked folder with one new file and one file in a subfolder the vault spells in another case creates no second spelling` (Review Focus 1 — 보관함 `Top/sub/`, 로컬 `Top/new.txt` 와 `Top/Sub/deep.txt` → 보관함에 `Top/new.txt`, `Top/sub/deep.txt`, 그리고 `Top/Sub/` 는 없다)
+    - `start() removes only its own leftover temporary files` (`tmpDir` 에 이 모듈의 임시 파일과 남의 파일·하위 폴더를 둔다 → 이 모듈 것만 사라진다)
     - `a batch that fails keeps the names of the files that failed` (없는 로컬 파일을 고른 것에 섞는다 → `failed`, `failedNames` 에 그 이름, 나머지는 도착)
     - `stop() returns promptly while a pre-check is still running, and the batch is run again after a restart` (끝나지 않는 `check` 를 주입한다; `stop()` 은 곧 끝나고, 나중에 그 확인이 끝나도 아무것도 바뀌지 않으며, 같은 `statePath` 의 새 큐가 묶음을 끝낸다)
 - [ ] **Step 2: FAIL 확인**
@@ -201,7 +208,13 @@
   - 없어진 고른 것: 사전 확인의 `missing` 은 실패한 파일로 센다 (하나에 1개씩 `plannedFiles`·`failed` 에 더하고 이름을 `failedNames` 에 넣는다). 나머지는 그대로 보낸다.
   - 숫자: Task 1 의 뜻 그대로. 진행 중 `doneFiles` = (이전 실행까지 보낸 수) + `stats.transfers`, `doneBytes` 도 같은 식, `speed`·`eta` 는 stats 에서. 재시작 뒤 다시 돌 때 사전 확인을 다시 하되, 첫 사전 확인의 `plannedFiles`·`skipped` 는 그대로 두고 이전 실행에서 이미 보낸 파일은 '보냄'으로 센다.
   - 실패한 파일 이름: `core/transferred { group }` 에서 오류가 있는 항목의 이름을 폴링할 때마다 모은다 (rclone 은 그룹마다 최근 끝난 전송 일부만 기억한다 — 끝에 한 번만 읽으면 놓친다). 최대 20개 저장.
-  - 끝: `failed` 가 0 이면 `done`, 아니면 `failed` (+ `error` 에 마지막 오류). `finishedAt`, `core/stats-delete { group }`, 목록 파일 삭제, `notify`.
+  - 덮어쓰지 않기: 이 Task 에서 보내는 것은 모두 새 파일이므로 목록 복사와 `buildCopyFile` 모두 `ignoreExisting: true` 로 보낸다. 사전 확인은 복사가 마지막 파일에 닿을 때쯤 몇 시간 전 것일 수 있다 — 그사이 받는 쪽에 생긴 파일을 묻지 않고 덮어쓰지 않는다. 그렇게 rclone 이 건너뛴 파일은 '보내지 못함'이다: `failed` 로 세고 이름을 `failedNames` 에 남긴다 (`core/transferred` 가 알려 주는 범위에서).
+  - 견고함: 상태 저장·`'update'` 리스너·`notify` 가 예외를 던져도 (a) 따라가던 rclone 작업을 멈추지 않은 채 떠나지 않고 (b) 줄이 죽지 않는다 — 그 묶음을 실패로 하고 다음 묶음으로 간다. 진행 숫자의 저장은 최선 노력이다 (실패해도 전송은 계속되고, 너무 자주 쓰지 않는다 — 초당 한 번의 통째 저장을 몇 시간 계속하지 않는다). 상태가 바뀔 때의 저장은 빠뜨리지 않는다.
+  - 마지막 통계: 작업이 끝난 뒤의 `core/stats` 읽기가 실패하면 다시 읽는다. 끝내 못 읽으면 '상태를 읽을 수 없음'과 같이 다룬다 — 다 간 묶음을 '못 보냄'으로 보여 주지 않는다.
+  - 바이트 진행: 올리기에서 rclone 은 암호화된 바이트를 센다 (파일마다 32바이트 + 64KiB 블록마다 16바이트가 더 붙는다). `doneBytes` 는 평문 기준으로 환산한다 — 이번 실행에서 보낼 파일들의 암호화 크기 합에 대한 `stats.bytes` 의 비율 × 그 파일들의 평문 크기 합. 내려받기는 그대로.
+  - 임시 폴더: `start()` 는 `tmpDir` 에서 이 모듈과 내용 비교가 만드는 이름의 파일만 지운다 (하위 폴더로 들어가지 않는다).
+  - 사용자에게 보이는 글(`error` 등)은 한국어다 (예: `오류 3개`).
+  - 끝: `failed` 가 0 이고 오류가 없으면 `done`, 아니면 `failed` (+ `error` 에 마지막 오류). `finishedAt`, `core/stats-delete { group }`, 목록 파일 삭제, `notify`.
   - 테스트에서 올리기를 느리게 만들려면 `core/bwlimit` 에 값 하나(`rate: '300k'`)를 준다 — `올리기:내려받기` 쌍은 HTTP 전송에만 걸려 로컬↔로컬 복사에는 듣지 않는다. 테스트가 끝나면 `off` 로 되돌린다.
 - [ ] **Step 4: PASS 확인** + 전체 `npx vitest run` + tsc
 
@@ -245,9 +258,9 @@
   - `a download conflict offers the same three choices on the PC side` (PC 폴더에 `이름 (2).확장자`)
 - [ ] **Step 2: FAIL 확인**
 - [ ] **Step 3: 구현**
-  - replace: 새 파일 + 겹치는 파일을 목록으로 복사한다 (rclone 이 덮어쓴다).
+  - replace: 새 파일은 Task 4 대로(`ignoreExisting: true`) 보내고, 겹치는 파일은 `ignoreExisting` 없이 따로 보낸다 (rclone 이 덮어쓴다). 덮어쓰는 것은 사용자가 답한 그 겹침 목록의 파일뿐이다.
   - skip: 새 파일만 복사하고 `skipped += 겹침 수`, `plannedBytes -= 겹치는 파일 바이트`.
-  - keepBoth: 처음 실행할 때 겹침마다 받는 쪽에 없는 새 이름을 정해 (받는 쪽 경로 `dstRel ?? rel` 의 이름 부분에 ` (2)` 를 붙인다) `keepBothNames` 에 **저장한 뒤** 보낸다 — 새 파일은 목록 복사, 겹치는 파일은 하나씩 `buildCopyFile({ srcFs, srcRemote: rel, dstFs, dstRemote: 새 이름, group, protectedRemotes })`. 다시 실행할 때는 저장된 이름을 그대로 쓴다. '없는 이름'은 `pairKey` 기준으로 받는 쪽에 그 이름이 없고 이 묶음이 이미 정한 새 이름과도 겹치지 않는 것 — 사전 확인의 `existing` 에 있으면 그것으로, 사전 확인이 그 폴더를 나열하지 않았으면(파일 하나를 고른 경우) `operations/stat` 으로 확인한다.
+  - keepBoth: 처음 실행할 때 겹침마다 받는 쪽에 없는 새 이름을 정해 (받는 쪽 경로 `dstRel ?? rel` 의 이름 부분에 ` (2)` 를 붙인다) `keepBothNames` 에 **저장한 뒤** 보낸다 — 새 파일은 목록 복사, 겹치는 파일은 하나씩 `buildCopyFile({ srcFs, srcRemote: rel, dstFs, dstRemote: 새 이름, group, ignoreExisting: true, protectedRemotes })`. 다시 실행할 때는 저장된 이름을 그대로 쓴다. '없는 이름'은 `pairKey` 기준으로 받는 쪽에 그 이름이 없고 이 묶음이 이미 정한 새 이름과도 겹치지 않는 것 — 사전 확인의 `existing` 에 있으면 그것으로, 사전 확인이 그 폴더를 나열하지 않았으면(파일 하나를 고른 경우) `operations/stat` 으로 확인한다.
   - 사전 확인을 다시 했을 때 겹침이 달라졌으면(그사이 파일이 바뀜) 새 겹침에도 같은 `policy` 를 적용한다.
 - [ ] **Step 4: PASS 확인** + 전체 `npx vitest run` + tsc
 
@@ -323,7 +336,8 @@
   - 데몬이 죽었다 다시 뜨는 경로(`onExit` 의 `daemon.start()` 뒤)에서도 `applyBwLimit` 을 다시 부른다.
   - `notify`: `Notification.isSupported()` 면 `noticeText` 로 알림을 띄우고, 누르면 `showWindow()` + `send('app:navigate', { screen: 'transfers' })`.
   - 트레이 메뉴: '열기' 다음에 `{ label: '전송 관리자', click: () => { showWindow(); send('app:navigate', { screen: 'transfers' }) } }`.
-  - `shutdown()`: `daemon.stop()` 전에 `await transferQueue?.stop().catch(() => undefined)`.
+  - `shutdown()`: `daemon.stop()` 전에 `transferQueue.stop()` 을 기다리되 5초를 넘기지 않는다 (`Promise.race` — rc 호출에는 시간 제한이 없어, 줄이 붙잡고 있는 호출 하나가 종료를 막을 수 있다). 실패는 삼킨다.
+  - `'update'` 리스너와 `notify` 는 예외를 밖으로 내지 않는다 (창이 닫힌 뒤의 `webContents.send` 등).
   - Google 다시 로그인이 성공한 뒤(`setup:createDrive` 처리 끝)에 `transferQueue.loginRestored()`.
   - 위 `Api` 채널을 `handle()` 로 등록한다 (각각 큐 메서드를 부르고 `transferQueue.state` 를 돌려준다). `transfer:enqueueDownload` 는 `dialog.showOpenDialog(win!, { title: '내려받을 위치 선택', properties: ['openDirectory', 'createDirectory'] })`. `transfer:get` 은 `handle` 의 조용한 채널 규칙(`:get$`)에 이미 걸린다.
 - [ ] **Step 6: 확인** — 전체 `npx vitest run` + tsc + `npx electron-vite build`
