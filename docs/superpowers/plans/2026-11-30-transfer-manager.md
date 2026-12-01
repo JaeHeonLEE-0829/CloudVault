@@ -100,6 +100,7 @@
 
 **Files:**
 - Create: `src/main/transfer/scan.ts`
+- Modify: `src/main/rclone/daemon.ts` (설정 파일을 지정해 띄운 데몬은 그 경로를 자식 환경의 `RCLONE_CONFIG` 로도 넘긴다 — 데몬이 따로 띄우는 rclone 이 `--config` 없이도 실제 설정으로 떨어지지 않게 하는 안전망. 2026-12-01 시험 중 실제 `rclone.conf` 를 읽은 일의 재발 방지)
 - Test: `tests/transfer-scan.test.ts` (실제 rclone rcd + `gdrive` = 로컬 폴더 alias + `setup.createVault` 로 만든 `gcrypt`; `tests/e2e.test.ts` 의 준비 방식 참고)
 
 **Interfaces:**
@@ -108,8 +109,9 @@
   - `pairKey(rel: string): string` — NFC 정규화 + 소문자 (Global Constraints 의 이름 짝짓기 규칙)
   - `type ScanFile = { rel: string; size: number; modTime: string }` — `rel`: 묶음 기준 상대 경로 (`/` 구분). 파일을 고른 것이면 파일 이름, 폴더를 고른 것이면 `폴더이름/하위경로`. 보내는 쪽에 있는 이름 그대로.
   - `type ScanGroup = { srcFs: string; dstFs: string; files: ScanFile[]; emptyDirs: string[] }` — 부모 폴더가 같은 고른 것끼리 한 그룹. 올리기: `srcFs` = 로컬 부모 폴더, `dstFs` = `joinFs(vaultRemote, target)`. 내려받기: `srcFs` = `joinFs(vaultRemote, 보관함 부모 경로)`, `dstFs` = 로컬 `target`. `emptyDirs`: 고른 폴더 안에서 파일이 (하위까지) 하나도 없는 폴더의 `rel` 들.
-  - `type ScanResult = { groups: ScanGroup[]; newFiles: string[]; identical: string[]; conflicts: string[]; existing: string[]; totalFiles: number; totalBytes: number }` — `newFiles`·`identical`·`conflicts` 는 보내는 쪽 `rel`, 셋을 합치면 모든 파일. `existing`: 사전 확인이 받는 쪽에서 본 파일들의 `rel` (받는 쪽에 있는 이름 그대로).
-  - `type ContentChecker = (localRoot: string, vaultRoot: string, rels: string[], onProgress?: (done: number) => void) => Promise<Set<string>>` — 내용이 같은 `rel` 들을 돌려준다 (`localRoot`·`vaultRoot` 는 그룹의 로컬 쪽·보관함 쪽 fs)
+  - `type ScanResult = { groups: ScanGroup[]; newFiles: string[]; identical: string[]; conflicts: string[]; existing: string[]; missing: string[]; totalFiles: number; totalBytes: number }` — `newFiles`·`identical`·`conflicts` 는 보내는 쪽 `rel`, 셋을 합치면 모든 파일. `existing`: 사전 확인이 받는 쪽에서 본 파일들의 `rel` (받는 쪽에 있는 이름 그대로). `missing`: 고른 것 중 보내는 쪽에 더는 없는 것 (그 이름) — 예외를 던지지 않고 여기에 적는다; `totalFiles`·`totalBytes` 에는 들어가지 않는다.
+  - `type ContentPair = { local: string; vault: string }` — 로컬 쪽·보관함 쪽 경로 (각각 `localRoot`·`vaultRoot` 기준, 그쪽에 있는 이름 그대로)
+  - `type ContentChecker = (localRoot: string, vaultRoot: string, pairs: ContentPair[], onProgress?: (done: number) => void) => Promise<Set<string>>` — 내용이 같은 짝의 `local` 경로들을 돌려준다 (`localRoot`·`vaultRoot` 는 그룹의 로컬 쪽·보관함 쪽 fs). 두 이름을 다 받으므로 정규화·대소문자만 다른 짝도 비교한다.
   - `scanBatch(rc: RcCaller, vaultRemote: string, batch: TransferBatch, check: ContentChecker, onChecking?: (done: number, total: number) => void): Promise<ScanResult>`
   - `cryptcheckChecker(rc: RcCaller, tmpDir: string): ContentChecker`
 
@@ -119,7 +121,9 @@
   - `same size but a different time: the same content is identical, different content is a conflict` (실제 `cryptcheckChecker`; 보관함에 넣은 뒤 로컬 파일의 수정 시각만 `utimesSync` 로 바꾼다)
   - `a different size is a conflict`
   - `names with [ ] { } # and a leading space are paired exactly` (`[a] {b} #c.txt`, ` leading space.txt` — 이름 그대로 `newFiles`/`identical` 에 나온다)
-  - `a name that differs from the vault's only by Unicode normalization or letter case is the same file` (로컬 NFD 이름 ↔ 보관함 NFC 이름, 로컬 `Photo.JPG` ↔ 보관함 `photo.jpg`: 같은 내용이면 `identical`, 다른 크기면 `conflicts` — `newFiles` 에는 없다)
+  - `a name that differs from the vault's only by Unicode normalization or letter case is the same file` (로컬 NFD 이름 ↔ 보관함 NFC 이름, 로컬 `Photo.JPG` ↔ 보관함 `photo.jpg`: 같은 내용이면 `identical`, 다른 크기면 `conflicts` — `newFiles` 에는 없다. 크기가 같고 날짜만 다를 때도 내용이 같으면 `identical`, 다르면 `conflicts`)
+  - `a picked item that no longer exists is reported as missing, and the rest is scanned`
+  - `a daemon started on its own config makes rclone processes it starts default to that config` (`core/command` 로 `config file` 을 실행 — 어느 설정 파일을 쓰는지 출력만 한다 — 결과가 테스트 설정 파일을 가리킨다)
   - `a file named app.asar is a plain file`
   - `a vault folder that does not exist yet is an empty folder, and scanning it makes no failing rc call` (rc 를 감싸 실패한 호출 수를 센다 → 0; 모든 파일이 `newFiles`)
   - `folders without any file are reported as emptyDirs`
@@ -133,8 +137,9 @@
   - 같은 파일 판정: 크기가 같고 수정 시각 차이가 1초 이하 → identical. 크기가 같고 시각이 다름 → 그룹마다 모아 `check` 를 한 번 부른다 → 같으면 identical, 아니면 conflict. 크기가 다름 → conflict. 받는 쪽에 없음 → new.
   - `cryptcheckChecker`:
     - 설정: `rc('config/paths')` 의 `config` 경로를 `tmpDir` 안 임의 이름으로 복사해 그 사본을 `--config` 로 넘기고 `finally` 에서 지운다. (따로 뜬 rclone 이 실제 설정 파일을 고쳐 쓰는 일 — 토큰 갱신 — 이 없게 한다.)
-    - 비교할 `rel` 들을 `tmpDir` 의 UTF-8 파일에 한 줄씩(`\n`) 쓴다.
-    - `rc('core/command', { command: 'cryptcheck', arg: [localRoot, vaultRoot, '--one-way', '--files-from-raw', <목록>, '--combined', <결과>, '--config', <사본>], returnType: 'COMBINED_OUTPUT' })`. 플래그는 `arg` 에 넣는다 — `opt` 는 `--key value` 쌍이 되어 값 없는 플래그를 깨뜨린다.
+    - 비교할 경로들을 `tmpDir` 의 UTF-8 파일에 한 줄씩(`\n`) 쓴다. 양쪽 이름이 다른 짝(정규화·대소문자)은 두 이름을 다 적는다.
+    - `rc('core/command', { command: 'cryptcheck', arg: [localRoot, vaultRoot, '--one-way', '--files-from-raw', <목록>, '--combined', <결과>, '--config', <사본>, …], returnType: 'COMBINED_OUTPUT' })`. 플래그는 `arg` 에 넣는다 — `opt` 는 `--key value` 쌍이 되어 값 없는 플래그를 깨뜨린다. 이름이 다른 짝을 rclone 이 짝짓게 하는 플래그(`--ignore-case-sync` 등)는 실제 rclone 1.76 으로 시험해 정한다.
+    - `--config` 는 어떤 경우에도 빼지 않는다 (검증하려고 빼 보는 것도 금지 — 값만 바꿔서 확인한다).
     - 결과 파일에서 `= ` 로 시작하는 줄의 경로가 같은 내용이다. 그 밖의 줄(`*`, `-`, `+`, `!`)은 같지 않은 것으로 본다. 출력 형식이 다르면 실제 rclone 1.76 출력에 맞춘다 (테스트가 기준) — 맞췄으면 보고서에 적는다.
     - 임시 파일(목록·결과·설정 사본)은 성공·실패와 무관하게 지운다. 진행 보고(`onProgress`)는 덩어리 단위여도 된다.
 - [ ] **Step 4: PASS 확인** + 전체 `npx vitest run` + tsc
@@ -147,7 +152,7 @@
 - Test: `tests/commands.test.ts`(추가), `tests/transfer-queue.test.ts`
 
 **Interfaces:**
-- Consumes: Task 1 의 자료형과 state 함수, Task 3 의 `scanBatch`·`ScanResult`·`ContentChecker`·`cryptcheckChecker`, `buildCopy`·`buildCopyFile`·`joinFs` (`commands.ts`), `RcCaller`·`JobStatus`·`sleep` (`client.ts`)
+- Consumes: Task 1 의 자료형과 state 함수, Task 3 의 `scanBatch`·`ScanResult`(`groups`·`newFiles`·`identical`·`conflicts`·`existing`·`missing`·`totalFiles`·`totalBytes`)·`ContentChecker`·`cryptcheckChecker(rc, tmpDir)`, `buildCopy`·`buildCopyFile`·`joinFs` (`commands.ts`), `RcCaller`·`JobStatus`·`sleep` (`client.ts`)
 - Produces:
   - commands.ts: `buildCopy` 의 `filesFromRaw` → `params._filter.FilesFromRaw = [그 경로]`, `group` → `params._group`. `buildCopyFile` 의 `group` → `params._group`. `buildMkdir(o: { fs: string; remote: string; protectedRemotes: string[] }): RcCommand` → `{ path: 'operations/mkdir', params: { fs, remote } }`, `assertWritable(o.fs, o.protectedRemotes)` 를 거친다.
   - `type TransferDeps = { rc: () => RcCaller; statePath: string; tmpDir: string; vaultRemote: string; protectedRemotes: () => Promise<string[]>; check: ContentChecker; pollMs?: number; notify?: (b: TransferBatch) => void }`
@@ -181,6 +186,7 @@
   - 실행 순서: `scanning` (`scanBatch`, `checking` 갱신) → 첫 사전 확인이면 `scannedAt`·`plannedFiles`·`plannedBytes`·`skipped` 를 적는다 → 겹침이 있고 `policy` 가 없으면 `conflicts` 를 적고 `asking` 으로 두고 끝 (아무것도 덮어쓰지 않는다; 답과 세 가지 선택은 Task 5) → 보낼 파일이 없으면 작업을 띄우지 않고 `done` → `running`.
   - 보내기: 그룹마다 보낼 `rel` 들을 `tmpDir` 의 UTF-8 목록 파일(`\n` 구분)에 쓰고 `buildCopy({ srcFs, dstFs, filesFromRaw: 목록, group: 'transfer-<id>', protectedRemotes })` 로 띄운다. `fastList` 는 주지 않는다 (목록을 주면 rclone 은 관련 폴더만 읽는다; 큰 받는 폴더를 통째로 재귀 나열할 이유가 없다). 작업 따라가기는 `src/main/migration/queue.ts` 의 `copyJob` 과 같은 방식 (`job/status` 폴링, 일시적 폴링 실패 허용, `core/stats { group }`, 작업은 성공인데 `stats.errors > 0` 이면 실패로 본다).
   - 빈 폴더: 파일을 보낸 뒤 `emptyDirs` 를 `buildMkdir` 로 받는 쪽에 만든다 (이미 있어도 된다).
+  - 없어진 고른 것: 사전 확인의 `missing` 은 실패한 파일로 센다 (하나에 1개씩 `plannedFiles`·`failed` 에 더하고 이름을 `failedNames` 에 넣는다). 나머지는 그대로 보낸다.
   - 숫자: Task 1 의 뜻 그대로. 진행 중 `doneFiles` = (이전 실행까지 보낸 수) + `stats.transfers`, `doneBytes` 도 같은 식, `speed`·`eta` 는 stats 에서. 재시작 뒤 다시 돌 때 사전 확인을 다시 하되, 첫 사전 확인의 `plannedFiles`·`skipped` 는 그대로 두고 이전 실행에서 이미 보낸 파일은 '보냄'으로 센다.
   - 실패한 파일 이름: `core/transferred { group }` 에서 오류가 있는 항목의 이름을 폴링할 때마다 모은다 (rclone 은 그룹마다 최근 끝난 전송 일부만 기억한다 — 끝에 한 번만 읽으면 놓친다). 최대 20개 저장.
   - 끝: `failed` 가 0 이면 `done`, 아니면 `failed` (+ `error` 에 마지막 오류). `finishedAt`, `core/stats-delete { group }`, 목록 파일 삭제, `notify`.
