@@ -1,5 +1,7 @@
-// Text of the Windows notification the app shows when a batch is done, failed, cancelled or asks a question.
-import type { TransferBatch } from '../../shared/types'
+// What the main process tells the user and Windows about the transfer queue: the text of the notifications (a
+// batch is done, failed, cancelled or asks a question; the Google sign-in expired), when to show the sign-in
+// one, and when the PC has to stay awake.
+import type { TransferBatch, TransferState } from '../../shared/types'
 
 /** The verbs of a direction: the action, what was sent ("190개 올림") and what stays ("이미 올라간"). */
 const WORDS = {
@@ -38,4 +40,25 @@ export function noticeText(b: TransferBatch): { title: string; body: string } {
       // The queue tells about no other status.
       return { title: '', body: '' }
   }
+}
+
+/** The notification when the transfers stop for an expired Google sign-in. */
+export function loginNotice(): { title: string; body: string } {
+  return {
+    title: 'Google 로그인이 만료되었습니다',
+    body: '전송을 멈췄습니다. ‘연결 설정’에서 다시 로그인하면 이어집니다.'
+  }
+}
+
+/**
+ * Whether a lane needs the sign-in in `now` that did not in `before` (the blocks of the previous update). Both
+ * lanes stop together, so one expiry is told once; updates while they wait tell nothing new.
+ */
+export function newlyNeedsLogin(before: TransferState['blocked'], now: TransferState['blocked']): boolean {
+  return (['up', 'down'] as const).some((d) => now?.[d] === 'needs-login' && before?.[d] !== 'needs-login')
+}
+
+/** Whether the PC must not go to sleep: a batch is being checked or sent (hours, for a big upload). */
+export function needsAwake(s: TransferState): boolean {
+  return s.batches.some((b) => b.status === 'scanning' || b.status === 'running')
 }

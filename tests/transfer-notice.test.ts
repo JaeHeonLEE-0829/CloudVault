@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { noticeText } from '../src/main/transfer/notice'
-import type { TransferBatch } from '../src/shared/types'
+import { loginNotice, needsAwake, newlyNeedsLogin, noticeText } from '../src/main/transfer/notice'
+import { emptyTransferState } from '../src/main/transfer/state'
+import type { TransferBatch, TransferStatus } from '../src/shared/types'
 
 function batch(over: Partial<TransferBatch>): TransferBatch {
   return {
@@ -88,5 +89,42 @@ describe('noticeText', () => {
     // Under 'replace', a file that conflicts only later sends the batch back to 'asking' with just that file.
     const n = noticeText(batch({ status: 'asking', policy: undefined, doneFiles: 190, conflicts: ['e.jpg'] }))
     expect(n.title).toBe('같은 이름 파일 1개')
+  })
+})
+
+describe('loginNotice', () => {
+  it('says the sign-in expired and where to fix it', () => {
+    expect(loginNotice()).toEqual({
+      title: 'Google 로그인이 만료되었습니다',
+      body: '전송을 멈췄습니다. ‘연결 설정’에서 다시 로그인하면 이어집니다.'
+    })
+  })
+})
+
+describe('newlyNeedsLogin', () => {
+  it('is true only when a lane starts needing the sign-in', () => {
+    expect(newlyNeedsLogin({}, { up: 'needs-login', down: 'needs-login' })).toBe(true)
+    // Loaded already blocked at start: the listener starts from nothing blocked, so it reminds once.
+    expect(newlyNeedsLogin({}, { down: 'needs-login' })).toBe(true)
+    expect(newlyNeedsLogin({ up: 'waiting-quota' }, { up: 'needs-login', down: 'needs-login' })).toBe(true)
+    // Progress updates while blocked do not repeat it.
+    expect(newlyNeedsLogin({ up: 'needs-login', down: 'needs-login' }, { up: 'needs-login', down: 'needs-login' })).toBe(false)
+    expect(newlyNeedsLogin({ up: 'needs-login', down: 'needs-login' }, {})).toBe(false)
+    expect(newlyNeedsLogin({}, { up: 'waiting-quota' })).toBe(false)
+    expect(newlyNeedsLogin({}, {})).toBe(false)
+  })
+})
+
+describe('needsAwake', () => {
+  const stateWith = (...statuses: TransferStatus[]) => ({
+    ...emptyTransferState(),
+    batches: statuses.map((status, i) => batch({ id: `b${i}`, status }))
+  })
+
+  it('is true only while a batch is scanning or running', () => {
+    expect(needsAwake(stateWith())).toBe(false)
+    expect(needsAwake(stateWith('waiting', 'asking', 'done', 'failed', 'cancelled'))).toBe(false)
+    expect(needsAwake(stateWith('done', 'scanning'))).toBe(true)
+    expect(needsAwake(stateWith('waiting', 'running'))).toBe(true)
   })
 })

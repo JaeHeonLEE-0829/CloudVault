@@ -26,7 +26,8 @@ import { evaluate, LocalBackup, nextMorning, recordQuota, warningText, daysUntil
 import { TransferQueue } from './transfer/queue'
 import { cryptcheckChecker } from './transfer/scan'
 import { applyBwLimit } from './transfer/bwlimit'
-import { noticeText } from './transfer/notice'
+import { loginNotice, needsAwake, newlyNeedsLogin, noticeText } from './transfer/notice'
+import { isVaultPath } from './transfer/paths'
 import type {
   Api,
   Events,
@@ -36,7 +37,7 @@ import type {
   Settings,
   SetupStatus,
   SubscriptionState,
-  TransferBatch,
+  TransferState,
   Usage
 } from '../shared/types'
 
@@ -61,6 +62,8 @@ let settings: Settings
 let backup: LocalBackup
 let quitting = false
 let blockerId: number | undefined
+/** The transfer queue's own power-save blocker, apart from the migration's. */
+let transferBlockerId: number | undefined
 let lastUsage: Usage | undefined
 let lastNotifiedDay = ''
 const megacmd = new MegaCmd()
@@ -272,6 +275,9 @@ function remoteName(which: 'source' | 'vault'): string {
   return which === 'source' ? settings.sourceRemote : settings.vaultRemote
 }
 
+/** A vault path from the window that isVaultPath turns down. The path itself is left out: handle() logs this. */
+const BAD_VAULT_PATH = '보관함 안의 경로가 올바르지 않습니다.'
+
 function registerIpc(): void {
   handle('setup:status', async (): Promise<SetupStatus> => {
     const dump = await setup.dumpConfig(daemon.rc)
@@ -307,8 +313,12 @@ function registerIpc(): void {
       }
     }
     await setup.createDrive(daemon.rc, daemon.rclonePath, settings, client)
-    // Transfers that waited for the sign-in go on.
-    transferQueue.loginRestored()
+    // Transfers that waited for the sign-in go on. The sign-in has worked whatever happens there.
+    try {
+      transferQueue.loginRestored()
+    } catch (e: any) {
+      appLog(`전송 로그인 대기 풀기 실패: ${String(e?.message ?? e)}`)
+    }
   })
   handle('setup:cancelDrive', () => setup.cancelDriveLogin())
   handle('setup:createVault', (a) => setup.createVault(daemon.rc, settings, a))
@@ -494,10 +504,12 @@ function registerIpc(): void {
 
   handle('transfer:get', () => transferQueue.state)
   handle('transfer:enqueueUpload', (a) => {
+    if (!isVaultPath(a?.vaultFolder)) throw new Error(BAD_VAULT_PATH)
     transferQueue.enqueueUpload(a.localPaths, a.vaultFolder)
     return transferQueue.state
   })
   handle('transfer:enqueueDownload', async (a) => {
+    if (!Array.isArray(a?.items) || !a.items.every((i) => isVaultPath(i?.path))) throw new Error(BAD_VAULT_PATH)
     const r = await dialog.showOpenDialog(win!, {
       title: '내려받을 위치 선택',
       properties: ['openDirectory', 'createDirectory']
@@ -587,30 +599,52 @@ function showWindow(): void {
   }
 }
 
-function showTransfers(): void {
+type ScreenId = Events['app:navigate']['screen']
+
+/** Opens the window on `screen` (the tray menu, a clicked notification). */
+function showScreen(screen: ScreenId): void {
   showWindow()
-  send('app:navigate', { screen: 'transfers' })
+  send('app:navigate', { screen })
 }
 
-/** The transfer queue tells about a batch. Nothing may go back to the queue from here: it is not the transfer's failure. */
-function notifyTransfer(b: TransferBatch): void {
+/**
+ * A notification that opens `screen` when clicked. Nothing may throw out of here: the callers are the transfer
+ * queue and its listener, and a notification that can not be shown is not the transfer's failure.
+ */
+function toast(text: () => { title: string; body: string }, screen: ScreenId): void {
   try {
     if (!Notification.isSupported()) return
-    const { title, body } = noticeText(b)
+    const { title, body } = text()
     if (!title) return
     const n = new Notification({ title, body })
-    n.on('click', showTransfers)
+    n.on('click', () => showScreen(screen))
     n.show()
   } catch {
     /* no notification this time */
   }
 }
 
-/** rclone keeps no speed limit of its own: the saved one is applied each time rclone has started. */
-function applyTransferLimits(): void {
-  void applyBwLimit(daemon.rc, transferQueue.state.limits).catch((e: any) =>
-    appLog(`전송 속도 제한 적용 실패: ${String(e?.message ?? e)}`)
-  )
+/** Like the migration's blocker, with its own id: an upload of hours must not stop because the PC went to sleep. */
+function keepAwakeForTransfers(awake: boolean): void {
+  if (awake && transferBlockerId === undefined) transferBlockerId = powerSaveBlocker.start('prevent-app-suspension')
+  if (!awake && transferBlockerId !== undefined) {
+    powerSaveBlocker.stop(transferBlockerId)
+    transferBlockerId = undefined
+  }
+}
+
+/** How long a failed speed-limit apply waits before its one more try. */
+const LIMIT_RETRY_MS = 5000
+
+/**
+ * rclone keeps no speed limit of its own: the saved one is applied each time rclone has started. A failure is
+ * tried once more a little later, so that rclone does not run unlimited while the screen shows a limit.
+ */
+function applyTransferLimits(retry = true): void {
+  void applyBwLimit(daemon.rc, transferQueue.state.limits).catch((e: any) => {
+    appLog(`전송 속도 제한 적용 실패${retry ? ' (잠시 뒤 다시 시도)' : ''}: ${String(e?.message ?? e)}`)
+    if (retry && !quitting) setTimeout(() => applyTransferLimits(false), LIMIT_RETRY_MS)
+  })
 }
 
 async function shutdown(): Promise<void> {
@@ -694,13 +728,23 @@ async function boot(): Promise<void> {
     protectedRemotes: protectedNow,
     // Through daemon.rc at each call: a restarted rclone has another address.
     check: cryptcheckChecker((p, a) => daemon.rc(p, a), transferTmp),
-    notify: notifyTransfer
+    notify: (b) => toast(() => noticeText(b), 'transfers')
   })
+  // The lane blocks of the previous update. Starting from none, a state loaded already blocked reminds once.
+  let blockedBefore: TransferState['blocked'] = {}
   transferQueue.on('update', (state) => {
     try {
       send('transfer:update', state)
     } catch {
       /* the window is going away; the next update reaches the next one */
+    }
+    try {
+      // An expired sign-in puts the batch back to waiting without a notify: a hidden window would hear nothing.
+      if (newlyNeedsLogin(blockedBefore, state.blocked)) toast(loginNotice, 'setup')
+      blockedBefore = { ...state.blocked }
+      keepAwakeForTransfers(needsAwake(state))
+    } catch {
+      /* a listener's failure must not reach the queue */
     }
   })
 
@@ -711,7 +755,7 @@ async function boot(): Promise<void> {
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: '열기', click: showWindow },
-      { label: '전송 관리자', click: showTransfers },
+      { label: '전송 관리자', click: () => showScreen('transfers') },
       { label: '종료', click: () => void shutdown() }
     ])
   )
@@ -724,7 +768,12 @@ async function boot(): Promise<void> {
   setInterval(() => void refreshSubscription(), 3 * 60 * 60 * 1000)
 
   if (queue.shouldAutoResume) queue.start()
-  transferQueue.start()
+  try {
+    transferQueue.start()
+  } catch (e: any) {
+    // The rest of the app works without it (a state file that can not be written, for example).
+    appLog(`전송 큐 시작 실패: ${String(e?.message ?? e)}`)
+  }
   applyTransferLimits()
   if (settings.autoMount && setup.winfspInstalled()) {
     void vault.mount(daemon.rc, settings.vaultRemote, settings.mountPoint).catch(() => undefined)
