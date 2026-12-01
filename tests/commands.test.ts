@@ -84,6 +84,27 @@ describe('MEGA protection invariant', () => {
     expect(plain.params).not.toHaveProperty('_group')
   })
 
+  it('buildCopy and buildCopyFile pass ignoreExisting through', () => {
+    const copy = buildCopy({ srcFs: 'C:\\pc', dstFs: 'gcrypt:a', protectedRemotes: prot, ignoreExisting: true })
+    expect((copy.params._config as any).IgnoreExisting).toBe(true)
+    const file = buildCopyFile({
+      srcFs: 'C:\\pc',
+      srcRemote: 'a',
+      dstFs: 'gcrypt:a',
+      dstRemote: 'a',
+      protectedRemotes: prot,
+      ignoreExisting: true
+    })
+    expect(file.params._config).toEqual({ IgnoreExisting: true })
+    // Without it nothing changes.
+    expect(buildCopy({ srcFs: 'C:\\pc', dstFs: 'gcrypt:a', protectedRemotes: prot }).params._config).not.toHaveProperty(
+      'IgnoreExisting'
+    )
+    expect(
+      buildCopyFile({ srcFs: 'C:\\pc', srcRemote: 'a', dstFs: 'gcrypt:a', dstRemote: 'a', protectedRemotes: prot }).params
+    ).not.toHaveProperty('_config')
+  })
+
   it('buildMkdir refuses a protected remote', () => {
     expect(buildMkdir({ fs: 'gcrypt:a', remote: 'b/c', protectedRemotes: prot })).toEqual({
       path: 'operations/mkdir',

@@ -99,6 +99,8 @@ export type CopyOptions = {
   filesFromRaw?: string
   /** Stats group the job's transfers are counted in. */
   group?: string
+  /** Leave every file the destination already has under that name as it is. */
+  ignoreExisting?: boolean
 }
 
 export function buildCopy(o: CopyOptions): RcCommand {
@@ -111,6 +113,7 @@ export function buildCopy(o: CopyOptions): RcCommand {
   if (o.rootFilesOnly) config.MaxDepth = 1
   if (o.sizeOnly) config.SizeOnly = true
   if (o.fastList) config.UseListR = true
+  if (o.ignoreExisting) config.IgnoreExisting = true
   const params: Record<string, unknown> = {
     srcFs: o.srcFs,
     dstFs: o.dstFs,
@@ -134,6 +137,8 @@ export function buildCopyFile(o: {
   dstRemote: string
   protectedRemotes: string[]
   group?: string
+  /** Leave the destination file as it is when it already exists. */
+  ignoreExisting?: boolean
 }): RcCommand {
   assertWritable(o.dstFs, o.protectedRemotes)
   const params: Record<string, unknown> = {
@@ -144,6 +149,7 @@ export function buildCopyFile(o: {
     _async: true
   }
   if (o.group) params._group = o.group
+  if (o.ignoreExisting) params._config = { IgnoreExisting: true }
   return { path: 'operations/copyfile', params }
 }
 

@@ -80,8 +80,43 @@ function waitFor(q: TransferQueue, id: string, ok: (b: TransferBatch) => boolean
   })
 }
 
+const FINAL = ['done', 'failed', 'cancelled', 'asking']
+
 const settled = (q: TransferQueue, id: string, ms?: number): Promise<TransferBatch> =>
-  waitFor(q, id, (b) => ['done', 'failed', 'cancelled', 'asking'].includes(b.status), ms)
+  waitFor(q, id, (b) => FINAL.includes(b.status), ms)
+
+/** Waits until `ok` holds, looking every 20 ms (for when update events can not be relied on). */
+async function until(ok: () => boolean, what: string, ms = 30000): Promise<void> {
+  const end = Date.now() + ms
+  while (!ok()) {
+    if (Date.now() > end) throw new Error(`timeout waiting for ${what}`)
+    await new Promise((r) => setTimeout(r, 20))
+  }
+}
+
+/** An rc that records, for every list copy, its list file and the paths in it at the time of the call. */
+function listRecordingRc(): { rc: RcCaller; lists: { file: string; lines: string[] }[] } {
+  const lists: { file: string; lines: string[] }[] = []
+  const rc = ((p: string, params?: Record<string, unknown>) => {
+    if (p === 'sync/copy') {
+      const file = (params!._filter as { FilesFromRaw: string[] }).FilesFromRaw[0]
+      lists.push({ file, lines: fs.readFileSync(file, 'utf8').split('\n') })
+    }
+    return fx.daemon.rc(p, params)
+  }) as RcCaller
+  return { rc, lists }
+}
+
+/** An rc that records the ids of the copy jobs it starts. */
+function jobRecordingRc(): { rc: RcCaller; jobs: number[] } {
+  const jobs: number[] = []
+  const rc = (async (p: string, params?: Record<string, unknown>) => {
+    const r = await fx.daemon.rc(p, params)
+    if (p === 'sync/copy' || p === 'operations/copyfile') jobs.push((r as { jobid: number }).jobid)
+    return r
+  }) as RcCaller
+  return { rc, jobs }
+}
 
 /** Folders as 'rel/', files as 'rel size sha1' (sorted), under a local folder. */
 function tree(dir: string): string[] {
@@ -110,6 +145,14 @@ async function fromVault(vaultDir: string): Promise<string[]> {
   const out = path.join(tmp, `from-vault-${++readBack}`)
   await fx.daemon.rc('sync/copy', { srcFs: `gcrypt:${vaultDir}`, dstFs: out, createEmptySrcDirs: true })
   return tree(out)
+}
+
+/** The text of one vault file. */
+async function vaultText(vaultPath: string): Promise<string> {
+  const out = path.join(tmp, `from-vault-${++readBack}`)
+  const name = path.posix.basename(vaultPath)
+  await fx.daemon.rc('operations/copyfile', { srcFs: 'gcrypt:', srcRemote: vaultPath, dstFs: out, dstRemote: name })
+  return fs.readFileSync(path.join(out, name), 'utf8')
 }
 
 type VaultEntry = { Path: string; IsDir: boolean; ModTime: string }
@@ -324,6 +367,39 @@ describe('transfer queue', () => {
     ])
   }, 60000)
 
+  it('an NFD-named new file arrives under exactly its NFD name', async () => {
+    // As a Mac writes names: decomposed. The vault keeps them as they are; only pairing compares them as NFC.
+    const folder = path.join(tmp, 'pc26', nfd('과일'))
+    put(path.join(folder, nfd('사과.txt')), 'apple')
+    const loose = put(path.join(tmp, 'pc26', nfd('배.txt')), 'pear')
+    const { q } = newQueue('q26')
+    q.start()
+
+    const end = await settled(q, q.enqueueUpload([folder, loose], 'up26')[0].id)
+
+    expect(end.status).toBe('done')
+    expect(end.doneFiles).toBe(2)
+    const names = (await vaultList('up26')).map((e) => e.Path).sort()
+    expect(names).toEqual([nfd('과일'), `${nfd('과일')}/${nfd('사과.txt')}`, nfd('배.txt')].sort())
+    expect(names).not.toContain(nfc('배.txt'))
+  }, 60000)
+
+  it('a picked folder with one new file and one file in a subfolder the vault spells in another case creates no second spelling', async () => {
+    const root = path.join(tmp, 'pc27')
+    put(path.join(root, 'Top', 'new.txt'), 'new')
+    put(path.join(root, 'Top', 'Sub', 'deep.txt'), 'deep')
+    await fx.inVault('up27/Top/sub/x.txt', 'x')
+    const { q } = newQueue('q27')
+    q.start()
+
+    const end = await settled(q, q.enqueueUpload([path.join(root, 'Top')], 'up27')[0].id)
+
+    expect(end.status).toBe('done')
+    expect(end.doneFiles).toBe(2)
+    // `Top/new.txt` goes in a list copy that creates empty source folders; it must not bring `Top/Sub/` along.
+    expect(await vaultEntries('up27')).toEqual(['Top/', 'Top/new.txt', 'Top/sub/', 'Top/sub/deep.txt', 'Top/sub/x.txt'])
+  }, 60000)
+
   it('a batch with conflicts stops at asking with the conflicting names and overwrites nothing', async () => {
     const dir = path.join(tmp, 'pc9')
     const doc = put(path.join(dir, 'doc.txt'), 'my newer, longer text', FIXED)
@@ -414,8 +490,16 @@ describe('transfer queue', () => {
     expect(await vaultEntries('up12')).not.toContain('album/video.mp4')
     await fx.daemon.rc('core/bwlimit', { rate: 'off' })
 
+    const arrived = new Set(await vaultEntries('up12'))
+    const left = tree(root)
+      .filter((e) => !e.endsWith('/'))
+      .map((e) => e.slice(0, e.indexOf(' ')))
+      .filter((rel) => !arrived.has(rel))
+    expect(left).toContain('album/video.mp4')
+
     // A new queue on the same state file = the app started again.
-    const second = newQueue('q12')
+    const { rc, lists } = listRecordingRc()
+    const second = newQueue('q12', { rc: () => rc })
     second.q.start()
     const end = await settled(second.q, b.id)
 
@@ -424,6 +508,8 @@ describe('transfer queue', () => {
     expect(end.doneFiles).toBe(end.plannedFiles)
     expect(end.skipped).toBe(0)
     expect(end.failed).toBe(0)
+    // The second run sent only what had not arrived.
+    expect(lists.flatMap((l) => l.lines).sort()).toEqual(left.sort())
     expect(await fromVault('up12')).toEqual(tree(root))
   }, 90000)
 
@@ -505,14 +591,7 @@ describe('transfer queue', () => {
     put(path.join(root, 'folder', 'new.txt'), 'new')
     put(path.join(root, 'folder', 'sub', 'new2.txt'), 'new two')
     await fx.toVault(same, 'up16/folder/same.txt')
-    const lists: { file: string; lines: string[] }[] = []
-    const rc = ((p: string, params?: Record<string, unknown>) => {
-      if (p === 'sync/copy') {
-        const file = (params!._filter as { FilesFromRaw: string[] }).FilesFromRaw[0]
-        lists.push({ file, lines: fs.readFileSync(file, 'utf8').split('\n') })
-      }
-      return fx.daemon.rc(p, params)
-    }) as RcCaller
+    const { rc, lists } = listRecordingRc()
     const { q } = newQueue('q16', { rc: () => rc })
     q.start()
 
@@ -603,14 +682,188 @@ describe('transfer queue', () => {
     }
   }, 60000)
 
-  it('start clears what an earlier run left in tmpDir', async () => {
+  it('a file that appears on the receiving side after the pre-check is not overwritten; it is counted as failed and named', async () => {
+    const dir = path.join(tmp, 'pc22')
+    const late = put(path.join(dir, 'late.txt'), 'mine, sent late')
+    const keep = put(path.join(dir, 'keep.txt'), 'keep')
+    put(path.join(dir, 'Docs', 'late2.txt'), 'mine too')
+    put(path.join(dir, 'Docs', 'ok.txt'), 'ok')
+    // The vault spells the folder `docs`: the files in it are sent one by one, the others as a list.
+    await fx.inVault('up22/docs/old.txt', 'old')
+    let appeared = false
+    const rc = (async (p: string, params?: Record<string, unknown>) => {
+      if (p === 'sync/copy' && !appeared) {
+        // Someone stores files under the same names after the pre-check, before the copy.
+        appeared = true
+        await fx.inVault('up22/late.txt', 'someone else')
+        await fx.inVault('up22/docs/late2.txt', 'someone else too')
+      }
+      return fx.daemon.rc(p, params)
+    }) as RcCaller
+    const { q } = newQueue('q22', { rc: () => rc })
+    q.start()
+
+    const end = await settled(q, q.enqueueUpload([late, keep, path.join(dir, 'Docs')], 'up22')[0].id)
+
+    expect(appeared).toBe(true)
+    expect(await vaultText('up22/late.txt')).toBe('someone else')
+    expect(await vaultText('up22/docs/late2.txt')).toBe('someone else too')
+    expect(await vaultText('up22/keep.txt')).toBe('keep')
+    expect(await vaultText('up22/docs/ok.txt')).toBe('ok')
+    expect(end.status).toBe('failed')
+    expect(end.plannedFiles).toBe(4)
+    expect(end.doneFiles).toBe(2)
+    expect(end.failed).toBe(2)
+    expect([...end.failedNames].sort()).toEqual(['Docs/late2.txt', 'late.txt'])
+    expect(end.error).toBe('2개 파일을 보내지 못했습니다.')
+  }, 60000)
+
+  it('one failed read of the final statistics does not turn a complete batch into a failed one', async () => {
+    const dir = path.join(tmp, 'pc23')
+    const files = [
+      put(path.join(dir, 'a.txt'), 'a'),
+      put(path.join(dir, 'b.txt'), 'b'),
+      put(path.join(dir, 'c.bin'), Buffer.alloc(1_500_000, 5))
+    ]
+    let finished = false
+    let failedRead = false
+    const rc = (async (p: string, params?: Record<string, unknown>) => {
+      if (p === 'core/stats' && finished && !failedRead) {
+        failedRead = true
+        throw new Error('connection reset')
+      }
+      const r = await fx.daemon.rc(p, params)
+      if (p === 'job/status' && (r as { finished: boolean }).finished) finished = true
+      return r
+    }) as RcCaller
+    const { q } = newQueue('q23', { rc: () => rc })
+    q.start()
+    // Slow enough that the reads before the end see the big file still on its way.
+    await fx.daemon.rc('core/bwlimit', { rate: '300k' })
+
+    const end = await settled(q, q.enqueueUpload(files, 'up23')[0].id)
+
+    expect(failedRead).toBe(true)
+    expect(end.status).toBe('done')
+    expect(end.failed).toBe(0)
+    expect(end.doneFiles).toBe(3)
+    expect(end.error).toBeUndefined()
+  }, 60000)
+
+  it('a batch of tiny uploads is not shown as fully sent before its files are', async () => {
+    // An encrypted file carries 32 bytes of header and 16 per 64 KiB block: for tiny files that is several
+    // times the files' own size. Every file here has 8 bytes.
+    const SIZE = 8
+    const dir = path.join(tmp, 'pc25')
+    const files = Array.from({ length: 200 }, (_, i) =>
+      put(path.join(dir, `t${i}.txt`), `tiny ${String(i).padStart(3, '0')}`)
+    )
+    const { q } = newQueue('q25')
+    const seen: [number, number][] = []
+    q.on('update', (s: TransferState) => {
+      const b = s.batches[0]
+      if (b?.status === 'running') seen.push([b.doneFiles, b.doneBytes])
+    })
+    q.start()
+
+    const end = await settled(q, q.enqueueUpload(files, 'up25')[0].id)
+
+    expect(end.status).toBe('done')
+    expect(end.plannedBytes).toBe(200 * SIZE)
+    const midway = seen.filter(([doneFiles]) => doneFiles > 0 && doneFiles < end.plannedFiles)
+    expect(midway.length).toBeGreaterThan(0)
+    // The bytes shown never run ahead of the files: at most the 4 files in flight (buildCopy's Transfers)
+    // can have bytes counted before they are done.
+    for (const [doneFiles, doneBytes] of midway) expect(doneBytes).toBeLessThanOrEqual((doneFiles + 4) * SIZE)
+    expect(end.doneBytes).toBe(end.plannedBytes)
+  }, 60000)
+
+  it('a job that ends with errors but without an error text is reported in Korean', async () => {
+    const file = put(path.join(tmp, 'pc24', 'a.txt'), 'a')
+    let finished = false
+    const rc = (async (p: string, params?: Record<string, unknown>) => {
+      const r = await fx.daemon.rc(p, params)
+      if (p === 'job/status' && (r as { finished: boolean }).finished) finished = true
+      // rclone counted an error but gave no text for it.
+      if (p === 'core/stats' && finished) {
+        const { lastError: _lastError, ...rest } = r as Record<string, unknown>
+        return { ...rest, errors: 1 }
+      }
+      return r
+    }) as RcCaller
+    const { q } = newQueue('q24', { rc: () => rc })
+    q.start()
+
+    const end = await settled(q, q.enqueueUpload([file], 'up24')[0].id)
+
+    expect(end.status).toBe('failed')
+    expect(end.error).toBe('오류 1개')
+  }, 60000)
+
+  it('a failing state save or update listener neither leaves a copy job running unwatched nor stops the lane', async () => {
+    const dir = path.join(tmp, 'pc21')
+    const big = put(path.join(dir, 'big.bin'), Buffer.alloc(3_000_000, 3))
+    const next = put(path.join(dir, 'next.txt'), 'next')
+    const { rc, jobs } = jobRecordingRc()
+    // The first notification fails too.
+    let notifications = 0
+    const notify = (): void => {
+      if (++notifications === 1) throw new Error('notification failed')
+    }
+    const { q } = newQueue('q21', { rc: () => rc, notify })
+    q.start()
+    await fx.daemon.rc('core/bwlimit', { rate: '300k' })
+    const [first] = q.enqueueUpload([big], 'up21')
+    const [second] = q.enqueueUpload([next], 'up21')
+    await waitFor(q, first.id, (b) => b.status === 'running' && b.doneBytes > 0)
+    const batch = (id: string): TransferBatch => q.state.batches.find((b) => b.id === id)!
+
+    // For a while every save fails (a folder sits where the state file's temporary copy goes), and a
+    // listener throws as webContents.send does once the window is gone.
+    const blocker = path.join(tmp, 'q21.json.tmp')
+    fs.mkdirSync(blocker)
+    let throwing = true
+    q.on('update', () => {
+      if (throwing) throw new Error('window is gone')
+    })
+    await new Promise((r) => setTimeout(r, 1000))
+    fs.rmdirSync(blocker)
+    throwing = false
+    await fx.daemon.rc('core/bwlimit', { rate: 'off' })
+
+    // Whenever the first batch has ended, its job has ended too; and the lane goes on with the next batch.
+    await until(() => FINAL.includes(batch(first.id).status), 'the first batch to end')
+    const job = await fx.daemon.rc<{ finished: boolean }>('job/status', { jobid: jobs[0] })
+    expect(job.finished).toBe(true)
+    expect(batch(first.id).status).toBe('done')
+    expect((await settled(q, second.id)).status).toBe('done')
+    expect(await vaultEntries('up21')).toEqual(['big.bin', 'next.txt'])
+    const saved = JSON.parse(fs.readFileSync(path.join(tmp, 'q21.json'), 'utf8')) as TransferState
+    expect(saved.batches.map((b) => b.status)).toEqual(['done', 'done'])
+  }, 60000)
+
+  it('start() removes only its own leftover temporary files', async () => {
     const tmpDir = path.join(tmp, 'q17-tmp')
-    put(path.join(tmpDir, 'cryptcheck-leftover.conf'), '[gcrypt]')
-    put(path.join(tmpDir, 'transfer-old-0.txt'), 'a.txt')
+    const id = '0b6c2a1e-3f4d-4e5a-9b8c-7d6e5f4a3b2c'
+    // What a crash can leave behind: list files and the content check's files.
+    for (const own of [
+      `transfer-${id}-0.txt`,
+      `transfer-${id}-12.txt`,
+      'cryptcheck-0123456789ab.conf',
+      'cryptcheck-0123456789ab-files.txt',
+      'cryptcheck-0123456789ab-result.txt'
+    ]) {
+      put(path.join(tmpDir, own), 'leftover')
+    }
+    // Anything else stays, and folders are not looked into.
+    put(path.join(tmpDir, 'notes.txt'), 'not ours')
+    put(path.join(tmpDir, 'keep', 'cryptcheck-0123456789ab.conf'), 'inside a folder')
+    fs.mkdirSync(path.join(tmpDir, `transfer-${id}-1.txt`))
     const { q } = newQueue('q17')
 
     q.start()
 
-    expect(fs.readdirSync(tmpDir)).toEqual([])
+    expect(fs.readdirSync(tmpDir).sort()).toEqual(['keep', 'notes.txt', `transfer-${id}-1.txt`])
+    expect(fs.readdirSync(path.join(tmpDir, 'keep'))).toEqual(['cryptcheck-0123456789ab.conf'])
   })
 })

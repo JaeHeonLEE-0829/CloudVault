@@ -7,7 +7,7 @@
 // run again and what they sent before still counts as sent.
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, rmSync, writeFileSync, type Dirent } from 'node:fs'
 import path from 'node:path'
 import { buildCopy, buildCopyFile, buildMkdir, type RcCommand } from '../rclone/commands'
 import { sleep, type JobStatus, type RcCaller } from '../rclone/client'
@@ -18,7 +18,7 @@ import type { TransferBatch, TransferDirection, TransferState } from '../../shar
 export type TransferDeps = {
   rc: () => RcCaller
   statePath: string
-  /** The app's own folder for temporary files (file lists, content-check files). start() clears it. */
+  /** The app's own folder for temporary files (file lists, content-check files). start() removes what a crash left there. */
   tmpDir: string
   vaultRemote: string
   protectedRemotes: () => Promise<string[]>
@@ -32,6 +32,8 @@ export type TransferDeps = {
 const MAX_FAILED_NAMES = 20
 /** Consecutive failed status reads after which a job is stopped instead of being followed any longer. */
 const MAX_POLL_FAILURES = 5
+/** Progress numbers are saved at most this often; status changes are saved at once. */
+const PROGRESS_SAVE_MS = 5000
 
 const DIRECTIONS: TransferDirection[] = ['up', 'down']
 
@@ -45,8 +47,12 @@ type Run = {
   /** What earlier runs of the batch sent. */
   baseFiles: number
   baseBytes: number
-  /** Errors in the group's stats at the last read. */
+  /** Errors and transfers in the group's stats at the last read. */
   errors: number
+  transfers: number
+  /** Bytes of the files this run sends, as they are and as rclone counts them (encrypted, for uploads). */
+  sendBytes: number
+  countedBytes: number
   failedNames: Set<string>
   error?: string
   listFiles: string[]
@@ -60,23 +66,32 @@ function vaultName(p: string): string {
   return clean.slice(clean.lastIndexOf('/') + 1)
 }
 
+/** rclone crypt: a 32-byte header, then the data in blocks of up to 64 KiB, each with a 16-byte tag. */
+function encryptedSize(size: number): number {
+  return 32 + size + 16 * Math.ceil(size / 65536)
+}
+
 function missingError(names: string[]): string {
   return names.length === 1
     ? `보낼 항목을 찾을 수 없습니다: ${names[0]}`
     : `보낼 항목 ${names.length}개를 찾을 수 없습니다: ${names[0]} 외`
 }
 
-/** Removes what a crash left in the app's temporary folder. */
-function clearFolder(dir: string): void {
-  let names: string[]
+/** Names of the temporary files this module (file lists) and cryptcheckChecker create. */
+const OWN_TEMP_FILE = /^(transfer-[0-9a-f-]+-\d+\.txt|cryptcheck-[0-9a-f]+(\.conf|-files\.txt|-result\.txt))$/
+
+/** Removes the temporary files a crash left behind. Nothing else in the folder is touched. */
+function clearOwnTempFiles(dir: string): void {
+  let entries: Dirent[]
   try {
-    names = readdirSync(dir)
+    entries = readdirSync(dir, { withFileTypes: true })
   } catch {
     return
   }
-  for (const name of names) {
+  for (const e of entries) {
+    if (!e.isFile() || !OWN_TEMP_FILE.test(e.name)) continue
     try {
-      rmSync(path.join(dir, name), { recursive: true, force: true })
+      rmSync(path.join(dir, e.name), { force: true })
     } catch {
       /* still in use: it does no harm, and the next start tries again */
     }
@@ -91,6 +106,8 @@ export class TransferQueue extends EventEmitter {
   private idle = new Set<() => void>()
   /** Waits that stop() cuts short: pauses between status reads, and pre-checks. */
   private waits = new Set<() => void>()
+  /** When the state file was last written. */
+  private savedAt = 0
   /** Every call asks for the current caller: the daemon can be started again. */
   private rc: RcCaller = (p, params) => this.deps.rc()(p, params)
 
@@ -103,7 +120,7 @@ export class TransferQueue extends EventEmitter {
     if (this.lanes.length) return
     this.stopping = false
     this.state = resetInterrupted(loadTransferState(this.deps.statePath))
-    clearFolder(this.deps.tmpDir)
+    clearOwnTempFiles(this.deps.tmpDir)
     this.changed()
     this.lanes = DIRECTIONS.map((dir) => this.lane(dir))
   }
@@ -172,16 +189,43 @@ export class TransferQueue extends EventEmitter {
     return batches
   }
 
+  /** A status change: saved at once and shown. A failure here ends the run; the lane survives it. */
   private changed(): void {
     saveTransferState(this.deps.statePath, this.state)
+    this.savedAt = Date.now()
     this.emit('update', this.state)
+  }
+
+  /**
+   * New progress numbers: shown at once, saved now and then. Neither a failed save (antivirus or the indexer
+   * holding the file) nor a failing listener stops a transfer; the next save writes the same numbers.
+   */
+  private progressed(): void {
+    try {
+      if (Date.now() - this.savedAt >= PROGRESS_SAVE_MS) {
+        saveTransferState(this.deps.statePath, this.state)
+        this.savedAt = Date.now()
+      }
+    } catch {
+      /* tried again on the next round */
+    }
+    try {
+      this.emit('update', this.state)
+    } catch {
+      /* a listener's failure is not the transfer's */
+    }
   }
 
   private async lane(dir: TransferDirection): Promise<void> {
     while (!this.stopping) {
       const batch = this.state.paused || this.state.blocked[dir] ? undefined : nextWaiting(this.state, dir)
-      if (batch) await this.run(batch)
-      else
+      if (batch) {
+        try {
+          await this.run(batch)
+        } catch (e) {
+          this.runFailed(batch, e)
+        }
+      } else
         await new Promise<void>((resolve) => {
           const wake = (): void => {
             this.idle.delete(wake)
@@ -189,6 +233,39 @@ export class TransferQueue extends EventEmitter {
           }
           this.idle.add(wake)
         })
+    }
+  }
+
+  /**
+   * A run that ended by an exception it could not handle itself (saving the state file, a listener, notify).
+   * A batch that had not reached its end is failed; one that had keeps its status. Nothing here may throw.
+   */
+  private runFailed(batch: TransferBatch, e: unknown): void {
+    if (this.stopping) return
+    if (batch.status === 'scanning' || batch.status === 'running') {
+      batch.status = 'failed'
+      batch.error = errorText(e)
+      batch.failed = Math.max(0, batch.plannedFiles - batch.doneFiles - batch.skipped)
+      batch.speed = 0
+      batch.eta = null
+      batch.finishedAt = Date.now()
+      delete batch.checking
+      try {
+        this.changed()
+      } catch {
+        /* the next status change saves it */
+      }
+      try {
+        this.deps.notify?.(batch)
+      } catch {
+        /* nothing left to do about it */
+      }
+      return
+    }
+    try {
+      this.changed()
+    } catch {
+      /* the next status change saves it */
     }
   }
 
@@ -243,16 +320,20 @@ export class TransferQueue extends EventEmitter {
       baseFiles: 0,
       baseBytes: 0,
       errors: 0,
+      transfers: 0,
+      sendBytes: 0,
+      countedBytes: 0,
       failedNames: new Set(),
       listFiles: []
     }
     let abandoned = false
+    let asking = false
     try {
       const scan = await this.unlessStopped(
         scanBatch(this.rc, this.deps.vaultRemote, batch, this.deps.check, (done, total) => {
           if (this.stopping || abandoned) return
           batch.checking = { done, total }
-          this.changed()
+          this.progressed()
         })
       )
       if (!scan || this.stopping) {
@@ -264,16 +345,16 @@ export class TransferQueue extends EventEmitter {
       if (scan.conflicts.length && !batch.policy) {
         // The answer and its three choices come later; until then nothing of the batch is sent.
         batch.conflicts = scan.conflicts
-        return this.settle(batch, 'asking')
-      }
-      await this.send(batch, scan, run)
+        asking = true
+      } else await this.send(batch, scan, run)
     } catch (e) {
       run.error = errorText(e)
     } finally {
       for (const file of run.listFiles) rmSync(file, { force: true })
     }
     if (this.stopping) return
-    await this.finish(batch, run)
+    if (asking) this.settle(batch, 'asking')
+    else await this.finish(batch, run)
   }
 
   /** The first pre-check fixes what the batch is about; later runs (after a restart) keep those numbers. */
@@ -294,10 +375,16 @@ export class TransferQueue extends EventEmitter {
     const groups = scan.groups.map((g) => ({ g, files: g.files.filter((f) => toSend.has(f.rel)) }))
     let count = 0
     let bytes = 0
+    let counted = 0
     for (const { files } of groups) {
       count += files.length
-      for (const f of files) bytes += f.size
+      for (const f of files) {
+        bytes += f.size
+        counted += batch.direction === 'up' ? encryptedSize(f.size) : f.size
+      }
     }
+    run.sendBytes = bytes
+    run.countedBytes = counted
     // What is neither skipped, missing nor still to send was sent by an earlier run: it is identical now.
     run.baseFiles = Math.max(0, batch.plannedFiles - batch.skipped - scan.missing.length - count)
     run.baseBytes = Math.max(0, batch.plannedBytes - bytes)
@@ -312,15 +399,25 @@ export class TransferQueue extends EventEmitter {
     const protectedRemotes = await this.deps.protectedRemotes()
     // A run stopped earlier on this daemon left its counts and failures in the group.
     await this.rc('core/stats-delete', { group: run.group })
+    // Everything sent here is new. A file that turned up on the receiving side since the pre-check (which
+    // can be hours old by the time the copy reaches it) is left alone and counts as not sent.
     for (const { g, files } of groups) {
       // A list copy writes every file under its sending-side name.
       const listed = files.filter((f) => f.dstRel === undefined)
       if (listed.length) {
+        // Named as OWN_TEMP_FILE expects, so start() can remove it after a crash.
         const list = path.join(this.deps.tmpDir, `${run.group}-${run.listFiles.length}.txt`)
         mkdirSync(this.deps.tmpDir, { recursive: true })
         run.listFiles.push(list)
         writeFileSync(list, listed.map((f) => f.rel).join('\n'), 'utf8')
-        const cmd = buildCopy({ srcFs: g.srcFs, dstFs: g.dstFs, filesFromRaw: list, group: run.group, protectedRemotes })
+        const cmd = buildCopy({
+          srcFs: g.srcFs,
+          dstFs: g.dstFs,
+          filesFromRaw: list,
+          group: run.group,
+          ignoreExisting: true,
+          protectedRemotes
+        })
         if ((await this.follow(batch, run, cmd)) === 'stopped') return
       }
       for (const f of files) {
@@ -331,12 +428,15 @@ export class TransferQueue extends EventEmitter {
           dstFs: g.dstFs,
           dstRemote: f.dstRel,
           group: run.group,
+          ignoreExisting: true,
           protectedRemotes
         })
+        const before = run.transfers
         const result = await this.follow(batch, run, cmd)
         if (result === 'stopped') return
-        // A file that can not be read fails before rclone lists it as a transfer.
-        if (result === 'failed') this.failedName(run, f.rel)
+        // A file that can not be read fails, and one that is already there is skipped, both without an
+        // entry in core/transferred.
+        if (result === 'failed' || run.transfers === before) this.failedName(run, f.rel)
       }
     }
     for (const g of scan.groups) {
@@ -351,11 +451,21 @@ export class TransferQueue extends EventEmitter {
   /**
    * Starts one job and follows it until it ends, as the migration's copyJob does: a few failed status reads
    * are tolerated, the batch's numbers come from the group's stats, and a job that succeeded with new errors
-   * in its stats has failed. A job that can no longer be followed is stopped before this throws.
+   * in its stats has failed. Whatever ends the following early, the job is stopped first: it never runs on
+   * unwatched.
    */
   private async follow(batch: TransferBatch, run: Run, cmd: RcCommand): Promise<'ok' | 'failed' | 'stopped'> {
     if (this.stopping) return 'stopped'
     const { jobid } = await this.rc<{ jobid: number }>(cmd.path, cmd.params)
+    try {
+      return await this.watch(batch, run, jobid)
+    } catch (e) {
+      await this.stopJob(jobid)
+      throw e
+    }
+  }
+
+  private async watch(batch: TransferBatch, run: Run, jobid: number): Promise<'ok' | 'failed' | 'stopped'> {
     const pollMs = this.deps.pollMs ?? 1000
     const errorsBefore = run.errors
     let failures = 0
@@ -364,30 +474,34 @@ export class TransferQueue extends EventEmitter {
         await this.stopJob(jobid)
         return 'stopped'
       }
+      // The stats decide what was sent, so a round whose stats can not be read is read again: after the job
+      // has ended, a missed read would show files that did arrive as not sent.
       let st: JobStatus
+      let stats: RcStats
       try {
         st = await this.rc<JobStatus>('job/status', { jobid })
+        stats = await this.rc<RcStats>('core/stats', { group: run.group })
         failures = 0
       } catch (e) {
         if (++failures < MAX_POLL_FAILURES) {
           await this.nap(pollMs)
           continue
         }
-        await this.stopJob(jobid)
         throw e
       }
-      const stats = await this.rc<RcStats>('core/stats', { group: run.group }).catch(() => undefined)
-      if (stats) this.progress(batch, run, stats)
-      // rclone keeps only the latest finished transfers of a group: read them on every round.
-      const done = await this.rc<{ transferred?: { name: string; error?: string }[] }>('core/transferred', {
-        group: run.group
-      }).catch(() => undefined)
-      for (const t of done?.transferred ?? []) if (t.error) this.failedName(run, t.name)
+      this.progress(batch, run, stats)
+      // rclone keeps only the latest finished transfers of a group: read them on every round. Every file
+      // sent here is new, so one that rclone only checked was already there and was skipped.
+      const done = await this.rc<{ transferred?: { name: string; error?: string; checked?: boolean }[] }>(
+        'core/transferred',
+        { group: run.group }
+      ).catch(() => undefined)
+      for (const t of done?.transferred ?? []) if (t.error || t.checked) this.failedName(run, t.name)
       if (st.finished) {
         const error = !st.success
-          ? st.error || stats?.lastError
+          ? st.error || stats.lastError
           : run.errors > errorsBefore
-            ? (stats?.lastError ?? `${run.errors - errorsBefore} errors`)
+            ? (stats.lastError ?? `오류 ${run.errors - errorsBefore}개`)
             : undefined
         if (!error) return 'ok'
         run.error = String(error)
@@ -408,12 +522,15 @@ export class TransferQueue extends EventEmitter {
 
   private progress(batch: TransferBatch, run: Run, stats: RcStats): void {
     batch.doneFiles = run.baseFiles + (stats.transfers ?? 0)
-    // An encrypted upload counts its encrypted size, which is a little more than the file.
-    batch.doneBytes = Math.min(batch.plannedBytes, run.baseBytes + (stats.bytes ?? 0))
+    // rclone counts an upload's encrypted bytes: shown as the same share of the files' own bytes. When
+    // everything has gone the share is exactly 1.
+    const share = run.countedBytes ? (stats.bytes ?? 0) / run.countedBytes : 0
+    batch.doneBytes = Math.min(batch.plannedBytes, run.baseBytes + Math.floor(share * run.sendBytes))
     batch.speed = stats.speed ?? 0
     batch.eta = stats.eta ?? null
     run.errors = stats.errors ?? 0
-    this.changed()
+    run.transfers = stats.transfers ?? 0
+    this.progressed()
   }
 
   private failedName(run: Run, name: string): void {
