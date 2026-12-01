@@ -223,13 +223,17 @@
 **Files:**
 - Create: `vitest.config.ts`
 - Modify: `src/main/rclone/daemon.ts` (포트 경합으로 rcd 가 시작 직후 죽으면 다른 포트로 다시 시도)
-- Modify (필요할 때만): `tests/fast.test.ts` 의 시간 상수 — `src/main/migration/*` 는 고치지 않는다
+- Modify (필요할 때만): `tests/fast.test.ts` 의 시간 상수 — `src/main/migration/*` 는 고치지 않는다 (확인된 원인은 그 테스트의 준비 코드였다: `fastMinSize` 를 주지 않아 두 줄이 같은 파일을 다퉜다 → 준비 코드 수정으로 대신함, 승인됨)
+- Modify: `src/main/index.ts` (rclone 이 죽었을 때의 재시작을 `keepStarting` 으로 — 아래 Interfaces)
 - Test: `tests/e2e.test.ts` 의 `describe('daemon')`
 
 **배경:** 전체 테스트를 돌리면 rclone 데몬을 띄우는 테스트 파일 7개가 4코어 PC 에서 함께 돈다. Task 4 에서 전체 실행 5번 중 2번이 실패했다 — `fast.test.ts > fast path > through the queue: big files by the fast path, the rest by the ordinary copy, item done` (`expected [ '/c.bin' ] to deeply equal [ '/c.bin', '/영상/b.bin', …(1) ]`), 그중 한 번은 `reveal.test.ts` 의 데몬도 `rclone rcd 가 시작 직후 종료되었습니다` 로 뜨지 못했다. 새 테스트 파일(`transfer-queue.test.ts`) 없이는 4번 모두 통과했고, 그 파일만 함께 돌리면 3번 모두 통과했다. Task 3 에서도 전체 실행 한 번에 이름 모를 실패가 하나 있었다. 남은 작업과 마지막 검토가 전체 실행에 기대므로 지금 고친다.
 
 **Interfaces:**
-- Produces: `RcloneDaemon.start()` 는 rcd 가 시작 직후 종료하면 새 포트로 다시 시도한다 (모두 3번까지; 그래도 안 되면 지금과 같은 오류). 그 밖의 동작은 그대로다.
+- Produces: `RcloneDaemon.start()` 는 rcd 가 시작 직후 종료하면 새 포트로 다시 시도한다 (모두 3번까지; 그래도 안 되면 지금과 같은 오류). 포트 경합이 이 PC 에서 실제로 일어났다는 증거는 없다 — 원인 수정이 아니라 방어 장치로 둔다 (승인됨). 그 밖의 동작은 그대로다. 검토 뒤 정한 것:
+  - `start()` 가 도는 동안 `stop()` 이 불리면 `start()` 는 새 rclone 을 띄우지 않고 실패로 끝난다 (다시 시도가 생기면서 `stop()` 뒤에 rcd 가 하나 더 떠 남을 수 있게 되었다).
+  - `onExit` 는 한 번 응답한 뒤 죽은 rcd 에 대해서는 지금처럼 불린다 (앱의 재시작이 여기에 달려 있다). `start()` 가 응답을 기다리는 동안의 종료에는 불리지 않는다.
+  - `RcloneDaemon.keepStarting(giveUp: () => boolean, delayMs = 5000): Promise<boolean>` — `start()` 가 실패하면 `delayMs` 뒤 다시 시도하기를, 성공하거나(`true`) `giveUp()` 이 참이 될 때까지(`false`) 되풀이한다. `src/main/index.ts` 의 `onExit` 는 `daemon.start()` 대신 이것을 쓴다 (`void daemon.keepStarting(() => quitting)`). 예전에는 재시작이 간격 없이 끝없이 이어졌고, 다시 시도가 `start()` 안으로 들어온 뒤에는 3번(약 1초) 만에 조용히 포기하게 되었다 — 의도는 '간격을 두고 계속'이다.
 
 - [ ] **Step 1: 원인 확인** — `superpowers:systematic-debugging` 을 따른다. 전체 실행을 여러 번 돌려(출력은 파일로 저장) 실패를 재현하고, 실패한 테스트·메시지를 기록한다. 가설 둘을 근거로 확인한다: (a) `freePort()` 가 고른 포트를 닫은 뒤 rcd 가 잡기 전에 다른 데몬이 그 포트를 잡아 rcd 가 즉시 종료한다; (b) CPU 가 모자라 `fast.test.ts` 의 짧은 시간 상수(`pollMs: 50`, `stallMs: 1500`, `dateGraceMs: 400`)가 버티지 못한다. 근거 없이 고치지 않는다 — 확인한 원인만 고친다.
 - [ ] **Step 2: 실패하는 테스트** — `a daemon whose port is taken before rclone can bind it starts on another port` (`tests/e2e.test.ts` 의 `describe('daemon')`; 포트를 미리 잡아 두고 데몬이 그 포트를 먼저 시도하게 만든다 — 방법은 구현자 판단, 테스트만을 위한 옵션을 `DaemonOptions` 에 넣어야 한다면 가장 작게)
@@ -237,6 +241,11 @@
 - [ ] **Step 4: `vitest.config.ts`** — 동시에 도는 테스트 파일 수를 제한한다. 값은 측정으로 정하고(전체 실행 시간과 함께 보고서에 적는다), 왜 그 값인지 한 줄 주석을 단다.
 - [ ] **Step 5:** 그래도 `fast.test.ts` 의 그 테스트가 불안정하면 그 테스트의 시간 상수만 넉넉하게 한다 (무엇을 왜 바꿨는지 보고서에 적는다)
 - [ ] **Step 6: 확인** — 전체 실행 10번 연속 통과 (출력은 파일로 저장해 보고서에 요약), tsc 통과, 출력에 잡음 없음
+- [ ] **Step 7: 검토 뒤 추가한 테스트** (`tests/e2e.test.ts` 의 `describe('daemon')`, 각각 먼저 실패를 확인)
+  - `stop() during start() does not launch another rclone` (첫 시도가 응답을 기다리는 동안 `stop()` → `start()` 는 실패로 끝나고, 둘 다 끝난 뒤 `running` 이 거짓이다)
+  - `a daemon that answered and later dies calls onExit once` (`core/quit` 을 `stop()` 없이 보낸다)
+  - `three failed attempts end in the same error and never call onExit` (곧바로 끝나는 실행 파일을 `rclonePath` 로 준다)
+  - `keepStarting keeps trying with a delay until rclone is up, and gives up when told`
 
 ### Task 5: 겹침 — 답과 세 가지 선택
 
