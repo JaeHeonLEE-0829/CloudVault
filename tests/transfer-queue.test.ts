@@ -9,7 +9,7 @@ import type { RcCaller } from '../src/main/rclone/client'
 import * as setup from '../src/main/setup'
 import { TransferQueue, type TransferDeps } from '../src/main/transfer/queue'
 import { cryptcheckChecker, type ContentChecker } from '../src/main/transfer/scan'
-import type { TransferBatch, TransferState } from '../src/shared/types'
+import type { ConflictPolicy, TransferBatch, TransferState } from '../src/shared/types'
 import { FIXED, OLD, openVault, put, settings, type VaultFixture } from './transfer-fixture'
 
 let fx: VaultFixture
@@ -866,4 +866,386 @@ describe('transfer queue', () => {
     expect(fs.readdirSync(tmpDir).sort()).toEqual(['keep', 'notes.txt', `transfer-${id}-1.txt`])
     expect(fs.readdirSync(path.join(tmpDir, 'keep'))).toEqual(['cryptcheck-0123456789ab.conf'])
   })
+
+  it('a batch waiting for an answer does not hold up the next batch of its lane', async () => {
+    const dir = path.join(tmp, 'pc30')
+    const x = put(path.join(dir, 'x.txt'), 'my x, longer than before')
+    const a = put(path.join(dir, 'a.txt'), 'my a, longer than before')
+    const b = put(path.join(dir, 'b.txt'), 'b is new')
+    await fx.inVault('up30/x.txt', 'old x')
+    await fx.inVault('up30/a.txt', 'old a')
+    const { q, notified } = newQueue('q30')
+    q.start()
+
+    const [bx] = q.enqueueUpload([x], 'up30')
+    const [ba] = q.enqueueUpload([a], 'up30')
+    const [bb] = q.enqueueUpload([b], 'up30')
+
+    // The third batch runs while the first two wait for their answers.
+    expect((await settled(q, bb.id)).status).toBe('done')
+    const batch = (id: string): TransferBatch => q.state.batches.find((y) => y.id === id)!
+    expect([batch(bx.id).status, batch(ba.id).status]).toEqual(['asking', 'asking'])
+    // Only a batch that asks takes an answer.
+    q.answer(bb.id, 'replace')
+    expect(batch(bb.id).status).toBe('done')
+    expect(batch(bb.id).policy).toBeUndefined()
+
+    // An answered batch goes before the waiting batches of its lane: the one answered last runs first.
+    q.answer(bx.id, 'skip')
+    q.answer(ba.id, 'skip')
+
+    expect(q.state.batches.filter((y) => y.status === 'waiting').map((y) => y.id)).toEqual([ba.id, bx.id])
+    expect(batch(ba.id).policy).toBe('skip')
+    expect((await settled(q, bx.id)).status).toBe('done')
+    expect((await settled(q, ba.id)).status).toBe('done')
+    expect(notified.map((y) => [y.id, y.status])).toEqual([
+      [bx.id, 'asking'],
+      [ba.id, 'asking'],
+      [bb.id, 'done'],
+      [ba.id, 'done'],
+      [bx.id, 'done']
+    ])
+    const saved = JSON.parse(fs.readFileSync(path.join(tmp, 'q30.json'), 'utf8')) as TransferState
+    expect(saved.batches.map((y) => [y.id, y.policy])).toEqual([
+      [bb.id, undefined],
+      [ba.id, 'skip'],
+      [bx.id, 'skip']
+    ])
+  }, 60000)
+
+  it('replace overwrites the conflicting files and sends the new ones', async () => {
+    const root = path.join(tmp, 'pc31')
+    const doc = put(path.join(root, 'doc.txt'), 'my newer, longer text')
+    const memo = put(path.join(root, 'memo.txt'), 'memo, as edited on the PC')
+    const fresh = put(path.join(root, 'fresh.txt'), 'fresh')
+    put(path.join(root, 'album', 'p1.jpg'), 'photo one, retouched')
+    put(path.join(root, 'album', 'p2.jpg'), 'photo two')
+    await fx.inVault('up31/doc.txt', 'old text')
+    // The vault spells this one differently: it is replaced where it is, and no second spelling appears.
+    await fx.inVault('up31/Memo.TXT', 'old memo')
+    await fx.inVault('up31/album/p1.jpg', 'photo one')
+    const { q, notified } = newQueue('q31')
+    q.start()
+    const [b] = q.enqueueUpload([doc, memo, fresh, path.join(root, 'album')], 'up31')
+    const asked = await settled(q, b.id)
+    expect(asked.status).toBe('asking')
+    expect([...asked.conflicts!].sort()).toEqual(['album/p1.jpg', 'doc.txt', 'memo.txt'])
+
+    q.answer(b.id, 'replace')
+    const end = await settled(q, b.id)
+
+    expect(end.status).toBe('done')
+    expect(end.policy).toBe('replace')
+    expect(end.plannedFiles).toBe(5)
+    expect(end.doneFiles).toBe(5)
+    expect(end.skipped).toBe(0)
+    expect(end.failed).toBe(0)
+    expect(end.failedNames).toEqual([])
+    expect(end.error).toBeUndefined()
+    expect(end.doneBytes).toBe(end.plannedBytes)
+    expect(await vaultEntries('up31')).toEqual([
+      'Memo.TXT',
+      'album/',
+      'album/p1.jpg',
+      'album/p2.jpg',
+      'doc.txt',
+      'fresh.txt'
+    ])
+    expect(await vaultText('up31/doc.txt')).toBe('my newer, longer text')
+    expect(await vaultText('up31/Memo.TXT')).toBe('memo, as edited on the PC')
+    expect(await vaultText('up31/album/p1.jpg')).toBe('photo one, retouched')
+    expect(await vaultText('up31/album/p2.jpg')).toBe('photo two')
+    expect(await vaultText('up31/fresh.txt')).toBe('fresh')
+    expect(notified.map((y) => y.status)).toEqual(['asking', 'done'])
+  }, 60000)
+
+  it('replace overwrites only the files of the list that was answered; a file that conflicts only later is left as it is and counted as failed', async () => {
+    const dir = path.join(tmp, 'pc35')
+    const doc = put(path.join(dir, 'doc.txt'), 'my newer, longer text')
+    const late = put(path.join(dir, 'late.txt'), 'mine, new when asked')
+    await fx.inVault('up35/doc.txt', 'old text')
+    const { q } = newQueue('q35')
+    q.start()
+    const [b] = q.enqueueUpload([doc, late], 'up35')
+    expect((await settled(q, b.id)).conflicts).toEqual(['doc.txt'])
+    // Before the answer is acted on, someone stores another file under the name of a new one.
+    await fx.inVault('up35/late.txt', 'someone else')
+
+    q.answer(b.id, 'replace')
+    const end = await settled(q, b.id)
+
+    expect(await vaultText('up35/doc.txt')).toBe('my newer, longer text')
+    expect(await vaultText('up35/late.txt')).toBe('someone else')
+    expect(end.status).toBe('failed')
+    expect(end.plannedFiles).toBe(2)
+    expect(end.doneFiles).toBe(1)
+    expect(end.skipped).toBe(0)
+    expect(end.failed).toBe(1)
+    expect(end.failedNames).toEqual(['late.txt'])
+    expect(end.error).toBe('1개 파일을 보내지 못했습니다.')
+  }, 60000)
+
+  it('skip leaves the conflicting files as they were and counts them as skipped', async () => {
+    const dir = path.join(tmp, 'pc32')
+    const doc = put(path.join(dir, 'doc.txt'), 'my newer, longer text')
+    const fresh = put(path.join(dir, 'fresh.txt'), 'fresh')
+    const same = put(path.join(dir, 'same.txt'), 'same', FIXED)
+    await fx.inVault('up32/doc.txt', 'old text', FIXED)
+    await fx.inVault('up32/same.txt', 'same', FIXED)
+    const { q } = newQueue('q32')
+    q.start()
+    const [b] = q.enqueueUpload([doc, fresh, same], 'up32')
+    const asked = await settled(q, b.id)
+    expect([asked.status, asked.skipped, asked.plannedBytes]).toEqual(['asking', 1, 21 + 5])
+
+    q.answer(b.id, 'skip')
+    const end = await settled(q, b.id)
+
+    expect(end.status).toBe('done')
+    expect(end.plannedFiles).toBe(3)
+    expect(end.skipped).toBe(2)
+    expect(end.doneFiles).toBe(1)
+    expect(end.failed).toBe(0)
+    expect(end.failedNames).toEqual([])
+    expect(end.plannedBytes).toBe(5)
+    expect(end.doneBytes).toBe(5)
+    expect(await vaultText('up32/doc.txt')).toBe('old text')
+    const docEntry = (await vaultList('up32')).find((e) => e.Path === 'doc.txt')!
+    expect(Date.parse(docEntry.ModTime)).toBe(FIXED.getTime())
+    expect(await vaultText('up32/fresh.txt')).toBe('fresh')
+  }, 60000)
+
+  it('skip run again after a restart counts each skipped file once', async () => {
+    const dir = path.join(tmp, 'pc38')
+    const doc = put(path.join(dir, 'doc.txt'), 'my newer, longer text')
+    const small = put(path.join(dir, 'small.txt'), 'small')
+    const big = put(path.join(dir, 'big.bin'), Buffer.alloc(1_500_000, 4))
+    await fx.inVault('up38/doc.txt', 'old text')
+    const first = newQueue('q38')
+    first.q.start()
+    const [b] = first.q.enqueueUpload([doc, small, big], 'up38')
+    expect((await settled(first.q, b.id)).status).toBe('asking')
+    await fx.daemon.rc('core/bwlimit', { rate: '300k' })
+    first.q.answer(b.id, 'skip')
+    await waitFor(first.q, b.id, (x) => x.status === 'running' && x.doneFiles > 0)
+
+    await first.q.stop()
+
+    await fx.daemon.rc('core/bwlimit', { rate: 'off' })
+    expect(await vaultEntries('up38')).toEqual(['doc.txt', 'small.txt'])
+    const second = newQueue('q38')
+    second.q.start()
+    const end = await settled(second.q, b.id)
+
+    expect(end.status).toBe('done')
+    expect(end.plannedFiles).toBe(3)
+    expect(end.skipped).toBe(1)
+    expect(end.doneFiles).toBe(2)
+    expect(end.failed).toBe(0)
+    expect(end.plannedBytes).toBe(5 + 1_500_000)
+    expect(end.doneBytes).toBe(end.plannedBytes)
+    expect(await vaultText('up38/doc.txt')).toBe('old text')
+    expect(await vaultEntries('up38')).toEqual(['big.bin', 'doc.txt', 'small.txt'])
+  }, 60000)
+
+  it('keepBoth sends the new file as "이름 (2).확장자" next to the old one; with (2) taken it uses (3)', async () => {
+    const root = path.join(tmp, 'pc33')
+    const report = put(path.join(root, 'report.txt'), 'my report, longer')
+    const photo = put(path.join(root, 'photo.jpg'), 'my photo, longer')
+    const notes = put(path.join(root, 'notes'), 'my notes, longer')
+    const memo = put(path.join(root, 'memo.txt'), 'my memo, longer')
+    put(path.join(root, 'docs', 'a.txt'), 'my a, longer')
+    await fx.inVault('up33/report.txt', 'old report')
+    await fx.inVault('up33/photo.jpg', 'old photo')
+    // Taken by the pairing rule (letter case): the next free number is 3.
+    await fx.inVault('up33/PHOTO (2).JPG', 'an older copy')
+    await fx.inVault('up33/notes', 'old notes')
+    // The vault spells this one differently: the new name follows the vault's spelling.
+    await fx.inVault('up33/Memo.TXT', 'old memo')
+    await fx.inVault('up33/docs/a.txt', 'old a')
+    const { q } = newQueue('q33')
+    q.start()
+    const [b] = q.enqueueUpload([report, photo, notes, memo, path.join(root, 'docs')], 'up33')
+    expect((await settled(q, b.id)).status).toBe('asking')
+
+    q.answer(b.id, 'keepBoth')
+    const end = await settled(q, b.id)
+
+    expect(end.status).toBe('done')
+    expect(end.keepBothNames).toEqual({
+      'report.txt': 'report (2).txt',
+      'photo.jpg': 'photo (3).jpg',
+      notes: 'notes (2)',
+      'memo.txt': 'Memo (2).TXT',
+      'docs/a.txt': 'docs/a (2).txt'
+    })
+    expect(end.plannedFiles).toBe(5)
+    expect(end.doneFiles).toBe(5)
+    expect(end.skipped).toBe(0)
+    expect(end.failed).toBe(0)
+    expect(end.doneBytes).toBe(end.plannedBytes)
+    expect(await vaultEntries('up33')).toEqual(
+      [
+        'Memo (2).TXT',
+        'Memo.TXT',
+        'PHOTO (2).JPG',
+        'docs/',
+        'docs/a (2).txt',
+        'docs/a.txt',
+        'notes',
+        'notes (2)',
+        'photo (3).jpg',
+        'photo.jpg',
+        'report (2).txt',
+        'report.txt'
+      ].sort()
+    )
+    // The old files are as they were; the new ones sit beside them.
+    expect(await vaultText('up33/report.txt')).toBe('old report')
+    expect(await vaultText('up33/report (2).txt')).toBe('my report, longer')
+    expect(await vaultText('up33/PHOTO (2).JPG')).toBe('an older copy')
+    expect(await vaultText('up33/photo (3).jpg')).toBe('my photo, longer')
+    expect(await vaultText('up33/notes (2)')).toBe('my notes, longer')
+    expect(await vaultText('up33/Memo.TXT')).toBe('old memo')
+    expect(await vaultText('up33/Memo (2).TXT')).toBe('my memo, longer')
+    expect(await vaultText('up33/docs/a.txt')).toBe('old a')
+    expect(await vaultText('up33/docs/a (2).txt')).toBe('my a, longer')
+  }, 60000)
+
+  it('keepBoth run again after a restart reuses the recorded names and makes no (3)', async () => {
+    const dir = path.join(tmp, 'pc34')
+    const small = put(path.join(dir, 'small.txt'), 'my small, longer')
+    const big = put(path.join(dir, 'big.bin'), Buffer.alloc(1_500_000, 6))
+    await fx.inVault('up34/small.txt', 'old small')
+    await fx.inVault('up34/big.bin', 'old big')
+    const first = newQueue('q34')
+    first.q.start()
+    const [b] = first.q.enqueueUpload([small, big], 'up34')
+    expect((await settled(first.q, b.id)).conflicts).toEqual(['small.txt', 'big.bin'])
+    await fx.daemon.rc('core/bwlimit', { rate: '300k' })
+    first.q.answer(b.id, 'keepBoth')
+    await waitFor(first.q, b.id, (x) => x.status === 'running' && x.doneFiles > 0)
+
+    await first.q.stop()
+
+    await fx.daemon.rc('core/bwlimit', { rate: 'off' })
+    // The new names were written down before anything was sent; the small file arrived under its name.
+    const names = { 'small.txt': 'small (2).txt', 'big.bin': 'big (2).bin' }
+    const saved = JSON.parse(fs.readFileSync(path.join(tmp, 'q34.json'), 'utf8')) as TransferState
+    expect(saved.batches.find((x) => x.id === b.id)!.keepBothNames).toEqual(names)
+    expect(await vaultEntries('up34')).toEqual(['big.bin', 'small (2).txt', 'small.txt'])
+    const second = newQueue('q34')
+    second.q.start()
+    const end = await settled(second.q, b.id)
+
+    expect(end.status).toBe('done')
+    expect(end.keepBothNames).toEqual(names)
+    expect(end.plannedFiles).toBe(2)
+    expect(end.doneFiles).toBe(2)
+    expect(end.failed).toBe(0)
+    expect(end.failedNames).toEqual([])
+    expect(end.doneBytes).toBe(end.plannedBytes)
+    expect(await vaultEntries('up34')).toEqual(['big (2).bin', 'big.bin', 'small (2).txt', 'small.txt'])
+    expect(await vaultText('up34/small.txt')).toBe('old small')
+    expect(await vaultText('up34/small (2).txt')).toBe('my small, longer')
+  }, 60000)
+
+  it('a file that shares its name with another file of the same batch: keepBoth puts it beside that file, replace writes it over that file', async () => {
+    // The vault holds two letter-case spellings that are one name on the PC. Whichever the pre-check takes
+    // first is new; the other conflicts with it, in a PC folder that does not exist yet.
+    await fx.inVault('dl39/dup/Photo.JPG', 'one')
+    await fx.inVault('dl39/dup/PHOTO.jpg', 'two, longer')
+    const keepOut = path.join(tmp, 'pc39-keep')
+    const replaceOut = path.join(tmp, 'pc39-replace')
+    const { q } = newQueue('q39')
+    q.start()
+    const [keep] = q.enqueueDownload([{ path: 'dl39/dup', isDir: true }], keepOut)
+    const [replace] = q.enqueueDownload([{ path: 'dl39/dup', isDir: true }], replaceOut)
+    const asked = await settled(q, keep.id)
+    expect(asked.conflicts).toHaveLength(1)
+    const other = asked.conflicts![0]
+    const first = other === 'dup/Photo.JPG' ? 'dup/PHOTO.jpg' : 'dup/Photo.JPG'
+    const textOf = { 'dup/Photo.JPG': 'one', 'dup/PHOTO.jpg': 'two, longer' } as Record<string, string>
+    expect((await settled(q, replace.id)).conflicts).toEqual([other])
+
+    q.answer(keep.id, 'keepBoth')
+    q.answer(replace.id, 'replace')
+    const [kept, replaced] = await Promise.all([settled(q, keep.id), settled(q, replace.id)])
+
+    const named = first.replace(/\.(\w+)$/, ' (2).$1')
+    expect(kept.keepBothNames).toEqual({ [other]: named })
+    expect([kept.status, kept.plannedFiles, kept.doneFiles, kept.failed]).toEqual(['done', 2, 2, 0])
+    expect(fs.readdirSync(path.join(keepOut, 'dup')).sort()).toEqual([path.posix.basename(first), path.posix.basename(named)].sort())
+    expect(fs.readFileSync(path.join(keepOut, first), 'utf8')).toBe(textOf[first])
+    expect(fs.readFileSync(path.join(keepOut, named), 'utf8')).toBe(textOf[other])
+    // The new file is in place before the other spelling is written over it.
+    expect([replaced.status, replaced.plannedFiles, replaced.doneFiles, replaced.failed]).toEqual(['done', 2, 2, 0])
+    expect(replaced.failedNames).toEqual([])
+    expect(fs.readdirSync(path.join(replaceOut, 'dup'))).toEqual([path.posix.basename(first)])
+    expect(fs.readFileSync(path.join(replaceOut, first), 'utf8')).toBe(textOf[other])
+  }, 60000)
+
+  it('asking survives a restart with its conflict list', async () => {
+    const dir = path.join(tmp, 'pc36')
+    const doc = put(path.join(dir, 'doc.txt'), 'my newer, longer text')
+    const fresh = put(path.join(dir, 'fresh.txt'), 'fresh')
+    await fx.inVault('up36/doc.txt', 'old text')
+    const first = newQueue('q36')
+    first.q.start()
+    const [b] = first.q.enqueueUpload([doc, fresh], 'up36')
+    expect((await settled(first.q, b.id)).status).toBe('asking')
+    await first.q.stop()
+
+    const { rc, calls } = recordingRc()
+    const second = newQueue('q36', { rc: () => rc })
+    second.q.start()
+
+    // Still asking with the same list, and not checked again while it waits.
+    const waiting = second.q.state.batches.find((x) => x.id === b.id)!
+    expect(waiting.status).toBe('asking')
+    expect(waiting.conflicts).toEqual(['doc.txt'])
+    expect(waiting.plannedFiles).toBe(2)
+    await new Promise((r) => setTimeout(r, 300))
+    expect(calls).toEqual([])
+    second.q.answer(b.id, 'replace')
+    const end = await settled(second.q, b.id)
+    expect(end.status).toBe('done')
+    expect(end.doneFiles).toBe(2)
+    expect(await vaultText('up36/doc.txt')).toBe('my newer, longer text')
+    expect(await vaultText('up36/fresh.txt')).toBe('fresh')
+  }, 60000)
+
+  it('a download conflict offers the same three choices on the PC side', async () => {
+    await fx.inVault('dl37/report.txt', 'the vault version, longer')
+    const outs: Record<ConflictPolicy, string> = {
+      replace: path.join(tmp, 'pc37-replace'),
+      skip: path.join(tmp, 'pc37-skip'),
+      keepBoth: path.join(tmp, 'pc37-keep')
+    }
+    for (const out of Object.values(outs)) put(path.join(out, 'report.txt'), 'pc version')
+    const { q } = newQueue('q37')
+    q.start()
+    const policies = Object.keys(outs) as ConflictPolicy[]
+    const ids = policies.map((p) => q.enqueueDownload([{ path: 'dl37/report.txt', isDir: false }], outs[p])[0].id)
+    for (const id of ids) expect((await settled(q, id)).conflicts).toEqual(['report.txt'])
+
+    policies.forEach((p, i) => q.answer(ids[i], p))
+    const [replaced, skipped, kept] = await Promise.all(ids.map((id) => settled(q, id)))
+
+    const text = (out: string, name: string): string => fs.readFileSync(path.join(out, name), 'utf8')
+    expect([replaced.status, replaced.doneFiles, replaced.skipped, replaced.failed]).toEqual(['done', 1, 0, 0])
+    expect(fs.readdirSync(outs.replace)).toEqual(['report.txt'])
+    expect(text(outs.replace, 'report.txt')).toBe('the vault version, longer')
+
+    expect([skipped.status, skipped.doneFiles, skipped.skipped, skipped.failed]).toEqual(['done', 0, 1, 0])
+    expect(skipped.plannedBytes).toBe(0)
+    expect(fs.readdirSync(outs.skip)).toEqual(['report.txt'])
+    expect(text(outs.skip, 'report.txt')).toBe('pc version')
+
+    expect([kept.status, kept.doneFiles, kept.skipped, kept.failed]).toEqual(['done', 1, 0, 0])
+    expect(kept.keepBothNames).toEqual({ 'report.txt': 'report (2).txt' })
+    expect(fs.readdirSync(outs.keepBoth).sort()).toEqual(['report (2).txt', 'report.txt'])
+    expect(text(outs.keepBoth, 'report.txt')).toBe('pc version')
+    expect(text(outs.keepBoth, 'report (2).txt')).toBe('the vault version, longer')
+  }, 60000)
 })

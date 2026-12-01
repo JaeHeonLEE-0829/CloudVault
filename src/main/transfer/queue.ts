@@ -2,18 +2,20 @@
 // One pick is one batch. Batches wait in two lanes, one per direction, and each lane runs one batch at a
 // time. A batch is pre-checked (scan.ts) and then sends exactly the files the pre-check found new: as a
 // list copy where the receiving path is the sending path, one file at a time where the receiving side
-// already spells a folder or the file differently. Nothing is deleted or overwritten here: a batch with
-// conflicts stops at 'asking'. The state lives in transfers.json; after a restart, interrupted batches
-// run again and what they sent before still counts as sent.
+// already spells a folder or the file differently. Nothing is ever deleted. A batch with conflicts stops at
+// 'asking' until the user answers: 'replace' then overwrites exactly the files of the list they answered,
+// 'skip' leaves them, 'keepBoth' sends each under a free name beside the old one. The state lives in
+// transfers.json; after a restart, interrupted batches run again and what they sent before still counts as
+// sent.
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { mkdirSync, readdirSync, rmSync, writeFileSync, type Dirent } from 'node:fs'
 import path from 'node:path'
 import { buildCopy, buildCopyFile, buildMkdir, type RcCommand } from '../rclone/commands'
 import { sleep, type JobStatus, type RcCaller } from '../rclone/client'
-import { pairKey, scanBatch, type ContentChecker, type ScanResult } from './scan'
-import { loadTransferState, nextWaiting, resetInterrupted, saveTransferState } from './state'
-import type { TransferBatch, TransferDirection, TransferState } from '../../shared/types'
+import { pairKey, scanBatch, type ContentChecker, type ScanFile, type ScanGroup, type ScanResult } from './scan'
+import { loadTransferState, moveToFront, nextWaiting, resetInterrupted, saveTransferState } from './state'
+import type { ConflictPolicy, TransferBatch, TransferDirection, TransferState } from '../../shared/types'
 
 export type TransferDeps = {
   rc: () => RcCaller
@@ -58,7 +60,16 @@ type Run = {
   listFiles: string[]
 }
 
+/** A file a run sends: to `to` when that is not its own path, overwriting what is there only if `overwrite`. */
+type Send = { g: ScanGroup; f: ScanFile; to?: string; overwrite: boolean }
+
 const errorText = (e: unknown): string => String((e as Error)?.message ?? e)
+
+/** 'a/b.txt' -> 'a/b (n).txt'. A name without an extension (a leading dot starts no extension) ends in ' (n)'. */
+function numbered(rel: string, n: number): string {
+  const dot = rel.lastIndexOf('.')
+  return dot > rel.lastIndexOf('/') + 1 ? `${rel.slice(0, dot)} (${n})${rel.slice(dot)}` : `${rel} (${n})`
+}
 
 /** Last component of a '/'-separated vault path. */
 function vaultName(p: string): string {
@@ -136,6 +147,23 @@ export class TransferQueue extends EventEmitter {
       localFolder,
       vaultName
     )
+  }
+
+  /**
+   * The user's answer to a batch's conflict question. The choice is written down and the batch waits again,
+   * ahead of the other waiting batches of its lane. A batch that is not asking is left as it is.
+   */
+  answer(id: string, policy: ConflictPolicy): void {
+    const batch = this.state.batches.find((b) => b.id === id)
+    if (batch?.status !== 'asking') return
+    batch.policy = policy
+    // For 'skip' the list starts over: from here on it holds the files the choice skipped, so that each is
+    // counted once however often the batch runs (route()). Otherwise it stays the list that was answered.
+    if (policy === 'skip') batch.conflicts = []
+    batch.status = 'waiting'
+    this.state = moveToFront(this.state, id)
+    this.changed()
+    for (const wake of [...this.idle]) wake()
   }
 
   /**
@@ -343,7 +371,7 @@ export class TransferQueue extends EventEmitter {
       delete batch.checking
       this.plan(batch, scan)
       if (scan.conflicts.length && !batch.policy) {
-        // The answer and its three choices come later; until then nothing of the batch is sent.
+        // Nothing of the batch is sent until the user answers (answer()).
         batch.conflicts = scan.conflicts
         asking = true
       } else await this.send(batch, scan, run)
@@ -370,73 +398,155 @@ export class TransferQueue extends EventEmitter {
     batch.skipped = scan.identical.length
   }
 
+  /**
+   * What this run sends. New files go to their receiving path and overwrite nothing. Conflicts go as the user
+   * chose, and the same choice holds for a conflict the pre-check finds only now — except that 'replace'
+   * overwrites only the files of the list that was answered: any other conflict is left as it is and
+   * returned as unsent. 'skip' counts each file it skips once, however often the batch runs. 'keepBoth'
+   * sends each conflict under a free name, recorded in the batch before anything is sent.
+   */
+  private async route(batch: TransferBatch, scan: ScanResult): Promise<{ sends: Send[]; unsent: ScanFile[] }> {
+    const byRel = new Map<string, { g: ScanGroup; f: ScanFile }>()
+    for (const g of scan.groups) for (const f of g.files) byRel.set(f.rel, { g, f })
+    // The files 'skip' has skipped stay skipped, even one that is no longer a conflict.
+    const skipped = new Set(batch.policy === 'skip' ? batch.conflicts : [])
+    const sends: Send[] = []
+    for (const rel of scan.newFiles) {
+      const { g, f } = byRel.get(rel)!
+      if (!skipped.has(rel)) sends.push({ g, f, to: f.dstRel, overwrite: false })
+    }
+    const unsent: ScanFile[] = []
+    const conflicts = scan.conflicts.map((rel) => byRel.get(rel)!)
+    if (batch.policy === 'skip') {
+      for (const { f } of conflicts) {
+        if (skipped.has(f.rel)) continue
+        ;(batch.conflicts ??= []).push(f.rel)
+        batch.skipped++
+        batch.plannedBytes = Math.max(0, batch.plannedBytes - f.size)
+      }
+    } else if (batch.policy === 'replace') {
+      const answered = new Set(batch.conflicts)
+      for (const { g, f } of conflicts) {
+        if (answered.has(f.rel)) sends.push({ g, f, to: f.dstRel, overwrite: true })
+        else unsent.push(f)
+      }
+    } else if (batch.policy === 'keepBoth') await this.keepBoth(batch, scan, conflicts, sends)
+    return { sends, unsent }
+  }
+
+  /**
+   * 'keepBoth': each conflicting file goes beside the file it conflicts with, under the first free name
+   * "name (n).ext", n = 2, 3 ... Free means that by the pairing rule nothing on the receiving side, no file of
+   * this batch and no name the batch chose before has it. A later run uses the recorded names as they are,
+   * and a file whose recorded name is on the receiving side was sent by an earlier run.
+   */
+  private async keepBoth(
+    batch: TransferBatch,
+    scan: ScanResult,
+    conflicts: { g: ScanGroup; f: ScanFile }[],
+    sends: Send[]
+  ): Promise<void> {
+    const existing = new Set(scan.existing.map(pairKey))
+    const taken = new Set(existing)
+    for (const g of scan.groups) for (const f of g.files) taken.add(pairKey(f.dstRel ?? f.rel))
+    for (const name of Object.values(batch.keepBothNames ?? {})) taken.add(pairKey(name))
+    for (const { g, f } of conflicts) {
+      const at = f.dstRel ?? f.rel
+      // The pre-check listed every folder in which it found a file. Another folder (one where only a file of
+      // this batch goes) is asked.
+      const listed = existing.has(pairKey(at))
+      const there = async (name: string): Promise<boolean> =>
+        existing.has(pairKey(name)) || (!listed && (await this.exists(g.dstFs, name)))
+      const recorded = batch.keepBothNames ?? {}
+      let name = Object.hasOwn(recorded, f.rel) ? recorded[f.rel] : undefined
+      if (name === undefined) {
+        let n = 2
+        while (taken.has(pairKey(numbered(at, n))) || (await there(numbered(at, n)))) n++
+        name = numbered(at, n)
+        taken.add(pairKey(name))
+        // A computed key: a file named "__proto__" is recorded like any other.
+        batch.keepBothNames = { ...batch.keepBothNames, [f.rel]: name }
+      } else if (await there(name)) continue
+      sends.push({ g, f, to: name, overwrite: false })
+    }
+  }
+
+  /** Whether the receiving side has an item at `remote`. */
+  private async exists(fs: string, remote: string): Promise<boolean> {
+    const r = await this.rc<{ item?: unknown }>('operations/stat', { fs, remote, opt: { noMimeType: true } })
+    return !!r.item
+  }
+
   private async send(batch: TransferBatch, scan: ScanResult, run: Run): Promise<void> {
-    const toSend = new Set(scan.newFiles)
-    const groups = scan.groups.map((g) => ({ g, files: g.files.filter((f) => toSend.has(f.rel)) }))
-    let count = 0
+    const { sends, unsent } = await this.route(batch, scan)
     let bytes = 0
     let counted = 0
-    for (const { files } of groups) {
-      count += files.length
-      for (const f of files) {
-        bytes += f.size
-        counted += batch.direction === 'up' ? encryptedSize(f.size) : f.size
-      }
+    for (const { f } of sends) {
+      bytes += f.size
+      counted += batch.direction === 'up' ? encryptedSize(f.size) : f.size
     }
+    const unsentBytes = unsent.reduce((n, f) => n + f.size, 0)
     run.sendBytes = bytes
     run.countedBytes = counted
-    // What is neither skipped, missing nor still to send was sent by an earlier run: it is identical now.
-    run.baseFiles = Math.max(0, batch.plannedFiles - batch.skipped - scan.missing.length - count)
-    run.baseBytes = Math.max(0, batch.plannedBytes - bytes)
+    // What is neither skipped, missing, still to send nor left unsent was sent by an earlier run: it is
+    // identical now, or, for 'keepBoth', on the receiving side under its recorded name.
+    run.baseFiles = Math.max(0, batch.plannedFiles - batch.skipped - scan.missing.length - sends.length - unsent.length)
+    run.baseBytes = Math.max(0, batch.plannedBytes - bytes - unsentBytes)
     batch.doneFiles = run.baseFiles
     batch.doneBytes = run.baseBytes
     for (const name of scan.missing) this.failedName(run, name)
+    for (const f of unsent) this.failedName(run, f.rel)
     if (scan.missing.length) run.error = missingError(scan.missing)
-    if (!count && !scan.groups.some((g) => g.emptyDirs.length)) return
+    if (!sends.length && !scan.groups.some((g) => g.emptyDirs.length)) return
 
     batch.status = 'running'
+    // Saved before anything is sent, with the names 'keepBoth' chose.
     this.changed()
     const protectedRemotes = await this.deps.protectedRemotes()
     // A run stopped earlier on this daemon left its counts and failures in the group.
     await this.rc('core/stats-delete', { group: run.group })
-    // Everything sent here is new. A file that turned up on the receiving side since the pre-check (which
-    // can be hours old by the time the copy reaches it) is left alone and counts as not sent.
-    for (const { g, files } of groups) {
-      // A list copy writes every file under its sending-side name.
-      const listed = files.filter((f) => f.dstRel === undefined)
-      if (listed.length) {
-        // Named as OWN_TEMP_FILE expects, so start() can remove it after a crash.
-        const list = path.join(this.deps.tmpDir, `${run.group}-${run.listFiles.length}.txt`)
-        mkdirSync(this.deps.tmpDir, { recursive: true })
-        run.listFiles.push(list)
-        writeFileSync(list, listed.map((f) => f.rel).join('\n'), 'utf8')
-        const cmd = buildCopy({
-          srcFs: g.srcFs,
-          dstFs: g.dstFs,
-          filesFromRaw: list,
-          group: run.group,
-          ignoreExisting: true,
-          protectedRemotes
-        })
-        if ((await this.follow(batch, run, cmd)) === 'stopped') return
-      }
-      for (const f of files) {
-        if (f.dstRel === undefined) continue
-        const cmd = buildCopyFile({
-          srcFs: g.srcFs,
-          srcRemote: f.rel,
-          dstFs: g.dstFs,
-          dstRemote: f.dstRel,
-          group: run.group,
-          ignoreExisting: true,
-          protectedRemotes
-        })
-        const before = run.transfers
-        const result = await this.follow(batch, run, cmd)
-        if (result === 'stopped') return
-        // A file that can not be read fails, and one that is already there is skipped, both without an
-        // entry in core/transferred.
-        if (result === 'failed' || run.transfers === before) this.failedName(run, f.rel)
+    // New files first, and they never overwrite: a file that turned up on the receiving side since the
+    // pre-check (which can be hours old by the time the copy reaches it) is left alone and counts as not
+    // sent. Then the files the user chose to replace.
+    for (const overwrite of [false, true]) {
+      for (const g of scan.groups) {
+        const mine = sends.filter((s) => s.g === g && s.overwrite === overwrite)
+        // A list copy writes every file under its sending-side name.
+        const listed = mine.filter((s) => s.to === undefined)
+        if (listed.length) {
+          // Named as OWN_TEMP_FILE expects, so start() can remove it after a crash.
+          const list = path.join(this.deps.tmpDir, `${run.group}-${run.listFiles.length}.txt`)
+          mkdirSync(this.deps.tmpDir, { recursive: true })
+          run.listFiles.push(list)
+          writeFileSync(list, listed.map((s) => s.f.rel).join('\n'), 'utf8')
+          const cmd = buildCopy({
+            srcFs: g.srcFs,
+            dstFs: g.dstFs,
+            filesFromRaw: list,
+            group: run.group,
+            ignoreExisting: !overwrite,
+            protectedRemotes
+          })
+          if ((await this.follow(batch, run, cmd, overwrite)) === 'stopped') return
+        }
+        for (const { f, to } of mine) {
+          if (to === undefined) continue
+          const cmd = buildCopyFile({
+            srcFs: g.srcFs,
+            srcRemote: f.rel,
+            dstFs: g.dstFs,
+            dstRemote: to,
+            group: run.group,
+            ignoreExisting: !overwrite,
+            protectedRemotes
+          })
+          const before = run.transfers
+          const result = await this.follow(batch, run, cmd, overwrite)
+          if (result === 'stopped') return
+          // A file that can not be read fails, and one that is already there (or unchanged) is skipped, both
+          // without an entry in core/transferred.
+          if (result === 'failed' || run.transfers === before) this.failedName(run, f.rel)
+        }
       }
     }
     for (const g of scan.groups) {
@@ -454,18 +564,28 @@ export class TransferQueue extends EventEmitter {
    * in its stats has failed. Whatever ends the following early, the job is stopped first: it never runs on
    * unwatched.
    */
-  private async follow(batch: TransferBatch, run: Run, cmd: RcCommand): Promise<'ok' | 'failed' | 'stopped'> {
+  private async follow(
+    batch: TransferBatch,
+    run: Run,
+    cmd: RcCommand,
+    overwriting = false
+  ): Promise<'ok' | 'failed' | 'stopped'> {
     if (this.stopping) return 'stopped'
     const { jobid } = await this.rc<{ jobid: number }>(cmd.path, cmd.params)
     try {
-      return await this.watch(batch, run, jobid)
+      return await this.watch(batch, run, jobid, overwriting)
     } catch (e) {
       await this.stopJob(jobid)
       throw e
     }
   }
 
-  private async watch(batch: TransferBatch, run: Run, jobid: number): Promise<'ok' | 'failed' | 'stopped'> {
+  private async watch(
+    batch: TransferBatch,
+    run: Run,
+    jobid: number,
+    overwriting: boolean
+  ): Promise<'ok' | 'failed' | 'stopped'> {
     const pollMs = this.deps.pollMs ?? 1000
     const errorsBefore = run.errors
     let failures = 0
@@ -490,13 +610,14 @@ export class TransferQueue extends EventEmitter {
         throw e
       }
       this.progress(batch, run, stats)
-      // rclone keeps only the latest finished transfers of a group: read them on every round. Every file
-      // sent here is new, so one that rclone only checked was already there and was skipped.
+      // rclone keeps only the latest finished transfers of a group: read them on every round. A new file that
+      // rclone only checked was already there and was skipped. A copy that overwrites checks each file before
+      // it replaces it, so there only errors count (its checks of the new files were read when those ran).
       const done = await this.rc<{ transferred?: { name: string; error?: string; checked?: boolean }[] }>(
         'core/transferred',
         { group: run.group }
       ).catch(() => undefined)
-      for (const t of done?.transferred ?? []) if (t.error || t.checked) this.failedName(run, t.name)
+      for (const t of done?.transferred ?? []) if (t.error || (t.checked && !overwriting)) this.failedName(run, t.name)
       if (st.finished) {
         const error = !st.success
           ? st.error || stats.lastError
