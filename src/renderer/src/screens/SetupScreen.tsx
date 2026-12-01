@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from 'react'
 import type { SetupStatus } from '../../../shared/types'
 import { call } from '../api'
+import { formatMonthDay } from '../format'
 import { useAction } from '../useAction'
 import { Badge, Button, CheckIcon, ErrorText, Loading, Notice, OkText, Screen, cx } from '../ui'
 
@@ -45,7 +46,12 @@ export default function SetupScreen({ status, loading, error, reload }: Props) {
               <MegaStep done={status.hasSource} reload={reload} />
             </li>
             <li>
-              <DriveStep done={status.hasDrive} sharedClient={status.driveSharedClient} reload={reload} />
+              <DriveStep
+                done={status.hasDrive}
+                sharedClient={status.driveSharedClient}
+                connection={status}
+                reload={reload}
+              />
             </li>
             <li>
               <VaultStep
@@ -201,20 +207,84 @@ function MegaStep({ done, reload }: StepProps) {
   )
 }
 
-function DriveStep({ done, sharedClient, reload }: StepProps & { sharedClient: boolean }) {
+type DriveConnection = Pick<SetupStatus, 'driveClient' | 'driveClientMasked' | 'driveLoggedInAt' | 'driveLoginExpiry'>
+
+const DAY_MS = 24 * 60 * 60 * 1000
+const pad = (n: number): string => String(n).padStart(2, '0')
+
+/** Epoch ms -> '12월 1일 22:27' (with the year when it is not the current one). */
+function formatMonthDayTime(ms: number): string {
+  const d = new Date(ms)
+  return `${formatMonthDay(ms)} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+/** What Google answered about how long the sign-in lasts. Warns from three days before it runs out. */
+function LoginExpiry({ expiry }: { expiry: NonNullable<DriveConnection['driveLoginExpiry']> }) {
+  if (expiry.kind === 'none') return <>기한 없음</>
+  if (expiry.kind === 'unknown') return <span className="muted">확인하지 못했습니다</span>
+  return (
+    <span className={cx(expiry.at - Date.now() <= 3 * DAY_MS && 'msg-warn')}>
+      {formatMonthDayTime(expiry.at)} 에 만료 — 그 전에 ‘Google 다시 로그인’을 눌러 주세요
+    </span>
+  )
+}
+
+/** The state of the Google connection: which client it uses, when it was signed in and whether that runs out. */
+function DriveConnectionInfo({ connection: c }: { connection: DriveConnection }) {
+  if (!c.driveClient) return null
+  return (
+    <>
+      <p>
+        {c.driveClient === 'own'
+          ? `내 클라이언트 ID로 연결됨${c.driveClientMasked ? ` (${c.driveClientMasked})` : ''}`
+          : 'rclone 공용 클라이언트로 연결됨 — 속도 제한이 있어 권하지 않습니다'}
+      </p>
+      {(c.driveLoggedInAt !== undefined || c.driveLoginExpiry) && (
+        <dl className="facts facts-compact">
+          {/* Sign-ins made before this was kept have no time: the line is left out rather than guessed. */}
+          {c.driveLoggedInAt !== undefined && (
+            <div>
+              <dt>마지막 로그인</dt>
+              <dd>{formatMonthDayTime(c.driveLoggedInAt)}</dd>
+            </div>
+          )}
+          {c.driveLoginExpiry && (
+            <div>
+              <dt>로그인 유지</dt>
+              <dd>
+                <LoginExpiry expiry={c.driveLoginExpiry} />
+              </dd>
+            </div>
+          )}
+        </dl>
+      )}
+    </>
+  )
+}
+
+function DriveStep({
+  done,
+  sharedClient,
+  connection,
+  reload
+}: StepProps & { sharedClient: boolean; connection: DriveConnection }) {
   const [clientId, setClientId] = useState('')
   const [clientSecret, setClientSecret] = useState('')
   const [own, setOwn] = useState(false)
+  /** Set once a sign-in from this screen has finished: the client the new connection uses, if the status says. */
+  const [signedIn, setSignedIn] = useState<{ client?: 'own' | 'shared' } | null>(null)
   const idOk = !own || (clientId.trim() !== '' && clientSecret.trim() !== '')
   const cancel = useAction(async () => {
     await call('setup:cancelDrive')
   })
   const login = useAction(async () => {
+    setSignedIn(null)
     await call('setup:createDrive', own ? { clientId: clientId.trim(), clientSecret: clientSecret.trim() } : {})
     setClientId('')
     setClientSecret('')
     setOwn(false)
-    await reload()
+    const status = await reload()
+    setSignedIn({ client: status?.driveClient })
   })
 
   return (
@@ -223,6 +293,7 @@ function DriveStep({ done, sharedClient, reload }: StepProps & { sharedClient: b
         암호화한 파일을 보관할 Google Drive 계정입니다. 버튼을 누르면 인터넷 브라우저가 열리고, 거기에서 Google
         계정으로 로그인한 뒤 접근을 허용하면 됩니다.
       </p>
+      {done && <DriveConnectionInfo connection={connection} />}
       {done && sharedClient && (
         <Notice tone="warn" title="지금은 여러 사람이 함께 쓰는 공용 접속 키로 연결되어 있습니다">
           <p>
@@ -279,14 +350,22 @@ function DriveStep({ done, sharedClient, reload }: StepProps & { sharedClient: b
         >
           {login.busy ? '로그인을 기다리는 중…' : done ? 'Google 다시 로그인' : 'Google 계정으로 로그인'}
         </Button>
-        {done && !login.busy && (
+        {/* Unticked, the button signs in again with the stored client id. Not told so, the user typed it in every time. */}
+        {done && !login.busy && !own && connection.driveClient === 'own' && (
           <span>
-            {sharedClient
-              ? 'Google Drive가 연결되어 있습니다.'
-              : 'Google Drive가 내 전용 접속 키로 연결되어 있습니다. 다시 로그인할 때도 이 키를 그대로 씁니다.'}
+            클라이언트 ID는 이미 저장되어 있습니다. 바꾸려는 것이 아니면 비워 두고 ‘Google 다시 로그인’만 누르세요.
           </span>
         )}
       </div>
+      {signedIn && (
+        <OkText>
+          {signedIn.client === 'own'
+            ? 'Google 로그인 완료 — 내 클라이언트 ID로 연결했습니다.'
+            : signedIn.client === 'shared'
+              ? 'Google 로그인 완료 — rclone 공용 클라이언트로 연결했습니다.'
+              : 'Google 로그인 완료.'}
+        </OkText>
+      )}
       {login.busy && (
         <Notice tone="info" title="브라우저에서 로그인을 마치면 자동으로 넘어갑니다">
           <p>

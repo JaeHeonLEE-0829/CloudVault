@@ -1,10 +1,11 @@
 // Account connection, vault creation and the recovery kit.
 import { execFile, type ChildProcess } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
+import { askRefreshExpiry, CLIENT_ID_FORMAT, maskClientId } from './google-login'
 import { computeProtected } from './rclone/commands'
 import { waitJob, type RcCaller } from './rclone/client'
-import type { RemoteInfo, Settings } from '../shared/types'
+import type { DriveLoginExpiry, RemoteInfo, Settings, SetupStatus } from '../shared/types'
 
 export type Dump = Record<string, Record<string, string>>
 
@@ -91,7 +92,7 @@ function run(file: string, args: string[], timeoutMs: number): Promise<string> {
 export function validateClient(a: { clientId?: string; clientSecret?: string }): void {
   if (!a.clientId && !a.clientSecret) return
   if (!a.clientId || !a.clientSecret) throw new Error('클라이언트 ID와 보안 비밀번호를 모두 입력하세요.')
-  if (!/^\d+-[a-z0-9]+\.apps\.googleusercontent\.com$/i.test(a.clientId)) {
+  if (!CLIENT_ID_FORMAT.test(a.clientId)) {
     throw new Error(
       '클라이언트 ID 형식이 아닙니다. "숫자-영문숫자.apps.googleusercontent.com" 꼴의 긴 값(70자 안팎)이어야 합니다. ' +
         '프로젝트 이름이나 프로젝트 ID가 아니라, Google Cloud Console의 "사용자 인증 정보"에서 만든 OAuth 클라이언트의 ID를 복사하세요.'
@@ -160,6 +161,65 @@ export async function promoteRemote(rc: RcCaller, from: string, to: string): Pro
   const now = (await dumpConfig(rc))[to]
   for (const [k, v] of Object.entries(dump[from])) {
     if (now?.[k] !== v) throw new Error(`설정을 옮기는 중 '${k}' 값이 달라졌습니다.`)
+  }
+}
+
+type GoogleCreds = { clientId: string; clientSecret: string; refreshToken: string }
+type AskExpiry = (c: GoogleCreds) => Promise<DriveLoginExpiry>
+
+const EXPIRY_REMEMBERED_MS = 10 * 60 * 1000
+
+/**
+ * Wraps `ask` so that Google is asked about one sign-in at most once per ten minutes, however often the setup
+ * screen is opened. A new sign-in (another refresh token) is asked about at once.
+ */
+export function rememberExpiry(ask: AskExpiry = askRefreshExpiry, now: () => number = Date.now): AskExpiry {
+  let last: { key: string; at: number; answer: Promise<DriveLoginExpiry> } | undefined
+  return (c) => {
+    // A hash, so that no further copy of the token is kept.
+    const key = createHash('sha256').update(`${c.clientId}\n${c.refreshToken}`).digest('hex')
+    if (!last || last.key !== key || now() - last.at >= EXPIRY_REMEMBERED_MS) {
+      last = { key, at: now(), answer: ask(c) }
+    }
+    return last.answer
+  }
+}
+
+const askRemembered = rememberExpiry()
+
+function refreshTokenOf(token: string): string {
+  try {
+    const t = JSON.parse(token)
+    return typeof t?.refresh_token === 'string' ? t.refresh_token : ''
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * The Google connection for the setup screen. Only the masked client id leaves the main process; the secret and
+ * the token are used here only to ask Google. rclone's shared client is not asked about: its secret is not in
+ * the configuration.
+ */
+export async function driveConnection(
+  dump: Dump,
+  s: Settings,
+  expiry: AskExpiry = askRemembered
+): Promise<Pick<SetupStatus, 'driveClient' | 'driveClientMasked' | 'driveLoggedInAt' | 'driveLoginExpiry'>> {
+  const d = dump[s.driveRemote]
+  if (!d?.token) return {}
+  if (!d.client_id) {
+    return { driveClient: 'shared', driveLoggedInAt: s.driveLoggedInAt, driveLoginExpiry: { kind: 'unknown' } }
+  }
+  const refreshToken = refreshTokenOf(d.token)
+  return {
+    driveClient: 'own',
+    driveClientMasked: maskClientId(d.client_id),
+    driveLoggedInAt: s.driveLoggedInAt,
+    driveLoginExpiry:
+      d.client_secret && refreshToken
+        ? await expiry({ clientId: d.client_id, clientSecret: d.client_secret, refreshToken })
+        : { kind: 'unknown' }
   }
 }
 

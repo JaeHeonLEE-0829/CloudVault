@@ -281,6 +281,8 @@ const BAD_VAULT_PATH = '보관함 안의 경로가 올바르지 않습니다.'
 function registerIpc(): void {
   handle('setup:status', async (): Promise<SetupStatus> => {
     const dump = await setup.dumpConfig(daemon.rc)
+    // May ask Google: started first so that it runs alongside the look at the vault folder.
+    const drive = setup.driveConnection(dump, settings)
     const version = await daemon.rc<{ version: string }>('core/version')
     return {
       rclonePath: daemon.rclonePath,
@@ -298,7 +300,8 @@ function registerIpc(): void {
         (await setup.vaultIsEmpty(daemon.rc, settings).catch(() => false)),
       recoveryKitSaved: settings.recoveryKitSaved,
       winfspInstalled: setup.winfspInstalled(),
-      protectedRemotes: await protectedNow()
+      protectedRemotes: await protectedNow(),
+      ...(await drive)
     }
   })
   handle('setup:createMega', (a) => setup.createMega(daemon.rc, settings, a))
@@ -313,6 +316,13 @@ function registerIpc(): void {
       }
     }
     await setup.createDrive(daemon.rc, daemon.rclonePath, settings, client)
+    // For the setup screen. The sign-in has worked even if this can not be saved.
+    try {
+      settings.driveLoggedInAt = Date.now()
+      saveSettings()
+    } catch (e: any) {
+      appLog(`Google 로그인 시각 저장 실패: ${String(e?.message ?? e)}`)
+    }
     // Transfers that waited for the sign-in go on. The sign-in has worked whatever happens there.
     try {
       transferQueue.loginRestored()

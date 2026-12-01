@@ -2,6 +2,9 @@
 
 export type RemoteInfo = { name: string; type: string }
 
+/** Whether the Google sign-in runs out, as Google answers a refresh of it. */
+export type DriveLoginExpiry = { kind: 'none' } | { kind: 'expires'; at: number } | { kind: 'unknown' }
+
 export type SetupStatus = {
   rclonePath: string
   rcloneVersion: string
@@ -11,6 +14,14 @@ export type SetupStatus = {
   hasVault: boolean
   /** Drive is connected through rclone's shared client id (rate-limited, being retired). */
   driveSharedClient: boolean
+  /** Set while Drive is connected: whose OAuth client the connection uses (the user's own client id or rclone's). */
+  driveClient?: 'own' | 'shared'
+  /** The own client id shortened for the screen ('123456…abcd'). The full id and the secrets stay in the main process. */
+  driveClientMasked?: string
+  /** When the last Google sign-in through this app finished (epoch ms). Missing for sign-ins made before it was kept. */
+  driveLoggedInAt?: number
+  /** Whether the sign-in runs out, as Google answered when last asked (at most every ten minutes). */
+  driveLoginExpiry?: DriveLoginExpiry
   /** The vault exists but holds nothing yet, so it may still be re-created with other passwords. */
   vaultResettable: boolean
   recoveryKitSaved: boolean
@@ -257,6 +268,8 @@ export type Settings = {
   quotaShrunkFrom?: number
   lastBackupAt?: number
   lastBackupDir?: string
+  /** When the last Google sign-in through this app finished (epoch ms). */
+  driveLoggedInAt?: number
   sourceRemote: string
   driveRemote: string
   vaultRemote: string
