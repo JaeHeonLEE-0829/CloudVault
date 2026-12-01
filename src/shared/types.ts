@@ -203,6 +203,12 @@ export type TransferBatch = {
   name: string
   status: TransferStatus
   policy?: ConflictPolicy
+  /**
+   * Its meaning depends on the state. While 'asking': the names waiting for the answer. After 'replace': the
+   * names that may be overwritten (the list that was answered). After 'skip': the names that choice skipped
+   * (each counted once in `skipped`). After 'keepBoth': the list that was answered (the new names are in
+   * `keepBothNames`).
+   */
   conflicts?: string[]
   keepBothNames?: Record<string, string>
   scannedAt?: number
