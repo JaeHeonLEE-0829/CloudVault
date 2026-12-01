@@ -128,6 +128,32 @@ export function conflictPreview(conflicts: readonly string[] | undefined): { nam
   return preview(conflicts ?? [], CONFLICT_NAMES)
 }
 
+/** Where the batch sends to. */
+export function destination(b: TransferBatch): string {
+  if (b.direction === 'down') return b.target
+  return b.target === '' ? '보관함 맨 위' : `보관함/${b.target}`
+}
+
+/**
+ * The conflict dialog's words for its only destructive choice. 'replace' always overwrites the receiving side's
+ * file with the sending side's, whichever of the two is newer, so they say which side that is.
+ */
+export function conflictTexts(b: TransferBatch): { replace: string; explanation: string; destination: string } {
+  const where = `받는 곳: ${destination(b)}`
+  if (b.direction === 'up') {
+    return {
+      replace: '보관함 파일을 PC 파일로 바꾸기',
+      explanation: '‘바꾸기’를 고르면 보관함에 있는 파일이 PC의 파일로 바뀝니다. 바뀐 파일은 되돌릴 수 없습니다.',
+      destination: where
+    }
+  }
+  return {
+    replace: 'PC 파일을 보관함 파일로 바꾸기',
+    explanation: '‘바꾸기’를 고르면 PC에 있는 파일이 보관함의 파일로 바뀝니다. 바뀐 파일은 되돌릴 수 없습니다.',
+    destination: where
+  }
+}
+
 /** Shown at the top while a limit is set: '속도 제한 중: 올리기 5MB/s · 내려받기 10MB/s' (only the limited sides). */
 export function limitText(limits: TransferState['limits']): string | null {
   const parts: string[] = []

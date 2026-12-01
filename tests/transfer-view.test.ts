@@ -5,6 +5,7 @@ import {
   batchActions,
   batchPercent,
   conflictPreview,
+  conflictTexts,
   failedNamesText,
   filesText,
   frontIds,
@@ -226,6 +227,28 @@ describe('conflictPreview', () => {
 
   it('copes with a missing list', () => {
     expect(conflictPreview(undefined)).toEqual({ names: [], more: 0 })
+  })
+})
+
+describe('conflictTexts', () => {
+  it('says that replacing on an upload overwrites the vault file with the PC file, and where the files go', () => {
+    expect(conflictTexts(batch({ direction: 'up', target: '사진/2024' }))).toEqual({
+      replace: '보관함 파일을 PC 파일로 바꾸기',
+      explanation: '‘바꾸기’를 고르면 보관함에 있는 파일이 PC의 파일로 바뀝니다. 바뀐 파일은 되돌릴 수 없습니다.',
+      destination: '받는 곳: 보관함/사진/2024'
+    })
+  })
+
+  it('says that replacing on a download overwrites the PC file with the vault file, and where the files go', () => {
+    expect(conflictTexts(batch({ direction: 'down', sources: ['사진/2024'], target: 'D:\\받은 파일' }))).toEqual({
+      replace: 'PC 파일을 보관함 파일로 바꾸기',
+      explanation: '‘바꾸기’를 고르면 PC에 있는 파일이 보관함의 파일로 바뀝니다. 바뀐 파일은 되돌릴 수 없습니다.',
+      destination: '받는 곳: D:\\받은 파일'
+    })
+  })
+
+  it('names the top of the vault as the destination of an upload into it', () => {
+    expect(conflictTexts(batch({ direction: 'up', target: '' })).destination).toBe('받는 곳: 보관함 맨 위')
   })
 })
 

@@ -1,5 +1,5 @@
 // Persistent state of the transfer manager (transfers.json) and the pure functions that edit it.
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import type { TransferBatch, TransferDirection, TransferState } from '../../shared/types'
 
@@ -7,21 +7,49 @@ export function emptyTransferState(): TransferState {
   return { batches: [], paused: false, blocked: {}, limits: {} }
 }
 
+/**
+ * The saved state; an empty one when there is no file yet. A file that does not read as a state (a power cut can
+ * leave it empty or zero-filled) is kept as `<file>.bad`, replacing an older one, so the next save does not
+ * destroy it; an empty state loads all the same.
+ */
 export function loadTransferState(file: string): TransferState {
+  let text: string
   try {
-    const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<TransferState> | null
-    if (!raw || typeof raw !== 'object' || !Array.isArray(raw.batches)) return emptyTransferState()
-    return { ...emptyTransferState(), ...raw, batches: raw.batches }
+    text = readFileSync(file, 'utf8')
   } catch {
+    // Missing (the first start), or not readable at all: there is nothing to keep.
     return emptyTransferState()
   }
+  try {
+    const raw = JSON.parse(text) as Partial<TransferState> | null
+    if (raw && typeof raw === 'object' && Array.isArray(raw.batches)) {
+      return { ...emptyTransferState(), ...raw, batches: raw.batches }
+    }
+  } catch {
+    /* kept below */
+  }
+  try {
+    renameSync(file, file + '.bad')
+  } catch {
+    /* it stays where it is */
+  }
+  return emptyTransferState()
 }
 
-/** Atomic save: write `<path>.tmp`, then swap it in. */
+/**
+ * Atomic save: write `<path>.tmp`, flush it to disk, then swap it in. Without the flush a power cut soon after
+ * the swap can leave the state file empty or zero-filled.
+ */
 export function saveTransferState(file: string, s: TransferState): void {
   mkdirSync(path.dirname(file), { recursive: true })
   const tmp = file + '.tmp'
-  writeFileSync(tmp, JSON.stringify(s, null, 2))
+  const fd = openSync(tmp, 'w')
+  try {
+    writeFileSync(fd, JSON.stringify(s, null, 2))
+    fsyncSync(fd)
+  } finally {
+    closeSync(fd)
+  }
   renameSync(tmp, file)
 }
 

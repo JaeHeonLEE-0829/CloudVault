@@ -12,6 +12,8 @@ import {
   batchActions,
   batchPercent,
   conflictPreview,
+  conflictTexts,
+  destination,
   failedNamesText,
   filesText,
   frontIds,
@@ -151,12 +153,6 @@ export default function TransfersScreen({ live, active }: Props) {
 const ARROW = { up: '↑', down: '↓' } as const
 const DIRECTION = { up: '올리기', down: '내려받기' } as const
 
-/** Where the batch sends to, for the name's tooltip. */
-function destination(b: TransferBatch): string {
-  if (b.direction === 'down') return b.target
-  return b.target === '' ? '보관함 맨 위' : `보관함/${b.target}`
-}
-
 function BatchRow({
   batch,
   isFront,
@@ -290,12 +286,6 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
   )
 }
 
-const CHOICES: { policy: ConflictPolicy; label: string }[] = [
-  { policy: 'replace', label: '새 것으로 바꾸기' },
-  { policy: 'skip', label: '건너뛰기' },
-  { policy: 'keepBoth', label: '둘 다 보관' }
-]
-
 function ConflictDialog({
   batch,
   onApplied,
@@ -313,20 +303,28 @@ function ConflictDialog({
   })
   const { names, more } = conflictPreview(batch.conflicts)
   const count = batch.conflicts?.length ?? 0
+  const texts = conflictTexts(batch)
+  const choices: { policy: ConflictPolicy; label: string }[] = [
+    { policy: 'replace', label: texts.replace },
+    { policy: 'skip', label: '건너뛰기' },
+    { policy: 'keepBoth', label: '둘 다 보관' }
+  ]
 
   return (
     <Modal title={`‘${batch.name}’ — 같은 이름 파일 ${formatCount(count)}개`} onClose={onClose}>
       <p className="muted">
         크기와 날짜가 같거나 내용이 같은 파일은 이미 건너뛰었습니다. 아래 파일은 이름은 같지만 내용이 다릅니다.
       </p>
+      <p>{texts.destination}</p>
       <ul className="pathlist-rows">
         {names.map((name) => (
           <li key={name}>{name}</li>
         ))}
       </ul>
       {more > 0 && <p className="muted small">외 {formatCount(more)}개</p>}
+      <p>{texts.explanation}</p>
       <div className="row">
-        {CHOICES.map((c) => (
+        {choices.map((c) => (
           <Button
             key={c.policy}
             busy={answer.busy && pending === c.policy}

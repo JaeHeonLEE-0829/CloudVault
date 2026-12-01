@@ -1691,7 +1691,7 @@ describe('transfer queue', () => {
     expect(await vaultText('up51/doc.txt')).toBe('old text')
   }, 60000)
 
-  it('retry runs a failed batch again and only the missing files are sent', async () => {
+  it('retry of a failed replace batch asks again before it overwrites anything; then only the missing files are sent', async () => {
     await fx.inVault('dl52/report.txt', 'the vault version, longer')
     await fx.inVault('dl52/ok.txt', 'fine')
     const out = path.join(tmp, 'pc52-out')
@@ -1720,9 +1720,18 @@ describe('transfer queue', () => {
     lists.length = 0
 
     q.retry(b.id)
+    const asked = await settled(q, b.id)
+
+    // The replace answer does not carry over: the PC's file may have changed since, so the user is asked again,
+    // and nothing is overwritten (or sent) before they answer.
+    expect([asked.status, asked.policy, asked.conflicts]).toEqual(['asking', undefined, ['report.txt']])
+    expect(lists).toEqual([])
+    expect(fs.readFileSync(report, 'utf8')).toBe('pc version')
+
+    q.answer(b.id, 'replace')
     const end = await settled(q, b.id)
 
-    // The answer still holds: the file is replaced without a second question, and nothing else is sent.
+    // The file is replaced, and nothing else is sent.
     expect(end.status).toBe('done')
     expect(end.policy).toBe('replace')
     expect([end.plannedFiles, end.doneFiles, end.skipped, end.failed]).toEqual([2, 2, 0, 0])
@@ -1732,7 +1741,7 @@ describe('transfer queue', () => {
     expect(lists.map((l) => l.lines)).toEqual([['report.txt']])
     expect(fs.readFileSync(report, 'utf8')).toBe('the vault version, longer')
     expect(fs.readFileSync(path.join(out, 'ok.txt'), 'utf8')).toBe('fine')
-    expect(notified.map((x) => x.status)).toEqual(['asking', 'failed', 'done'])
+    expect(notified.map((x) => x.status)).toEqual(['asking', 'failed', 'asking', 'done'])
   }, 60000)
 
   it('retry keeps the names keepBoth chose, so no third copy appears', async () => {
@@ -1766,6 +1775,36 @@ describe('transfer queue', () => {
     expect(await vaultEntries('up65')).toEqual(['a (2).txt', 'a.txt', 'b (2).txt', 'b.txt'])
     expect(await vaultText('up65/b (2).txt')).toBe('my b, longer')
     expect(await vaultText('up65/b.txt')).toBe('old b')
+  }, 60000)
+
+  it('retry keeps a skip answer: nothing is asked again and the skipped file stays skipped, counted once', async () => {
+    const dir = path.join(tmp, 'pc70')
+    const doc = put(path.join(dir, 'doc.txt'), 'my newer, longer text')
+    const fresh = put(path.join(dir, 'fresh.txt'), 'fresh')
+    await fx.inVault('up70/doc.txt', 'old text')
+    const { q, notified } = newQueue('q70')
+    q.start()
+    const [b] = q.enqueueUpload([doc, fresh], 'up70')
+    expect((await settled(q, b.id)).conflicts).toEqual(['doc.txt'])
+    // fresh.txt can not be read while it is sent: the batch fails.
+    const unlock = await lockFile(fresh)
+    let failed: TransferBatch
+    try {
+      q.answer(b.id, 'skip')
+      failed = await settled(q, b.id)
+    } finally {
+      await unlock()
+    }
+    expect([failed.status, failed.skipped, failed.failedNames]).toEqual(['failed', 1, ['fresh.txt']])
+
+    q.retry(b.id)
+    const end = await settled(q, b.id)
+
+    expect([end.status, end.policy]).toEqual(['done', 'skip'])
+    expect([end.plannedFiles, end.doneFiles, end.skipped, end.failed]).toEqual([2, 1, 1, 0])
+    expect(notified.map((x) => x.status)).toEqual(['asking', 'failed', 'done'])
+    expect(await vaultText('up70/doc.txt')).toBe('old text')
+    expect(await vaultText('up70/fresh.txt')).toBe('fresh')
   }, 60000)
 
   it('retry starts from clean failure numbers', async () => {
@@ -2238,5 +2277,54 @@ describe('transfer queue', () => {
       fs.rmSync(blocker, { recursive: true, force: true })
     }
     expect(await vaultEntries('up64')).toEqual(['one.txt', 'two.txt'])
+  }, 60000)
+
+  it('a start() whose save fails still starts the lanes: a batch waiting afterwards is completed', async () => {
+    const file = put(path.join(tmp, 'pc71', 'a.txt'), 'alpha')
+    const { q } = newQueue('q71')
+    // The one save in start() fails: a folder sits where the temporary copy goes (as when antivirus or the
+    // indexer holds the file). The next save works again.
+    const blocker = path.join(tmp, 'q71.json.tmp')
+    fs.mkdirSync(blocker)
+    try {
+      expect(() => q.start()).not.toThrow()
+    } finally {
+      fs.rmdirSync(blocker)
+    }
+
+    const end = await settled(q, q.enqueueUpload([file], 'up71')[0].id, 20000)
+
+    expect(end.status).toBe('done')
+    expect(await vaultEntries('up71')).toEqual(['a.txt'])
+  }, 60000)
+
+  it('a list file that can not be removed after its copy does not fail a batch that sent everything', async () => {
+    const dir = path.join(tmp, 'pc72')
+    const files = [put(path.join(dir, 'a.txt'), 'alpha'), put(path.join(dir, 'b.txt'), 'beta')]
+    // Once rclone has read the list, another program (antivirus, the indexer) holds the list file open.
+    const lists: string[] = []
+    const unlocks: (() => Promise<void>)[] = []
+    const rc = (async (p: string, params?: Record<string, unknown>) => {
+      const r = await fx.daemon.rc(p, params)
+      if (p === 'sync/copy') {
+        const list = (params!._filter as { FilesFromRaw: string[] }).FilesFromRaw[0]
+        lists.push(list)
+        unlocks.push(await lockFile(list))
+      }
+      return r
+    }) as RcCaller
+    const { q } = newQueue('q72', { rc: () => rc })
+    q.start()
+    let end: TransferBatch
+    try {
+      end = await settled(q, q.enqueueUpload(files, 'up72')[0].id)
+    } finally {
+      for (const unlock of unlocks) await unlock()
+    }
+
+    expect([end.status, end.doneFiles, end.failed, end.error]).toEqual(['done', 2, 0, undefined])
+    expect(await vaultEntries('up72')).toEqual(['a.txt', 'b.txt'])
+    // The removal did fail: the list file is still there (the next start() removes it).
+    expect(lists.map((f) => fs.existsSync(f))).toEqual([true])
   }, 60000)
 })

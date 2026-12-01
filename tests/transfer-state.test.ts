@@ -1,7 +1,7 @@
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { TransferBatch, TransferDirection, TransferState, TransferStatus } from '../src/shared/types'
 import {
   clearFinished,
@@ -12,6 +12,40 @@ import {
   resetInterrupted,
   saveTransferState
 } from '../src/main/transfer/state'
+
+// node:fs passes every call through; writes, flushes and renames are logged by the path they act on, so a test
+// can see in which order a save does them (a flush has no other visible effect).
+const fsLog = vi.hoisted(() => ({ calls: [] as string[], fds: new Map<number, string>() }))
+
+vi.mock('node:fs', async (importOriginal) => {
+  const real = await importOriginal<typeof import('node:fs')>()
+  const target = (t: unknown): string => (typeof t === 'number' ? (fsLog.fds.get(t) ?? `fd ${t}`) : String(t))
+  const logged: Record<string, unknown> = {
+    ...real,
+    openSync: (...args: Parameters<typeof real.openSync>) => {
+      const fd = real.openSync(...args)
+      fsLog.fds.set(fd, String(args[0]))
+      return fd
+    },
+    writeFileSync: (...args: Parameters<typeof real.writeFileSync>) => {
+      fsLog.calls.push(`write ${target(args[0])}`)
+      real.writeFileSync(...args)
+    },
+    writeSync: (...args: Parameters<typeof real.writeSync>) => {
+      fsLog.calls.push(`write ${target(args[0])}`)
+      return (real.writeSync as (...a: unknown[]) => number)(...args)
+    },
+    fsyncSync: (fd: number) => {
+      fsLog.calls.push(`fsync ${target(fd)}`)
+      real.fsyncSync(fd)
+    },
+    renameSync: (from: string, to: string) => {
+      fsLog.calls.push(`rename ${from} -> ${to}`)
+      real.renameSync(from, to)
+    }
+  }
+  return { ...logged, default: logged }
+})
 
 function batch(id: string, status: TransferStatus, direction: TransferDirection = 'up'): TransferBatch {
   return {
@@ -72,8 +106,44 @@ describe('transfer state', () => {
   it('a missing or broken file loads as an empty state', () => {
     const file = path.join(dir, 'transfers.json')
     expect(loadTransferState(file)).toEqual(emptyTransferState())
+    // A missing file is the first start, not a broken one: nothing is kept.
+    expect(readdirSync(dir)).toEqual([])
     writeFileSync(file, '{ not json')
     expect(loadTransferState(file)).toEqual(emptyTransferState())
+  })
+
+  it('saving flushes the temporary file to disk before it takes the place of the state file', () => {
+    const file = path.join(dir, 'transfers.json')
+    const tmp = file + '.tmp'
+    fsLog.calls.length = 0
+
+    saveTransferState(file, stateOf(batch('a', 'running')))
+
+    expect(fsLog.calls.filter((c) => c.includes(tmp))).toEqual([`write ${tmp}`, `fsync ${tmp}`, `rename ${tmp} -> ${file}`])
+  })
+
+  it('a state file that does not read as a state is kept as <file>.bad, an empty state loads, and the next save leaves it alone', () => {
+    const file = path.join(dir, 'transfers.json')
+    // What a power cut can leave (an empty or a zero-filled file), half a file, and JSON that is no state.
+    for (const broken of ['', '\0'.repeat(4096), '{ "batches": [ { "id": "a", "sta', 'null']) {
+      writeFileSync(file, broken)
+
+      expect(loadTransferState(file)).toEqual(emptyTransferState())
+      saveTransferState(file, stateOf(batch('new', 'waiting')))
+
+      expect(readFileSync(file + '.bad', 'utf8')).toBe(broken)
+      expect(loadTransferState(file).batches.map((b) => b.id)).toEqual(['new'])
+    }
+  })
+
+  it('a newer broken state file replaces an older .bad', () => {
+    const file = path.join(dir, 'transfers.json')
+    writeFileSync(file + '.bad', 'older')
+    writeFileSync(file, 'newer, also broken')
+
+    expect(loadTransferState(file)).toEqual(emptyTransferState())
+
+    expect(readFileSync(file + '.bad', 'utf8')).toBe('newer, also broken')
   })
 
   it('resetInterrupted turns running and scanning back into waiting (speed 0, eta null, no checking) and keeps asking, done, failed and cancelled as they are', () => {

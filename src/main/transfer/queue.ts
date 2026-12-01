@@ -168,7 +168,11 @@ export class TransferQueue extends EventEmitter {
     this.stopping = false
     this.state = resetInterrupted(loadTransferState(this.deps.statePath))
     clearOwnTempFiles(this.deps.tmpDir)
-    this.changed()
+    try {
+      this.changed()
+    } catch {
+      /* antivirus or the indexer holding the file: the next status change saves it, and the lanes start anyway */
+    }
     this.armQuotaRetry()
     this.lanes = DIRECTIONS.map((dir) => this.lane(dir))
   }
@@ -228,12 +232,18 @@ export class TransferQueue extends EventEmitter {
   }
 
   /**
-   * [다시 시도] on a failed batch: it waits again, with its answer (policy, keepBothNames) as it was. Its failure
+   * [다시 시도] on a failed batch: it waits again. A 'skip' or 'keepBoth' answer (with keepBothNames) stays, as
+   * neither overwrites anything. A 'replace' answer is forgotten: a file it named may have changed since (the
+   * retry can come days later), so the next pre-check asks again about whatever still conflicts. Its failure
    * numbers start from zero; the next run counts what earlier runs sent as sent, and sends only the rest.
    */
   retry(id: string): void {
     const batch = this.state.batches.find((b) => b.id === id)
     if (batch?.status !== 'failed') return
+    if (batch.policy === 'replace') {
+      delete batch.policy
+      delete batch.conflicts
+    }
     batch.status = 'waiting'
     batch.failed = 0
     batch.failedNames = []
@@ -593,7 +603,13 @@ export class TransferQueue extends EventEmitter {
       run.error = errorText(e)
       run.blocker ??= blockerOf(batch.direction, run.error)
     } finally {
-      for (const file of run.listFiles) rmSync(file, { force: true })
+      for (const file of run.listFiles) {
+        try {
+          rmSync(file, { force: true })
+        } catch {
+          /* still held open (antivirus, the indexer): it does no harm, and the next start() removes it */
+        }
+      }
     }
     if (this.cancelling.has(batch.id)) return this.cancelled(batch, run)
     if (this.stopping) return
