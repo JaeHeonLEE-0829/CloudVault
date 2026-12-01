@@ -491,6 +491,9 @@ describe('fast path', () => {
       pollMs: 50,
       retryDelayMs: 50,
       sizeOnly: true,
+      // This test's "big" files are far below the app's 8 MiB. Without this the small-file copy that runs next
+      // to the fast path would take them too, and whichever of the two lists the vault first would get them.
+      fastMinSize: BIG,
       fast: async (item, ctl) => {
         const r = await runFast(
           options(w, client, {

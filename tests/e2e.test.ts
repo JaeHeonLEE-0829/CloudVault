@@ -4,6 +4,8 @@
 //   gcrypt (crypt -> gdrive:vault)  is the encrypted vault
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -120,6 +122,29 @@ describe('daemon', () => {
     })
     expect(out.result.toLowerCase()).toContain(conf.toLowerCase())
   })
+
+  it('a daemon whose port is taken before rclone can bind it starts on another port', async () => {
+    // The port is picked by opening and closing a listener, and another process can take it before rclone binds
+    // it: here a stand-in for another daemon starting at the same time, which turns away our credentials.
+    const blocker = http.createServer((_req, res) => res.writeHead(401).end())
+    await new Promise<void>((resolve) => blocker.listen(0, '127.0.0.1', resolve))
+    const taken = (blocker.address() as AddressInfo).port
+    const ownConf = path.join(tmp, 'taken-port.conf')
+    writeFileSync(ownConf, '')
+    const exits: (number | null)[] = []
+    const other = new RcloneDaemon({ configPath: ownConf, firstPort: taken, onExit: (code) => exits.push(code) })
+    try {
+      await other.start()
+      expect(other.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
+      expect(other.url).not.toBe(`http://127.0.0.1:${taken}`)
+      expect((await other.rc<{ version: string }>('core/version')).version).toMatch(/^v1\./)
+      // The attempt that could not bind is start()'s own business, not a running daemon that went away.
+      expect(exits).toEqual([])
+    } finally {
+      await other.stop()
+      await new Promise((resolve) => blocker.close(resolve))
+    }
+  }, 30000)
 })
 
 describe('setup', () => {

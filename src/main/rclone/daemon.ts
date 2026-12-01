@@ -33,6 +33,9 @@ function freePort(): Promise<number> {
   })
 }
 
+/** Ports tried in all when rcd exits right after starting (see start()). */
+const START_ATTEMPTS = 3
+
 export type DaemonOptions = {
   rclonePath?: string
   /** rclone.conf to use. Default: rclone's own default location. */
@@ -40,6 +43,8 @@ export type DaemonOptions = {
   logFile?: string
   env?: Record<string, string>
   onExit?: (code: number | null) => void
+  /** Port of the first start attempt; tests use it to hand rclone a port that is already taken. Default: a free one. */
+  firstPort?: number
 }
 
 export class RcloneDaemon {
@@ -60,7 +65,17 @@ export class RcloneDaemon {
   async start(): Promise<void> {
     if (this.running) return
     this.stopping = false
-    const port = await freePort()
+    // freePort() closes its port again before rclone binds it, so another process can take it in between;
+    // rclone then exits at once. Another port is tried before giving up.
+    for (let attempt = 1; ; attempt++) {
+      const port = attempt === 1 && this.opts.firstPort !== undefined ? this.opts.firstPort : await freePort()
+      if (await this.launch(port)) return
+      if (attempt >= START_ATTEMPTS) throw new Error('rclone rcd 가 시작 직후 종료되었습니다.')
+    }
+  }
+
+  /** Starts rcd on `port` and waits until it answers. False when it exited before answering. */
+  private async launch(port: number): Promise<boolean> {
     const user = 'cv'
     const pass = randomBytes(24).toString('hex')
     const args = ['rcd', '--rc-addr', `127.0.0.1:${port}`, '--log-level', 'INFO']
@@ -88,21 +103,27 @@ export class RcloneDaemon {
         ...this.opts.env
       }
     })
+    let waiting = true
     this.child.on('exit', (code) => {
-      if (!this.stopping) this.opts.onExit?.(code)
+      // An exit while start() still waits for the first answer is start()'s to handle: it tries another port.
+      if (!waiting && !this.stopping) this.opts.onExit?.(code)
     })
     this.url = `http://127.0.0.1:${port}`
     this.rc = createClient({ url: this.url, user, pass })
     const deadline = Date.now() + 20000
-    for (;;) {
-      try {
-        await this.rc('core/version')
-        return
-      } catch (e) {
-        if (!this.running) throw new Error('rclone rcd 가 시작 직후 종료되었습니다.')
-        if (Date.now() > deadline) throw new Error('rclone rcd 응답 대기 시간이 초과되었습니다.')
-        await sleep(150)
+    try {
+      for (;;) {
+        try {
+          await this.rc('core/version')
+          return true
+        } catch {
+          if (!this.running) return false
+          if (Date.now() > deadline) throw new Error('rclone rcd 응답 대기 시간이 초과되었습니다.')
+          await sleep(150)
+        }
       }
+    } finally {
+      waiting = false
     }
   }
 
