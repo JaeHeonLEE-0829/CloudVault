@@ -315,6 +315,10 @@
   - `setLimits applies the rate to rclone and keeps it in the state` (올리기와 내려받기에 서로 다른 값을 주고 rclone 에서 둘 다 읽어 확인한다 — 두 값이 뒤바뀌면 드러나게)
   - `moveToFront on the batch that is already first in its lane changes nothing` (`tests/transfer-state.test.ts` — 배열 순서가 그대로다)
   - `a batch still tells the user it ended when saving its final state fails` (마지막 상태 저장이나 `'update'` 리스너가 던져도 `notify` 는 한 번 불린다)
+  - `after rclone restarts no job/stop is sent for the old job` (재시작 테스트에서 `job/stop` 호출을 기록한다 → 재시작 뒤에는 0번)
+  - `a job of the same number on the restarted rclone is neither followed nor stopped` (데몬을 다시 띄워 작은 번호에서 시작하게 하고, 진행 중 다시 재시작한 뒤 새 데몬에서 느린 다른 `sync/copy` 를 돌린다 → 묶음은 `done`, 그 다른 작업은 성공으로 끝난다)
+  - `a file whose name contains the words of a quota error does not block the upload lane` (`tests/transfer-blocks.test.ts`)
+  - (바꿈) 일일 한도 테스트는 `resume()` 이 아니라 `quotaWaitMs` 타이머로 `done` 에 이른다
   - `retry starts from clean failure numbers` (다시 시도한 묶음이 사전 확인이나 질문에서 멈춰 있는 동안 지난 실행의 `failed`·`failedNames`·`error` 가 보이지 않는다)
 - [ ] **Step 2: FAIL 확인**
 - [ ] **Step 3: 구현**
@@ -329,6 +333,11 @@
     - `src/main/transfer/state.ts` 의 `moveToFront`: 이미 그 줄의 첫 대기 묶음이면 입력 그대로 돌려준다 (지금은 배열 안에서 자리를 옮겨 화면 목록이 흔들린다).
     - `settle()`: 마지막 상태의 저장이나 리스너가 던져도 `notify` 를 부른다 (`try { changed() } finally { notify }` — 마지막 상태 가지는 `notify` 를 한 번만 부른다).
     - `retry`: `policy` 와 `keepBothNames` 는 그대로 두고, `failed`·`failedNames`·`error`·`finishedAt` 은 비우고 대기로 돌린다.
+  - 검토 뒤 정한 것 (2026-12-01):
+    - rclone 이 다시 뜨면 작업 번호가 처음부터 다시 매겨진다. 옛 번호로 새 데몬에 묻거나 멈추라고 하면 남의 작업(다른 줄, 이전·검증·로그인 확인)을 따라가거나 멈출 수 있다. 작업을 띄울 때 받은 `executeId` 를 기억하고(`JobStatus` 에 `executeId?: string`), 상태 응답의 `executeId` 가 다르면 그 즉시 '작업을 잃었다'로 본다 — `job/stop` 도, 통계 다시 읽기도 하지 않는다. `job/stop` 은 같은 `executeId` 를 확인한 뒤에만 보낸다.
+    - '작업을 잃었다'는 `executeId` 가 달라졌거나, 응답하는 데몬이 '그런 작업 없음'이라고 할 때만이다. 읽기가 그냥 실패할 뿐이면(rclone 이 살아 있는지 모른다) 옛 작업이 끝났음을 확인하기 전에는 다시 돌리지 않는다 — 확인이 안 되면 예전처럼 그 묶음을 실패로 한다 (같은 새 파일이 두 번 올라가 Drive 에 같은 이름이 둘 생기는 일을 막는다).
+    - 작업 멈추기는 그 작업이 실제로 끝났는지를 돌려주고, 끝나지 않았으면 그 묶음의 다음 작업을 시작하지 않는다.
+    - 일일 한도로 줄을 막는 판단은 올리기에서 Google 의 사유 코드(`userRateLimitExceeded`·`dailyLimitExceeded`)가 있을 때만 한다. 오류 글에는 파일 경로가 들어가므로, 이름에 'over quota' 같은 말이 든 파일 하나가 줄을 끝없이 막을 수 있다.
   - `queue.ts` 가 이미 700줄을 넘는다. 이 Task 에서 더하는 것 중 스스로 완결된 조각(예: rclone 오류 → 줄 막기 판단)은 `src/main/transfer/` 아래 작은 모듈로 두고 보고서에 적는다.
   - 잠긴 파일 테스트: Node 는 파일을 '공유 없이' 열 수 없다. 자식 PowerShell 프로세스가 `[IO.File]::Open($p, 'Open', 'Read', 'None')` 으로 잡고 있게 한다 (테스트가 끝나면 그 프로세스를 죽인다).
 - [ ] **Step 4: PASS 확인** + 전체 `npx vitest run` + tsc
