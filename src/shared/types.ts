@@ -316,6 +316,20 @@ export type Api = {
   /** Main shows a folder picker. Returns unchanged state if the user cancels. */
   'backup:start': [void, BackupState]
   'backup:stop': [void, BackupState]
+  'transfer:get': [void, TransferState]
+  /** Upload batches into a vault folder ('' for the root). Every transfer:* action returns the whole state. */
+  'transfer:enqueueUpload': [{ localPaths: string[]; vaultFolder: string }, TransferState]
+  /** Main shows a folder picker for where to download. `null` when the user cancels it. */
+  'transfer:enqueueDownload': [{ items: { path: string; isDir: boolean }[] }, TransferState | null]
+  'transfer:answer': [{ id: string; policy: ConflictPolicy }, TransferState]
+  'transfer:cancel': [{ id: string }, TransferState]
+  'transfer:retry': [{ id: string }, TransferState]
+  'transfer:moveToFront': [{ id: string }, TransferState]
+  'transfer:clearFinished': [void, TransferState]
+  'transfer:pause': [void, TransferState]
+  'transfer:resume': [void, TransferState]
+  /** MB/s per direction; a missing, zero or negative value means no limit. */
+  'transfer:setLimits': [{ uploadMBps?: number; downloadMBps?: number }, TransferState]
 }
 
 export type Events = {
@@ -323,4 +337,7 @@ export type Events = {
   'verify:update': VerifyState
   'sub:update': SubscriptionState
   'backup:update': BackupState
+  'transfer:update': TransferState
+  /** Main asks the window to show a screen (tray menu, a clicked notification). */
+  'app:navigate': { screen: 'setup' | 'migration' | 'verify' | 'vault' | 'transfers' }
 }

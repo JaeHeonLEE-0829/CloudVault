@@ -14,6 +14,7 @@ import { createHash } from 'node:crypto'
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, statfsSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { RcloneDaemon } from './rclone/daemon'
+import { sleep } from './rclone/client'
 import { joinFs } from './rclone/commands'
 import { classifyError, isTransient, MigrationQueue, type FastRunner } from './migration/queue'
 import { BIG_FILE_MIN, runFast } from './migration/fast'
@@ -22,14 +23,20 @@ import { Verifier } from './verify/report'
 import * as setup from './setup'
 import * as vault from './vault/mount'
 import { evaluate, LocalBackup, nextMorning, recordQuota, warningText, daysUntil } from './subscription'
+import { TransferQueue } from './transfer/queue'
+import { cryptcheckChecker } from './transfer/scan'
+import { applyBwLimit } from './transfer/bwlimit'
+import { noticeText } from './transfer/notice'
 import type {
   Api,
+  Events,
   FastSettings,
   MountState,
   Result,
   Settings,
   SetupStatus,
   SubscriptionState,
+  TransferBatch,
   Usage
 } from '../shared/types'
 
@@ -48,6 +55,7 @@ let win: BrowserWindow | undefined
 let tray: Tray | undefined
 let daemon: RcloneDaemon
 let queue: MigrationQueue
+let transferQueue: TransferQueue
 let verifier: Verifier
 let settings: Settings
 let backup: LocalBackup
@@ -226,7 +234,7 @@ function saveSettings(): void {
   writeFileSync(settingsPath(), JSON.stringify(settings, null, 2))
 }
 
-function send(event: string, payload: unknown): void {
+function send<K extends keyof Events>(event: K, payload: Events[K]): void {
   if (win && !win.isDestroyed()) win.webContents.send(event, payload)
 }
 
@@ -299,6 +307,8 @@ function registerIpc(): void {
       }
     }
     await setup.createDrive(daemon.rc, daemon.rclonePath, settings, client)
+    // Transfers that waited for the sign-in go on.
+    transferQueue.loginRestored()
   })
   handle('setup:cancelDrive', () => setup.cancelDriveLogin())
   handle('setup:createVault', (a) => setup.createVault(daemon.rc, settings, a))
@@ -481,6 +491,53 @@ function registerIpc(): void {
     return backup.start(dest)
   })
   handle('backup:stop', () => backup.stop())
+
+  handle('transfer:get', () => transferQueue.state)
+  handle('transfer:enqueueUpload', (a) => {
+    transferQueue.enqueueUpload(a.localPaths, a.vaultFolder)
+    return transferQueue.state
+  })
+  handle('transfer:enqueueDownload', async (a) => {
+    const r = await dialog.showOpenDialog(win!, {
+      title: '내려받을 위치 선택',
+      properties: ['openDirectory', 'createDirectory']
+    })
+    if (r.canceled || !r.filePaths[0]) return null
+    transferQueue.enqueueDownload(a.items, r.filePaths[0])
+    return transferQueue.state
+  })
+  handle('transfer:answer', (a) => {
+    transferQueue.answer(a.id, a.policy)
+    return transferQueue.state
+  })
+  handle('transfer:cancel', (a) => {
+    transferQueue.cancel(a.id)
+    return transferQueue.state
+  })
+  handle('transfer:retry', (a) => {
+    transferQueue.retry(a.id)
+    return transferQueue.state
+  })
+  handle('transfer:moveToFront', (a) => {
+    transferQueue.moveToFront(a.id)
+    return transferQueue.state
+  })
+  handle('transfer:clearFinished', () => {
+    transferQueue.clearFinished()
+    return transferQueue.state
+  })
+  handle('transfer:pause', () => {
+    transferQueue.pause()
+    return transferQueue.state
+  })
+  handle('transfer:resume', () => {
+    transferQueue.resume()
+    return transferQueue.state
+  })
+  handle('transfer:setLimits', async (a) => {
+    await transferQueue.setLimits(a)
+    return transferQueue.state
+  })
 }
 
 function trayIcon(): Electron.NativeImage {
@@ -530,9 +587,37 @@ function showWindow(): void {
   }
 }
 
+function showTransfers(): void {
+  showWindow()
+  send('app:navigate', { screen: 'transfers' })
+}
+
+/** The transfer queue tells about a batch. Nothing may go back to the queue from here: it is not the transfer's failure. */
+function notifyTransfer(b: TransferBatch): void {
+  try {
+    if (!Notification.isSupported()) return
+    const { title, body } = noticeText(b)
+    if (!title) return
+    const n = new Notification({ title, body })
+    n.on('click', showTransfers)
+    n.show()
+  } catch {
+    /* no notification this time */
+  }
+}
+
+/** rclone keeps no speed limit of its own: the saved one is applied each time rclone has started. */
+function applyTransferLimits(): void {
+  void applyBwLimit(daemon.rc, transferQueue.state.limits).catch((e: any) =>
+    appLog(`전송 속도 제한 적용 실패: ${String(e?.message ?? e)}`)
+  )
+}
+
 async function shutdown(): Promise<void> {
   quitting = true
   await queue?.pause().catch(() => undefined)
+  // An rc call has no time limit, and one the transfer queue waits on must not keep the app from closing.
+  await Promise.race([transferQueue?.stop(), sleep(5000)]).catch(() => undefined)
   // Downloads queued in MEGA's client would otherwise keep filling the staging folder after we are gone.
   if (settings.fastMode) await megacmd.cancelAll().catch(() => undefined)
   await daemon?.rc?.('mount/unmountall').catch(() => undefined)
@@ -546,7 +631,11 @@ async function boot(): Promise<void> {
   daemon = new RcloneDaemon({
     logFile: logPath(),
     onExit: () => {
-      if (!quitting) void daemon.keepStarting(() => quitting)
+      if (!quitting) {
+        void daemon.keepStarting(() => quitting).then((up) => {
+          if (up) applyTransferLimits()
+        })
+      }
     }
   })
   await daemon.start()
@@ -596,6 +685,24 @@ async function boot(): Promise<void> {
     }
   })
   backup.on('update', (state) => send('backup:update', state))
+  const transferTmp = path.join(userData(), 'transfer-tmp')
+  transferQueue = new TransferQueue({
+    rc: () => daemon.rc,
+    statePath: path.join(userData(), 'transfers.json'),
+    tmpDir: transferTmp,
+    vaultRemote: settings.vaultRemote,
+    protectedRemotes: protectedNow,
+    // Through daemon.rc at each call: a restarted rclone has another address.
+    check: cryptcheckChecker((p, a) => daemon.rc(p, a), transferTmp),
+    notify: notifyTransfer
+  })
+  transferQueue.on('update', (state) => {
+    try {
+      send('transfer:update', state)
+    } catch {
+      /* the window is going away; the next update reaches the next one */
+    }
+  })
 
   registerIpc()
 
@@ -604,6 +711,7 @@ async function boot(): Promise<void> {
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: '열기', click: showWindow },
+      { label: '전송 관리자', click: showTransfers },
       { label: '종료', click: () => void shutdown() }
     ])
   )
@@ -616,6 +724,8 @@ async function boot(): Promise<void> {
   setInterval(() => void refreshSubscription(), 3 * 60 * 60 * 1000)
 
   if (queue.shouldAutoResume) queue.start()
+  transferQueue.start()
+  applyTransferLimits()
   if (settings.autoMount && setup.winfspInstalled()) {
     void vault.mount(daemon.rc, settings.vaultRemote, settings.mountPoint).catch(() => undefined)
   }
