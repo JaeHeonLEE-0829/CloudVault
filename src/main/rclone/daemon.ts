@@ -1,0 +1,122 @@
+// Starts and stops `rclone rcd`, bound to localhost with per-launch credentials.
+import { spawn, execFileSync, type ChildProcess } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import net from 'node:net'
+import path from 'node:path'
+import { createClient, sleep, type RcCaller } from './client'
+
+export function findRclone(): string {
+  const candidates = [
+    process.env.CLOUDVAULT_RCLONE,
+    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links', 'rclone.exe')
+  ].filter(Boolean) as string[]
+  for (const c of candidates) if (existsSync(c)) return c
+  try {
+    const cmd = process.platform === 'win32' ? 'where' : 'which'
+    const found = execFileSync(cmd, ['rclone'], { encoding: 'utf8' }).split(/\r?\n/)[0].trim()
+    if (found) return found
+  } catch {
+    /* not on PATH */
+  }
+  throw new Error('rclone 실행 파일을 찾을 수 없습니다. `winget install Rclone.Rclone` 으로 설치하세요.')
+}
+
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer()
+    srv.on('error', reject)
+    srv.listen(0, '127.0.0.1', () => {
+      const port = (srv.address() as net.AddressInfo).port
+      srv.close(() => resolve(port))
+    })
+  })
+}
+
+export type DaemonOptions = {
+  rclonePath?: string
+  /** rclone.conf to use. Default: rclone's own default location. */
+  configPath?: string
+  logFile?: string
+  env?: Record<string, string>
+  onExit?: (code: number | null) => void
+}
+
+export class RcloneDaemon {
+  rc!: RcCaller
+  rclonePath: string
+  url = ''
+  private child?: ChildProcess
+  private stopping = false
+
+  constructor(private opts: DaemonOptions = {}) {
+    this.rclonePath = opts.rclonePath ?? findRclone()
+  }
+
+  get running(): boolean {
+    return !!this.child && this.child.exitCode === null
+  }
+
+  async start(): Promise<void> {
+    if (this.running) return
+    this.stopping = false
+    const port = await freePort()
+    const user = 'cv'
+    const pass = randomBytes(24).toString('hex')
+    const args = ['rcd', '--rc-addr', `127.0.0.1:${port}`, '--log-level', 'INFO']
+    if (this.opts.configPath) args.push('--config', this.opts.configPath)
+    // Every copied file is one log line: 500k files would otherwise grow the log without bound.
+    if (this.opts.logFile) {
+      args.push('--log-file', this.opts.logFile, '--log-file-max-size', '20M', '--log-file-max-backups', '5')
+    }
+    this.child = spawn(this.rclonePath, args, {
+      windowsHide: true,
+      stdio: 'ignore',
+      env: {
+        ...process.env,
+        // Credentials go through the environment so they do not show up in the process list.
+        RCLONE_RC_USER: user,
+        RCLONE_RC_PASS: pass,
+        RCLONE_DRIVE_CHUNK_SIZE: '128M',
+        RCLONE_DRIVE_STOP_ON_UPLOAD_LIMIT: 'true',
+        // Keep logged-in backends alive while idle: a MEGA account with 2FA can
+        // not log in again without a fresh one-time code.
+        RCLONE_FS_CACHE_EXPIRE_DURATION: '720h',
+        ...this.opts.env
+      }
+    })
+    this.child.on('exit', (code) => {
+      if (!this.stopping) this.opts.onExit?.(code)
+    })
+    this.url = `http://127.0.0.1:${port}`
+    this.rc = createClient({ url: this.url, user, pass })
+    const deadline = Date.now() + 20000
+    for (;;) {
+      try {
+        await this.rc('core/version')
+        return
+      } catch (e) {
+        if (!this.running) throw new Error('rclone rcd 가 시작 직후 종료되었습니다.')
+        if (Date.now() > deadline) throw new Error('rclone rcd 응답 대기 시간이 초과되었습니다.')
+        await sleep(150)
+      }
+    }
+  }
+
+  async stop(): Promise<void> {
+    if (!this.child) return
+    this.stopping = true
+    const child = this.child
+    this.child = undefined
+    if (child.exitCode !== null) return
+    await this.rc('core/quit').catch(() => undefined)
+    const deadline = Date.now() + 5000
+    while (child.exitCode === null && Date.now() < deadline) await sleep(100)
+    if (child.exitCode === null) child.kill()
+  }
+
+  async restart(): Promise<void> {
+    await this.stop()
+    await this.start()
+  }
+}

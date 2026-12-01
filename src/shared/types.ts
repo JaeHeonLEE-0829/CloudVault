@@ -1,0 +1,262 @@
+// IPC contract shared by main, preload and renderer.
+
+export type RemoteInfo = { name: string; type: string }
+
+export type SetupStatus = {
+  rclonePath: string
+  rcloneVersion: string
+  remotes: RemoteInfo[]
+  hasSource: boolean
+  hasDrive: boolean
+  hasVault: boolean
+  /** Drive is connected through rclone's shared client id (rate-limited, being retired). */
+  driveSharedClient: boolean
+  /** The vault exists but holds nothing yet, so it may still be re-created with other passwords. */
+  vaultResettable: boolean
+  recoveryKitSaved: boolean
+  winfspInstalled: boolean
+  protectedRemotes: string[]
+}
+
+export type DirEntry = {
+  name: string
+  path: string
+  isDir: boolean
+  size: number
+  modTime: string
+}
+
+export type ItemStatus = 'pending' | 'running' | 'done' | 'error'
+
+export type MigrationItem = {
+  id: string
+  /** Path inside the source remote. '' means the remote root. */
+  src: string
+  /** Copy only the files directly in `src`, not its sub-folders. */
+  rootFilesOnly: boolean
+  status: ItemStatus
+  attempts: number
+  lastError?: string
+  bytes?: number
+  finishedAt?: number
+}
+
+export type TransferStats = {
+  bytes: number
+  totalBytes: number
+  speed: number
+  eta: number | null
+  transfers: number
+  totalTransfers: number
+  errors: number
+  transferring: { name: string; percentage: number; speed: number; size: number }[]
+}
+
+export type MigrationPhase = 'idle' | 'running' | 'paused' | 'waiting-quota' | 'finished'
+
+export type MigrationState = {
+  phase: MigrationPhase
+  /** When phase is 'waiting-quota': epoch ms at which the queue retries. */
+  resumeAt?: number
+  waitReason?: string
+  items: MigrationItem[]
+  currentId?: string
+  stats?: TransferStats
+  /** Set while the fast path is handling the current item's big files. */
+  fast?: FastState
+}
+
+/** Progress of the fast path: MEGA's own client downloads into a capped local folder, rclone uploads from it. */
+export type FastState = {
+  totalFiles: number
+  totalBytes: number
+  doneFiles: number
+  doneBytes: number
+  downloading: number
+  uploading: number
+  stagedBytes: number
+  capBytes: number
+  /** Big files left for the ordinary copy. */
+  left: number
+}
+
+export type FastSettings = {
+  enabled: boolean
+  /** Folder the big files pass through. Empty until the user picks one. */
+  stagingDir: string
+  capGb: number
+  /** MEGA's command-line client is installed. */
+  installed: boolean
+  /** Free space on the staging folder's drive, when a folder is set. */
+  freeBytes?: number
+  /** Optional separate folder for files larger than the cap. Empty when not used. */
+  bigDir: string
+  bigFreeBytes?: number
+  /** Why fast mode could not be used the last time it was tried. */
+  lastProblem?: string
+}
+
+export type VerifyKind = 'size' | 'quick' | 'download'
+
+export type VerifyResult = {
+  kind: VerifyKind
+  path: string
+  startedAt: number
+  finishedAt: number
+  ok: boolean
+  summary: string
+  source?: { count: number; bytes: number }
+  dest?: { count: number; bytes: number }
+  /** At most LIST_CAP entries each; the true totals are in the *Count fields. */
+  missingOnDst?: string[]
+  differ?: string[]
+  errors?: string[]
+  missingCount?: number
+  differCount?: number
+  errorCount?: number
+  /** Text file holding the complete lists, written when any list was cut short. */
+  listFile?: string
+}
+
+export type VerifyState = {
+  running: boolean
+  kind?: VerifyKind
+  path?: string
+  startedAt?: number
+  results: VerifyResult[]
+  error?: string
+}
+
+export type MountState = { mounted: boolean; mountPoint: string; autoMount: boolean }
+
+export type Usage = { total?: number; used?: number; free?: number }
+
+/**
+ * Google does not expose the subscription end date, so the user enters it.
+ * Independently the app watches the Drive quota and warns if it shrinks.
+ */
+export type SubscriptionWarning =
+  | 'none'
+  /** 7 days or less until `endsOn`. */
+  | 'ending-soon'
+  /** `endsOn` has passed. */
+  | 'ended'
+  /** Drive's total quota is smaller than the last time we looked. */
+  | 'quota-shrunk'
+  /** More is stored than the quota allows. */
+  | 'over-quota'
+
+export type SubscriptionState = {
+  /** YYYY-MM-DD, local time. Undefined until the user enters it. */
+  endsOn?: string
+  /** Whole days until endsOn (0 = today, negative = past). */
+  daysLeft?: number
+  warning: SubscriptionWarning
+  /** True when the user should be asked right now (warning active and not snoozed). */
+  asking: boolean
+  /** Epoch ms until which the question is silenced ("ask me again tomorrow"). */
+  snoozedUntil?: number
+  total?: number
+  used?: number
+  previousTotal?: number
+  /** Epoch ms of the last completed local backup. */
+  lastBackupAt?: number
+  lastBackupDir?: string
+}
+
+/** Decrypted copy of the whole vault to a local folder. */
+export type BackupState = {
+  running: boolean
+  dest?: string
+  stats?: TransferStats
+  startedAt?: number
+  finishedAt?: number
+  ok?: boolean
+  error?: string
+}
+
+export type Settings = {
+  /** Files migrated at the same time (default 8). */
+  transfers?: number
+  /** Small files copied at the same time while fast mode handles the big ones (default 16). */
+  smallTransfers?: number
+  /** Big files go through MEGA's own client and a local staging folder. */
+  fastMode?: boolean
+  stagingDir?: string
+  /** Most the staging folder may hold, in GB (default 20). */
+  stagingCapGb?: number
+  /** Separate staging folder for files larger than the cap. */
+  stagingBigDir?: string
+  subscriptionEndsOn?: string
+  subscriptionSnoozedUntil?: number
+  lastKnownTotal?: number
+  quotaShrunkFrom?: number
+  lastBackupAt?: number
+  lastBackupDir?: string
+  sourceRemote: string
+  driveRemote: string
+  vaultRemote: string
+  vaultFolder: string
+  mountPoint: string
+  autoMount: boolean
+  recoveryKitSaved: boolean
+  extraProtected: string[]
+}
+
+export type Result<T = void> = { ok: true; value: T } | { ok: false; error: string }
+
+/** channel -> [argument, return value]. Every call resolves to Result<return>. */
+export type Api = {
+  'setup:status': [void, SetupStatus]
+  'setup:createMega': [{ user: string; pass: string; twoFactor?: string }, void]
+  'setup:createDrive': [{ clientId?: string; clientSecret?: string }, void]
+  'setup:createVault': [{ password?: string; salt?: string }, void]
+  /** Abandons a Google sign-in that is waiting on the browser. The previous connection stays. */
+  'setup:cancelDrive': [void, void]
+  /** Deletes the (still empty) vault definition so step 3 can be done again. */
+  'setup:resetVault': [void, void]
+  'setup:exportRecoveryKit': [void, { saved: boolean; path?: string }]
+  'fs:list': [{ remote: 'source' | 'vault'; path: string; dirsOnly?: boolean }, DirEntry[]]
+  'migration:get': [void, MigrationState]
+  'migration:setItems': [{ items: { src: string; rootFilesOnly?: boolean }[] }, MigrationState]
+  'migration:start': [void, MigrationState]
+  'migration:pause': [void, MigrationState]
+  'migration:retryFailed': [void, MigrationState]
+  /** Re-reads MEGA and runs every finished item again; only files missing from the vault are copied. */
+  'migration:recheck': [void, MigrationState]
+  'fast:get': [void, FastSettings]
+  /** Turning it on checks that MEGA's client is installed and logged in (logging it in if needed). */
+  'fast:set': [{ enabled?: boolean; capGb?: number; clearBigDir?: boolean }, FastSettings]
+  /** Main shows a folder picker for the staging folder. */
+  'fast:pickFolder': [void, FastSettings]
+  /** Same, for the optional folder that takes files larger than the cap. */
+  'fast:pickBigFolder': [void, FastSettings]
+  'verify:get': [void, VerifyState]
+  'verify:run': [{ kind: VerifyKind; path: string }, VerifyState]
+  'verify:stop': [void, VerifyState]
+  'vault:mountState': [void, MountState]
+  'vault:mount': [void, MountState]
+  'vault:unmount': [void, MountState]
+  'vault:setAutoMount': [{ enabled: boolean }, MountState]
+  'vault:usage': [void, Usage]
+  'vault:upload': [{ localPaths: string[]; destPath: string }, { jobs: number }]
+  'vault:download': [{ path: string; isDir: boolean }, { saved: boolean; path?: string }]
+  'vault:openMount': [void, void]
+  'app:openLog': [void, void]
+  'sub:get': [void, SubscriptionState]
+  /** Sets or clears the end date. Also acknowledges a quota-shrunk warning. */
+  'sub:set': [{ endsOn: string | null }, SubscriptionState]
+  /** "Not now": stop asking until tomorrow. */
+  'sub:snooze': [void, SubscriptionState]
+  'backup:get': [void, BackupState]
+  /** Main shows a folder picker. Returns unchanged state if the user cancels. */
+  'backup:start': [void, BackupState]
+  'backup:stop': [void, BackupState]
+}
+
+export type Events = {
+  'migration:update': MigrationState
+  'verify:update': VerifyState
+  'sub:update': SubscriptionState
+  'backup:update': BackupState
+}

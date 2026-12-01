@@ -1,0 +1,285 @@
+// Small shared building blocks. No external UI library: plain elements + styles.css.
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ButtonHTMLAttributes,
+  type ReactNode
+} from 'react'
+
+export function cx(...parts: (string | false | null | undefined)[]): string {
+  return parts.filter(Boolean).join(' ')
+}
+
+export type Tone = 'neutral' | 'info' | 'ok' | 'warn' | 'danger'
+
+export function Spinner({ label = '처리 중' }: { label?: string }) {
+  return <span className="spinner" role="status" aria-label={label} />
+}
+
+/** Inline error text, placed right under the control that failed. Renders nothing when empty. */
+export function ErrorText({ children }: { children: ReactNode }) {
+  if (!children) return null
+  return (
+    <p className="msg msg-error" role="alert">
+      {children}
+    </p>
+  )
+}
+
+export function OkText({ children }: { children: ReactNode }) {
+  if (!children) return null
+  return <p className="msg msg-ok">{children}</p>
+}
+
+export function Loading({ children = '불러오는 중…' }: { children?: ReactNode }) {
+  return (
+    <div className="state-row">
+      <Spinner />
+      <span>{children}</span>
+    </div>
+  )
+}
+
+export function Empty({ children }: { children: ReactNode }) {
+  return <div className="state-row state-empty">{children}</div>
+}
+
+export function Badge({ tone = 'neutral', children }: { tone?: Tone; children: ReactNode }) {
+  return <span className={cx('badge', `tone-${tone}`)}>{children}</span>
+}
+
+export function Notice({
+  tone = 'info',
+  title,
+  children,
+  action
+}: {
+  tone?: Tone
+  title?: ReactNode
+  children?: ReactNode
+  action?: ReactNode
+}) {
+  return (
+    <div className={cx('notice', `tone-${tone}`)} role={tone === 'danger' || tone === 'warn' ? 'alert' : undefined}>
+      <div className="notice-text">
+        {title && <strong className="notice-title">{title}</strong>}
+        {children}
+      </div>
+      {action && <div className="notice-action">{action}</div>}
+    </div>
+  )
+}
+
+type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
+  variant?: 'default' | 'primary' | 'danger' | 'link'
+  small?: boolean
+  /** Shows a spinner and disables the button while its action is pending. */
+  busy?: boolean
+}
+
+export function Button({ variant = 'default', small, busy, disabled, className, children, type, ...rest }: ButtonProps) {
+  return (
+    <button
+      type={type ?? 'button'}
+      className={cx('btn', `btn-${variant}`, small && 'btn-small', className)}
+      disabled={disabled || busy}
+      aria-busy={busy || undefined}
+      {...rest}
+    >
+      {busy && <Spinner />}
+      {children}
+    </button>
+  )
+}
+
+export function ProgressBar({
+  value,
+  tone = 'info',
+  indeterminate,
+  label
+}: {
+  /** 0..100 */
+  value?: number
+  tone?: Tone
+  indeterminate?: boolean
+  label?: string
+}) {
+  const v = Math.min(100, Math.max(0, value ?? 0))
+  return (
+    <div
+      className={cx('bar', `tone-${tone}`, indeterminate && 'bar-indeterminate')}
+      role="progressbar"
+      aria-label={label}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={indeterminate ? undefined : Math.round(v)}
+    >
+      <div className="bar-fill" style={indeterminate ? undefined : { width: `${v}%` }} />
+    </div>
+  )
+}
+
+/** Current time, re-rendering every `intervalMs` while `active`. For countdowns and elapsed timers. */
+export function useNow(active: boolean, intervalMs = 1000): number {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    if (!active) return
+    setNow(Date.now())
+    const t = setInterval(() => setNow(Date.now()), intervalMs)
+    return () => clearInterval(t)
+  }, [active, intervalMs])
+  return now
+}
+
+/**
+ * Fixed-row-height windowed list: only the rows in view exist in the DOM, so a
+ * folder with tens of thousands of entries scrolls as smoothly as one with ten.
+ * The element scrolls inside itself; give it a height through `className`.
+ */
+export function VirtualList<T>({
+  items,
+  rowHeight,
+  getKey,
+  renderRow,
+  className,
+  overscan = 10
+}: {
+  items: readonly T[]
+  rowHeight: number
+  getKey: (item: T, index: number) => string
+  renderRow: (item: T, index: number) => ReactNode
+  className?: string
+  overscan?: number
+}) {
+  const ref = useRef<HTMLDivElement>(null)
+  const [scrollTop, setScrollTop] = useState(0)
+  const [viewHeight, setViewHeight] = useState(0)
+
+  useLayoutEffect(() => {
+    const el = ref.current
+    if (!el) return
+    setViewHeight(el.clientHeight)
+    const observer = new ResizeObserver(() => setViewHeight(el.clientHeight))
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [])
+
+  const first = Math.max(0, Math.floor(scrollTop / rowHeight) - overscan)
+  const last = Math.min(items.length, Math.ceil((scrollTop + viewHeight) / rowHeight) + overscan)
+  const rows: ReactNode[] = []
+  for (let i = first; i < last; i++) {
+    rows.push(
+      <div key={getKey(items[i], i)} className="vrow" style={{ top: i * rowHeight, height: rowHeight }}>
+        {renderRow(items[i], i)}
+      </div>
+    )
+  }
+
+  return (
+    <div ref={ref} className={cx('vlist', className)} onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}>
+      <div className="vlist-inner" style={{ height: items.length * rowHeight }}>
+        {rows}
+      </div>
+    </div>
+  )
+}
+
+/** Page frame shared by the four screens. */
+export function Screen({
+  title,
+  lead,
+  actions,
+  children
+}: {
+  title: string
+  lead?: ReactNode
+  actions?: ReactNode
+  children: ReactNode
+}) {
+  return (
+    <div className="screen">
+      <header className="screen-head">
+        <div>
+          <h1>{title}</h1>
+          {lead && <p className="lead">{lead}</p>}
+        </div>
+        {actions && <div className="screen-actions">{actions}</div>}
+      </header>
+      {children}
+    </div>
+  )
+}
+
+/** Shown instead of a screen's content while the setup it depends on is unfinished. */
+export function SetupRequired({
+  title,
+  children,
+  onGoSetup
+}: {
+  title: string
+  children: ReactNode
+  onGoSetup: () => void
+}) {
+  return (
+    <div className="card gate">
+      <h2>{title}</h2>
+      <div className="gate-body">{children}</div>
+      <Button variant="primary" onClick={onGoSetup}>
+        연결 설정으로 가기
+      </Button>
+    </div>
+  )
+}
+
+/** Placeholder for screens that need the setup status before they can decide what to show. */
+export function StatusUnavailable({ error, onGoSetup }: { error: string | null; onGoSetup: () => void }) {
+  if (!error) return <Loading>설정 상태를 확인하는 중…</Loading>
+  return (
+    <Notice
+      tone="danger"
+      title="현재 설정 상태를 불러오지 못했습니다."
+      action={
+        <Button small onClick={onGoSetup}>
+          연결 설정에서 다시 확인
+        </Button>
+      }
+    >
+      <p>{error}</p>
+    </Notice>
+  )
+}
+
+export function CheckIcon() {
+  return (
+    <svg className="icon" viewBox="0 0 16 16" aria-hidden="true">
+      <path d="M3.5 8.5l3 3 6-7" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  )
+}
+
+export function ChevronIcon({ open }: { open: boolean }) {
+  return (
+    <svg className={cx('icon icon-chevron', open && 'is-open')} viewBox="0 0 16 16" aria-hidden="true">
+      <path d="M6 3.5l4.5 4.5L6 12.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  )
+}
+
+export function FolderIcon() {
+  return (
+    <svg className="icon icon-folder" viewBox="0 0 16 16" aria-hidden="true">
+      <path d="M1.5 4.2c0-.7.5-1.2 1.2-1.2h3l1.4 1.5h6.2c.7 0 1.2.5 1.2 1.2v6.1c0 .7-.5 1.2-1.2 1.2H2.7c-.7 0-1.2-.5-1.2-1.2V4.2z" fill="currentColor" />
+    </svg>
+  )
+}
+
+export function FileIcon() {
+  return (
+    <svg className="icon icon-file" viewBox="0 0 16 16" aria-hidden="true">
+      <path d="M4 1.5h5l3.5 3.5v8.3c0 .7-.5 1.2-1.2 1.2H4.2c-.7 0-1.2-.5-1.2-1.2V2.7c0-.7.5-1.2 1.2-1.2z" fill="none" stroke="currentColor" strokeWidth="1.2" />
+      <path d="M9 1.5V5h3.5" fill="none" stroke="currentColor" strokeWidth="1.2" />
+    </svg>
+  )
+}
