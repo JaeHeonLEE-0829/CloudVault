@@ -107,8 +107,8 @@
 - Consumes: `TransferBatch`, `TransferDirection` (`src/shared/types.ts`; `direction`·`sources`·`target` 만 쓴다), `RcCaller`, `joinFs` (`src/main/rclone/commands.ts`)
 - Produces:
   - `pairKey(rel: string): string` — NFC 정규화 + 소문자 (Global Constraints 의 이름 짝짓기 규칙)
-  - `type ScanFile = { rel: string; size: number; modTime: string }` — `rel`: 묶음 기준 상대 경로 (`/` 구분). 파일을 고른 것이면 파일 이름, 폴더를 고른 것이면 `폴더이름/하위경로`. 보내는 쪽에 있는 이름 그대로.
-  - `type ScanGroup = { srcFs: string; dstFs: string; files: ScanFile[]; emptyDirs: string[] }` — 부모 폴더가 같은 고른 것끼리 한 그룹. 올리기: `srcFs` = 로컬 부모 폴더, `dstFs` = `joinFs(vaultRemote, target)`. 내려받기: `srcFs` = `joinFs(vaultRemote, 보관함 부모 경로)`, `dstFs` = 로컬 `target`. `emptyDirs`: 고른 폴더 안에서 파일이 (하위까지) 하나도 없는 폴더의 `rel` 들.
+  - `type ScanFile = { rel: string; size: number; modTime: string; dstRel?: string }` — `rel`: 묶음 기준 상대 경로 (`/` 구분). 파일을 고른 것이면 파일 이름, 폴더를 고른 것이면 `폴더이름/하위경로`. 보내는 쪽에 있는 이름 그대로. `dstRel`: 받는 쪽에 써야 할 경로 — 경로의 각 마디(폴더, 파일)에 대해 받는 쪽에 이미 있는 철자(정규화·대소문자)를 따른다. `rel` 과 같으면 생략한다.
+  - `type ScanGroup = { srcFs: string; dstFs: string; files: ScanFile[]; emptyDirs: string[] }` — 부모 폴더가 같은 고른 것끼리 한 그룹. 올리기: `srcFs` = 로컬 부모 폴더, `dstFs` = `joinFs(vaultRemote, target)`. 내려받기: `srcFs` = `joinFs(vaultRemote, 보관함 부모 경로)`, `dstFs` = 로컬 `target`. `emptyDirs`: 받는 쪽에 만들어야 할 빈 폴더 경로들 — 고른 폴더 안에서 파일이 (하위까지) 하나도 없는 폴더를, 받는 쪽에 이미 있는 철자를 따라 적은 것. 받는 쪽에 이미 있는 폴더는 뺀다.
   - `type ScanResult = { groups: ScanGroup[]; newFiles: string[]; identical: string[]; conflicts: string[]; existing: string[]; missing: string[]; totalFiles: number; totalBytes: number }` — `newFiles`·`identical`·`conflicts` 는 보내는 쪽 `rel`, 셋을 합치면 모든 파일. `existing`: 사전 확인이 받는 쪽에서 본 파일들의 `rel` (받는 쪽에 있는 이름 그대로). `missing`: 고른 것 중 보내는 쪽에 더는 없는 것 (그 이름) — 예외를 던지지 않고 여기에 적는다; `totalFiles`·`totalBytes` 에는 들어가지 않는다.
   - `type ContentPair = { local: string; vault: string }` — 로컬 쪽·보관함 쪽 경로 (각각 `localRoot`·`vaultRoot` 기준, 그쪽에 있는 이름 그대로)
   - `type ContentChecker = (localRoot: string, vaultRoot: string, pairs: ContentPair[], onProgress?: (done: number) => void) => Promise<Set<string>>` — 내용이 같은 짝의 `local` 경로들을 돌려준다 (`localRoot`·`vaultRoot` 는 그룹의 로컬 쪽·보관함 쪽 fs). 두 이름을 다 받으므로 정규화·대소문자만 다른 짝도 비교한다.
@@ -123,6 +123,10 @@
   - `names with [ ] { } # and a leading space are paired exactly` (`[a] {b} #c.txt`, ` leading space.txt` — 이름 그대로 `newFiles`/`identical` 에 나온다)
   - `a name that differs from the vault's only by Unicode normalization or letter case is the same file` (로컬 NFD 이름 ↔ 보관함 NFC 이름, 로컬 `Photo.JPG` ↔ 보관함 `photo.jpg`: 같은 내용이면 `identical`, 다른 크기면 `conflicts` — `newFiles` 에는 없다. 크기가 같고 날짜만 다를 때도 내용이 같으면 `identical`, 다르면 `conflicts`)
   - `a picked item that no longer exists is reported as missing, and the rest is scanned`
+  - `two sending files whose names differ only by normalization or case: one is classified normally, the other is a conflict` (보관함의 NFC·NFD `사과.txt` 와 `Photo.JPG`·`PHOTO.jpg` 를 빈 로컬 폴더로 내려받기 → 짝마다 하나만 `newFiles`, 나머지는 `conflicts`)
+  - `every receiving folder that pairs with a picked folder is read` (보관함에 `Mixed/a.txt` 와 `mixed/b.txt`, 로컬 `Mixed` 에 두 파일 → 둘 다 `newFiles` 가 아니다)
+  - `a new file inside a folder that exists on the receiving side under another spelling gets a dstRel with that spelling` (로컬 `Mixed/new.txt`, 보관함 `mixed/` → `dstRel` 이 `mixed/new.txt`; 빈 폴더도 같은 규칙으로 `emptyDirs` 에 적히고, 이미 있는 폴더는 빠진다)
+  - `an unpicked vault file whose name differs only by case does not make a picked download identical` (보관함 폴더에 고른 `x.txt` 와 고르지 않은 `X.TXT`, PC 에 `X.TXT` → `x.txt` 가 비교 없이 `identical` 이 되지 않는다)
   - `a daemon started on its own config makes rclone processes it starts default to that config` (`core/command` 로 `config file` 을 실행 — 어느 설정 파일을 쓰는지 출력만 한다 — 결과가 테스트 설정 파일을 가리킨다)
   - `a file named app.asar is a plain file`
   - `a vault folder that does not exist yet is an empty folder, and scanning it makes no failing rc call` (rc 를 감싸 실패한 호출 수를 센다 → 0; 모든 파일이 `newFiles`)
@@ -134,6 +138,11 @@
 - [ ] **Step 3: 구현**
   - 목록: 고른 것이 폴더면 받는 쪽에 그 폴더가 있는지 먼저 `operations/stat` 으로 본다 (없으면 빈 폴더로 본다 — 실패하는 `operations/list` 는 rclone 로그에 ERROR 줄을 남긴다). 있으면 `operations/list` (`opt: { recurse: true }`). 고른 것이 파일이면 `operations/stat`. 고른 것이 파일인지 폴더인지도 rclone 으로 알아낸다 (`node:fs` 금지). 고른 것이 많을 때는 부모 폴더를 한 번 나열하는 쪽이 싸다 — 구현자 판단.
   - 짝짓기: `pairKey(rel)` 로 `Map` 을 만들어 짝짓는다 (파일 수에 선형).
+  - 한쪽에 같은 이름의 두 철자가 이미 있는 경우 (정규화·대소문자만 다른 폴더나 파일 — 보관함에 실제로 있었다):
+    - 고른 폴더와 짝이 되는 받는 쪽 폴더가 여럿이면 모두 읽어 합친다.
+    - 보내는 파일 둘 이상이 같은 `pairKey` 면 하나만(받는 쪽 이름과 정확히 같은 것, 없으면 첫 번째) 평소대로 분류하고 나머지는 `conflicts` 로 한다 — 둘 다 new 로 내면 받는 쪽에 두 철자가 생기거나(NTFS 의 NFC/NFD), 하나가 다른 하나를 덮어쓴다(대소문자).
+    - 내용 비교에서 한 받는 파일이 두 번 쓰이거나 고르지 않은 파일이 대신 비교될 수 있는 짝은 비교 없이 `conflicts` 로 한다 (같지 않은 것을 같다고 하는 일이 없게).
+  - 받는 쪽 경로(`dstRel`): 받는 쪽 목록의 폴더·파일 이름으로 각 마디의 철자를 정한다 (정확히 같은 이름이 있으면 그것, 없으면 `pairKey` 가 같은 첫 이름, 그것도 없으면 보내는 쪽 이름). 그래서 받는 쪽 목록은 폴더 항목도 본다.
   - 같은 파일 판정: 크기가 같고 수정 시각 차이가 1초 이하 → identical. 크기가 같고 시각이 다름 → 그룹마다 모아 `check` 를 한 번 부른다 → 같으면 identical, 아니면 conflict. 크기가 다름 → conflict. 받는 쪽에 없음 → new.
   - `cryptcheckChecker`:
     - 설정: `rc('config/paths')` 의 `config` 경로를 `tmpDir` 안 임의 이름으로 복사해 그 사본을 `--config` 로 넘기고 `finally` 에서 지운다. (따로 뜬 rclone 이 실제 설정 파일을 고쳐 쓰는 일 — 토큰 갱신 — 이 없게 한다.)
@@ -174,6 +183,7 @@
     - `two dropped items with the same name become two batches, so neither is lost` (Review Focus 2 — 두 번째 묶음은 이 Task 에서 `asking` 에 멈춘다)
     - `names with [ ] { } # and a leading space arrive under exactly the same names` (Review Focus 1)
     - `a local file whose name differs from the vault's only by Unicode normalization is not uploaded as a second copy` (Review Focus 1 — 내용이 같으면 건너뜀, 보관함의 그 폴더에 파일은 여전히 하나)
+    - `a new file in a folder that the vault has under another letter case goes into that folder, and no second folder appears` (Review Focus 1 — 보관함 `mixed/`, 로컬 `Mixed/new.txt` → 보관함에 `mixed/new.txt`, `Mixed/` 는 없다)
     - `a batch with conflicts stops at asking with the conflicting names and overwrites nothing`
     - `a download lands in the chosen local folder with the same bytes`
     - `downloads run while an upload is still running` (올리기를 느리게 만든 동안 내려받기 묶음이 `done`)
@@ -185,7 +195,8 @@
   - 줄: 방향마다 `async` 루프 하나. `state.paused` 가 아니고 `state.blocked[dir]` 가 없고 `nextWaiting` 이 있으면 실행한다. 상태가 바뀔 때마다 저장 + `'update'`. rc 는 호출할 때마다 `deps.rc()` 로 얻는다 (데몬이 다시 뜨면 바뀐다).
   - 실행 순서: `scanning` (`scanBatch`, `checking` 갱신) → 첫 사전 확인이면 `scannedAt`·`plannedFiles`·`plannedBytes`·`skipped` 를 적는다 → 겹침이 있고 `policy` 가 없으면 `conflicts` 를 적고 `asking` 으로 두고 끝 (아무것도 덮어쓰지 않는다; 답과 세 가지 선택은 Task 5) → 보낼 파일이 없으면 작업을 띄우지 않고 `done` → `running`.
   - 보내기: 그룹마다 보낼 `rel` 들을 `tmpDir` 의 UTF-8 목록 파일(`\n` 구분)에 쓰고 `buildCopy({ srcFs, dstFs, filesFromRaw: 목록, group: 'transfer-<id>', protectedRemotes })` 로 띄운다. `fastList` 는 주지 않는다 (목록을 주면 rclone 은 관련 폴더만 읽는다; 큰 받는 폴더를 통째로 재귀 나열할 이유가 없다). 작업 따라가기는 `src/main/migration/queue.ts` 의 `copyJob` 과 같은 방식 (`job/status` 폴링, 일시적 폴링 실패 허용, `core/stats { group }`, 작업은 성공인데 `stats.errors > 0` 이면 실패로 본다).
-  - 빈 폴더: 파일을 보낸 뒤 `emptyDirs` 를 `buildMkdir` 로 받는 쪽에 만든다 (이미 있어도 된다).
+  - 받는 쪽 철자: `dstRel` 이 있는 파일(받는 쪽에 그 폴더나 파일이 다른 철자로 이미 있다)은 목록 복사에 넣지 않고 하나씩 `buildCopyFile({ srcFs, srcRemote: rel, dstFs, dstRemote: dstRel, group, protectedRemotes })` 로 보낸다. 목록 복사는 보내는 쪽 이름 그대로 쓰므로 `Mixed/` 옆에 `mixed/` 같은 두 번째 철자를 만든다.
+  - 빈 폴더: 파일을 보낸 뒤 `emptyDirs`(받는 쪽 경로)를 `buildMkdir` 로 받는 쪽에 만든다 (이미 있어도 된다).
   - 없어진 고른 것: 사전 확인의 `missing` 은 실패한 파일로 센다 (하나에 1개씩 `plannedFiles`·`failed` 에 더하고 이름을 `failedNames` 에 넣는다). 나머지는 그대로 보낸다.
   - 숫자: Task 1 의 뜻 그대로. 진행 중 `doneFiles` = (이전 실행까지 보낸 수) + `stats.transfers`, `doneBytes` 도 같은 식, `speed`·`eta` 는 stats 에서. 재시작 뒤 다시 돌 때 사전 확인을 다시 하되, 첫 사전 확인의 `plannedFiles`·`skipped` 는 그대로 두고 이전 실행에서 이미 보낸 파일은 '보냄'으로 센다.
   - 실패한 파일 이름: `core/transferred { group }` 에서 오류가 있는 항목의 이름을 폴링할 때마다 모은다 (rclone 은 그룹마다 최근 끝난 전송 일부만 기억한다 — 끝에 한 번만 읽으면 놓친다). 최대 20개 저장.
@@ -215,7 +226,7 @@
 - [ ] **Step 3: 구현**
   - replace: 새 파일 + 겹치는 파일을 목록으로 복사한다 (rclone 이 덮어쓴다).
   - skip: 새 파일만 복사하고 `skipped += 겹침 수`, `plannedBytes -= 겹치는 파일 바이트`.
-  - keepBoth: 처음 실행할 때 겹침마다 받는 쪽에 없는 새 이름을 정해 `keepBothNames` 에 **저장한 뒤** 보낸다 — 새 파일은 목록 복사, 겹치는 파일은 하나씩 `buildCopyFile({ srcFs, srcRemote: rel, dstFs, dstRemote: 새 이름, group, protectedRemotes })`. 다시 실행할 때는 저장된 이름을 그대로 쓴다. '없는 이름'은 `pairKey` 기준으로 받는 쪽에 그 이름이 없고 이 묶음이 이미 정한 새 이름과도 겹치지 않는 것 — 사전 확인의 `existing` 에 있으면 그것으로, 사전 확인이 그 폴더를 나열하지 않았으면(파일 하나를 고른 경우) `operations/stat` 으로 확인한다.
+  - keepBoth: 처음 실행할 때 겹침마다 받는 쪽에 없는 새 이름을 정해 (받는 쪽 경로 `dstRel ?? rel` 의 이름 부분에 ` (2)` 를 붙인다) `keepBothNames` 에 **저장한 뒤** 보낸다 — 새 파일은 목록 복사, 겹치는 파일은 하나씩 `buildCopyFile({ srcFs, srcRemote: rel, dstFs, dstRemote: 새 이름, group, protectedRemotes })`. 다시 실행할 때는 저장된 이름을 그대로 쓴다. '없는 이름'은 `pairKey` 기준으로 받는 쪽에 그 이름이 없고 이 묶음이 이미 정한 새 이름과도 겹치지 않는 것 — 사전 확인의 `existing` 에 있으면 그것으로, 사전 확인이 그 폴더를 나열하지 않았으면(파일 하나를 고른 경우) `operations/stat` 으로 확인한다.
   - 사전 확인을 다시 했을 때 겹침이 달라졌으면(그사이 파일이 바뀜) 새 겹침에도 같은 `policy` 를 적용한다.
 - [ ] **Step 4: PASS 확인** + 전체 `npx vitest run` + tsc
 
