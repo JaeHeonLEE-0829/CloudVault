@@ -394,6 +394,37 @@
 - [ ] **Step 2: 확인** — tsc 통과, `npx electron-vite build` 통과, 전체 `npx vitest run` 통과
 - [ ] **Step 3 (진행자가 수행): 샌드박스 실행 점검** — 실제 보관함이 아니라 별도 프로필(다른 사용자 데이터 폴더 + 로컬 폴더를 클라우드 대역으로 쓰는 rclone 설정)로 앱을 띄워 확인한다: 폴더 끌어다 놓기 → 목록·진행·완료 알림 / 같은 폴더 다시 → 건너뜀 / 내용 바꾼 파일 → 겹침 창 세 가지 / 내려받기 → 폴더 고르기·완료 / 속도 제한 표시 / 트레이 '전송 관리자' / 앱을 껐다 켠 뒤 이어 하기
 
+### Task 8b: 연결 설정 화면 — Google 연결 상태 표시
+
+**배경 (사용자 요청 2026-12-01):** "UI상으로 클라이언트 ID가 잘 적용되었는지 아닌지 알기 쉽지 않다." 사용자는 Google 다시 로그인을 할 때마다 클라이언트 ID 를 다시 넣었다 — 앱은 저장된 ID 를 재사용하므로 필요 없는데, 화면이 그것을 말해 주지 않는다. 또 처음 요청은 "Google 로그인 갱신일을 알려 주는 기능"이었다. 같은 날 Google 쪽 앱을 '프로덕션'으로 게시해 7일 기한은 없앴지만, 화면이 지금 상태를 Google 의 답으로 보여 주면 다시 테스트 상태가 되더라도 알 수 있다.
+
+**Files:**
+- Create: `src/main/google-login.ts`
+- Modify: `src/shared/types.ts` (`SetupStatus`), `src/main/setup.ts` (상태에 Google 연결 정보), `src/main/index.ts` (로그인 성공 시각 기록), `src/renderer/src/screens/SetupScreen.tsx`
+- Test: `tests/google-login.test.ts`
+
+**Interfaces:**
+- Produces (google-login.ts):
+  - `maskClientId(id: string): string` — 앞 6자 + `…` + `.apps.googleusercontent.com` 앞의 마지막 4자 (예: `123456…abcd`). 형식이 아니면 `''`.
+  - `refreshExpiry(answer: unknown, now: number): { kind: 'none' } | { kind: 'expires'; at: number } | { kind: 'unknown' }` — Google 토큰 주소의 갱신 응답을 읽는다: `refresh_token_expires_in`(초)이 있으면 `expires` (`at = now + 초 * 1000`), 응답이 정상인데 그 항목이 없으면 `none`, 그 밖은 `unknown`.
+  - `askRefreshExpiry(creds: { clientId: string; clientSecret: string; refreshToken: string }, now?: () => number): Promise<…>` — `https://oauth2.googleapis.com/token` 에 `grant_type=refresh_token` 으로 묻고 `refreshExpiry` 로 읽는다. 실패하면 `unknown`. 토큰·비밀 값은 기록하지 않는다.
+- Produces (`SetupStatus`): `driveClient?: 'own' | 'shared'` · `driveClientMasked?: string` · `driveLoggedInAt?: number` · `driveLoginExpiry?: { kind: 'none' } | { kind: 'expires'; at: number } | { kind: 'unknown' }`
+
+- [ ] **Step 1: 실패하는 테스트** — `tests/google-login.test.ts`
+  - `maskClientId shows the first six and last four characters of the id part` · `maskClientId gives nothing for a value that is not a Google client id`
+  - `a refresh answer with refresh_token_expires_in gives the expiry time` · `a normal refresh answer without it means no expiry` · `an error answer or a broken value is unknown`
+- [ ] **Step 2: FAIL 확인** → **Step 3: 구현** → **Step 4: PASS 확인**
+- [ ] **Step 5: 상태와 화면**
+  - `setup.ts` 의 상태 계산: Google 연결이 있으면 `driveClient`(자기 클라이언트 ID 면 `own`), `driveClientMasked`, 설정에 적어 둔 `driveLoggedInAt`, 그리고 `askRefreshExpiry` 결과(화면을 열 때마다 묻지 않게 10분쯤 기억한다)를 채운다. 비밀 값은 주 프로세스 밖으로 나가지 않는다 (가린 ID 만 나간다).
+  - `index.ts`: `setup:createDrive` 가 성공하면 `settings.driveLoggedInAt = Date.now()` 를 저장한다.
+  - 화면 (Google Drive 칸, 연결돼 있을 때 늘 보인다):
+    - `내 클라이언트 ID로 연결됨 (123456…abcd)` 또는 `rclone 공용 클라이언트로 연결됨 — 속도 제한이 있어 권하지 않습니다`
+    - `마지막 로그인: 12월 1일 22:27`
+    - 로그인 유지: `기한 없음` / `12월 8일 22:27 에 만료 — 그 전에 ‘Google 다시 로그인’을 눌러 주세요` (만료 3일 전부터 경고 색) / `확인하지 못했습니다`
+    - 다시 로그인 영역의 안내: `클라이언트 ID는 이미 저장되어 있습니다. 바꾸려는 것이 아니면 비워 두고 ‘Google 다시 로그인’만 누르세요.`
+    - 로그인이 끝나면: `Google 로그인 완료 — 내 클라이언트 ID로 연결했습니다.`
+- [ ] **Step 6: 확인** — 전체 `npx vitest run` + tsc + `npx electron-vite build`
+
 ### Task 9: 설치와 기록
 
 **Files:**
