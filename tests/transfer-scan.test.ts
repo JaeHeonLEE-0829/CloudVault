@@ -1,0 +1,576 @@
+// Pre-transfer scan against a real `rclone rcd`, as in e2e.test.ts:
+//   gdrive (alias -> local folder)  plays Google Drive
+//   gcrypt (crypt -> gdrive:vault)  is the encrypted vault
+// Other local folders stand in for the user's PC. Files are put into the vault with a synchronous
+// operations/copyfile, which keeps their modification time.
+//
+// node:fs is wrapped as in mount-asar.test.ts: a test can register a folder whose files must only be looked
+// at through rclone (inside Electron node:fs presents a *.asar file as a folder).
+import os from 'node:os'
+import path from 'node:path'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { RcloneDaemon } from '../src/main/rclone/daemon'
+import type { RcCaller } from '../src/main/rclone/client'
+import * as setup from '../src/main/setup'
+import { cryptcheckChecker, pairKey, scanBatch, type ContentChecker, type ContentPair } from '../src/main/transfer/scan'
+import type { Settings, TransferBatch, TransferDirection } from '../src/shared/types'
+
+const guard = vi.hoisted(() => ({ roots: [] as string[], touched: [] as string[] }))
+
+vi.mock('node:fs', async (importOriginal) => {
+  const real = await importOriginal<typeof import('node:fs')>()
+  const { resolve } = await import('node:path')
+  const guarded = (p: unknown): boolean =>
+    typeof p === 'string' && guard.roots.some((r) => resolve(p).toLowerCase().startsWith(r.toLowerCase()))
+  const names = ['accessSync', 'existsSync', 'lstatSync', 'openSync', 'readFileSync', 'readdirSync', 'statSync'] as const
+  const electronFs: Record<string, unknown> = { ...real }
+  for (const name of names) {
+    const fn = real[name] as (...a: unknown[]) => unknown
+    electronFs[name] = (...args: unknown[]) => {
+      if (guarded(args[0])) {
+        guard.touched.push(`${name} ${String(args[0])}`)
+        throw new Error(`picked file touched through node:fs (${name})`)
+      }
+      return fn(...args)
+    }
+  }
+  return { ...electronFs, default: electronFs }
+})
+
+// The test's own file handling uses the real fs.
+const fs = await vi.importActual<typeof import('node:fs')>('node:fs')
+
+const settings: Settings = {
+  sourceRemote: 'src',
+  driveRemote: 'gdrive',
+  vaultRemote: 'gcrypt',
+  vaultFolder: 'vault',
+  mountPoint: 'X:',
+  autoMount: false,
+  recoveryKitSaved: false,
+  extraProtected: []
+}
+
+/** A date clearly older than any file written by this run. */
+const OLD = new Date('2020-01-02T03:04:05Z')
+/** A fixed date given to both sides when a test wants them to agree. */
+const FIXED = new Date('2024-05-06T07:08:09Z')
+
+let tmp: string
+let conf: string
+let checkTmp: string
+let daemon: RcloneDaemon
+let staged = 0
+let batches = 0
+
+beforeAll(async () => {
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudvault-scan-'))
+  conf = path.join(tmp, 'rclone.conf')
+  checkTmp = path.join(tmp, 'check-tmp')
+  const drive = path.join(tmp, 'drive')
+  fs.mkdirSync(drive)
+  fs.mkdirSync(checkTmp)
+  fs.writeFileSync(conf, '')
+  daemon = new RcloneDaemon({ configPath: conf, env: { RCLONE_BWLIMIT: 'off' } })
+  await daemon.start()
+  await daemon.rc('config/create', { name: 'gdrive', type: 'alias', parameters: { remote: drive } })
+  await setup.createVault(daemon.rc, settings, {})
+}, 60000)
+
+afterAll(async () => {
+  await daemon?.stop()
+  fs.rmSync(tmp, { recursive: true, force: true })
+})
+
+function batch(direction: TransferDirection, sources: string[], target: string): TransferBatch {
+  return {
+    id: `b${++batches}`,
+    direction,
+    sources,
+    target,
+    name: 'test',
+    status: 'waiting',
+    plannedFiles: 0,
+    plannedBytes: 0,
+    doneFiles: 0,
+    doneBytes: 0,
+    skipped: 0,
+    failed: 0,
+    failedNames: [],
+    speed: 0,
+    eta: null,
+    createdAt: 1
+  }
+}
+
+/** Writes a local file (creating its folders); `mtime` sets its modification time. */
+function put(file: string, content: string, mtime?: Date): string {
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, content)
+  if (mtime) fs.utimesSync(file, mtime, mtime)
+  return file
+}
+
+/** Copies a local file into the vault at `vaultPath`, keeping its modification time. */
+async function toVault(localFile: string, vaultPath: string): Promise<void> {
+  await daemon.rc('operations/copyfile', {
+    srcFs: path.dirname(localFile),
+    srcRemote: path.basename(localFile),
+    dstFs: 'gcrypt:',
+    dstRemote: vaultPath
+  })
+}
+
+/** Puts a file with this content (and time) into the vault, by way of a staging folder. */
+async function inVault(vaultPath: string, content: string, mtime?: Date): Promise<void> {
+  await toVault(put(path.join(tmp, 'stage', `s${++staged}`), content, mtime), vaultPath)
+}
+
+const sorted = (a: string[]): string[] => [...a].sort()
+
+const noCheck: ContentChecker = async () => {
+  throw new Error('the content check must not run')
+}
+
+describe('pre-transfer scan', () => {
+  it('a file missing on the other side is new', async () => {
+    const dir = path.join(tmp, 't1')
+    const fresh = put(path.join(dir, 'fresh.txt'), 'hello')
+    const there = put(path.join(dir, 'there.txt'), 'already')
+    await toVault(there, 't1/there.txt')
+
+    const r = await scanBatch(daemon.rc, 'gcrypt', batch('up', [fresh, there], 't1'), noCheck)
+
+    expect(r.newFiles).toEqual(['fresh.txt'])
+    expect(r.identical).toEqual(['there.txt'])
+    expect(r.conflicts).toEqual([])
+    expect(r.existing).toEqual(['there.txt'])
+    expect(r.totalFiles).toBe(2)
+    expect(r.totalBytes).toBe(5 + 7)
+    expect(r.groups).toHaveLength(1)
+    expect(r.groups[0].srcFs).toBe(dir)
+    expect(r.groups[0].dstFs).toBe('gcrypt:t1')
+    expect(r.groups[0].emptyDirs).toEqual([])
+    expect(r.groups[0].files.map((f) => [f.rel, f.size]).sort()).toEqual([
+      ['fresh.txt', 5],
+      ['there.txt', 7]
+    ])
+  }, 60000)
+
+  it('same size and same time is identical without a content check', async () => {
+    const dir = path.join(tmp, 't2')
+    const a = put(path.join(dir, 'folder', 'a.txt'), 'alpha')
+    const b = put(path.join(dir, 'folder', 'sub', 'b.txt'), 'beta')
+    await toVault(a, 't2/folder/a.txt')
+    await toVault(b, 't2/folder/sub/b.txt')
+
+    const r = await scanBatch(daemon.rc, 'gcrypt', batch('up', [path.join(dir, 'folder')], 't2'), noCheck)
+
+    expect(sorted(r.identical)).toEqual(['folder/a.txt', 'folder/sub/b.txt'])
+    expect(r.newFiles).toEqual([])
+    expect(r.conflicts).toEqual([])
+    expect(sorted(r.existing)).toEqual(['folder/a.txt', 'folder/sub/b.txt'])
+    expect(r.totalFiles).toBe(2)
+  }, 60000)
+
+  it('same size but a different time: the same content is identical, different content is a conflict', async () => {
+    const dir = path.join(tmp, 't3')
+    const same = put(path.join(dir, 'same.txt'), 'twin content')
+    const edited = put(path.join(dir, 'edited.txt'), 'first draft!')
+    await toVault(same, 't3/same.txt')
+    await toVault(edited, 't3/edited.txt')
+    // Only the time of the PC copy changes (as for files that went through MEGA)...
+    fs.utimesSync(same, OLD, OLD)
+    // ...or the content changes but keeps its length.
+    put(edited, 'final draft!', OLD)
+
+    const seen: [number, number][] = []
+    const r = await scanBatch(
+      daemon.rc,
+      'gcrypt',
+      batch('up', [same, edited], 't3'),
+      cryptcheckChecker(daemon.rc, checkTmp),
+      (done, total) => seen.push([done, total])
+    )
+
+    expect(r.identical).toEqual(['same.txt'])
+    expect(r.conflicts).toEqual(['edited.txt'])
+    expect(r.newFiles).toEqual([])
+    expect(seen.at(-1)).toEqual([2, 2])
+  }, 60000)
+
+  it('a different size is a conflict', async () => {
+    const dir = path.join(tmp, 't4')
+    const a = put(path.join(dir, 'a.txt'), 'abcd', FIXED)
+    await inVault('t4/a.txt', 'abc', FIXED)
+
+    const r = await scanBatch(daemon.rc, 'gcrypt', batch('up', [a], 't4'), noCheck)
+
+    expect(r.conflicts).toEqual(['a.txt'])
+    expect(r.identical).toEqual([])
+    expect(r.newFiles).toEqual([])
+  }, 60000)
+
+  it('names with [ ] { } # and a leading space are paired exactly', async () => {
+    const dir = path.join(tmp, 't5')
+    const brackets = put(path.join(dir, '[a] {b} #c.txt'), 'brackets')
+    const space = put(path.join(dir, ' leading space.txt'), 'space')
+    const fresh = put(path.join(dir, '{new} [1] #.txt'), 'new one')
+    await toVault(brackets, 't5/[a] {b} #c.txt')
+    await toVault(space, 't5/ leading space.txt')
+    // Different times, so the names also have to survive the content check's file list.
+    fs.utimesSync(brackets, OLD, OLD)
+    fs.utimesSync(space, OLD, OLD)
+
+    const r = await scanBatch(
+      daemon.rc,
+      'gcrypt',
+      batch('up', [brackets, space, fresh], 't5'),
+      cryptcheckChecker(daemon.rc, checkTmp)
+    )
+
+    expect(sorted(r.identical)).toEqual([' leading space.txt', '[a] {b} #c.txt'])
+    expect(r.newFiles).toEqual(['{new} [1] #.txt'])
+    expect(r.conflicts).toEqual([])
+  }, 60000)
+
+  it("a name that differs from the vault's only by Unicode normalization or letter case is the same file", async () => {
+    const nfd = (s: string): string => s.normalize('NFD')
+    const nfc = (s: string): string => s.normalize('NFC')
+    expect(pairKey(`Mixed/${nfd('한글')}.TXT`)).toBe(`mixed/${nfc('한글')}.txt`)
+
+    const dir = path.join(tmp, 't6', 'Mixed')
+    put(path.join(dir, nfd('한글.txt')), 'hangul', FIXED)
+    put(path.join(dir, 'Photo.JPG'), 'photo', FIXED)
+    put(path.join(dir, nfd('사진.txt')), 'the longer local one', FIXED)
+    put(path.join(dir, 'Big.JPG'), 'the longer local one', FIXED)
+    await inVault(`t6/mixed/${nfc('한글.txt')}`, 'hangul', FIXED)
+    await inVault('t6/mixed/photo.jpg', 'photo', FIXED)
+    await inVault(`t6/mixed/${nfc('사진.txt')}`, 'short', FIXED)
+    await inVault('t6/mixed/big.jpg', 'short', FIXED)
+    // Same size, other time: the content decides, across the differing names.
+    put(path.join(dir, nfd('메모.txt')), 'memo', OLD)
+    put(path.join(dir, 'Notes.TXT'), 'note', OLD)
+    put(path.join(dir, nfd('일기.txt')), 'mine', OLD)
+    put(path.join(dir, 'Diary.TXT'), 'mine', OLD)
+    await inVault(`t6/mixed/${nfc('메모.txt')}`, 'memo', FIXED)
+    await inVault('t6/mixed/notes.txt', 'note', FIXED)
+    await inVault(`t6/mixed/${nfc('일기.txt')}`, 'ours', FIXED)
+    await inVault('t6/mixed/diary.txt', 'ours', FIXED)
+
+    const r = await scanBatch(daemon.rc, 'gcrypt', batch('up', [dir], 't6'), cryptcheckChecker(daemon.rc, checkTmp))
+
+    expect(sorted(r.identical)).toEqual(
+      sorted([`Mixed/${nfd('한글.txt')}`, 'Mixed/Photo.JPG', `Mixed/${nfd('메모.txt')}`, 'Mixed/Notes.TXT'])
+    )
+    expect(sorted(r.conflicts)).toEqual(
+      sorted([`Mixed/${nfd('사진.txt')}`, 'Mixed/Big.JPG', `Mixed/${nfd('일기.txt')}`, 'Mixed/Diary.TXT'])
+    )
+    expect(r.newFiles).toEqual([])
+    expect(sorted(r.existing)).toEqual(
+      sorted([
+        `mixed/${nfc('한글.txt')}`,
+        'mixed/photo.jpg',
+        `mixed/${nfc('사진.txt')}`,
+        'mixed/big.jpg',
+        `mixed/${nfc('메모.txt')}`,
+        'mixed/notes.txt',
+        `mixed/${nfc('일기.txt')}`,
+        'mixed/diary.txt'
+      ])
+    )
+  }, 60000)
+
+  it('two vault files that pair with one local file: only an unambiguous pair is compared, the other is a conflict', async () => {
+    // The vault can hold names that differ only by normalization or case side by side; on the PC they are
+    // one file. Each comparison must be against the right vault file, never decided for both at once.
+    const nfd = (s: string): string => s.normalize('NFD')
+    const nfc = (s: string): string => s.normalize('NFC')
+    const out = path.join(tmp, 't17-out')
+    await inVault(`dup/${nfc('사과.txt')}`, 'same', FIXED)
+    await inVault(`dup/${nfd('사과.txt')}`, 'diff', FIXED)
+    await inVault('dup/PHOTO.jpg', 'same', FIXED)
+    await inVault('dup/Photo.JPG', 'diff', FIXED)
+    put(path.join(out, 'dup', nfc('사과.txt')), 'same', OLD)
+    put(path.join(out, 'dup', 'photo.jpg'), 'same', OLD)
+    const asked: ContentPair[][] = []
+    const real = cryptcheckChecker(daemon.rc, checkTmp)
+    const recording: ContentChecker = (localRoot, vaultRoot, pairs, onProgress) => {
+      asked.push(pairs)
+      return real(localRoot, vaultRoot, pairs, onProgress)
+    }
+
+    const r = await scanBatch(daemon.rc, 'gcrypt', batch('down', ['dup'], out), recording)
+
+    // The exact name is the pair that gets compared; the other spelling is asked about.
+    expect(r.identical).toContain(`dup/${nfc('사과.txt')}`)
+    expect(r.conflicts).toContain(`dup/${nfd('사과.txt')}`)
+    // Of two case spellings at most one is compared; the one with other content is never identical.
+    expect(r.conflicts).toContain('dup/Photo.JPG')
+    expect(r.newFiles).toEqual([])
+    expect(r.totalFiles).toBe(4)
+    // Whichever spelling rclone would meet first: one comparison never covers two vault files. The checker
+    // answers by local name, so no two pairs share one, and no pair's local name is another vault file.
+    const vaultNames = new Set([`dup/${nfc('사과.txt')}`, `dup/${nfd('사과.txt')}`, 'dup/PHOTO.jpg', 'dup/Photo.JPG'])
+    expect(asked).toHaveLength(1)
+    for (const pairs of asked) {
+      expect(new Set(pairs.map((p) => p.local)).size).toBe(pairs.length)
+      for (const p of pairs) if (p.local !== p.vault) expect(vaultNames.has(p.local)).toBe(false)
+    }
+  }, 60000)
+
+  it('a picked item that no longer exists is reported as missing, and the rest is scanned', async () => {
+    const dir = path.join(tmp, 't16')
+    const here = put(path.join(dir, 'here.txt'), 'still here')
+    const failed: string[] = []
+    const rc = (async (p: string, params?: Record<string, unknown>) => {
+      try {
+        return await daemon.rc(p, params)
+      } catch (e) {
+        failed.push(`${p}: ${(e as Error).message}`)
+        throw e
+      }
+    }) as RcCaller
+
+    const r = await scanBatch(
+      rc,
+      'gcrypt',
+      batch('up', [path.join(dir, 'gone.txt'), here, path.join(dir, 'gone folder'), path.join(dir, 'vanished', 'x.txt')], 't16'),
+      noCheck
+    )
+
+    expect(sorted(r.missing)).toEqual(['gone folder', 'gone.txt', 'x.txt'])
+    expect(r.newFiles).toEqual(['here.txt'])
+    expect(r.totalFiles).toBe(1)
+    expect(r.totalBytes).toBe(10)
+    // A group whose picks are all gone has nothing to send.
+    expect(r.groups.map((g) => g.srcFs)).toEqual([dir])
+    expect(failed).toEqual([])
+
+    // Same on the download side.
+    const out = path.join(tmp, 't16-out')
+    fs.mkdirSync(out)
+    await inVault('t16v/kept.txt', 'kept')
+    const down = await scanBatch(rc, 'gcrypt', batch('down', ['t16v/kept.txt', 't16v/gone.txt'], out), noCheck)
+    expect(down.missing).toEqual(['gone.txt'])
+    expect(down.newFiles).toEqual(['kept.txt'])
+    expect(failed).toEqual([])
+  }, 60000)
+
+  it('a file named app.asar is a plain file', async () => {
+    const root = path.join(tmp, 't7')
+    const game = path.join(root, 'Game')
+    put(path.join(game, 'app.asar'), 'top')
+    put(path.join(game, 'resources', 'app.asar'), 'not an archive')
+    guard.roots.push(root)
+    try {
+      const r = await scanBatch(
+        daemon.rc,
+        'gcrypt',
+        batch('up', [path.join(game, 'app.asar'), path.join(game, 'resources')], 't7'),
+        noCheck
+      )
+
+      expect(guard.touched).toEqual([])
+      expect(sorted(r.newFiles)).toEqual(['app.asar', 'resources/app.asar'])
+      expect(r.groups[0].emptyDirs).toEqual([])
+      expect(r.totalFiles).toBe(2)
+      expect(r.totalBytes).toBe(3 + 14)
+    } finally {
+      guard.roots.pop()
+    }
+  }, 60000)
+
+  it('a vault folder that does not exist yet is an empty folder, and scanning it makes no failing rc call', async () => {
+    const failed: string[] = []
+    const rc = (async (p: string, params?: Record<string, unknown>) => {
+      try {
+        return await daemon.rc(p, params)
+      } catch (e) {
+        failed.push(`${p}: ${(e as Error).message}`)
+        throw e
+      }
+    }) as RcCaller
+    const dir = path.join(tmp, 't8')
+    put(path.join(dir, 'pick', 'a.txt'), 'a')
+    put(path.join(dir, 'pick', 'deep', 'b.txt'), 'bb')
+    const c = put(path.join(dir, 'c.txt'), 'c')
+
+    const r = await scanBatch(rc, 'gcrypt', batch('up', [path.join(dir, 'pick'), c], 'not-yet/inbox'), noCheck)
+
+    expect(failed).toEqual([])
+    expect(sorted(r.newFiles)).toEqual(['c.txt', 'pick/a.txt', 'pick/deep/b.txt'])
+    expect(r.existing).toEqual([])
+
+    // A vault folder that exists, without the picked folder in it.
+    await inVault('t8/other.txt', 'x')
+    const r2 = await scanBatch(rc, 'gcrypt', batch('up', [path.join(dir, 'pick')], 't8'), noCheck)
+
+    expect(failed).toEqual([])
+    expect(sorted(r2.newFiles)).toEqual(['pick/a.txt', 'pick/deep/b.txt'])
+    expect(r2.existing).toEqual(['other.txt'])
+  }, 60000)
+
+  it('uploading into the root of a vault that holds nothing yet: everything is new', async () => {
+    await setup.createVault(daemon.rc, { ...settings, vaultRemote: 'fresh', vaultFolder: 'fresh' }, {})
+    const a = put(path.join(tmp, 't14', 'a.txt'), 'a')
+
+    const r = await scanBatch(daemon.rc, 'fresh', batch('up', [a], ''), noCheck)
+
+    expect(r.newFiles).toEqual(['a.txt'])
+    expect(r.groups[0].dstFs).toBe('fresh:')
+  }, 60000)
+
+  it('folders without any file are reported as emptyDirs', async () => {
+    const dir = path.join(tmp, 't9')
+    put(path.join(dir, 'tree', 'a', 'file.txt'), 'f')
+    fs.mkdirSync(path.join(dir, 'tree', 'empty'), { recursive: true })
+    fs.mkdirSync(path.join(dir, 'tree', 'hollow', 'inner'), { recursive: true })
+    fs.mkdirSync(path.join(dir, 'blank'), { recursive: true })
+
+    const r = await scanBatch(
+      daemon.rc,
+      'gcrypt',
+      batch('up', [path.join(dir, 'tree'), path.join(dir, 'blank')], 't9'),
+      noCheck
+    )
+
+    expect(sorted(r.groups[0].emptyDirs)).toEqual(['blank', 'tree/empty', 'tree/hollow', 'tree/hollow/inner'])
+    expect(r.newFiles).toEqual(['tree/a/file.txt'])
+    expect(r.totalFiles).toBe(1)
+  }, 60000)
+
+  it('download direction pairs vault files with the local target folder', async () => {
+    const out = path.join(tmp, 't10-out')
+    await inVault('dl/docs/a.txt', 'alpha', FIXED)
+    await inVault('dl/docs/sub/b.txt', 'beta')
+    await inVault('dl/docs/c.txt', 'gamma', FIXED)
+    await inVault('dl/single.txt', 'vault version', FIXED)
+    put(path.join(out, 'docs', 'a.txt'), 'alpha', FIXED)
+    put(path.join(out, 'docs', 'c.txt'), 'gamma', OLD)
+    put(path.join(out, 'single.txt'), 'pc version', FIXED)
+    put(path.join(out, 'unrelated.txt'), 'u')
+
+    const r = await scanBatch(
+      daemon.rc,
+      'gcrypt',
+      batch('down', ['dl/docs', 'dl/single.txt'], out),
+      cryptcheckChecker(daemon.rc, checkTmp)
+    )
+
+    expect(r.groups).toHaveLength(1)
+    expect(r.groups[0].srcFs).toBe('gcrypt:dl')
+    expect(r.groups[0].dstFs).toBe(out)
+    expect(sorted(r.identical)).toEqual(['docs/a.txt', 'docs/c.txt'])
+    expect(r.newFiles).toEqual(['docs/sub/b.txt'])
+    expect(r.conflicts).toEqual(['single.txt'])
+    expect(sorted(r.existing)).toEqual(['docs/a.txt', 'docs/c.txt', 'single.txt', 'unrelated.txt'])
+    expect(r.totalFiles).toBe(4)
+  }, 60000)
+
+  it('sources from two parent folders become two groups', async () => {
+    const p1 = path.join(tmp, 't11', 'p1')
+    const p2 = path.join(tmp, 't11', 'p2')
+    const a = put(path.join(p1, 'a.txt'), 'a')
+    const b = put(path.join(p1, 'b.txt'), 'b')
+    const c = put(path.join(p2, 'c.txt'), 'c')
+
+    const r = await scanBatch(daemon.rc, 'gcrypt', batch('up', [a, c, b], 't11'), noCheck)
+
+    expect(r.groups.map((g) => [g.srcFs, g.dstFs, g.files.map((f) => f.rel).sort()])).toEqual([
+      [p1, 'gcrypt:t11', ['a.txt', 'b.txt']],
+      [p2, 'gcrypt:t11', ['c.txt']]
+    ])
+    expect(sorted(r.newFiles)).toEqual(['a.txt', 'b.txt', 'c.txt'])
+  }, 60000)
+})
+
+describe('content check', () => {
+  it('the content check runs rclone with an explicit --config that is a temporary copy, and removes the copy', async () => {
+    const dir = path.join(tmp, 't12')
+    put(path.join(dir, 'x.txt'), 'x marks', OLD)
+    await inVault('t12/x.txt', 'x marks')
+    const tmpDir = path.join(tmp, 't12-tmp')
+    fs.mkdirSync(tmpDir)
+    const commands: Record<string, unknown>[] = []
+    let copyWhileRunning = ''
+    const rc = (async (p: string, params?: Record<string, unknown>) => {
+      if (p === 'core/command') {
+        commands.push(params!)
+        const arg = params!.arg as string[]
+        copyWhileRunning = fs.readFileSync(arg[arg.indexOf('--config') + 1], 'utf8')
+      }
+      return daemon.rc(p, params)
+    }) as RcCaller
+
+    const same = await cryptcheckChecker(rc, tmpDir)(dir, 'gcrypt:t12', [{ local: 'x.txt', vault: 'x.txt' }])
+
+    expect(same).toEqual(new Set(['x.txt']))
+    expect(commands).toHaveLength(1)
+    expect(commands[0].command).toBe('cryptcheck')
+    const arg = commands[0].arg as string[]
+    expect(arg.slice(0, 3)).toEqual([dir, 'gcrypt:t12', '--one-way'])
+    const config = arg[arg.indexOf('--config') + 1]
+    expect(path.dirname(path.resolve(config))).toBe(path.resolve(tmpDir))
+    expect(path.resolve(config).toLowerCase()).not.toBe(path.resolve(conf).toLowerCase())
+    expect(copyWhileRunning).toContain('[gcrypt]')
+    expect(copyWhileRunning).toBe(fs.readFileSync(conf, 'utf8'))
+    for (const flag of ['--files-from-raw', '--combined']) {
+      expect(path.dirname(path.resolve(arg[arg.indexOf(flag) + 1]))).toBe(path.resolve(tmpDir))
+    }
+    expect(fs.readdirSync(tmpDir)).toEqual([])
+
+    // Also when the run itself fails.
+    const failing = (async (p: string, params?: Record<string, unknown>) => {
+      if (p === 'core/command') throw new Error('rclone went away')
+      return daemon.rc(p, params)
+    }) as RcCaller
+    await expect(
+      cryptcheckChecker(failing, tmpDir)(dir, 'gcrypt:t12', [{ local: 'x.txt', vault: 'x.txt' }])
+    ).rejects.toThrow('rclone went away')
+    expect(fs.readdirSync(tmpDir)).toEqual([])
+  }, 60000)
+
+  it('a content check that can not run is an error, not a list of conflicts', async () => {
+    const dir = path.join(tmp, 't13')
+    put(path.join(dir, 'x.txt'), 'x')
+    const tmpDir = path.join(tmp, 't13-tmp')
+    fs.mkdirSync(tmpDir)
+
+    await expect(
+      cryptcheckChecker(daemon.rc, tmpDir)(dir, 'nosuchremote:t13', [{ local: 'x.txt', vault: 'x.txt' }])
+    ).rejects.toThrow(/nosuchremote/)
+    expect(fs.readdirSync(tmpDir)).toEqual([])
+  }, 60000)
+
+  it('a long list is checked in several rclone runs that report progress and add up', async () => {
+    const dir = path.join(tmp, 't15')
+    const rels: string[] = []
+    for (let i = 0; i < 250; i++) {
+      rels.push(`many/f${i}.txt`)
+      put(path.join(dir, 'many', `f${i}.txt`), `file number ${i}`)
+    }
+    await daemon.rc('sync/copy', { srcFs: path.join(dir, 'many'), dstFs: 'gcrypt:t15/many' })
+    for (const rel of rels) fs.utimesSync(path.join(dir, rel), OLD, OLD)
+    // One of them differs after all.
+    put(path.join(dir, 'many', 'f7.txt'), 'file number X', OLD)
+    let runs = 0
+    const rc = (async (p: string, params?: Record<string, unknown>) => {
+      if (p === 'core/command') runs++
+      return daemon.rc(p, params)
+    }) as RcCaller
+    const progress: number[] = []
+
+    const pairs = rels.map((rel) => ({ local: rel, vault: rel }))
+
+    const same = await cryptcheckChecker(rc, checkTmp)(dir, 'gcrypt:t15', pairs, (done) => progress.push(done))
+
+    expect(same.size).toBe(249)
+    expect(same.has('many/f7.txt')).toBe(false)
+    expect(same.has('many/f249.txt')).toBe(true)
+    expect(runs).toBeGreaterThan(1)
+    expect(progress).toHaveLength(runs)
+    expect(progress.at(-1)).toBe(250)
+    expect(progress).toEqual([...progress].sort((x, y) => x - y))
+  }, 90000)
+})

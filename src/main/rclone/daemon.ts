@@ -82,6 +82,9 @@ export class RcloneDaemon {
         // Keep logged-in backends alive while idle: a MEGA account with 2FA can
         // not log in again without a fresh one-time code.
         RCLONE_FS_CACHE_EXPIRE_DURATION: '720h',
+        // rclone processes the daemon starts itself (core/command) do not inherit --config; without this they
+        // would read rclone's default config, which may be the user's real one, while the daemon runs on another.
+        ...(this.opts.configPath ? { RCLONE_CONFIG: this.opts.configPath } : {}),
         ...this.opts.env
       }
     })

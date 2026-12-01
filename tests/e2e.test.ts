@@ -110,6 +110,16 @@ describe('daemon', () => {
     const wrong = createClient({ url: daemon.url, user: 'cv', pass: 'wrong' })
     await expect(wrong('core/version')).rejects.toThrow()
   })
+
+  it('a daemon started on its own config makes rclone processes it starts default to that config', async () => {
+    // `rclone config file` only prints which config file is in use.
+    const out = await daemon.rc<{ result: string }>('core/command', {
+      command: 'config',
+      arg: ['file'],
+      returnType: 'COMBINED_OUTPUT'
+    })
+    expect(out.result.toLowerCase()).toContain(conf.toLowerCase())
+  })
 })
 
 describe('setup', () => {
