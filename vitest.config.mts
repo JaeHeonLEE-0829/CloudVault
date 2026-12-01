@@ -2,7 +2,7 @@ import { defineConfig } from 'vitest/config'
 
 export default defineConfig({
   test: {
-    // Most files start their own rclone daemon: 3 at a time was fastest on the 4-core dev PC (31 s; 4: 32-43 s, 2: 41-55 s).
+    // 4-core dev PC: 3 files at once = 34-38 s with CPU never saturated; 4 = 32-34 s but saturates at times; 2 = 50-60 s.
     maxWorkers: 3
   }
 })

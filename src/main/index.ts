@@ -546,7 +546,7 @@ async function boot(): Promise<void> {
   daemon = new RcloneDaemon({
     logFile: logPath(),
     onExit: () => {
-      if (!quitting) void daemon.start().catch(() => undefined)
+      if (!quitting) void daemon.keepStarting(() => quitting)
     }
   })
   await daemon.start()

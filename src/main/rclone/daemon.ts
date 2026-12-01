@@ -69,8 +69,27 @@ export class RcloneDaemon {
     // rclone then exits at once. Another port is tried before giving up.
     for (let attempt = 1; ; attempt++) {
       const port = attempt === 1 && this.opts.firstPort !== undefined ? this.opts.firstPort : await freePort()
-      if (await this.launch(port)) return
-      if (attempt >= START_ATTEMPTS) throw new Error('rclone rcd 가 시작 직후 종료되었습니다.')
+      const up = !this.stopping && (await this.launch(port))
+      if (up && !this.stopping) return
+      // Given up, or stop() was called meanwhile: no further rclone is launched.
+      if (this.stopping || attempt >= START_ATTEMPTS) throw new Error('rclone rcd 가 시작 직후 종료되었습니다.')
+    }
+  }
+
+  /**
+   * Brings rclone back after it went away: start(), and after a failure again every `delayMs`, until it is up
+   * (true) or `giveUp()` says to stop (false). start() alone gives up after a few quick attempts.
+   */
+  async keepStarting(giveUp: () => boolean, delayMs = 5000): Promise<boolean> {
+    for (;;) {
+      if (giveUp()) return false
+      try {
+        await this.start()
+        return true
+      } catch {
+        if (giveUp()) return false
+        await sleep(delayMs)
+      }
     }
   }
 
@@ -128,8 +147,9 @@ export class RcloneDaemon {
   }
 
   async stop(): Promise<void> {
-    if (!this.child) return
+    // Also seen by a start() that has not launched rclone yet.
     this.stopping = true
+    if (!this.child) return
     const child = this.child
     this.child = undefined
     if (child.exitCode !== null) return

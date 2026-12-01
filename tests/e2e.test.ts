@@ -145,6 +145,100 @@ describe('daemon', () => {
       await new Promise((resolve) => blocker.close(resolve))
     }
   }, 30000)
+
+  it('stop() during start() does not launch another rclone', async () => {
+    // The first attempt is still waiting for an answer on a taken port when the app quits and calls stop().
+    const blocker = http.createServer((_req, res) => res.writeHead(401).end())
+    await new Promise<void>((resolve) => blocker.listen(0, '127.0.0.1', resolve))
+    const ownConf = path.join(tmp, 'stop-during-start.conf')
+    writeFileSync(ownConf, '')
+    const other = new RcloneDaemon({ configPath: ownConf, firstPort: (blocker.address() as AddressInfo).port })
+    try {
+      const starting = other.start()
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      const stopping = other.stop()
+      await expect(starting).rejects.toThrow('rclone rcd 가 시작 직후 종료되었습니다.')
+      await stopping
+      expect(other.running).toBe(false)
+    } finally {
+      await other.stop()
+      await new Promise((resolve) => blocker.close(resolve))
+    }
+  }, 30000)
+
+  it('keepStarting keeps trying with a delay until rclone is up, and gives up when told', async () => {
+    // An rclone that can not start: node exits at once on the `rcd` argument.
+    const ownConf = path.join(tmp, 'keep-starting.conf')
+    writeFileSync(ownConf, '')
+    const other = new RcloneDaemon({ configPath: ownConf, rclonePath: process.execPath })
+    const calls: number[] = []
+    const ends: number[] = []
+    let upFrom = 2 // the start() call from which rclone can be started again
+    const start = other.start.bind(other)
+    other.start = () => {
+      calls.push(Date.now())
+      if (calls.length >= upFrom) other.rclonePath = daemon.rclonePath
+      return start().finally(() => ends.push(Date.now()))
+    }
+    try {
+      expect(await other.keepStarting(() => false, 300)).toBe(true)
+      expect(other.running).toBe(true)
+      expect(calls).toHaveLength(2)
+      // A pause of about delayMs, not an immediate retry (timers can fire a millisecond or so early by Date.now()).
+      expect(calls[1] - ends[0]).toBeGreaterThanOrEqual(250)
+      await other.stop()
+
+      upFrom = Infinity
+      other.rclonePath = process.execPath
+      calls.length = 0
+      ends.length = 0
+      expect(await other.keepStarting(() => calls.length >= 1, 300)).toBe(false)
+      expect(calls).toHaveLength(1)
+      expect(other.running).toBe(false)
+    } finally {
+      await other.stop()
+    }
+  }, 60000)
+
+  it('a daemon that answered and later dies calls onExit once', async () => {
+    const ownConf = path.join(tmp, 'dies-later.conf')
+    writeFileSync(ownConf, '')
+    const exits: (number | null)[] = []
+    const other = new RcloneDaemon({ configPath: ownConf, onExit: (code) => exits.push(code) })
+    try {
+      await other.start()
+      // rclone goes away by itself, not through stop(): the app restarts it from onExit.
+      await other.rc('core/quit').catch(() => undefined)
+      for (let i = 0; i < 100 && other.running; i++) await new Promise((resolve) => setTimeout(resolve, 50))
+      expect(other.running).toBe(false)
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      expect(exits).toHaveLength(1)
+    } finally {
+      await other.stop()
+    }
+  }, 30000)
+
+  it('three failed attempts end in the same error and never call onExit', async () => {
+    // An rclone that can not start: node exits at once on the `rcd` argument. A preload script counts the launches.
+    const counter = path.join(tmp, 'count-launch.cjs')
+    const launches = path.join(tmp, 'launches.txt')
+    writeFileSync(counter, `require('fs').appendFileSync(${JSON.stringify(launches)}, 'x')`)
+    writeFileSync(launches, '')
+    const ownConf = path.join(tmp, 'never-starts.conf')
+    writeFileSync(ownConf, '')
+    const exits: (number | null)[] = []
+    const other = new RcloneDaemon({
+      configPath: ownConf,
+      rclonePath: process.execPath,
+      env: { NODE_OPTIONS: `--require ${counter}` },
+      onExit: (code) => exits.push(code)
+    })
+    await expect(other.start()).rejects.toThrow('rclone rcd 가 시작 직후 종료되었습니다.')
+    expect(readFileSync(launches, 'utf8')).toBe('xxx')
+    expect(other.running).toBe(false)
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    expect(exits).toEqual([])
+  }, 30000)
 })
 
 describe('setup', () => {
