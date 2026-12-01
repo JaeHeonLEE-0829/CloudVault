@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react'
-import type { BackupState, DirEntry, MountState, SetupStatus, SubscriptionState, Usage } from '../../../shared/types'
+import type {
+  BackupState,
+  DirEntry,
+  MountState,
+  SetupStatus,
+  SubscriptionState,
+  TransferState,
+  Usage
+} from '../../../shared/types'
 import { call, pathForFile } from '../api'
 import { formatBytes, formatCount, formatDateTime, percent } from '../format'
 import { SubscriptionCard } from '../subscription'
@@ -31,9 +39,21 @@ type Props = {
   active: boolean
   subscription: Live<SubscriptionState>
   backup: Live<BackupState>
+  /** Applies the transfer state an enqueue returns. */
+  setTransfers: (s: TransferState) => void
+  goTransfers: () => void
 }
 
-export default function VaultScreen({ status, statusError, goSetup, active, subscription, backup }: Props) {
+export default function VaultScreen({
+  status,
+  statusError,
+  goSetup,
+  active,
+  subscription,
+  backup,
+  setTransfers,
+  goTransfers
+}: Props) {
   let body
   if (!status) {
     body = <StatusUnavailable error={statusError} onGoSetup={goSetup} />
@@ -57,7 +77,7 @@ export default function VaultScreen({ status, statusError, goSetup, active, subs
           <UsageCard />
         </div>
         <SubscriptionCard sub={subscription} backup={backup} />
-        <Browser />
+        <Browser setTransfers={setTransfers} goTransfers={goTransfers} />
       </>
     )
   }
@@ -234,9 +254,9 @@ type Listing =
   | { status: 'error'; message: string }
   | { status: 'loaded'; entries: DirEntry[] }
 
-// 'started': main resolves as soon as the copy has been handed to the background, not when it is done.
-type DownloadNote = { name: string; path: string; phase: 'busy' | 'started' | 'cancelled' | 'error'; detail?: string }
-type UploadNote = { phase: 'busy' | 'started' | 'error'; count: number; dest: string; jobs?: number; detail?: string }
+// 'queued': the transfer queue has taken it; the transfers screen shows how it goes.
+type DownloadNote = { name: string; path: string; phase: 'busy' | 'queued' | 'cancelled' | 'error'; detail?: string }
+type UploadNote = { phase: 'busy' | 'queued' | 'error'; count: number; dest: string; detail?: string }
 
 const collator = new Intl.Collator('ko', { numeric: true, sensitivity: 'base' })
 const ROW_HEIGHT = 38
@@ -245,7 +265,7 @@ const folderLabel = (path: string): string => (path === '' ? '보관함 맨 위'
 
 const hasFiles = (e: DragEvent): boolean => Array.from(e.dataTransfer.types).includes('Files')
 
-function Browser() {
+function Browser({ setTransfers, goTransfers }: { setTransfers: (s: TransferState) => void; goTransfers: () => void }) {
   const [path, setPath] = useState('')
   const [listing, setListing] = useState<Listing>({ status: 'loading' })
   const [download, setDownload] = useState<DownloadNote | null>(null)
@@ -284,8 +304,10 @@ function Browser() {
     const base = { name: entry.name, path: entry.path }
     setDownload({ ...base, phase: 'busy' })
     try {
-      const r = await call('vault:download', { path: entry.path, isDir: entry.isDir })
-      setDownload({ ...base, phase: r.saved ? 'started' : 'cancelled', detail: r.path })
+      // Main asks for the folder to download into; null when the user closes that dialog.
+      const next = await call('transfer:enqueueDownload', { items: [{ path: entry.path, isDir: entry.isDir }] })
+      if (next) setTransfers(next)
+      setDownload({ ...base, phase: next ? 'queued' : 'cancelled' })
     } catch (e) {
       setDownload({ ...base, phase: 'error', detail: errorMessage(e) })
     }
@@ -333,8 +355,8 @@ function Browser() {
     }
     setUpload({ phase: 'busy', count: localPaths.length, dest })
     try {
-      const r = await call('vault:upload', { localPaths, destPath: dest })
-      setUpload({ phase: 'started', count: localPaths.length, dest, jobs: r.jobs })
+      setTransfers(await call('transfer:enqueueUpload', { localPaths, vaultFolder: dest }))
+      setUpload({ phase: 'queued', count: localPaths.length, dest })
     } catch (err) {
       setUpload({ phase: 'error', count: localPaths.length, dest, detail: errorMessage(err) })
     }
@@ -453,11 +475,15 @@ function Browser() {
             <Spinner /> {formatCount(upload.count)}개 항목의 올리기를 준비하는 중…
           </p>
         )}
-        {upload?.phase === 'started' && (
-          <p className="msg msg-ok">
-            {formatCount(upload.count)}개 항목을 ‘{folderLabel(upload.dest)}’에 올리기 시작했습니다. 크기에 따라 시간이 걸리며,
-            끝난 뒤 ‘새로 고침’을 누르면 목록에 나타납니다.
-          </p>
+        {upload?.phase === 'queued' && (
+          <div className="row">
+            <p className="msg msg-ok">
+              ‘{folderLabel(upload.dest)}’에 올릴 {formatCount(upload.count)}개 항목을 전송 목록에 넣었습니다.
+            </p>
+            <Button small variant="link" onClick={goTransfers}>
+              전송 보기
+            </Button>
+          </div>
         )}
         {upload?.phase === 'error' && <ErrorText>올리지 못했습니다: {upload.detail}</ErrorText>}
 
@@ -466,15 +492,15 @@ function Browser() {
             <Spinner /> ‘{download.name}’ — 폴더를 고르는 창이 뜨면 저장할 폴더를 골라 주세요.
           </p>
         )}
-        {download?.phase === 'started' && (
-          <p className="msg msg-ok">
-            ‘{download.name}’ 내려받기를 시작했습니다{download.detail ? ` → ${download.detail}` : ''}. 크기에 따라 시간이 걸리며,
-            다 받기 전에는 파일이 일부만 보일 수 있습니다.
-          </p>
+        {download?.phase === 'queued' && (
+          <div className="row">
+            <p className="msg msg-ok">‘{download.name}’ 내려받기를 전송 목록에 넣었습니다.</p>
+            <Button small variant="link" onClick={goTransfers}>
+              전송 보기
+            </Button>
+          </div>
         )}
-        {download?.phase === 'cancelled' && (
-          <p className="msg">폴더를 고르지 않아 ‘{download.name}’ 내려받기를 시작하지 않았습니다.</p>
-        )}
+        {download?.phase === 'cancelled' && <p className="msg">폴더를 고르지 않아 내려받기를 시작하지 않았습니다.</p>}
         {download?.phase === 'error' && (
           <ErrorText>
             ‘{download.name}’을(를) 내려받지 못했습니다: {download.detail}

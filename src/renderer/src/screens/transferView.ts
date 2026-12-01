@@ -1,0 +1,209 @@
+// What the transfers screen shows: the text and numbers of a batch's row, its buttons, the notices above the
+// list, the menu note and the check of the speed-limit fields. Pure functions, so they can be tested without
+// a window; TransfersScreen.tsx draws them.
+import type { TransferBatch, TransferState } from '../../../shared/types'
+import { formatCount } from '../format'
+import type { Tone } from '../ui'
+
+export type BatchAction = 'moveToFront' | 'cancel' | 'choose' | 'retry'
+
+export const ACTION_LABEL: Record<BatchAction, string> = {
+  moveToFront: '맨 앞으로',
+  cancel: '취소',
+  choose: '선택하기',
+  retry: '다시 시도'
+}
+
+/** Shown under a failed batch: a 'keepBoth' file whose new name another file took is not fixed by a retry. */
+export const RETRY_HINT = '다시 시도해도 같은 파일이 남으면 그 파일을 다시 넣어 주세요.'
+
+/** Names shown in the conflict dialog and next to [다시 시도]. */
+const CONFLICT_NAMES = 10
+const FAILED_NAMES = 5
+
+/** Sent share of the planned bytes, 0..100. A batch with nothing to send is complete. */
+export function batchPercent(b: TransferBatch): number {
+  if (b.plannedBytes <= 0) return 100
+  return Math.min(100, Math.max(0, (b.doneBytes / b.plannedBytes) * 100))
+}
+
+/** '120/193개': files sent / files the batch has to send (what it picked, less what it skipped). */
+export function filesText(b: TransferBatch): string {
+  return `${formatCount(b.doneFiles)}/${formatCount(Math.max(0, b.plannedFiles - b.skipped))}개`
+}
+
+/** The numbers mean something once the first pre-check has fixed them. */
+export function showsProgress(b: TransferBatch): boolean {
+  return b.scannedAt !== undefined
+}
+
+/** Every file the batch picked was already there. */
+function allSkipped(b: TransferBatch): boolean {
+  return b.plannedFiles > 0 && b.skipped === b.plannedFiles
+}
+
+export function statusText(b: TransferBatch): string {
+  switch (b.status) {
+    case 'waiting':
+      return '대기 중'
+    case 'scanning':
+      return b.checking ? `같은 파일인지 확인하는 중 (${formatCount(b.checking.done)}/${formatCount(b.checking.total)})` : '확인 중…'
+    case 'asking':
+      return `답 필요: 같은 이름 ${formatCount(b.conflicts?.length ?? 0)}개`
+    case 'running':
+      return '진행 중'
+    case 'done':
+      return allSkipped(b) ? '건너뜀 (이미 있음)' : '완료'
+    case 'failed': {
+      const head = b.failed > 0 ? `실패 ${formatCount(b.failed)}개` : '실패'
+      const why = b.error || b.failedNames[0]
+      return why ? `${head}: ${why}` : head
+    }
+    case 'cancelled':
+      return '취소됨'
+  }
+}
+
+const STATUS_TONE: Record<TransferBatch['status'], Tone> = {
+  waiting: 'neutral',
+  scanning: 'info',
+  asking: 'warn',
+  running: 'info',
+  done: 'ok',
+  failed: 'danger',
+  cancelled: 'neutral'
+}
+
+export function statusTone(b: TransferBatch): Tone {
+  return STATUS_TONE[b.status]
+}
+
+export function batchActions(b: TransferBatch): BatchAction[] {
+  switch (b.status) {
+    case 'waiting':
+      return ['moveToFront', 'cancel']
+    case 'scanning':
+    case 'running':
+      return ['cancel']
+    case 'asking':
+      return ['choose', 'cancel']
+    case 'failed':
+      return ['retry']
+    default:
+      return []
+  }
+}
+
+/** Every row has the same buttons, so each one says whose it is: '‘2024 여행’ 취소'. */
+export function actionAriaLabel(b: TransferBatch, action: BatchAction): string {
+  return `‘${b.name}’ ${ACTION_LABEL[action]}`
+}
+
+/** The waiting batch that runs next in each lane: [맨 앞으로] has nothing to do for it. */
+export function frontIds(s: TransferState): Set<string> {
+  const out = new Set<string>()
+  for (const dir of ['up', 'down'] as const) {
+    const next = s.batches.find((b) => b.direction === dir && b.status === 'waiting')
+    if (next) out.add(next.id)
+  }
+  return out
+}
+
+/** The first names of a list and how many more there are. */
+function preview(names: readonly string[], max: number, total = names.length): { names: string[]; more: number } {
+  const shown = names.slice(0, max)
+  return { names: shown, more: Math.max(0, total - shown.length) }
+}
+
+/** 'a, b, c, d, e 외 25개' — the failed files next to [다시 시도]; null when no name is known. */
+export function failedNamesText(b: TransferBatch): string | null {
+  if (b.failedNames.length === 0) return null
+  // The batch keeps only some names; `failed` is the true count when it is the larger one.
+  const p = preview(b.failedNames, FAILED_NAMES, Math.max(b.failed, b.failedNames.length))
+  return `실패한 파일: ${p.names.join(', ')}${p.more > 0 ? ` 외 ${formatCount(p.more)}개` : ''}`
+}
+
+/** The names the conflict dialog lists. */
+export function conflictPreview(conflicts: readonly string[] | undefined): { names: string[]; more: number } {
+  return preview(conflicts ?? [], CONFLICT_NAMES)
+}
+
+/** Shown at the top while a limit is set: '속도 제한 중: 올리기 5MB/s · 내려받기 10MB/s' (only the limited sides). */
+export function limitText(limits: TransferState['limits']): string | null {
+  const parts: string[] = []
+  if (limits.uploadMBps) parts.push(`올리기 ${limits.uploadMBps}MB/s`)
+  if (limits.downloadMBps) parts.push(`내려받기 ${limits.downloadMBps}MB/s`)
+  return parts.length ? `속도 제한 중: ${parts.join(' · ')}` : null
+}
+
+const pad = (n: number): string => String(n).padStart(2, '0')
+
+/** Epoch ms -> 'HH:MM', local time. */
+function clock(ms: number): string {
+  const d = new Date(ms)
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+/** Why the lanes stand still, shown above the list. */
+export function laneNotices(s: TransferState): { tone: Tone; text: string }[] {
+  const out: { tone: Tone; text: string }[] = []
+  const { up, down } = s.blocked
+  if (up === 'needs-login' || down === 'needs-login') {
+    out.push({
+      tone: 'warn',
+      text: 'Google 로그인이 만료되었습니다 — ‘연결 설정’에서 다시 로그인한 뒤 [계속]을 누르세요.'
+    })
+  }
+  if (up === 'waiting-quota') {
+    const next = s.quotaRetryAt !== undefined ? ` (다음 시도 ${clock(s.quotaRetryAt)})` : ''
+    out.push({ tone: 'warn', text: `오늘 올릴 수 있는 양을 다 썼습니다. 한도가 풀리면 저절로 이어집니다${next}.` })
+  }
+  if (s.paused) out.push({ tone: 'neutral', text: '일시정지됨' })
+  return out
+}
+
+/**
+ * The buttons at the top. [계속] lifts a pause and a blocked lane alike (it tries again at once), so it shows
+ * for either; [일시정지] shows whenever the queue is not paused.
+ */
+export function queueButtons(s: TransferState): { pause: boolean; resume: boolean; clear: boolean } {
+  const finished = s.batches.some((b) => b.status === 'done' || b.status === 'failed' || b.status === 'cancelled')
+  return {
+    pause: !s.paused,
+    resume: s.paused || !!s.blocked.up || !!s.blocked.down,
+    clear: finished
+  }
+}
+
+export type LimitInput = { ok: true; value: number | undefined } | { ok: false; error: string }
+
+const MIN_MBPS = 0.1
+const MAX_MBPS = 1000
+
+/** A speed-limit field: empty means no limit; anything else has to be a plain number of MB/s in range. */
+export function parseLimit(text: string): LimitInput {
+  const t = text.trim()
+  if (t === '') return { ok: true, value: undefined }
+  if (!/^(\d+(\.\d*)?|\.\d+)$/.test(t)) {
+    return { ok: false, error: '숫자로 적어 주세요. 제한하지 않으려면 칸을 비워 두세요.' }
+  }
+  const value = Number(t)
+  if (value < MIN_MBPS || value > MAX_MBPS) {
+    return { ok: false, error: '0.1에서 1000 사이로 적어 주세요. 제한하지 않으려면 칸을 비워 두세요.' }
+  }
+  return { ok: true, value }
+}
+
+/** The note beside '전송' in the menu: what needs the user comes first. */
+export function navNote(s: TransferState | null): { text: string; tone: Exclude<Tone, 'danger'> } | null {
+  if (!s) return null
+  const has = (status: TransferBatch['status']): boolean => s.batches.some((b) => b.status === status)
+  const { up, down } = s.blocked
+  if (has('asking')) return { text: '답 필요', tone: 'warn' }
+  if (up === 'needs-login' || down === 'needs-login') return { text: '로그인 필요', tone: 'warn' }
+  if (up === 'waiting-quota') return { text: '한도 대기', tone: 'warn' }
+  if (has('failed')) return { text: '실패 있음', tone: 'warn' }
+  if (s.paused) return { text: '일시정지', tone: 'neutral' }
+  if (has('running') || has('scanning')) return { text: '진행 중', tone: 'info' }
+  return null
+}

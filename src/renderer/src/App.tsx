@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { MigrationState, SetupStatus } from '../../shared/types'
-import { call } from './api'
+import type { Events, MigrationState, SetupStatus, TransferState } from '../../shared/types'
+import { call, subscribe } from './api'
 import { errorMessage, useAction } from './useAction'
 import { useLive } from './useLive'
 import { Button, ErrorText, cx } from './ui'
@@ -9,20 +9,24 @@ import SetupScreen from './screens/SetupScreen'
 import MigrationScreen from './screens/MigrationScreen'
 import VerifyScreen from './screens/VerifyScreen'
 import VaultScreen from './screens/VaultScreen'
+import TransfersScreen from './screens/TransfersScreen'
+import { navNote as transfersNote } from './screens/transferView'
 
-type ScreenId = 'setup' | 'migration' | 'verify' | 'vault'
+type ScreenId = Events['app:navigate']['screen']
 
 const SCREENS: { id: ScreenId; label: string; hint: string }[] = [
   { id: 'setup', label: '연결 설정', hint: 'MEGA · Google Drive 로그인' },
   { id: 'migration', label: '이전', hint: 'MEGA에서 Google Drive로' },
   { id: 'verify', label: '검증', hint: '빠짐없이 옮겨졌는지 확인' },
-  { id: 'vault', label: '보관함', hint: '암호화 보관함 사용' }
+  { id: 'vault', label: '보관함', hint: '암호화 보관함 사용' },
+  { id: 'transfers', label: '전송', hint: '올리기 · 내려받기 목록' }
 ]
 
 // Stable loaders for useLive.
 const getMigration = (): Promise<MigrationState> => call('migration:get')
 const getSubscription = () => call('sub:get')
 const getBackup = () => call('backup:get')
+const getTransfers = (): Promise<TransferState> => call('transfer:get')
 
 function setupSteps(s: SetupStatus): boolean[] {
   return [s.hasSource, s.hasDrive, s.hasVault, s.recoveryKitSaved]
@@ -50,6 +54,8 @@ export default function App() {
   const migration = useLive('migration:update', getMigration)
   const subscription = useLive('sub:update', getSubscription)
   const backup = useLive('backup:update', getBackup)
+  // Kept here, not in the transfers screen: the menu note needs it before that screen is first opened.
+  const transfers = useLive('transfer:update', getTransfers)
 
   const show = useCallback((id: ScreenId) => {
     setScreen(id)
@@ -82,6 +88,16 @@ export default function App() {
   useEffect(() => {
     void reloadStatus()
   }, [reloadStatus])
+
+  // The tray menu and clicked notifications ask for a screen. It counts as the user's choice: the opening
+  // screen below must not replace it.
+  useEffect(
+    () =>
+      subscribe('app:navigate', ({ screen: id }) => {
+        if (SCREENS.some((s) => s.id === id)) navigate(id)
+      }),
+    [navigate]
+  )
 
   // Once, when both first answers are in: setup unfinished -> stay on setup,
   // otherwise open where the user's attention is most likely needed.
@@ -123,10 +139,12 @@ export default function App() {
       if (m.items.some((i) => i.status === 'error')) return { text: '실패 있음', tone: 'warn' }
       if (m.phase === 'finished') return { text: '완료', tone: 'ok' }
     }
+    if (id === 'transfers') return transfersNote(transfers.state)
     return null
   }
 
   const goSetup = useCallback(() => navigate('setup'), [navigate])
+  const goTransfers = useCallback(() => navigate('transfers'), [navigate])
 
   return (
     <div className="app">
@@ -204,7 +222,14 @@ export default function App() {
               active={screen === 'vault'}
               subscription={subscription}
               backup={backup}
+              setTransfers={transfers.set}
+              goTransfers={goTransfers}
             />
+          </div>
+        )}
+        {visited.has('transfers') && (
+          <div className="pane" hidden={screen !== 'transfers'}>
+            <TransfersScreen live={transfers} active={screen === 'transfers'} />
           </div>
         )}
       </main>
