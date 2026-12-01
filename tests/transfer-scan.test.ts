@@ -12,7 +12,14 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { RcloneDaemon } from '../src/main/rclone/daemon'
 import type { RcCaller } from '../src/main/rclone/client'
 import * as setup from '../src/main/setup'
-import { cryptcheckChecker, pairKey, scanBatch, type ContentChecker, type ContentPair } from '../src/main/transfer/scan'
+import {
+  cryptcheckChecker,
+  pairKey,
+  scanBatch,
+  type ContentChecker,
+  type ContentPair,
+  type ScanFile
+} from '../src/main/transfer/scan'
 import type { Settings, TransferBatch, TransferDirection } from '../src/shared/types'
 
 const guard = vi.hoisted(() => ({ roots: [] as string[], touched: [] as string[] }))
@@ -127,9 +134,22 @@ async function inVault(vaultPath: string, content: string, mtime?: Date): Promis
 }
 
 const sorted = (a: string[]): string[] => [...a].sort()
+const nfd = (s: string): string => s.normalize('NFD')
+const nfc = (s: string): string => s.normalize('NFC')
 
 const noCheck: ContentChecker = async () => {
   throw new Error('the content check must not run')
+}
+
+/** The real content check, recording the pairs it is asked about. */
+function recordingChecker(): { checker: ContentChecker; asked: ContentPair[][] } {
+  const asked: ContentPair[][] = []
+  const real = cryptcheckChecker(daemon.rc, checkTmp)
+  const checker: ContentChecker = (localRoot, vaultRoot, pairs, onProgress) => {
+    asked.push(pairs)
+    return real(localRoot, vaultRoot, pairs, onProgress)
+  }
+  return { checker, asked }
 }
 
 describe('pre-transfer scan', () => {
@@ -235,8 +255,6 @@ describe('pre-transfer scan', () => {
   }, 60000)
 
   it("a name that differs from the vault's only by Unicode normalization or letter case is the same file", async () => {
-    const nfd = (s: string): string => s.normalize('NFD')
-    const nfc = (s: string): string => s.normalize('NFC')
     expect(pairKey(`Mixed/${nfd('한글')}.TXT`)).toBe(`mixed/${nfc('한글')}.txt`)
 
     const dir = path.join(tmp, 't6', 'Mixed')
@@ -284,8 +302,6 @@ describe('pre-transfer scan', () => {
   it('two vault files that pair with one local file: only an unambiguous pair is compared, the other is a conflict', async () => {
     // The vault can hold names that differ only by normalization or case side by side; on the PC they are
     // one file. Each comparison must be against the right vault file, never decided for both at once.
-    const nfd = (s: string): string => s.normalize('NFD')
-    const nfc = (s: string): string => s.normalize('NFC')
     const out = path.join(tmp, 't17-out')
     await inVault(`dup/${nfc('사과.txt')}`, 'same', FIXED)
     await inVault(`dup/${nfd('사과.txt')}`, 'diff', FIXED)
@@ -293,14 +309,9 @@ describe('pre-transfer scan', () => {
     await inVault('dup/Photo.JPG', 'diff', FIXED)
     put(path.join(out, 'dup', nfc('사과.txt')), 'same', OLD)
     put(path.join(out, 'dup', 'photo.jpg'), 'same', OLD)
-    const asked: ContentPair[][] = []
-    const real = cryptcheckChecker(daemon.rc, checkTmp)
-    const recording: ContentChecker = (localRoot, vaultRoot, pairs, onProgress) => {
-      asked.push(pairs)
-      return real(localRoot, vaultRoot, pairs, onProgress)
-    }
+    const { checker, asked } = recordingChecker()
 
-    const r = await scanBatch(daemon.rc, 'gcrypt', batch('down', ['dup'], out), recording)
+    const r = await scanBatch(daemon.rc, 'gcrypt', batch('down', ['dup'], out), checker)
 
     // The exact name is the pair that gets compared; the other spelling is asked about.
     expect(r.identical).toContain(`dup/${nfc('사과.txt')}`)
@@ -317,6 +328,97 @@ describe('pre-transfer scan', () => {
       expect(new Set(pairs.map((p) => p.local)).size).toBe(pairs.length)
       for (const p of pairs) if (p.local !== p.vault) expect(vaultNames.has(p.local)).toBe(false)
     }
+  }, 60000)
+
+  it('two sending files whose names differ only by normalization or case: one is classified normally, the other is a conflict', async () => {
+    // Sent as two new files, NFC and NFD would sit side by side on NTFS, and one case spelling would
+    // overwrite the other.
+    const out = path.join(tmp, 't20-out')
+    fs.mkdirSync(out)
+    await inVault(`dup2/${nfc('사과.txt')}`, 'one')
+    await inVault(`dup2/${nfd('사과.txt')}`, 'two')
+    await inVault('dup2/Photo.JPG', 'one')
+    await inVault('dup2/PHOTO.jpg', 'two')
+
+    const r = await scanBatch(daemon.rc, 'gcrypt', batch('down', ['dup2'], out), noCheck)
+
+    const fileOf = (rel: string): ScanFile => r.groups.flatMap((g) => g.files).find((f) => f.rel === rel)!
+    for (const spellings of [
+      [`dup2/${nfc('사과.txt')}`, `dup2/${nfd('사과.txt')}`],
+      ['dup2/Photo.JPG', 'dup2/PHOTO.jpg']
+    ]) {
+      const kept = spellings.filter((s) => r.newFiles.includes(s))
+      const other = spellings.filter((s) => r.conflicts.includes(s))
+      expect(kept).toHaveLength(1)
+      expect(other).toHaveLength(1)
+      // The other spelling is written where the classified one goes, so "replace" overwrites that one file
+      // and "keep both" names its copy after it. In an empty folder that is the classified file's own name.
+      expect('dstRel' in fileOf(kept[0])).toBe(false)
+      expect(fileOf(other[0]).dstRel).toBe(kept[0])
+    }
+    expect(r.newFiles).toHaveLength(2)
+    expect(r.totalFiles).toBe(4)
+  }, 60000)
+
+  it('every receiving folder that pairs with a picked folder is read', async () => {
+    const dir = path.join(tmp, 't21', 'Mixed')
+    put(path.join(dir, 'a.txt'), 'aaa', FIXED)
+    put(path.join(dir, 'b.txt'), 'bbb', FIXED)
+    await inVault('t21/Mixed/a.txt', 'aaa', FIXED)
+    await inVault('t21/mixed/b.txt', 'bbb', FIXED)
+
+    const r = await scanBatch(daemon.rc, 'gcrypt', batch('up', [dir], 't21'), noCheck)
+
+    expect(sorted(r.identical)).toEqual(['Mixed/a.txt', 'Mixed/b.txt'])
+    expect(r.newFiles).toEqual([])
+    expect(sorted(r.existing)).toEqual(['Mixed/a.txt', 'mixed/b.txt'])
+    // A file that pairs is written where its counterpart is.
+    expect(r.groups[0].files.find((f) => f.rel === 'Mixed/b.txt')?.dstRel).toBe('mixed/b.txt')
+  }, 60000)
+
+  it('a new file inside a folder that exists on the receiving side under another spelling gets a dstRel with that spelling', async () => {
+    const root = path.join(tmp, 't18')
+    const dir = path.join(root, 'Mixed')
+    put(path.join(dir, 'new.txt'), 'new')
+    put(path.join(dir, 'Sub', 'deep.txt'), 'deep')
+    fs.mkdirSync(path.join(dir, 'emptyA'), { recursive: true })
+    fs.mkdirSync(path.join(dir, 'There'), { recursive: true })
+    fs.mkdirSync(path.join(dir, 'Sub', 'hollow'), { recursive: true })
+    const plain = put(path.join(root, 'plain.txt'), 'plain')
+    await inVault('t18/mixed/old.txt', 'old')
+    await inVault('t18/mixed/sub/x.txt', 'x')
+    await daemon.rc('operations/mkdir', { fs: 'gcrypt:', remote: 't18/mixed/there' })
+
+    const r = await scanBatch(daemon.rc, 'gcrypt', batch('up', [dir, plain], 't18'), noCheck)
+
+    expect(sorted(r.newFiles)).toEqual(['Mixed/Sub/deep.txt', 'Mixed/new.txt', 'plain.txt'])
+    const files = r.groups[0].files
+    expect(files.find((f) => f.rel === 'Mixed/new.txt')?.dstRel).toBe('mixed/new.txt')
+    expect(files.find((f) => f.rel === 'Mixed/Sub/deep.txt')?.dstRel).toBe('mixed/sub/deep.txt')
+    // Nothing to follow on the receiving side: no dstRel at all.
+    expect('dstRel' in files.find((f) => f.rel === 'plain.txt')!).toBe(false)
+    // Empty folders by the same rule; `There` already exists as `there`.
+    expect(sorted(r.groups[0].emptyDirs)).toEqual(['mixed/emptyA', 'mixed/sub/hollow'])
+  }, 60000)
+
+  it('an unpicked vault file whose name differs only by case does not make a picked download identical', async () => {
+    // The comparison's file list names the PC spelling too, which would also admit the unpicked vault file
+    // of that spelling; rclone could compare against it and answer for the picked one.
+    const out = path.join(tmp, 't19-out')
+    await inVault('t19/x.txt', 'diff', FIXED)
+    await inVault('t19/X.TXT', 'same', FIXED)
+    await inVault('t19/docs/a.txt', 'diff', FIXED)
+    await inVault('t19/Docs/a.txt', 'same', FIXED)
+    put(path.join(out, 'X.TXT'), 'same', OLD)
+    put(path.join(out, 'Docs', 'a.txt'), 'same', OLD)
+    const { checker, asked } = recordingChecker()
+
+    const r = await scanBatch(daemon.rc, 'gcrypt', batch('down', ['t19/x.txt', 't19/docs'], out), checker)
+
+    expect(r.identical).toEqual([])
+    expect(sorted(r.conflicts)).toEqual(['docs/a.txt', 'x.txt'])
+    // Neither pair reaches a comparison in which the unpicked file could stand in.
+    expect(asked.flat()).toEqual([])
   }, 60000)
 
   it('a picked item that no longer exists is reported as missing, and the rest is scanned', async () => {
