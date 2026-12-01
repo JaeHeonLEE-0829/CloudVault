@@ -312,7 +312,10 @@
   - `a batch whose job can no longer be followed because rclone restarted is run again, not failed` (진행 중 `daemon.restart()` → `done`)
   - `a locked local file fails alone and its name is in failedNames; the other files arrive` (Review Focus 3)
   - `a locked file in the local download folder fails alone and keeps its old content` (Review Focus 5)
-  - `setLimits applies the rate to rclone and keeps it in the state`
+  - `setLimits applies the rate to rclone and keeps it in the state` (올리기와 내려받기에 서로 다른 값을 주고 rclone 에서 둘 다 읽어 확인한다 — 두 값이 뒤바뀌면 드러나게)
+  - `moveToFront on the batch that is already first in its lane changes nothing` (`tests/transfer-state.test.ts` — 배열 순서가 그대로다)
+  - `a batch still tells the user it ended when saving its final state fails` (마지막 상태 저장이나 `'update'` 리스너가 던져도 `notify` 는 한 번 불린다)
+  - `retry starts from clean failure numbers` (다시 시도한 묶음이 사전 확인이나 질문에서 멈춰 있는 동안 지난 실행의 `failed`·`failedNames`·`error` 가 보이지 않는다)
 - [ ] **Step 2: FAIL 확인**
 - [ ] **Step 3: 구현**
   - 오류 분류는 `classifyError` 를 import 해서 쓴다 (작업의 `error` 와 `core/stats` 의 `lastError` 둘 다 본다 — `copyJob` 과 같은 방식):
@@ -322,6 +325,11 @@
     - 그 밖 → Task 4 대로 (`failed` + [다시 시도]).
   - 작업을 더는 따라갈 수 없으면(`job/status` 가 연달아 실패 — 데몬이 다시 뜸) 그 묶음을 `waiting` 으로 되돌려 다시 돌린다.
   - 취소·일시정지는 작업 폴링의 '멈춰야 하나' 검사로 한다 (`job/stop` 후 작업이 끝날 때까지 기다린다). 취소된 묶음의 숫자는 그때까지 보낸 것을 그대로 둔다.
+  - 앞 단계 검토에서 넘어온 것 (이 Task 가 건드리는 자리라 여기서 고친다):
+    - `src/main/transfer/state.ts` 의 `moveToFront`: 이미 그 줄의 첫 대기 묶음이면 입력 그대로 돌려준다 (지금은 배열 안에서 자리를 옮겨 화면 목록이 흔들린다).
+    - `settle()`: 마지막 상태의 저장이나 리스너가 던져도 `notify` 를 부른다 (`try { changed() } finally { notify }` — 마지막 상태 가지는 `notify` 를 한 번만 부른다).
+    - `retry`: `policy` 와 `keepBothNames` 는 그대로 두고, `failed`·`failedNames`·`error`·`finishedAt` 은 비우고 대기로 돌린다.
+  - `queue.ts` 가 이미 700줄을 넘는다. 이 Task 에서 더하는 것 중 스스로 완결된 조각(예: rclone 오류 → 줄 막기 판단)은 `src/main/transfer/` 아래 작은 모듈로 두고 보고서에 적는다.
   - 잠긴 파일 테스트: Node 는 파일을 '공유 없이' 열 수 없다. 자식 PowerShell 프로세스가 `[IO.File]::Open($p, 'Open', 'Read', 'None')` 으로 잡고 있게 한다 (테스트가 끝나면 그 프로세스를 죽인다).
 - [ ] **Step 4: PASS 확인** + 전체 `npx vitest run` + tsc
 
