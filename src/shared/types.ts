@@ -175,6 +175,64 @@ export type BackupState = {
   error?: string
 }
 
+export type TransferDirection = 'up' | 'down'
+export type TransferStatus = 'waiting' | 'scanning' | 'asking' | 'running' | 'done' | 'failed' | 'cancelled'
+export type ConflictPolicy = 'replace' | 'skip' | 'keepBoth'
+
+/**
+ * One upload or download request (one drop / one pick).
+ *
+ * `sources`: upload = absolute local paths; download = paths inside the vault ('/' separated, relative to the
+ * vault root). `target`: upload = vault folder ('' for the root); download = local folder.
+ * Keys of `conflicts` and `keepBothNames` are paths relative to the batch ('/' separated).
+ *
+ * Counters:
+ * - plannedFiles: files inside what was picked. Fixed at the first pre-check (`scannedAt`), never changes.
+ * - plannedBytes: bytes this batch has to send = new files + overlapping files. Shrinks by the overlapping
+ *   files when the user chooses 'skip'.
+ * - doneFiles / doneBytes: what this batch has sent so far (counted across restarts).
+ * - skipped: files that were already identical at the first pre-check + overlaps the user chose to skip.
+ * - failed: files that had to be sent but were not when the batch ended.
+ * - For a finished batch: plannedFiles === doneFiles + skipped + failed.
+ */
+export type TransferBatch = {
+  id: string
+  direction: TransferDirection
+  sources: string[]
+  target: string
+  name: string
+  status: TransferStatus
+  policy?: ConflictPolicy
+  conflicts?: string[]
+  keepBothNames?: Record<string, string>
+  scannedAt?: number
+  plannedFiles: number
+  plannedBytes: number
+  doneFiles: number
+  doneBytes: number
+  skipped: number
+  failed: number
+  failedNames: string[]
+  speed: number
+  eta: number | null
+  checking?: { done: number; total: number }
+  error?: string
+  createdAt: number
+  startedAt?: number
+  finishedAt?: number
+}
+
+export type LaneBlock = 'needs-login' | 'waiting-quota'
+
+/** Content of transfers.json. Speed limits live here only (not in settings.json). */
+export type TransferState = {
+  batches: TransferBatch[]
+  paused: boolean
+  blocked: { up?: LaneBlock; down?: LaneBlock }
+  quotaRetryAt?: number
+  limits: { uploadMBps?: number; downloadMBps?: number }
+}
+
 export type Settings = {
   /** Files migrated at the same time (default 8). */
   transfers?: number
