@@ -167,19 +167,29 @@ export async function promoteRemote(rc: RcCaller, from: string, to: string): Pro
 type GoogleCreds = { clientId: string; clientSecret: string; refreshToken: string }
 type AskExpiry = (c: GoogleCreds) => Promise<DriveLoginExpiry>
 
-const EXPIRY_REMEMBERED_MS = 10 * 60 * 1000
+/** How long Google's answer is kept. */
+const ANSWER_REMEMBERED_MS = 10 * 60 * 1000
+/** How long a question that got no answer is kept: long enough not to ask at every click while offline. */
+const FAILURE_REMEMBERED_MS = 30 * 1000
 
 /**
  * Wraps `ask` so that Google is asked about one sign-in at most once per ten minutes, however often the setup
- * screen is opened. A new sign-in (another refresh token) is asked about at once.
+ * screen is opened. A question that got no answer ('unknown': offline at Windows sign-in, a timeout) is asked
+ * again after 30 seconds. Questions that come while one is on its way share it. A new sign-in (another refresh
+ * token) is asked about at once.
  */
 export function rememberExpiry(ask: AskExpiry = askRefreshExpiry, now: () => number = Date.now): AskExpiry {
-  let last: { key: string; at: number; answer: Promise<DriveLoginExpiry> } | undefined
+  type Entry = { key: string; at: number; answer: Promise<DriveLoginExpiry>; result?: DriveLoginExpiry }
+  let last: Entry | undefined
+  const kept = (e: Entry): number => (e.result?.kind === 'unknown' ? FAILURE_REMEMBERED_MS : ANSWER_REMEMBERED_MS)
   return (c) => {
     // A hash, so that no further copy of the token is kept.
     const key = createHash('sha256').update(`${c.clientId}\n${c.refreshToken}`).digest('hex')
-    if (!last || last.key !== key || now() - last.at >= EXPIRY_REMEMBERED_MS) {
-      last = { key, at: now(), answer: ask(c) }
+    if (!last || last.key !== key || now() - last.at >= kept(last)) {
+      const entry: Entry = { key, at: now(), answer: ask(c).catch((): DriveLoginExpiry => ({ kind: 'unknown' })) }
+      // Only the entry itself is marked, so a late result can not shorten a newer question.
+      void entry.answer.then((r) => (entry.result = r))
+      last = entry
     }
     return last.answer
   }

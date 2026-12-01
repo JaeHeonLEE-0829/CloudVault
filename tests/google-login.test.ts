@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { askRefreshExpiry, maskClientId, refreshExpiry } from '../src/main/google-login'
 import { driveConnection, rememberExpiry, type Dump } from '../src/main/setup'
 import type { DriveLoginExpiry, Settings } from '../src/shared/types'
@@ -48,12 +48,20 @@ describe('refreshExpiry', () => {
     expect(refreshExpiry(PRODUCTION_ANSWER, 1_000_000)).toEqual({ kind: 'none' })
   })
 
+  it('an invalid_grant answer means the sign-in has expired', () => {
+    expect(refreshExpiry({ error: 'invalid_grant', error_description: 'Token has been expired or revoked.' }, 1)).toEqual({
+      kind: 'expired'
+    })
+  })
+
   it('an error answer or a broken value is unknown', () => {
     const unknown = { kind: 'unknown' }
-    expect(refreshExpiry({ error: 'invalid_grant', error_description: 'Token has been expired or revoked.' }, 1)).toEqual(
+    // Errors other than invalid_grant say nothing about the sign-in itself.
+    expect(refreshExpiry({ error: 'invalid_client', error_description: 'Unauthorized' }, 1)).toEqual(unknown)
+    expect(refreshExpiry({ error: 'invalid_request', error_description: 'Missing required parameter: refresh_token' }, 1)).toEqual(
       unknown
     )
-    expect(refreshExpiry({ error: 'invalid_client', error_description: 'Unauthorized' }, 1)).toEqual(unknown)
+    expect(refreshExpiry({ error: { code: 503, message: 'Backend Error' } }, 1)).toEqual(unknown)
     expect(refreshExpiry(undefined, 1)).toEqual(unknown)
     expect(refreshExpiry(null, 1)).toEqual(unknown)
     expect(refreshExpiry('<html>Bad Gateway</html>', 1)).toEqual(unknown)
@@ -102,6 +110,34 @@ describe('askRefreshExpiry', () => {
     )
     expect(r).toEqual({ kind: 'unknown' })
   })
+
+  it('gives up on Google after five seconds and cancels the request', async () => {
+    vi.useFakeTimers()
+    try {
+      let signal: AbortSignal | undefined
+      let settled = false
+      const r = askRefreshExpiry(
+        { clientId: CLIENT_ID, clientSecret: CLIENT_SECRET, refreshToken: REFRESH_TOKEN },
+        () => 5000,
+        // Like fetch: no answer, and a rejection once the request is aborted.
+        (_url, _form, s) =>
+          new Promise((_resolve, reject) => {
+            signal = s
+            s.addEventListener('abort', () => reject(s.reason))
+          })
+      ).then((x) => {
+        settled = true
+        return x
+      })
+      await vi.advanceTimersByTimeAsync(4999)
+      expect(settled).toBe(false)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(await r).toEqual({ kind: 'unknown' })
+      expect(signal?.aborted).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
 
 const SETTINGS: Settings = {
@@ -133,8 +169,8 @@ function driveDump(over: Record<string, string> = {}, refreshToken = REFRESH_TOK
   }
 }
 
-/** A stand-in for askRefreshExpiry that counts the questions and answers 'none'. */
-function fakeGoogle(): {
+/** A stand-in for askRefreshExpiry that counts the questions and gives `answers` in turn, then 'none'. */
+function fakeGoogle(answers: DriveLoginExpiry[] = []): {
   ask: (c: { clientId: string; clientSecret: string; refreshToken: string }) => Promise<DriveLoginExpiry>
   asked: { clientId: string; clientSecret: string; refreshToken: string }[]
 } {
@@ -143,7 +179,7 @@ function fakeGoogle(): {
     asked,
     ask: async (c) => {
       asked.push(c)
-      return { kind: 'none' }
+      return answers[asked.length - 1] ?? { kind: 'none' }
     }
   }
 }
@@ -177,9 +213,21 @@ describe('driveConnection', () => {
     expect(google.asked).toEqual([])
   })
 
-  it('is unknown without asking when the stored token holds no refresh token', async () => {
+  it('is unknown without asking when the stored token is broken', async () => {
     const google = fakeGoogle()
     const c = await driveConnection(driveDump({ token: '{"access_token":"ya29.x"' }), SETTINGS, google.ask)
+    expect(c.driveLoginExpiry).toEqual({ kind: 'unknown' })
+    expect(google.asked).toEqual([])
+  })
+
+  it('is unknown without asking when the stored token holds no refresh token', async () => {
+    const google = fakeGoogle()
+    const token = JSON.stringify({
+      access_token: 'ya29.a0-access-token',
+      token_type: 'Bearer',
+      expiry: '2026-12-01T23:27:00.0000000+09:00'
+    })
+    const c = await driveConnection(driveDump({ token }), SETTINGS, google.ask)
     expect(c.driveLoginExpiry).toEqual({ kind: 'unknown' })
     expect(google.asked).toEqual([])
   })
@@ -208,11 +256,41 @@ describe('rememberExpiry', () => {
     expect(google.asked.length).toBe(2)
   })
 
-  it('asks once for questions that come in together', async () => {
-    const google = fakeGoogle()
-    const expiry = rememberExpiry(google.ask, () => 0)
-    await Promise.all([expiry(creds), expiry(creds)])
+  it('asks again after a failed question', async () => {
+    const google = fakeGoogle([{ kind: 'unknown' }, { kind: 'none' }])
+    let t = 0
+    const expiry = rememberExpiry(google.ask, () => t)
+    expect(await expiry(creds)).toEqual({ kind: 'unknown' })
+    // Not at every click while the PC is offline...
+    t = 29_999
+    expect(await expiry(creds)).toEqual({ kind: 'unknown' })
     expect(google.asked.length).toBe(1)
+    // ...but soon after, and the real answer is then kept for ten minutes.
+    t = 30_000
+    expect(await expiry(creds)).toEqual({ kind: 'none' })
+    expect(google.asked.length).toBe(2)
+    t = 30_000 + 9 * 60_000
+    expect(await expiry(creds)).toEqual({ kind: 'none' })
+    expect(google.asked.length).toBe(2)
+  })
+
+  it('keeps an expired sign-in as an answer for ten minutes', async () => {
+    const google = fakeGoogle([{ kind: 'expired' }])
+    let t = 0
+    const expiry = rememberExpiry(google.ask, () => t)
+    await expiry(creds)
+    t = 9 * 60_000
+    expect(await expiry(creds)).toEqual({ kind: 'expired' })
+    expect(google.asked.length).toBe(1)
+  })
+
+  it('asks once for questions that come in together', async () => {
+    for (const answer of [{ kind: 'none' }, { kind: 'unknown' }] as DriveLoginExpiry[]) {
+      const google = fakeGoogle([answer])
+      const expiry = rememberExpiry(google.ask, () => 0)
+      await Promise.all([expiry(creds), expiry(creds)])
+      expect(google.asked.length).toBe(1)
+    }
   })
 
   it('asks at once after a new sign-in', async () => {

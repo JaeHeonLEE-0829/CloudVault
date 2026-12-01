@@ -220,8 +220,12 @@ function formatMonthDayTime(ms: number): string {
 
 /** What Google answered about how long the sign-in lasts. Warns from three days before it runs out. */
 function LoginExpiry({ expiry }: { expiry: NonNullable<DriveConnection['driveLoginExpiry']> }) {
-  if (expiry.kind === 'none') return <>기한 없음</>
+  // Google's refresh answer named no expiry: that is what is shown, not a promise that it never runs out.
+  if (expiry.kind === 'none') return <>만료 기한 없음 (Google 응답 기준)</>
   if (expiry.kind === 'unknown') return <span className="muted">확인하지 못했습니다</span>
+  if (expiry.kind === 'expired') {
+    return <span className="msg-warn">로그인이 만료되었습니다 — ‘Google 다시 로그인’을 눌러 주세요</span>
+  }
   return (
     <span className={cx(expiry.at - Date.now() <= 3 * DAY_MS && 'msg-warn')}>
       {formatMonthDayTime(expiry.at)} 에 만료 — 그 전에 ‘Google 다시 로그인’을 눌러 주세요

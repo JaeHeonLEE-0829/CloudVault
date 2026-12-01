@@ -2,8 +2,15 @@
 
 export type RemoteInfo = { name: string; type: string }
 
-/** Whether the Google sign-in runs out, as Google answers a refresh of it. */
-export type DriveLoginExpiry = { kind: 'none' } | { kind: 'expires'; at: number } | { kind: 'unknown' }
+/**
+ * Whether the Google sign-in runs out, as Google answers a refresh of it. 'expired': Google turned the refresh
+ * down (the sign-in has run out or was revoked). 'unknown': no usable answer.
+ */
+export type DriveLoginExpiry =
+  | { kind: 'none' }
+  | { kind: 'expires'; at: number }
+  | { kind: 'expired' }
+  | { kind: 'unknown' }
 
 export type SetupStatus = {
   rclonePath: string
@@ -20,7 +27,7 @@ export type SetupStatus = {
   driveClientMasked?: string
   /** When the last Google sign-in through this app finished (epoch ms). Missing for sign-ins made before it was kept. */
   driveLoggedInAt?: number
-  /** Whether the sign-in runs out, as Google answered when last asked (at most every ten minutes). */
+  /** Whether the sign-in runs out, as Google answered when last asked (an answer is kept ten minutes). */
   driveLoginExpiry?: DriveLoginExpiry
   /** The vault exists but holds nothing yet, so it may still be re-created with other passwords. */
   vaultResettable: boolean
