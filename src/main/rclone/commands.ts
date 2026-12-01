@@ -95,6 +95,10 @@ export type CopyOptions = {
   minSize?: number
   /** List each side in one go where the remote can (Google Drive): a few hundred requests instead of one per folder. */
   fastList?: boolean
+  /** Copy exactly the files named in this UTF-8 file (one path per line, relative to `srcFs`, taken verbatim). */
+  filesFromRaw?: string
+  /** Stats group the job's transfers are counted in. */
+  group?: string
 }
 
 export function buildCopy(o: CopyOptions): RcCommand {
@@ -114,10 +118,12 @@ export function buildCopy(o: CopyOptions): RcCommand {
     _async: true,
     _config: config
   }
-  const filter: Record<string, number> = {}
+  const filter: Record<string, unknown> = {}
   if (o.maxSize !== undefined) filter.MaxSize = Math.floor(o.maxSize)
   if (o.minSize !== undefined) filter.MinSize = Math.floor(o.minSize)
+  if (o.filesFromRaw !== undefined) filter.FilesFromRaw = [o.filesFromRaw]
   if (Object.keys(filter).length) params._filter = filter
+  if (o.group) params._group = o.group
   return { path: 'sync/copy', params }
 }
 
@@ -127,12 +133,24 @@ export function buildCopyFile(o: {
   dstFs: string
   dstRemote: string
   protectedRemotes: string[]
+  group?: string
 }): RcCommand {
   assertWritable(o.dstFs, o.protectedRemotes)
-  return {
-    path: 'operations/copyfile',
-    params: { srcFs: o.srcFs, srcRemote: o.srcRemote, dstFs: o.dstFs, dstRemote: o.dstRemote, _async: true }
+  const params: Record<string, unknown> = {
+    srcFs: o.srcFs,
+    srcRemote: o.srcRemote,
+    dstFs: o.dstFs,
+    dstRemote: o.dstRemote,
+    _async: true
   }
+  if (o.group) params._group = o.group
+  return { path: 'operations/copyfile', params }
+}
+
+/** Creates a folder (and its parents). Succeeds when it already exists. */
+export function buildMkdir(o: { fs: string; remote: string; protectedRemotes: string[] }): RcCommand {
+  assertWritable(o.fs, o.protectedRemotes)
+  return { path: 'operations/mkdir', params: { fs: o.fs, remote: o.remote } }
 }
 
 /**

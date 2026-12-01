@@ -1,15 +1,10 @@
-// Pre-transfer scan against a real `rclone rcd`, as in e2e.test.ts:
-//   gdrive (alias -> local folder)  plays Google Drive
-//   gcrypt (crypt -> gdrive:vault)  is the encrypted vault
-// Other local folders stand in for the user's PC. Files are put into the vault with a synchronous
-// operations/copyfile, which keeps their modification time.
+// Pre-transfer scan against a real `rclone rcd` with the fake cloud and vault of transfer-fixture.ts.
 //
 // node:fs is wrapped as in mount-asar.test.ts: a test can register a folder whose files must only be looked
 // at through rclone (inside Electron node:fs presents a *.asar file as a folder).
-import os from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import { RcloneDaemon } from '../src/main/rclone/daemon'
+import type { RcloneDaemon } from '../src/main/rclone/daemon'
 import type { RcCaller } from '../src/main/rclone/client'
 import * as setup from '../src/main/setup'
 import {
@@ -20,7 +15,8 @@ import {
   type ContentPair,
   type ScanFile
 } from '../src/main/transfer/scan'
-import type { Settings, TransferBatch, TransferDirection } from '../src/shared/types'
+import type { TransferBatch, TransferDirection } from '../src/shared/types'
+import { FIXED, OLD, openVault, put, settings, type VaultFixture } from './transfer-fixture'
 
 const guard = vi.hoisted(() => ({ roots: [] as string[], touched: [] as string[] }))
 
@@ -47,46 +43,22 @@ vi.mock('node:fs', async (importOriginal) => {
 // The test's own file handling uses the real fs.
 const fs = await vi.importActual<typeof import('node:fs')>('node:fs')
 
-const settings: Settings = {
-  sourceRemote: 'src',
-  driveRemote: 'gdrive',
-  vaultRemote: 'gcrypt',
-  vaultFolder: 'vault',
-  mountPoint: 'X:',
-  autoMount: false,
-  recoveryKitSaved: false,
-  extraProtected: []
-}
-
-/** A date clearly older than any file written by this run. */
-const OLD = new Date('2020-01-02T03:04:05Z')
-/** A fixed date given to both sides when a test wants them to agree. */
-const FIXED = new Date('2024-05-06T07:08:09Z')
-
+let fx: VaultFixture
 let tmp: string
 let conf: string
 let checkTmp: string
 let daemon: RcloneDaemon
-let staged = 0
 let batches = 0
 
 beforeAll(async () => {
-  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudvault-scan-'))
-  conf = path.join(tmp, 'rclone.conf')
+  fx = await openVault('cloudvault-scan-')
+  ;({ tmp, conf, daemon } = fx)
   checkTmp = path.join(tmp, 'check-tmp')
-  const drive = path.join(tmp, 'drive')
-  fs.mkdirSync(drive)
   fs.mkdirSync(checkTmp)
-  fs.writeFileSync(conf, '')
-  daemon = new RcloneDaemon({ configPath: conf, env: { RCLONE_BWLIMIT: 'off' } })
-  await daemon.start()
-  await daemon.rc('config/create', { name: 'gdrive', type: 'alias', parameters: { remote: drive } })
-  await setup.createVault(daemon.rc, settings, {})
 }, 60000)
 
 afterAll(async () => {
-  await daemon?.stop()
-  fs.rmSync(tmp, { recursive: true, force: true })
+  await fx?.close()
 })
 
 function batch(direction: TransferDirection, sources: string[], target: string): TransferBatch {
@@ -110,28 +82,8 @@ function batch(direction: TransferDirection, sources: string[], target: string):
   }
 }
 
-/** Writes a local file (creating its folders); `mtime` sets its modification time. */
-function put(file: string, content: string, mtime?: Date): string {
-  fs.mkdirSync(path.dirname(file), { recursive: true })
-  fs.writeFileSync(file, content)
-  if (mtime) fs.utimesSync(file, mtime, mtime)
-  return file
-}
-
-/** Copies a local file into the vault at `vaultPath`, keeping its modification time. */
-async function toVault(localFile: string, vaultPath: string): Promise<void> {
-  await daemon.rc('operations/copyfile', {
-    srcFs: path.dirname(localFile),
-    srcRemote: path.basename(localFile),
-    dstFs: 'gcrypt:',
-    dstRemote: vaultPath
-  })
-}
-
-/** Puts a file with this content (and time) into the vault, by way of a staging folder. */
-async function inVault(vaultPath: string, content: string, mtime?: Date): Promise<void> {
-  await toVault(put(path.join(tmp, 'stage', `s${++staged}`), content, mtime), vaultPath)
-}
+const toVault = (localFile: string, vaultPath: string): Promise<void> => fx.toVault(localFile, vaultPath)
+const inVault = (vaultPath: string, content: string, mtime?: Date): Promise<void> => fx.inVault(vaultPath, content, mtime)
 
 const sorted = (a: string[]): string[] => [...a].sort()
 const nfd = (s: string): string => s.normalize('NFD')

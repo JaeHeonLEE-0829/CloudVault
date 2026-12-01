@@ -4,6 +4,7 @@ import {
   buildCheck,
   buildCopy,
   buildCopyFile,
+  buildMkdir,
   computeProtected,
   ProtectedRemoteError,
   remoteOf
@@ -47,6 +48,51 @@ describe('MEGA protection invariant', () => {
     const cmd = buildCopy({ srcFs: 'mega:a', dstFs: 'gcrypt:a', protectedRemotes: prot, fastList: true })
     expect((cmd.params._config as any).UseListR).toBe(true)
     expect((buildCopy({ srcFs: 'mega:a', dstFs: 'gcrypt:a', protectedRemotes: prot }).params._config as any).UseListR).toBeUndefined()
+  })
+
+  it('buildCopy passes filesFromRaw and group through, and still refuses a protected destination', () => {
+    const cmd = buildCopy({
+      srcFs: 'C:\\pc',
+      dstFs: 'gcrypt:a',
+      protectedRemotes: prot,
+      filesFromRaw: 'C:\\tmp\\list.txt',
+      group: 'transfer-1'
+    })
+    expect(cmd.path).toBe('sync/copy')
+    expect(cmd.params._filter).toEqual({ FilesFromRaw: ['C:\\tmp\\list.txt'] })
+    expect(cmd.params._group).toBe('transfer-1')
+    // Without them nothing changes.
+    const plain = buildCopy({ srcFs: 'C:\\pc', dstFs: 'gcrypt:a', protectedRemotes: prot })
+    expect(plain.params).not.toHaveProperty('_filter')
+    expect(plain.params).not.toHaveProperty('_group')
+    expect(() =>
+      buildCopy({ srcFs: 'C:\\pc', dstFs: 'mega:a', protectedRemotes: prot, filesFromRaw: 'C:\\tmp\\list.txt', group: 'g' })
+    ).toThrow(ProtectedRemoteError)
+  })
+
+  it('buildCopyFile passes group through', () => {
+    const cmd = buildCopyFile({
+      srcFs: 'C:\\pc',
+      srcRemote: 'Mixed/new.txt',
+      dstFs: 'gcrypt:a',
+      dstRemote: 'mixed/new.txt',
+      protectedRemotes: prot,
+      group: 'transfer-1'
+    })
+    expect(cmd.params._group).toBe('transfer-1')
+    const plain = buildCopyFile({ srcFs: 'C:\\pc', srcRemote: 'a', dstFs: 'gcrypt:a', dstRemote: 'a', protectedRemotes: prot })
+    expect(plain.params).not.toHaveProperty('_group')
+  })
+
+  it('buildMkdir refuses a protected remote', () => {
+    expect(buildMkdir({ fs: 'gcrypt:a', remote: 'b/c', protectedRemotes: prot })).toEqual({
+      path: 'operations/mkdir',
+      params: { fs: 'gcrypt:a', remote: 'b/c' }
+    })
+    expect(buildMkdir({ fs: 'D:\\restore', remote: 'x', protectedRemotes: prot }).params).toEqual({ fs: 'D:\\restore', remote: 'x' })
+    for (const fs of targets) {
+      expect(() => buildMkdir({ fs, remote: 'x', protectedRemotes: prot })).toThrow(ProtectedRemoteError)
+    }
   })
 
   it('limits depth for a root-files-only item', () => {
