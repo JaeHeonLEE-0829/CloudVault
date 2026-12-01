@@ -12,28 +12,30 @@
 
 ## Global Constraints
 
-- 쓰기 명령은 모두 `src/main/rclone/commands.ts` 에서 만들고 `assertWritable(dstFs, protectedRemotes)` 를 거친다. 전송 모듈은 `sync/copy`·`operations/copyfile` 만 쓴다 — delete/move/sync(sync/sync) 금지. 어느 쪽 파일도 지우지 않는다.
-- 이전 기능(`src/main/migration/*`, `megacmd.ts`, 이전 화면)은 고치지 않는다. 순수 함수(`classifyError`, `isTransient`)는 import 해서 써도 된다.
-- 사용자 파일(로컬)을 볼 때 `node:fs` 를 쓰지 않는다 (`*.asar` 를 폴더로 봄). rclone 목록/`operations/stat` 또는 `stageFs`(`src/main/stagefs.ts`)를 쓴다. 앱 자신의 파일(`transfers.json`, 임시 목록 파일)은 `node:fs` 로 된다.
-- 화면·알림 글은 모두 한국어.
-- git 커밋하지 않는다 (사용자 규칙: 요청 없이는 커밋 금지). 각 Task 끝의 확인은 테스트 통과로 대신한다.
-- D: 드라이브가 불안정하다: 빌드 산출물(설치 파일)은 C: 에 만든다 (`npx electron-builder --win nsis "-c.directories.output=<C: 폴더>"`).
-- 테스트 명령: `npx vitest run <파일>` / 전체 `npx vitest run` / 타입 `npx tsc --noEmit -p tsconfig.json` (작업 폴더 `D:\CloudVault`).
+- 쓰기 명령은 모두 `src/main/rclone/commands.ts` 에서 만들고 `assertWritable(dstFs, protectedRemotes)` 를 거친다. 전송 모듈이 쓰는 쓰기 명령은 `sync/copy`·`operations/copyfile`·`operations/mkdir` 뿐이다 — delete/move/`sync/sync` 금지. 어느 쪽 파일도 지우지 않는다.
+- 이전 기능(`src/main/migration/*`, `src/main/megacmd.ts`, 이전 화면)은 고치지 않는다. 순수 함수(`classifyError`, `isTransient`)는 import 해서 써도 된다.
+- 사용자 파일(로컬)을 볼 때 `node:fs` 를 쓰지 않는다 (Electron 안에서 `*.asar` 를 폴더로 본다). rclone 의 `operations/list`·`operations/stat`, 또는 `src/main/stagefs.ts` 의 `stageFs` 를 쓴다. 앱 자신의 파일(`transfers.json`, 임시 목록 파일)과 테스트 코드는 `node:fs` 로 된다.
+- 이름 짝짓기 규칙: 한쪽이 항상 Windows 로컬이라 rclone 은 양쪽 이름을 **NFC 정규화 + 대소문자 무시**로 짝짓는다. 전송 모듈의 짝짓기도 같은 규칙을 쓴다. 정규화나 대소문자만 다른 이름의 두 번째 사본을 받는 쪽에 만들지 않는다 (2026-11-30 `그림/2026-0421티그.psd` NFC/NFD 중복 사고).
+- rclone 을 따로 실행할 때(`core/command`)는 반드시 `--config` 를 명시한다. 명시하지 않으면 그 프로세스는 사용자의 실제 `rclone.conf`(실제 보관함)를 읽는다 — 테스트에서도 마찬가지다.
+- 화면·알림 글은 모두 한국어. 코드 주석은 영어(기존 코드와 같게).
+- git 상태를 바꾸지 않는다 (add/commit/stash/checkout/reset 금지 — 사용자 규칙). 단계별 스냅샷은 진행자가 프로젝트 밖 기록 저장소에 남긴다.
+- D: 드라이브가 불안정하다: 대량 읽기·쓰기 금지. 테스트의 임시 파일은 `os.tmpdir()`(C:) 아래에, 설치 파일은 C: 에 만든다.
+- 테스트: `npx vitest run <파일>` / 전체 `npx vitest run` / 타입 `npx tsc --noEmit -p tsconfig.json` (작업 폴더 `D:\CloudVault`; npm·npx 는 Git Bash 로 실행하면 출력이 깨끗하다). 테스트 출력에 경고·잡음이 없어야 한다.
 
 ## Review Focus
 
-1. 이름에 `[` `]` `{` `}` `*` `?` `#`, 앞뒤 공백, NFD 한글(자모 분리형)이 든 파일 — 정확히 그 파일만 보내고 정확히 같은 이름으로 도착해야 한다. → Task 3·4 테스트에 이런 이름을 넣는다.
-2. 서로 다른 폴더에서 온 항목이 한 번에 놓인 경우(탐색기 검색 결과에서 끌어 놓기) — 부모 폴더별로 나눠 보내고 결과는 한 묶음으로 센다. → Task 4 테스트.
-3. 올리는 중 잠겨 있거나 읽을 수 없는 로컬 파일 — 그 파일만 실패로 세고 이름이 결과에 남으며 나머지는 끝난다. → Task 6 테스트 (파일을 배타적으로 열어 둔 채 올리기).
-4. 묻는 중(asking)·진행 중(running)에 앱이 꺼졌다 켜짐 — asking 은 겹침 목록과 함께 그대로, running 은 처음부터 다시(끝난 파일 건너뜀, '둘 다 보관'의 새 이름 재사용). → Task 4·5 테스트.
-5. 내려받는 PC 폴더의 같은 이름 파일이 잠겨 있음 — 그 파일만 실패, 원래 파일은 깨지지 않음. → Task 6 테스트.
+1. 이름에 `[` `]` `{` `}` `*` `?` `#`, 앞 공백이 든 파일과, 받는 쪽 이름과 정규화(NFC/NFD)·대소문자만 다른 파일 — 정확히 그 파일만 보내고, 두 번째 사본이 생기지 않는다. → Task 3·4 테스트.
+2. 서로 다른 폴더에서 온 항목이 한 번에 놓인 경우(탐색기 검색 결과에서 끌어 놓기)와, 그중 이름이 같은 항목 — 하나도 조용히 빠지거나 덮어써지지 않는다. → Task 4 테스트.
+3. 올리는 중 잠겨 있어 읽을 수 없는 로컬 파일 — 그 파일만 실패로 세고 이름이 결과에 남으며 나머지는 끝난다. → Task 6 테스트.
+4. 묻는 중(asking)·진행 중(running)에 앱이 꺼졌다 켜짐 — asking 은 겹침 목록과 함께 그대로, running 은 다시 돌되 이미 보낸 파일은 '보냄'으로 남고 '둘 다 보관'의 새 이름은 재사용된다. → Task 4·5 테스트.
+5. 내려받는 PC 폴더의 같은 이름 파일이 잠겨 있음 — 그 파일만 실패, 원래 파일은 깨지지 않는다. → Task 6 테스트.
 
 ---
 
 ### Task 1: 공유 자료형과 상태 저장
 
 **Files:**
-- Modify: `src/shared/types.ts` (Settings 에 필드 추가, 전송 자료형 추가)
+- Modify: `src/shared/types.ts` (전송 자료형 추가 — 기존 자료형은 건드리지 않는다)
 - Create: `src/main/transfer/state.ts`
 - Test: `tests/transfer-state.test.ts`
 
@@ -42,21 +44,38 @@
   - `type TransferDirection = 'up' | 'down'`
   - `type TransferStatus = 'waiting' | 'scanning' | 'asking' | 'running' | 'done' | 'failed' | 'cancelled'`
   - `type ConflictPolicy = 'replace' | 'skip' | 'keepBoth'`
-  - `type TransferBatch = { id: string; direction: TransferDirection; sources: string[]; target: string; name: string; status: TransferStatus; policy?: ConflictPolicy; conflicts?: string[]; keepBothNames?: Record<string, string>; plannedFiles: number; plannedBytes: number; doneFiles: number; doneBytes: number; skipped: number; failed: number; failedNames: string[]; speed: number; eta: number | null; checking?: { done: number; total: number }; error?: string; createdAt: number; startedAt?: number; finishedAt?: number }` (`conflicts`·`keepBothNames` 의 키는 묶음 기준 상대 경로, `/` 구분)
-  - `type LaneBlock = 'paused' | 'needs-login' | 'waiting-quota'`
-  - `type TransferState = { batches: TransferBatch[]; paused: boolean; blocked: { up?: LaneBlock; down?: LaneBlock }; quotaRetryAt?: number; limits: { uploadMBps?: number; downloadMBps?: number } }` — 속도 제한 값은 여기(`transfers.json`) 한 곳에만 둔다 (`settings.json` 에 두지 않음)
-- Produces (state.ts): `loadTransferState(path: string): TransferState` · `saveTransferState(path: string, s: TransferState): void` · `resetInterrupted(s: TransferState): TransferState` · `nextWaiting(s: TransferState, dir: TransferDirection): TransferBatch | undefined` · `moveToFront(s: TransferState, id: string): TransferState` · `clearFinished(s: TransferState): TransferState`
+  - `type TransferBatch = { id: string; direction: TransferDirection; sources: string[]; target: string; name: string; status: TransferStatus; policy?: ConflictPolicy; conflicts?: string[]; keepBothNames?: Record<string, string>; scannedAt?: number; plannedFiles: number; plannedBytes: number; doneFiles: number; doneBytes: number; skipped: number; failed: number; failedNames: string[]; speed: number; eta: number | null; checking?: { done: number; total: number }; error?: string; createdAt: number; startedAt?: number; finishedAt?: number }`
+    - `sources`: 올리기는 로컬 절대 경로들, 내려받기는 보관함 안 경로들 (`/` 구분, 보관함 뿌리 기준). `target`: 올리기는 보관함 폴더(뿌리는 `''`), 내려받기는 로컬 폴더.
+    - `conflicts`·`keepBothNames` 의 키는 묶음 기준 상대 경로 (`/` 구분).
+    - 숫자의 뜻 (types.ts 에 주석으로 적는다):
+      - `plannedFiles`: 고른 것 안의 파일 수. 첫 사전 확인(`scannedAt`) 때 정해지고 바뀌지 않는다.
+      - `plannedBytes`: 이 묶음이 보내야 하는 바이트 = 새 파일 + 겹치는 파일. 사용자가 '건너뛰기'를 고르면 겹치는 파일만큼 줄어든다.
+      - `doneFiles`·`doneBytes`: 이 묶음이 지금까지 보낸 것 (재시작을 넘어 이어서 센다).
+      - `skipped`: 첫 사전 확인 때 이미 같았던 파일 + 사용자가 건너뛰기로 한 겹침.
+      - `failed`: 보내야 했는데 묶음이 끝났을 때 못 보낸 파일.
+      - 끝난 묶음에서는 `plannedFiles === doneFiles + skipped + failed`.
+  - `type LaneBlock = 'needs-login' | 'waiting-quota'`
+  - `type TransferState = { batches: TransferBatch[]; paused: boolean; blocked: { up?: LaneBlock; down?: LaneBlock }; quotaRetryAt?: number; limits: { uploadMBps?: number; downloadMBps?: number } }` — 속도 제한 값은 여기(`transfers.json`) 한 곳에만 둔다 (`settings.json` 에 두지 않는다).
+- Produces (state.ts):
+  - `emptyTransferState(): TransferState` → `{ batches: [], paused: false, blocked: {}, limits: {} }`
+  - `loadTransferState(path: string): TransferState`
+  - `saveTransferState(path: string, s: TransferState): void`
+  - `resetInterrupted(s: TransferState): TransferState`
+  - `nextWaiting(s: TransferState, dir: TransferDirection): TransferBatch | undefined`
+  - `moveToFront(s: TransferState, id: string): TransferState`
+  - `clearFinished(s: TransferState): TransferState`
 
 - [ ] **Step 1: 실패하는 테스트 작성** — `tests/transfer-state.test.ts`
   - `saves and loads the same state` (임시 폴더에 저장 후 로드 → `toEqual`)
-  - `a missing or broken file loads as an empty state` → `{ batches: [], paused: false, blocked: {}, limits: {} }`
-  - `resetInterrupted turns running and scanning back into waiting, keeps asking/done/failed/cancelled as they are`
+  - `saving leaves only the state file behind` (저장 뒤 그 폴더에 상태 파일 하나뿐 — 임시 파일이 남지 않는다)
+  - `a missing or broken file loads as an empty state` → `emptyTransferState()` 와 같다
+  - `resetInterrupted turns running and scanning back into waiting (speed 0, eta null, no checking) and keeps asking, done, failed and cancelled as they are`
   - `nextWaiting returns the first waiting batch of that direction only`
   - `moveToFront moves a waiting batch before the other waiting batches of its direction; a running or finished batch does not move`
   - `clearFinished removes done, failed and cancelled batches only`
-- [ ] **Step 2: 실행해 실패 확인** — `npx vitest run tests/transfer-state.test.ts` → 모듈 없음으로 FAIL
-- [ ] **Step 3: 구현** — 저장은 `<path>.tmp` 에 쓰고 `renameSync` 로 바꿔치기 (migration/queue.ts 의 저장과 같은 방식). 모든 함수는 순수(새 객체 반환).
-- [ ] **Step 4: 통과 확인** — 같은 명령 PASS, `npx tsc --noEmit -p tsconfig.json` 통과
+- [ ] **Step 2: 실행해 실패 확인** — `npx vitest run tests/transfer-state.test.ts` → 모듈이 없어 FAIL
+- [ ] **Step 3: 구현** — 저장은 `<path>.tmp` 에 쓰고 `renameSync` 로 바꿔치기 (`src/main/migration/queue.ts` 의 상태 저장과 같은 방식). `resetInterrupted`·`nextWaiting`·`moveToFront`·`clearFinished` 는 순수 함수(입력을 바꾸지 않고 새 객체를 돌려준다).
+- [ ] **Step 4: 통과 확인** — 같은 명령 PASS, 전체 `npx vitest run` PASS, `npx tsc --noEmit -p tsconfig.json` 통과
 
 ### Task 2: 속도 제한
 
@@ -65,14 +84,17 @@
 - Test: `tests/transfer-bwlimit.test.ts`
 
 **Interfaces:**
-- Produces: `bwlimitRate(l: { uploadMBps?: number; downloadMBps?: number }): string` · `applyBwLimit(rc: RcCaller, l: { uploadMBps?: number; downloadMBps?: number }): Promise<void>` (`rc('core/bwlimit', { rate })`)
+- Consumes: `RcCaller` (`src/main/rclone/client.ts`), `RcloneDaemon` (`src/main/rclone/daemon.ts`, 테스트에서)
+- Produces:
+  - `bwlimitRate(l: { uploadMBps?: number; downloadMBps?: number }): string`
+  - `applyBwLimit(rc: RcCaller, l: { uploadMBps?: number; downloadMBps?: number }): Promise<void>` → `rc('core/bwlimit', { rate: bwlimitRate(l) })`
 
-- [ ] **Step 1: 실패하는 테스트**
-  - `bwlimitRate`: `{}` → `'off'`, `{ uploadMBps: 5 }` → `'5M:off'`, `{ downloadMBps: 10 }` → `'off:10M'`, `{ uploadMBps: 2.5, downloadMBps: 0 }` → `'2.5M:off'` (0·빈 값 = 제한 없음)
-  - `applyBwLimit` (실제 rclone rcd, 빈 설정 파일): 적용 후 `rc('core/bwlimit')` 의 `bytesPerSecondTx === 5 * 1024 * 1024` 이고 `bytesPerSecondRx` 가 제한 없음(음수)
+- [ ] **Step 1: 실패하는 테스트** — `tests/transfer-bwlimit.test.ts`
+  - `bwlimitRate`: `{}` → `'off'`, `{ uploadMBps: 5 }` → `'5M:off'`, `{ downloadMBps: 10 }` → `'off:10M'`, `{ uploadMBps: 2.5, downloadMBps: 0 }` → `'2.5M:off'`, `{ uploadMBps: 5, downloadMBps: 10 }` → `'5M:10M'` (0·음수·빈 값·NaN = 제한 없음)
+  - `applyBwLimit` (실제 rclone rcd, 빈 설정 파일 — `tests/fast-asar.test.ts` 의 데몬 준비 방식): `{ uploadMBps: 5 }` 적용 후 `rc('core/bwlimit')` 의 `bytesPerSecondTx === 5 * 1024 * 1024` 이고 `bytesPerSecondRx` 는 제한 없음(음수); `{}` 적용 후 둘 다 제한 없음
 - [ ] **Step 2: FAIL 확인** — `npx vitest run tests/transfer-bwlimit.test.ts`
 - [ ] **Step 3: 구현**
-- [ ] **Step 4: PASS 확인** (rclone 이 돌려주는 필드 이름이 다르면 실제 응답에 맞춰 테스트의 읽는 쪽만 고친다 — 제한 값 자체는 그대로)
+- [ ] **Step 4: PASS 확인** + 전체 `npx vitest run` + tsc. rclone 이 돌려주는 필드 이름이 위와 다르면 실제 응답에 맞춰 테스트의 읽는 쪽만 고친다 (제한 값 자체는 그대로) — 고쳤으면 보고서에 적는다.
 
 ### Task 3: 사전 확인 (목록 짝짓기 + 내용 비교)
 
@@ -81,110 +103,154 @@
 - Test: `tests/transfer-scan.test.ts` (실제 rclone rcd + `gdrive` = 로컬 폴더 alias + `setup.createVault` 로 만든 `gcrypt`; `tests/e2e.test.ts` 의 준비 방식 참고)
 
 **Interfaces:**
-- Consumes: `TransferBatch`, `TransferDirection` (Task 1)
+- Consumes: `TransferBatch`, `TransferDirection` (`src/shared/types.ts`; `direction`·`sources`·`target` 만 쓴다), `RcCaller`, `joinFs` (`src/main/rclone/commands.ts`)
 - Produces:
-  - `type ScanFile = { rel: string; size: number; modTime: string }` (`rel`: 묶음 기준 상대 경로 — 파일 소스면 파일 이름, 폴더 소스면 `폴더이름/하위경로`)
-  - `type ScanGroup = { srcFs: string; dstFs: string; files: ScanFile[] }` (부모 폴더가 같은 소스끼리 한 그룹; 올리기는 `srcFs` = 로컬 부모 폴더, `dstFs` = `gcrypt:<target>`; 내려받기는 반대)
-  - `type ScanResult = { groups: ScanGroup[]; newFiles: string[]; identical: string[]; conflicts: string[]; totalFiles: number; totalBytes: number }`
-  - `type ContentChecker = (localRoot: string, vaultRoot: string, rels: string[], onProgress?: (done: number) => void) => Promise<Set<string>>` — 내용이 같은 `rel` 들을 돌려준다
+  - `pairKey(rel: string): string` — NFC 정규화 + 소문자 (Global Constraints 의 이름 짝짓기 규칙)
+  - `type ScanFile = { rel: string; size: number; modTime: string }` — `rel`: 묶음 기준 상대 경로 (`/` 구분). 파일을 고른 것이면 파일 이름, 폴더를 고른 것이면 `폴더이름/하위경로`. 보내는 쪽에 있는 이름 그대로.
+  - `type ScanGroup = { srcFs: string; dstFs: string; files: ScanFile[]; emptyDirs: string[] }` — 부모 폴더가 같은 고른 것끼리 한 그룹. 올리기: `srcFs` = 로컬 부모 폴더, `dstFs` = `joinFs(vaultRemote, target)`. 내려받기: `srcFs` = `joinFs(vaultRemote, 보관함 부모 경로)`, `dstFs` = 로컬 `target`. `emptyDirs`: 고른 폴더 안에서 파일이 (하위까지) 하나도 없는 폴더의 `rel` 들.
+  - `type ScanResult = { groups: ScanGroup[]; newFiles: string[]; identical: string[]; conflicts: string[]; existing: string[]; totalFiles: number; totalBytes: number }` — `newFiles`·`identical`·`conflicts` 는 보내는 쪽 `rel`, 셋을 합치면 모든 파일. `existing`: 사전 확인이 받는 쪽에서 본 파일들의 `rel` (받는 쪽에 있는 이름 그대로).
+  - `type ContentChecker = (localRoot: string, vaultRoot: string, rels: string[], onProgress?: (done: number) => void) => Promise<Set<string>>` — 내용이 같은 `rel` 들을 돌려준다 (`localRoot`·`vaultRoot` 는 그룹의 로컬 쪽·보관함 쪽 fs)
   - `scanBatch(rc: RcCaller, vaultRemote: string, batch: TransferBatch, check: ContentChecker, onChecking?: (done: number, total: number) => void): Promise<ScanResult>`
-  - `cryptcheckChecker(rc: RcCaller, tmpDir: string, configPath?: string): ContentChecker`
+  - `cryptcheckChecker(rc: RcCaller, tmpDir: string): ContentChecker`
 
-- [ ] **Step 1: 실패하는 테스트** (각 테스트는 로컬 폴더에 파일을 만들고 보관함에는 `operations/copyfile` 로 미리 넣어 둔다)
+- [ ] **Step 1: 실패하는 테스트** — `tests/transfer-scan.test.ts` (각 테스트는 로컬 폴더에 파일을 만들고, 필요하면 보관함에 `operations/copyfile` 로 미리 넣어 둔다)
   - `a file missing on the other side is new`
-  - `same size and same time is identical without a content check` (checker 를 호출하면 테스트 실패하는 가짜로 넘김)
-  - `same size but a different time: same content is identical, different content is a conflict` (실제 `cryptcheckChecker`; 보관함에 넣은 뒤 로컬 파일의 수정 시각만 `utimesSync` 로 바꿔 만든다 — 테스트는 Node 에서 돌므로 `node:fs` 로 된다)
+  - `same size and same time is identical without a content check` (호출되면 테스트가 실패하는 가짜 checker 를 넘긴다)
+  - `same size but a different time: the same content is identical, different content is a conflict` (실제 `cryptcheckChecker`; 보관함에 넣은 뒤 로컬 파일의 수정 시각만 `utimesSync` 로 바꾼다)
   - `a different size is a conflict`
-  - `names with [ ] # { } leading space and NFD Korean are paired correctly` (이름 목록 그대로 `newFiles`/`identical` 에 나옴)
-  - `a file named app.asar is a plain file` (Global Constraints)
+  - `names with [ ] { } # and a leading space are paired exactly` (`[a] {b} #c.txt`, ` leading space.txt` — 이름 그대로 `newFiles`/`identical` 에 나온다)
+  - `a name that differs from the vault's only by Unicode normalization or letter case is the same file` (로컬 NFD 이름 ↔ 보관함 NFC 이름, 로컬 `Photo.JPG` ↔ 보관함 `photo.jpg`: 같은 내용이면 `identical`, 다른 크기면 `conflicts` — `newFiles` 에는 없다)
+  - `a file named app.asar is a plain file`
+  - `a vault folder that does not exist yet is an empty folder, and scanning it makes no failing rc call` (rc 를 감싸 실패한 호출 수를 센다 → 0; 모든 파일이 `newFiles`)
+  - `folders without any file are reported as emptyDirs`
   - `download direction pairs vault files with the local target folder`
   - `sources from two parent folders become two groups`
+  - `the content check runs rclone with an explicit --config that is a temporary copy, and removes the copy` (rc 를 감싸 `core/command` 인자를 잡는다: `--config` 뒤의 경로가 `tmpDir` 안이고 데몬의 설정 파일 경로가 아니다; 끝난 뒤 `tmpDir` 가 비어 있다)
 - [ ] **Step 2: FAIL 확인** — `npx vitest run tests/transfer-scan.test.ts`
 - [ ] **Step 3: 구현**
-  - 목록: 폴더는 `operations/list` (`opt: { recurse: true, filesOnly: true }`), 파일 하나는 `operations/stat`. 짝짓기는 `Map<rel, ScanFile>` (파일 수만큼 선형).
-  - 같은 파일 판정: 크기 같고 수정 시각 차이 ≤ 1초 → identical. 크기 같고 시각 다름 → `check` 에 모아 한 번에 물어봄 → 같으면 identical, 아니면 conflict. 크기 다름 → conflict.
-  - `cryptcheckChecker`: `rels` 를 UTF-8 임시 파일(`tmpDir`)에 한 줄씩 쓰고 `rc('core/command', { command: 'cryptcheck', arg: [localRoot, vaultRoot], opt: { 'files-from-raw': list, 'one-way': 'true', combined: out, ...(configPath ? { config: configPath } : {}) } })` → `out` 의 `= ` 로 시작하는 줄이 같은 파일. 임시 파일은 끝나면 지운다. 출력 형식이 다르면 실제 rclone 1.76 출력에 맞춘다 (테스트가 기준).
-- [ ] **Step 4: PASS 확인** + tsc
+  - 목록: 고른 것이 폴더면 받는 쪽에 그 폴더가 있는지 먼저 `operations/stat` 으로 본다 (없으면 빈 폴더로 본다 — 실패하는 `operations/list` 는 rclone 로그에 ERROR 줄을 남긴다). 있으면 `operations/list` (`opt: { recurse: true }`). 고른 것이 파일이면 `operations/stat`. 고른 것이 파일인지 폴더인지도 rclone 으로 알아낸다 (`node:fs` 금지). 고른 것이 많을 때는 부모 폴더를 한 번 나열하는 쪽이 싸다 — 구현자 판단.
+  - 짝짓기: `pairKey(rel)` 로 `Map` 을 만들어 짝짓는다 (파일 수에 선형).
+  - 같은 파일 판정: 크기가 같고 수정 시각 차이가 1초 이하 → identical. 크기가 같고 시각이 다름 → 그룹마다 모아 `check` 를 한 번 부른다 → 같으면 identical, 아니면 conflict. 크기가 다름 → conflict. 받는 쪽에 없음 → new.
+  - `cryptcheckChecker`:
+    - 설정: `rc('config/paths')` 의 `config` 경로를 `tmpDir` 안 임의 이름으로 복사해 그 사본을 `--config` 로 넘기고 `finally` 에서 지운다. (따로 뜬 rclone 이 실제 설정 파일을 고쳐 쓰는 일 — 토큰 갱신 — 이 없게 한다.)
+    - 비교할 `rel` 들을 `tmpDir` 의 UTF-8 파일에 한 줄씩(`\n`) 쓴다.
+    - `rc('core/command', { command: 'cryptcheck', arg: [localRoot, vaultRoot, '--one-way', '--files-from-raw', <목록>, '--combined', <결과>, '--config', <사본>], returnType: 'COMBINED_OUTPUT' })`. 플래그는 `arg` 에 넣는다 — `opt` 는 `--key value` 쌍이 되어 값 없는 플래그를 깨뜨린다.
+    - 결과 파일에서 `= ` 로 시작하는 줄의 경로가 같은 내용이다. 그 밖의 줄(`*`, `-`, `+`, `!`)은 같지 않은 것으로 본다. 출력 형식이 다르면 실제 rclone 1.76 출력에 맞춘다 (테스트가 기준) — 맞췄으면 보고서에 적는다.
+    - 임시 파일(목록·결과·설정 사본)은 성공·실패와 무관하게 지운다. 진행 보고(`onProgress`)는 덩어리 단위여도 된다.
+- [ ] **Step 4: PASS 확인** + 전체 `npx vitest run` + tsc
 
 ### Task 4: 큐 — 묶음 넣기, 두 줄, 진행·결과, 재시작
 
 **Files:**
-- Modify: `src/main/rclone/commands.ts` (`CopyOptions` 에 `filesFromRaw?: string`, `group?: string`; `buildCopyFile` 에 `group?: string`)
+- Modify: `src/main/rclone/commands.ts` (`CopyOptions` 에 `filesFromRaw?: string`, `group?: string`; `buildCopyFile` 에 `group?: string`; 새 `buildMkdir`)
 - Create: `src/main/transfer/queue.ts`
 - Test: `tests/commands.test.ts`(추가), `tests/transfer-queue.test.ts`
 
 **Interfaces:**
-- Consumes: Task 1 의 state 함수들, Task 3 의 `scanBatch`/`ContentChecker`, `buildCopy`/`buildCopyFile`, `waitJob`
+- Consumes: Task 1 의 자료형과 state 함수, Task 3 의 `scanBatch`·`ScanResult`·`ContentChecker`·`cryptcheckChecker`, `buildCopy`·`buildCopyFile`·`joinFs` (`commands.ts`), `RcCaller`·`JobStatus`·`sleep` (`client.ts`)
 - Produces:
+  - commands.ts: `buildCopy` 의 `filesFromRaw` → `params._filter.FilesFromRaw = [그 경로]`, `group` → `params._group`. `buildCopyFile` 의 `group` → `params._group`. `buildMkdir(o: { fs: string; remote: string; protectedRemotes: string[] }): RcCommand` → `{ path: 'operations/mkdir', params: { fs, remote } }`, `assertWritable(o.fs, o.protectedRemotes)` 를 거친다.
   - `type TransferDeps = { rc: () => RcCaller; statePath: string; tmpDir: string; vaultRemote: string; protectedRemotes: () => Promise<string[]>; check: ContentChecker; pollMs?: number; notify?: (b: TransferBatch) => void }`
-  - `class TransferQueue extends EventEmitter` ('update' 이벤트에 `TransferState`):
-    `state: TransferState` · `start(): void` (로드 + `resetInterrupted` + 두 줄 시작) · `enqueueUpload(localPaths: string[], vaultFolder: string): TransferBatch` · `enqueueDownload(items: { path: string; isDir: boolean }[], localFolder: string): TransferBatch` · `stop(): Promise<void>` (앱 종료용, 진행 작업 job/stop)
-  - `notify(b)` 는 묶음이 done/failed/cancelled/asking 이 될 때 한 번씩 부른다.
+  - `class TransferQueue extends EventEmitter` (`'update'` 이벤트에 `TransferState`):
+    - `state: TransferState`
+    - `start(): void` — 상태 파일 로드 + `resetInterrupted` + `tmpDir` 에 남은 파일 지우기 + 두 줄 시작
+    - `enqueueUpload(localPaths: string[], vaultFolder: string): TransferBatch[]`
+    - `enqueueDownload(items: { path: string; isDir: boolean }[], localFolder: string): TransferBatch[]`
+    - `stop(): Promise<void>` — 앱 종료용: 진행 중 작업을 `job/stop` 하고 줄을 멈춘다. 묶음 상태는 바꾸지 않는다 (다음 시작 때 `resetInterrupted` 가 되돌린다).
+  - `notify(b)` 는 묶음이 `done`·`failed`·`cancelled`·`asking` 이 될 때 한 번씩 부른다.
 
 - [ ] **Step 1: 실패하는 테스트**
-  - commands.test.ts: `buildCopy passes filesFromRaw and group through, still refusing a protected destination` (`params._filter.FilesFromRaw` = `[path]`, `params._group` = group)
-  - transfer-queue.test.ts:
-    - `uploads a dropped folder and counts what it sent` → done, `plannedFiles`=`doneFiles`=N, `skipped`=0, 보관함에서 내려받은 내용 = 원본
-    - `the same folder again is all skipped and nothing is uploaded` (rclone 로그 대신 `core/stats` 의 transfers 0 또는 보관함 파일 수정 시각 불변으로 확인)
-    - `200 loose files dropped at once are one batch named "<첫 이름> 외 199개"` (이름 규칙 고정)
-    - `items from two parent folders in one drop both arrive` (Review Focus 2)
+  - `tests/commands.test.ts`: `buildCopy passes filesFromRaw and group through, and still refuses a protected destination` · `buildMkdir refuses a protected remote`
+  - `tests/transfer-queue.test.ts` (실제 rclone rcd, `tests/transfer-scan.test.ts` 와 같은 준비; `check` 는 실제 `cryptcheckChecker`):
+    - `uploads a dropped folder and counts what it sent` → `done`, `plannedFiles === doneFiles`, `skipped === 0`, `failed === 0`, 보관함에서 내려받은 내용 = 원본, 빈 하위 폴더도 보관함에 있다
+    - `the same folder again is all skipped and no copy job is started` (rc 를 감싸 `sync/copy` 호출 수를 센다 → 0; `skipped === plannedFiles`)
+    - `200 loose files dropped at once are one batch named "<첫 이름> 외 199개"`
+    - `items from two parent folders in one drop all arrive` (Review Focus 2)
+    - `two dropped items with the same name become two batches, so neither is lost` (Review Focus 2 — 두 번째 묶음은 이 Task 에서 `asking` 에 멈춘다)
+    - `names with [ ] { } # and a leading space arrive under exactly the same names` (Review Focus 1)
+    - `a local file whose name differs from the vault's only by Unicode normalization is not uploaded as a second copy` (Review Focus 1 — 내용이 같으면 건너뜀, 보관함의 그 폴더에 파일은 여전히 하나)
+    - `a batch with conflicts stops at asking with the conflicting names and overwrites nothing`
     - `a download lands in the chosen local folder with the same bytes`
-    - `downloads run while an upload is still running` (올리기 묶음에 큰 파일 + rclone `core/bwlimit` 로 느리게 → 그동안 내려받기 묶음이 done)
-    - `a running batch is run again after a restart, without duplicates` (진행 중 `stop()` → 같은 statePath 로 새 큐 `start()` → done, 보관함 파일 수 = 원본 수)
+    - `downloads run while an upload is still running` (올리기를 느리게 만든 동안 내려받기 묶음이 `done`)
+    - `a batch interrupted while running is run again after a restart: no duplicates, and what was sent before counts as sent, not skipped` (Review Focus 4 — 진행 중 `stop()` → 같은 `statePath` 로 새 큐 `start()` → `done`, `doneFiles === plannedFiles`, `skipped === 0`, 보관함 파일 수 = 원본 수)
+    - `a batch that fails keeps the names of the files that failed` (없는 로컬 파일을 고른 것에 섞는다 → `failed`, `failedNames` 에 그 이름, 나머지는 도착)
 - [ ] **Step 2: FAIL 확인**
 - [ ] **Step 3: 구현**
-  - 묶음 이름: 소스가 하나면 그 이름, 여러 개면 `` `${첫 이름} 외 ${n-1}개` ``.
-  - 줄마다 `async` 루프 하나: `paused`/`blocked[dir]` 가 없고 `nextWaiting` 이 있으면 실행. 상태가 바뀔 때마다 저장 + 'update'.
-  - 실행: `scanning`(Task 3) → 겹침이 있고 `policy` 없으면 `asking`(Task 5 가 채움; 이 Task 에서는 겹침 없는 경로만) → `running`: 그룹마다 `newFiles` 를 `tmpDir` 목록 파일로 써서 `buildCopy({ srcFs, dstFs, filesFromRaw, group: 'transfer-<id>', fastList: true, protectedRemotes })` → `waitJob` 의 `onTick` 에서 `core/stats { group }` 로 `doneBytes/speed/eta/doneFiles` 갱신(전체 수·용량은 사전 확인 값) → 끝나면 `core/transferred { group }` 로 실패 이름(최대 20개) 수집, `core/stats-delete { group }`.
-  - 결과: `doneFiles` = stats `transfers`, `failed` = 계획 − 완료(작업이 끝난 뒤), `skipped` = identical 수 (+ Task 5 의 건너뛰기). 실패가 있으면 `failed` 상태, 아니면 `done`.
+  - 묶음 넣기: 고른 것이 하나면 묶음 이름 = 그 이름, 여러 개면 `` `${첫 이름} 외 ${n - 1}개` ``. 고른 것 중 이름(`pairKey`)이 같은 것이 있으면 뒤의 것은 다른 묶음으로 나눈다 (한 묶음 안에서 두 파일이 같은 받는 경로로 가는 일이 없게). 그래서 돌려주는 값이 배열이다 (보통 하나).
+  - 줄: 방향마다 `async` 루프 하나. `state.paused` 가 아니고 `state.blocked[dir]` 가 없고 `nextWaiting` 이 있으면 실행한다. 상태가 바뀔 때마다 저장 + `'update'`. rc 는 호출할 때마다 `deps.rc()` 로 얻는다 (데몬이 다시 뜨면 바뀐다).
+  - 실행 순서: `scanning` (`scanBatch`, `checking` 갱신) → 첫 사전 확인이면 `scannedAt`·`plannedFiles`·`plannedBytes`·`skipped` 를 적는다 → 겹침이 있고 `policy` 가 없으면 `conflicts` 를 적고 `asking` 으로 두고 끝 (아무것도 덮어쓰지 않는다; 답과 세 가지 선택은 Task 5) → 보낼 파일이 없으면 작업을 띄우지 않고 `done` → `running`.
+  - 보내기: 그룹마다 보낼 `rel` 들을 `tmpDir` 의 UTF-8 목록 파일(`\n` 구분)에 쓰고 `buildCopy({ srcFs, dstFs, filesFromRaw: 목록, group: 'transfer-<id>', protectedRemotes })` 로 띄운다. `fastList` 는 주지 않는다 (목록을 주면 rclone 은 관련 폴더만 읽는다; 큰 받는 폴더를 통째로 재귀 나열할 이유가 없다). 작업 따라가기는 `src/main/migration/queue.ts` 의 `copyJob` 과 같은 방식 (`job/status` 폴링, 일시적 폴링 실패 허용, `core/stats { group }`, 작업은 성공인데 `stats.errors > 0` 이면 실패로 본다).
+  - 빈 폴더: 파일을 보낸 뒤 `emptyDirs` 를 `buildMkdir` 로 받는 쪽에 만든다 (이미 있어도 된다).
+  - 숫자: Task 1 의 뜻 그대로. 진행 중 `doneFiles` = (이전 실행까지 보낸 수) + `stats.transfers`, `doneBytes` 도 같은 식, `speed`·`eta` 는 stats 에서. 재시작 뒤 다시 돌 때 사전 확인을 다시 하되, 첫 사전 확인의 `plannedFiles`·`skipped` 는 그대로 두고 이전 실행에서 이미 보낸 파일은 '보냄'으로 센다.
+  - 실패한 파일 이름: `core/transferred { group }` 에서 오류가 있는 항목의 이름을 폴링할 때마다 모은다 (rclone 은 그룹마다 최근 끝난 전송 일부만 기억한다 — 끝에 한 번만 읽으면 놓친다). 최대 20개 저장.
+  - 끝: `failed` 가 0 이면 `done`, 아니면 `failed` (+ `error` 에 마지막 오류). `finishedAt`, `core/stats-delete { group }`, 목록 파일 삭제, `notify`.
+  - 테스트에서 올리기를 느리게 만들려면 `core/bwlimit` 에 값 하나(`rate: '300k'`)를 준다 — `올리기:내려받기` 쌍은 HTTP 전송에만 걸려 로컬↔로컬 복사에는 듣지 않는다. 테스트가 끝나면 `off` 로 되돌린다.
 - [ ] **Step 4: PASS 확인** + 전체 `npx vitest run` + tsc
 
-### Task 5: 겹침 — 묻기와 세 가지 선택
+### Task 5: 겹침 — 답과 세 가지 선택
 
 **Files:**
 - Modify: `src/main/transfer/queue.ts`
 - Test: `tests/transfer-queue.test.ts` (추가)
 
 **Interfaces:**
-- Produces: `TransferQueue.answer(id: string, policy: ConflictPolicy): void` — asking 묶음에 정책을 적고 waiting 으로 되돌림(맨 앞으로).
+- Consumes: Task 4 의 `TransferQueue`, Task 3 의 `ScanResult.existing`·`pairKey`, `buildCopyFile` (`group` 포함)
+- Produces: `TransferQueue.answer(id: string, policy: ConflictPolicy): void` — `asking` 묶음에 `policy` 를 적고 `waiting` 으로 되돌려 같은 방향 대기 맨 앞에 둔다. `asking` 이 아닌 묶음이면 아무것도 하지 않는다.
 
-- [ ] **Step 1: 실패하는 테스트**
-  - `a conflict stops the batch at asking with the conflicting names, and the lane moves on to the next batch`
-  - `replace overwrites the conflicting files`
+- [ ] **Step 1: 실패하는 테스트** — `tests/transfer-queue.test.ts` 에 추가
+  - `a batch waiting for an answer does not hold up the next batch of its lane`
+  - `replace overwrites the conflicting files and sends the new ones`
   - `skip leaves the conflicting files as they were and counts them as skipped`
-  - `keepBoth uploads the new file as "이름 (2).확장자" and keeps the old one; with (2) taken it uses (3)`
+  - `keepBoth sends the new file as "이름 (2).확장자" next to the old one; with (2) taken it uses (3)` (확장자 없는 이름은 `이름 (2)`)
   - `keepBoth run again after a restart reuses the recorded names and makes no (3)` (Review Focus 4)
-  - `asking survives a restart with its conflict list`
-  - 내려받기 겹침도 같은 세 가지 (PC 쪽 이름에 (2))
+  - `asking survives a restart with its conflict list` (Review Focus 4)
+  - `a download conflict offers the same three choices on the PC side` (PC 폴더에 `이름 (2).확장자`)
 - [ ] **Step 2: FAIL 확인**
 - [ ] **Step 3: 구현**
-  - replace: `newFiles ∪ conflicts` 를 목록으로 복사 (rclone 이 덮어씀).
-  - skip: `newFiles` 만 복사, `skipped += conflicts.length`.
-  - keepBoth: 처음 실행 때 겹침마다 빈 이름을 정해 `keepBothNames` 에 **저장한 뒤** 복사 (`newFiles` 는 목록 복사, 겹침은 `buildCopyFile({ srcRemote: rel, dstRemote: 새 이름, group })`). 빈 이름 판단은 사전 확인 목록(+ 이미 정한 새 이름) 기준.
-- [ ] **Step 4: PASS 확인** + 전체 + tsc
+  - replace: 새 파일 + 겹치는 파일을 목록으로 복사한다 (rclone 이 덮어쓴다).
+  - skip: 새 파일만 복사하고 `skipped += 겹침 수`, `plannedBytes -= 겹치는 파일 바이트`.
+  - keepBoth: 처음 실행할 때 겹침마다 받는 쪽에 없는 새 이름을 정해 `keepBothNames` 에 **저장한 뒤** 보낸다 — 새 파일은 목록 복사, 겹치는 파일은 하나씩 `buildCopyFile({ srcFs, srcRemote: rel, dstFs, dstRemote: 새 이름, group, protectedRemotes })`. 다시 실행할 때는 저장된 이름을 그대로 쓴다. '없는 이름'은 `pairKey` 기준으로 받는 쪽에 그 이름이 없고 이 묶음이 이미 정한 새 이름과도 겹치지 않는 것 — 사전 확인의 `existing` 에 있으면 그것으로, 사전 확인이 그 폴더를 나열하지 않았으면(파일 하나를 고른 경우) `operations/stat` 으로 확인한다.
+  - 사전 확인을 다시 했을 때 겹침이 달라졌으면(그사이 파일이 바뀜) 새 겹침에도 같은 `policy` 를 적용한다.
+- [ ] **Step 4: PASS 확인** + 전체 `npx vitest run` + tsc
 
-### Task 6: 조작과 오류 — 취소, 다시 시도, 일시정지, 맨 앞으로, 로그인·한도
+### Task 6: 조작과 오류 — 취소, 다시 시도, 일시정지, 맨 앞으로, 속도 제한, 로그인·한도·데몬 재시작
 
 **Files:**
 - Modify: `src/main/transfer/queue.ts`
 - Test: `tests/transfer-queue.test.ts` (추가)
 
 **Interfaces:**
-- Produces: `cancel(id)` · `retry(id)` · `moveToFront(id)` · `clearFinished()` · `pause()` · `resume()` · `setLimits(l: { uploadMBps?: number; downloadMBps?: number }): Promise<void>` (Task 2 의 `applyBwLimit` + `state.limits` 저장) · `loginRestored(): void` (needs-login 해제)
+- Consumes: Task 4·5 의 `TransferQueue`, Task 1 의 `moveToFront`·`clearFinished`, Task 2 의 `applyBwLimit`, `classifyError` (`src/main/migration/queue.ts`)
+- Produces (`TransferQueue`):
+  - `cancel(id: string): void` · `retry(id: string): void` · `moveToFront(id: string): void` · `clearFinished(): void`
+  - `pause(): void` · `resume(): void` (`resume` 은 `paused` 와 `blocked` 를 모두 지우고 다시 시도한다)
+  - `setLimits(l: { uploadMBps?: number; downloadMBps?: number }): Promise<void>` — `applyBwLimit` + `state.limits` 저장
+  - `loginRestored(): void` — `needs-login` 을 지운다
+  - `TransferDeps` 에 `quotaWaitMs?: number` (기본 `60 * 60 * 1000`) 추가
 
-- [ ] **Step 1: 실패하는 테스트**
-  - `cancel removes a waiting batch; cancelling a running batch stops it and keeps the files already sent`
+- [ ] **Step 1: 실패하는 테스트** — `tests/transfer-queue.test.ts` 에 추가
+  - `cancel removes a waiting batch; cancelling a running batch stops it, marks it cancelled and keeps the files already sent`
   - `retry runs a failed batch again and only the missing files are sent`
   - `moveToFront changes which waiting batch runs next, and the order survives a restart`
-  - `pause stops both lanes and puts the running batch back to waiting; resume continues`
-  - `a daily upload limit blocks only the upload lane until the next day; downloads keep going` (rc 를 감싸 업로드 `sync/copy` 가 `User rate limit exceeded., userRateLimitExceeded` 로 끝나게 하는 가짜)
-  - `an expired Google sign-in blocks both lanes until loginRestored()` (가짜 rc 가 `invalid_grant`)
-  - `a locked local file fails alone and its name is in failedNames; the other files arrive` (Review Focus 3 — 파일을 배타적으로 열어 둠)
+  - `pause stops both lanes and puts the running batch back to waiting; resume continues to completion`
+  - `a daily upload limit blocks only the upload lane and is tried again after quotaWaitMs; downloads keep going` (rc 를 감싸 올리기 `sync/copy` 작업이 `googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded` 로 끝나게 한다; 한 번 실패 뒤에는 통과시켜 `quotaWaitMs` 뒤 `done`)
+  - `an expired Google sign-in blocks both lanes until loginRestored()` (감싼 rc 가 `invalid_grant` 오류; `loginRestored()` 뒤 `done`)
+  - `a full drive fails the batch with a message and does not block the lane` (`storageQuotaExceeded`)
+  - `a batch whose job can no longer be followed because rclone restarted is run again, not failed` (진행 중 `daemon.restart()` → `done`)
+  - `a locked local file fails alone and its name is in failedNames; the other files arrive` (Review Focus 3)
   - `a locked file in the local download folder fails alone and keeps its old content` (Review Focus 5)
   - `setLimits applies the rate to rclone and keeps it in the state`
 - [ ] **Step 2: FAIL 확인**
-- [ ] **Step 3: 구현** — 오류 분류는 `classifyError`(migration/queue.ts) 를 import: `auth` → `blocked.up = blocked.down = 'needs-login'`; `quota` → `blocked.up = 'waiting-quota'`, `quotaRetryAt` = 다음 날 0시 5분(로컬), 그때 해제; `full` → 묶음 failed + `error` 에 안내문. 취소·일시정지는 `waitJob` 의 `shouldStop`.
-- [ ] **Step 4: PASS 확인** + 전체 + tsc
+- [ ] **Step 3: 구현**
+  - 오류 분류는 `classifyError` 를 import 해서 쓴다 (작업의 `error` 와 `core/stats` 의 `lastError` 둘 다 본다 — `copyJob` 과 같은 방식):
+    - `auth` → `blocked.up = blocked.down = 'needs-login'`, 진행 중 묶음은 `waiting` 으로 되돌린다.
+    - `quota` → 올리기 줄만 `blocked.up = 'waiting-quota'`, `quotaRetryAt = now + quotaWaitMs`, 그때 저절로 풀고 다시 시도한다 (이전 큐와 같은 방식: 한도가 풀릴 때까지 되풀이). 그 묶음은 `waiting` 으로 되돌린다.
+    - `full` → 그 묶음을 `failed` 로 하고 `error` 에 "Google Drive 저장 공간이 부족합니다." 를 적는다.
+    - 그 밖 → Task 4 대로 (`failed` + [다시 시도]).
+  - 작업을 더는 따라갈 수 없으면(`job/status` 가 연달아 실패 — 데몬이 다시 뜸) 그 묶음을 `waiting` 으로 되돌려 다시 돌린다.
+  - 취소·일시정지는 작업 폴링의 '멈춰야 하나' 검사로 한다 (`job/stop` 후 작업이 끝날 때까지 기다린다). 취소된 묶음의 숫자는 그때까지 보낸 것을 그대로 둔다.
+  - 잠긴 파일 테스트: Node 는 파일을 '공유 없이' 열 수 없다. 자식 PowerShell 프로세스가 `[IO.File]::Open($p, 'Open', 'Read', 'None')` 으로 잡고 있게 한다 (테스트가 끝나면 그 프로세스를 죽인다).
+- [ ] **Step 4: PASS 확인** + 전체 `npx vitest run` + tsc
 
 ### Task 7: 주 프로세스 연결 (IPC, 트레이, 알림, 속도 제한 적용)
 
@@ -194,35 +260,57 @@
 - Test: `tests/transfer-notice.test.ts`
 
 **Interfaces:**
-- Produces (Api): `'transfer:get': [void, TransferState]` · `'transfer:enqueueUpload': [{ localPaths: string[]; vaultFolder: string }, TransferState]` · `'transfer:enqueueDownload': [{ items: { path: string; isDir: boolean }[] }, TransferState | null]` (main 이 폴더 고르는 창을 띄우고, 취소면 null) · `'transfer:answer': [{ id: string; policy: ConflictPolicy }, TransferState]` · `'transfer:cancel' | 'transfer:retry' | 'transfer:moveToFront': [{ id: string }, TransferState]` · `'transfer:clearFinished' | 'transfer:pause' | 'transfer:resume': [void, TransferState]` · `'transfer:setLimits': [{ uploadMBps?: number; downloadMBps?: number }, TransferState]`
-- Produces (Events): `'transfer:update': TransferState` · `'app:navigate': { screen: 'setup' | 'migration' | 'verify' | 'vault' | 'transfers' }`
+- Consumes: `TransferQueue` 와 그 메서드 (Task 4·5·6), `cryptcheckChecker` (Task 3), `applyBwLimit` (Task 2), `TransferBatch`·`TransferState`·`ConflictPolicy` (Task 1)
+- Produces (`Api`):
+  - `'transfer:get': [void, TransferState]`
+  - `'transfer:enqueueUpload': [{ localPaths: string[]; vaultFolder: string }, TransferState]`
+  - `'transfer:enqueueDownload': [{ items: { path: string; isDir: boolean }[] }, TransferState | null]` — main 이 폴더 고르는 창을 띄운다. 취소하면 `null`.
+  - `'transfer:answer': [{ id: string; policy: ConflictPolicy }, TransferState]`
+  - `'transfer:cancel'`, `'transfer:retry'`, `'transfer:moveToFront'`: `[{ id: string }, TransferState]`
+  - `'transfer:clearFinished'`, `'transfer:pause'`, `'transfer:resume'`: `[void, TransferState]`
+  - `'transfer:setLimits': [{ uploadMBps?: number; downloadMBps?: number }, TransferState]`
+- Produces (`Events`): `'transfer:update': TransferState` · `'app:navigate': { screen: 'setup' | 'migration' | 'verify' | 'vault' | 'transfers' }`
 - Produces (notice.ts): `noticeText(b: TransferBatch): { title: string; body: string }`
 
-- [ ] **Step 1: 실패하는 테스트** — `noticeText`:
-  - done 올리기: title `‘2024 여행’ 올리기 끝`, body `190개 올림, 3개는 이미 있어 건너뜀, 실패 0개`
-  - failed: body 에 `실패 2개` 와 첫 실패 이름
-  - asking: title `같은 이름 파일 4개`, body `어떻게 할지 골라 주세요`
-  - 내려받기는 `내려받기 끝` / `받음`
-- [ ] **Step 2: FAIL 확인** → **Step 3: 구현** → **Step 4: PASS 확인**
-- [ ] **Step 5: index.ts 연결** — `boot()` 에서 `TransferQueue` 생성(`statePath = userData()/transfers.json`, `tmpDir = userData()/transfer-tmp`, `check = cryptcheckChecker(daemon.rc, tmpDir)`), `queue.start()` 뒤 `applyBwLimit(daemon.rc, transferQueue.state.limits)` 로 저장된 속도 제한 적용, `'update'` → `send('transfer:update')`, `notify` → `Notification`(누르면 `showWindow()` + `send('app:navigate', { screen: 'transfers' })`). 트레이 메뉴에 `{ label: '전송 관리자', click: () => { showWindow(); send('app:navigate', { screen: 'transfers' }) } }` 를 '열기' 다음에. `shutdown()` 에서 `transferQueue.stop()`. 위 Api 채널을 `handle()` 로 등록 (`transfer:get` 은 조용한 채널 — `handle` 의 quiet 정규식이 `:get$` 을 이미 거름). 데몬이 다시 뜨면 속도 제한을 다시 적용한다.
-- [ ] **Step 6: 확인** — 전체 `npx vitest run` + tsc
+- [ ] **Step 1: 실패하는 테스트** — `tests/transfer-notice.test.ts` (`noticeText`)
+  - 올리기 `done` (이름 `2024 여행`, `doneFiles` 190, `skipped` 3, `failed` 0): title `‘2024 여행’ 올리기 끝`, body `190개 올림, 3개는 이미 있어 건너뜀, 실패 0개`
+  - 올리기 `done`, `skipped` 0: body `190개 올림, 실패 0개` (건너뜀이 0 이면 그 부분을 뺀다)
+  - 내려받기 `done`: title `‘계약서.pdf’ 내려받기 끝`, body `1개 받음, 실패 0개`
+  - `failed` (`failed` 2, `failedNames` 첫 항목 `a.txt`): title `‘2024 여행’ 올리기 — 실패 2개`, body 에 `a.txt` 가 들어 있다
+  - `cancelled`: title `‘2024 여행’ 올리기 취소됨`, body `이미 올라간 12개는 그대로 있습니다`
+  - `asking` (`conflicts` 4개): title `같은 이름 파일 4개`, body `‘2024 여행’ — 어떻게 할지 골라 주세요`
+- [ ] **Step 2: FAIL 확인** → **Step 3: `noticeText` 구현** → **Step 4: PASS 확인**
+- [ ] **Step 5: `src/main/index.ts` 연결**
+  - `boot()` 에서 `transferQueue = new TransferQueue({ rc: () => daemon.rc, statePath: path.join(userData(), 'transfers.json'), tmpDir: path.join(userData(), 'transfer-tmp'), vaultRemote: settings.vaultRemote, protectedRemotes: protectedNow, check: cryptcheckChecker((p, a) => daemon.rc(p, a), tmpDir), notify })`, `transferQueue.on('update', (s) => send('transfer:update', s))`, `transferQueue.start()`, 이어서 `applyBwLimit(daemon.rc, transferQueue.state.limits)`.
+  - 데몬이 죽었다 다시 뜨는 경로(`onExit` 의 `daemon.start()` 뒤)에서도 `applyBwLimit` 을 다시 부른다.
+  - `notify`: `Notification.isSupported()` 면 `noticeText` 로 알림을 띄우고, 누르면 `showWindow()` + `send('app:navigate', { screen: 'transfers' })`.
+  - 트레이 메뉴: '열기' 다음에 `{ label: '전송 관리자', click: () => { showWindow(); send('app:navigate', { screen: 'transfers' }) } }`.
+  - `shutdown()`: `daemon.stop()` 전에 `await transferQueue?.stop().catch(() => undefined)`.
+  - Google 다시 로그인이 성공한 뒤(`setup:createDrive` 처리 끝)에 `transferQueue.loginRestored()`.
+  - 위 `Api` 채널을 `handle()` 로 등록한다 (각각 큐 메서드를 부르고 `transferQueue.state` 를 돌려준다). `transfer:enqueueDownload` 는 `dialog.showOpenDialog(win!, { title: '내려받을 위치 선택', properties: ['openDirectory', 'createDirectory'] })`. `transfer:get` 은 `handle` 의 조용한 채널 규칙(`:get$`)에 이미 걸린다.
+- [ ] **Step 6: 확인** — 전체 `npx vitest run` + tsc + `npx electron-vite build`
 
 ### Task 8: 화면 — '전송' 화면, 겹침 창, 속도 제한 창, 보관함 화면 연결
 
 **Files:**
 - Create: `src/renderer/src/screens/TransfersScreen.tsx`
-- Modify: `src/renderer/src/App.tsx` (메뉴에 '전송' 추가, `subscribe('app:navigate', …)` 로 `show(id)`), `src/renderer/src/screens/VaultScreen.tsx` (끌어다 놓기 → `call('transfer:enqueueUpload', { localPaths, vaultFolder: dest })`, [내려받기] → `call('transfer:enqueueDownload', { items: [{ path, isDir }] })`, 넣은 뒤 "전송 목록에 넣었습니다 [전송 보기]")
+- Modify: `src/renderer/src/App.tsx` (메뉴에 '전송' 추가; `subscribe('app:navigate', …)` 로 그 화면을 연다), `src/renderer/src/screens/VaultScreen.tsx` (끌어다 놓기 → `call('transfer:enqueueUpload', { localPaths, vaultFolder: dest })`; [내려받기] → `call('transfer:enqueueDownload', { items: [{ path, isDir }] })`; 넣은 뒤 "전송 목록에 넣었습니다" 와 [전송 보기] 버튼), 필요하면 스타일 파일
 
 **Interfaces:**
-- Consumes: Task 7 의 Api/Events, `useLive('transfer:update', () => call('transfer:get'))`, `ui.tsx` 의 `Screen`, `Button`, `ProgressBar`, `Badge`, `Notice`, `VirtualList`, `ErrorText`
-- 화면 구성은 설계 문서 5.6 의 스케치 그대로: 맨 위 [속도 제한…] [일시정지/계속] [끝난 항목 지우기], 제한 중이면 "속도 제한 중: 올리기 5MB/s" 를 늘 표시; 줄마다 ↑/↓, 이름, 진행 막대, %, `완료/전체개`, 속도, 남은 시간, 상태 글, 버튼([취소] / [다시 시도] / [선택하기] / 대기 중이면 [맨 앞으로]); `scanning` 이면 "같은 파일인지 확인하는 중 (n/N)"; `blocked` 이면 줄 위에 안내 (needs-login: "Google 로그인이 만료되었습니다 — 연결 설정에서 다시 로그인한 뒤 [계속]", waiting-quota: "오늘 올릴 수 있는 양을 다 썼습니다. 내일 자동으로 이어집니다").
-- 겹침 창: 겹치는 파일 수 + 이름 앞 10개, 버튼 '새 것으로 바꾸기' / '건너뛰기' / '둘 다 보관' / '나중에'.
-- 속도 제한 창: 올리기·내려받기 MB/s 입력(비우면 제한 없음), 아래에 "이 제한은 X: 드라이브·새 파일 다시 확인·검증에도 함께 걸립니다."
-- 같은 이름의 버튼이 여러 개면 `aria-label` 에 묶음 이름을 넣는다 (예: `aria-label="‘2024 여행’ 취소"`) — 자동화 클릭이 '이름이 같은 버튼' 으로 막혔던 일(11-30) 재발 방지.
+- Consumes: Task 7 의 `Api`·`Events`; `useLive('transfer:update', () => call('transfer:get'))` (`src/renderer/src/useLive.ts`); `src/renderer/src/ui.tsx` 의 `Screen`·`Button`·`ProgressBar`·`Badge`·`Notice`·`VirtualList`·`ErrorText`; `src/renderer/src/format.ts` 의 `formatBytes`·`formatSpeed`·`formatEta`·`formatCount`
+- 화면 구성 (설계 문서 5.6 의 스케치):
+  - 맨 위: [속도 제한…] [일시정지] 또는 [계속] [끝난 항목 지우기]. 속도 제한이 걸려 있으면 "속도 제한 중: 올리기 5MB/s · 내려받기 10MB/s" 를 늘 보인다 (걸린 쪽만).
+  - 줄(묶음)마다: ↑/↓, 이름, 진행 막대와 % (`doneBytes / plannedBytes`, `plannedBytes` 가 0 이면 100), `보낸 파일 수/보낼 파일 수` (`doneFiles` / `plannedFiles - skipped`), 속도, 남은 시간, 상태 글, 버튼.
+  - 상태 글: `waiting` "대기 중" · `scanning` "같은 파일인지 확인하는 중 (n/N)" (`checking` 이 있을 때) 또는 "확인 중…" · `asking` "답 필요: 같은 이름 N개" · `running` 진행 · `done` "완료" (전부 건너뛴 묶음은 "건너뜀 (이미 있음)") · `failed` "실패 N개: <error 또는 첫 실패 이름>" · `cancelled` "취소됨".
+  - 버튼: `waiting` [맨 앞으로] [취소] · `scanning`·`running` [취소] · `asking` [선택하기] [취소] · `failed` [다시 시도]. 같은 글자의 버튼이 줄마다 있으므로 `aria-label` 에 묶음 이름을 넣는다 (예: `aria-label="‘2024 여행’ 취소"`).
+  - 줄 위 안내: `blocked` 가 `needs-login` 이면 "Google 로그인이 만료되었습니다 — ‘연결 설정’에서 다시 로그인한 뒤 [계속]을 누르세요." · `waiting-quota` 면 "오늘 올릴 수 있는 양을 다 썼습니다. 한도가 풀리면 저절로 이어집니다 (다음 시도 HH:MM)." · `paused` 면 "일시정지됨".
+  - 목록이 비었으면 "전송한 것이 없습니다. ‘보관함’ 화면에 파일을 끌어다 놓거나 [내려받기]를 눌러 보세요."
+- 겹침 창: 겹치는 파일 수 + 이름 앞 10개(더 있으면 "외 N개"), 버튼 '새 것으로 바꾸기' / '건너뛰기' / '둘 다 보관' / '나중에'. 설명 한 줄: "크기와 날짜가 같거나 내용이 같은 파일은 이미 건너뛰었습니다. 아래 파일은 이름은 같지만 내용이 다릅니다."
+- 속도 제한 창: 올리기·내려받기 MB/s 입력 (비우면 제한 없음), [적용] [닫기], 안내 "이 제한은 X: 드라이브·새 파일 다시 확인·검증에도 함께 걸립니다."
 
 - [ ] **Step 1: 구현** (이 프로젝트에는 화면 테스트 도구가 없다 — 추가하지 않는다)
-- [ ] **Step 2: 확인** — tsc 통과, `npx electron-vite build` 통과
-- [ ] **Step 3: 개발 실행 점검** (`npm run dev`, 로컬 대역이 아니라 실제 보관함이므로 쓰기는 시험 폴더 `CloudVault 시험` 에만): 작은 폴더 끌어다 놓기 → 목록·진행·완료 알림 / 같은 폴더 다시 → 건너뜀 알림 / 내용 바꾼 파일 → 겹침 창 세 가지 / 내려받기 → 폴더 고르기·완료 / 속도 제한 표시 / 트레이 '전송 관리자'
+- [ ] **Step 2: 확인** — tsc 통과, `npx electron-vite build` 통과, 전체 `npx vitest run` 통과
+- [ ] **Step 3 (진행자가 수행): 샌드박스 실행 점검** — 실제 보관함이 아니라 별도 프로필(다른 사용자 데이터 폴더 + 로컬 폴더를 클라우드 대역으로 쓰는 rclone 설정)로 앱을 띄워 확인한다: 폴더 끌어다 놓기 → 목록·진행·완료 알림 / 같은 폴더 다시 → 건너뜀 / 내용 바꾼 파일 → 겹침 창 세 가지 / 내려받기 → 폴더 고르기·완료 / 속도 제한 표시 / 트레이 '전송 관리자' / 앱을 껐다 켠 뒤 이어 하기
 
 ### Task 9: 설치와 기록
 
@@ -231,5 +319,5 @@
 
 - [ ] **Step 1:** 전체 테스트 + tsc 통과 확인
 - [ ] **Step 2:** 소스 백업 `%APPDATA%\cloudvault\source-backup-v5`, 설치 파일은 C: 에 빌드, 앱이 쉬는 중(이전·검증·전송 없음, X: 연결 없음)인지 확인 후 교체 (HANDOFF '교체 절차' 와 같음: 주 프로세스 taskkill → `/S` → `--hidden`)
-- [ ] **Step 3:** 교체 뒤 앱·rclone 기동, 속도 제한 적용, `transfers.json` 생성 확인
+- [ ] **Step 3:** 교체 뒤 앱·rclone 기동, `transfers.json` 동작 확인
 - [ ] **Step 4:** HANDOFF 에 v5 내용·시험 결과·남은 일(다음: 우클릭 업로드) 기록
