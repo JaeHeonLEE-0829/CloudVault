@@ -379,6 +379,13 @@
   - `'update'` 리스너와 `notify` 는 예외를 밖으로 내지 않는다 (창이 닫힌 뒤의 `webContents.send` 등).
   - Google 다시 로그인이 성공한 뒤(`setup:createDrive` 처리 끝)에 `transferQueue.loginRestored()`.
   - 위 `Api` 채널을 `handle()` 로 등록한다 (각각 큐 메서드를 부르고 `transferQueue.state` 를 돌려준다). `transfer:enqueueDownload` 는 `dialog.showOpenDialog(win!, { title: '내려받을 위치 선택', properties: ['openDirectory', 'createDirectory'] })`. `transfer:get` 은 `handle` 의 조용한 채널 규칙(`:get$`)에 이미 걸린다.
+  - 검토 뒤 정한 것 (2026-12-01):
+    - **로그인 만료 알림** (설계 5.5 "화면·알림으로 안내" — 계획에서 빠져 있었다): `'update'` 리스너가 직전 `blocked` 를 기억하고, 어느 줄이든 새로 `needs-login` 이 되면 알림을 한 번 띄운다 (두 줄이 함께 막히므로 한 번; 진행 갱신으로 되풀이하지 않는다). 앱을 켰을 때 이미 막힌 상태로 불러왔으면 그때도 한 번. 글은 `notice.ts` 의 `loginNotice(): { title: string; body: string }` — title `Google 로그인이 만료되었습니다`, body `전송을 멈췄습니다. ‘연결 설정’에서 다시 로그인하면 이어집니다.` 누르면 `showWindow()` + `send('app:navigate', { screen: 'setup' })`.
+    - **절전 방지**: 이전 큐가 도는 동안처럼, 묶음이 하나라도 `scanning`·`running` 인 동안 `powerSaveBlocker` (`prevent-app-suspension`) 를 잡고 없으면 놓는다 (이전 쪽과 다른 id; 몇 시간 걸리는 올리기가 절전으로 멈추지 않게). 잡을지 말지는 `needsAwake(state: TransferState): boolean` (`notice.ts` 또는 작은 모듈)로 두고 단위 테스트한다.
+    - **속도 제한 적용 실패**: 적용이 실패하면 잠시 뒤 한 번 더 시도한다 (화면은 '속도 제한 중'이라고 하는데 rclone 은 제한 없이 도는 일이 없게).
+    - **새 모듈이 앱을 막지 않게**: `transferQueue.start()` 와 `loginRestored()` 가 던져도(상태 파일 저장 실패 등) 앱 시작과 Google 로그인 결과에 영향을 주지 않는다 — 잡아서 `appLog` 에 남긴다.
+    - **보관함 경로 확인**: 화면에서 온 `vaultFolder` 와 `items[].path` 는 주 프로세스에서 확인한다 — 문자열이고, `/` 로 나눈 마디에 빈 마디·`.`·`..` 가 없고, `\` 와 `:` 가 없다 (`''` 는 보관함 뿌리로 허용). 아니면 한국어 오류로 거절한다. `isVaultPath(p: unknown): p is string` 을 `src/main/transfer/paths.ts` 에 두고 `tests/transfer-paths.test.ts` 로 테스트한다.
+    - 추가 테스트 (`tests/transfer-notice.test.ts`): `loginNotice says the sign-in expired and where to fix it` · `needsAwake is true only while a batch is scanning or running`. (`tests/transfer-paths.test.ts`): `isVaultPath accepts the root and plain folder paths` · `isVaultPath rejects dot segments, backslashes, drive letters and non-strings`.
 - [ ] **Step 6: 확인** — 전체 `npx vitest run` + tsc + `npx electron-vite build`
 
 ### Task 8: 화면 — '전송' 화면, 겹침 창, 속도 제한 창, 보관함 화면 연결
