@@ -265,12 +265,25 @@
   - `keepBoth run again after a restart reuses the recorded names and makes no (3)` (Review Focus 4)
   - `asking survives a restart with its conflict list` (Review Focus 4)
   - `a download conflict offers the same three choices on the PC side` (PC 폴더에 `이름 (2).확장자`)
+  - `keepBoth does not count a recorded name as sent when another file sits under it` (다시 실행하기 전에 적어 둔 새 이름 자리에 다른 크기의 파일을 둔다 → 그 파일은 실패로 세고 이름을 남긴다; 받는 쪽 파일은 그대로)
+  - `two batches with the same target never choose the same new name` (같은 이름의 고른 것 둘이 둘 다 keepBoth → 서로 다른 새 이름, 둘 다 받는 쪽에 있다)
+  - `under replace a file that starts to conflict after the answer is not overwritten: the rest is sent and the batch asks again about that file` (다시 `asking`, `conflicts` 는 그 파일뿐, `policy` 없음)
+  - `under skip and keepBoth a conflict that appears after the answer follows the same choice`
+  - `a new name never collides with a new file of the same batch` (`a.txt` 가 겹치고 묶음이 새 `a (2).txt` 도 보낸다 → `a (3).txt`)
+  - `replace interrupted while running is finished by a rerun without touching anything else`
+  - `answer ignores a policy it does not know`
 - [ ] **Step 2: FAIL 확인**
 - [ ] **Step 3: 구현**
   - replace: 새 파일은 Task 4 대로(`ignoreExisting: true`) 보내고, 겹치는 파일은 `ignoreExisting` 없이 따로 보낸다 (rclone 이 덮어쓴다). 덮어쓰는 것은 사용자가 답한 그 겹침 목록의 파일뿐이다.
   - skip: 새 파일만 복사하고 `skipped += 겹침 수`, `plannedBytes -= 겹치는 파일 바이트`.
   - keepBoth: 처음 실행할 때 겹침마다 받는 쪽에 없는 새 이름을 정해 (받는 쪽 경로 `dstRel ?? rel` 의 이름 부분에 ` (2)` 를 붙인다) `keepBothNames` 에 **저장한 뒤** 보낸다 — 새 파일은 목록 복사, 겹치는 파일은 하나씩 `buildCopyFile({ srcFs, srcRemote: rel, dstFs, dstRemote: 새 이름, group, ignoreExisting: true, protectedRemotes })`. 다시 실행할 때는 저장된 이름을 그대로 쓴다. '없는 이름'은 `pairKey` 기준으로 받는 쪽에 그 이름이 없고 이 묶음이 이미 정한 새 이름과도 겹치지 않는 것 — 사전 확인의 `existing` 에 있으면 그것으로, 사전 확인이 그 폴더를 나열하지 않았으면(파일 하나를 고른 경우) `operations/stat` 으로 확인한다.
-  - 사전 확인을 다시 했을 때 겹침이 달라졌으면(그사이 파일이 바뀜) 새 겹침에도 같은 `policy` 를 적용한다.
+  - 사전 확인을 다시 했을 때 겹침이 달라졌으면(그사이 파일이 바뀜): skip·keepBoth 는 새 겹침에도 같은 `policy` 를 적용한다 (둘 다 덮어쓰지 않는다). replace 는 사용자가 답한 목록의 이름만 덮어쓴다 — 답한 뒤에 새로 겹친 파일은 덮어쓰지 않고, 나머지를 다 보낸 다음 그 파일들만 `conflicts` 에 담아 다시 `asking` 으로 돌아간다 (`policy` 를 비운다; 실패로 끝내지 않는다 — 다시 시도해도 풀리지 않는 막다른 길이 되지 않게).
+  - 검토 뒤 정한 것 (2026-12-01):
+    - keepBoth 에서 '적어 둔 새 이름이 받는 쪽에 이미 있다'만으로 '보냈다'고 세지 않는다. 그 파일의 크기가 보낼 파일과 같을 때만 보낸 것으로 센다 (`operations/stat` 한 번, 다시 실행할 때만). 다르면 실패로 세고 이름을 남긴다 — ` (3)` 은 만들지 않는다.
+    - 새 이름을 고를 때 방향과 `target` 이 같은 다른 묶음들이 적어 둔 `keepBothNames` 도 '이미 쓰인 이름'으로 본다 (같은 이름을 고른 두 묶음이 서로의 파일을 자기 것으로 세는 일을 막는다).
+    - `answer()` 는 세 값(`replace`·`skip`·`keepBoth`)이 아니면 아무것도 하지 않는다 (IPC 로 들어오는 값이다). 정책 분기는 빠짐없이 다룬다 — 모르는 값이 '보낸 것'으로 세어지는 일이 없게.
+    - 새 이름 만들기(` (2)` 붙이기, 빈 이름 찾기)는 `src/main/transfer/names.ts` 로 옮기고 `tests/transfer-names.test.ts` 에 단위 테스트를 둔다 (확장자 없는 이름, 점으로 시작하는 이름, 점이 든 폴더, 이미 ` (2)` 인 이름).
+    - `src/shared/types.ts` 의 `conflicts` 주석에 뜻을 적는다: `asking` 에서는 답을 기다리는 이름, replace 답 뒤에는 덮어써도 되는 이름, skip 답 뒤에는 그 선택으로 건너뛴 이름.
 - [ ] **Step 4: PASS 확인** + 전체 `npx vitest run` + tsc
 
 ### Task 6: 조작과 오류 — 취소, 다시 시도, 일시정지, 맨 앞으로, 속도 제한, 로그인·한도·데몬 재시작
