@@ -7,6 +7,12 @@ import type { TransferDirection } from '../../shared/types'
 export const FULL_MESSAGE = 'Google Drive 저장 공간이 부족합니다.'
 
 /**
+ * Google's reason codes for its daily limit. classifyError's quota pattern also knows bare words ("over quota",
+ * "upload limit"), and rclone's per-file errors carry the file's path: a name alone must not stop the lane.
+ */
+const DAILY_LIMIT_REASON = /\b(userRateLimitExceeded|dailyLimitExceeded)\b/
+
+/**
  * What an rclone error means beyond the run that met it:
  * - 'login': the Google sign-in has expired. Only the user can fix that: both lanes wait, the batch waits again.
  * - 'quota': Google's daily upload limit. The upload lane waits and tries again later; the batch waits again.
@@ -26,7 +32,7 @@ export function blockerOf(direction: TransferDirection, error: string | undefine
     if (kind === 'auth') return 'login'
     if (kind === 'full') return 'full'
     // The daily limit is a limit on uploads: a download that meets a quota error fails like any other.
-    if (kind === 'quota' && direction === 'up') return 'quota'
+    if (kind === 'quota' && direction === 'up' && DAILY_LIMIT_REASON.test(text)) return 'quota'
   }
   return undefined
 }

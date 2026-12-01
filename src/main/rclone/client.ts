@@ -71,7 +71,15 @@ function post(url: string, auth: string, body: string): Promise<{ status: number
   })
 }
 
-export type JobStatus = { finished: boolean; success: boolean; error: string; output?: any; duration?: number }
+/** `executeId` names the rclone process that runs the job: job numbers start again from 1 in each process. */
+export type JobStatus = {
+  finished: boolean
+  success: boolean
+  error: string
+  output?: any
+  duration?: number
+  executeId?: string
+}
 
 export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 

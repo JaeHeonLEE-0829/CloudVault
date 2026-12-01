@@ -62,6 +62,9 @@ function recordingRc(): { rc: RcCaller; calls: string[] } {
 
 const WRITES = ['sync/copy', 'operations/copyfile', 'operations/mkdir']
 
+/** Google's daily upload limit, as rclone reports it. */
+const DAILY_LIMIT = 'googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded'
+
 /** Resolves with a copy of the batch as soon as `ok` holds for it. */
 function waitFor(q: TransferQueue, id: string, ok: (b: TransferBatch) => boolean, ms = 60000): Promise<TransferBatch> {
   return new Promise((resolve, reject) => {
@@ -108,15 +111,36 @@ function listRecordingRc(): { rc: RcCaller; lists: { file: string; lines: string
   return { rc, lists }
 }
 
-/** An rc that records the ids of the copy jobs it starts. */
-function jobRecordingRc(): { rc: RcCaller; jobs: number[] } {
+/**
+ * An rc that records the ids of the copy jobs it starts and every job/stop it sends (with its time). While
+ * `hold()` is in force its calls wait, and `release()` lets them go on to the daemon of that moment.
+ */
+function jobRecordingRc(): {
+  rc: RcCaller
+  jobs: number[]
+  stops: { jobid: number; at: number }[]
+  hold: () => void
+  release: () => void
+} {
   const jobs: number[] = []
+  const stops: { jobid: number; at: number }[] = []
+  let gate: Promise<void> | undefined
+  let open = (): void => {}
   const rc = (async (p: string, params?: Record<string, unknown>) => {
+    while (gate) await gate
+    if (p === 'job/stop') stops.push({ jobid: params!.jobid as number, at: Date.now() })
     const r = await fx.daemon.rc(p, params)
     if (p === 'sync/copy' || p === 'operations/copyfile') jobs.push((r as { jobid: number }).jobid)
     return r
   }) as RcCaller
-  return { rc, jobs }
+  const hold = (): void => {
+    gate = new Promise((resolve) => (open = resolve))
+  }
+  const release = (): void => {
+    gate = undefined
+    open()
+  }
+  return { rc, jobs, stops, hold, release }
 }
 
 /**
@@ -166,6 +190,48 @@ function failingJobRc(
     return lastError ? { ...r, errors: 1, lastError } : r
   }) as RcCaller
   return { rc, starts }
+}
+
+/**
+ * An rc on which the first copy job that `picks` chooses never ends: rclone reports it running, also after
+ * job/stop (a transfer stuck inside rclone). Everything else is real. `starts` holds the time of every copy job
+ * `picks` chose; `stops` the time of every job/stop sent for the stuck one.
+ */
+function stuckJobRc(picks: (params: Record<string, unknown>) => boolean): { rc: RcCaller; starts: number[]; stops: number[] } {
+  const starts: number[] = []
+  const stops: number[] = []
+  let stuck: { jobid: number; group: string; startTime: string } | undefined
+  const rc = (async (p: string, params: Record<string, unknown> = {}) => {
+    if ((p === 'sync/copy' || p === 'operations/copyfile') && picks(params)) {
+      starts.push(Date.now())
+      if (!stuck) {
+        stuck = { jobid: 2_000_000_000, group: String(params._group), startTime: new Date().toISOString() }
+        return { jobid: stuck.jobid, executeId: 'stuck' }
+      }
+    }
+    if (stuck && params.jobid === stuck.jobid) {
+      if (p === 'job/stop') {
+        stops.push(Date.now())
+        return {}
+      }
+      if (p === 'job/status') {
+        return {
+          id: stuck.jobid,
+          executeId: 'stuck',
+          group: stuck.group,
+          finished: false,
+          success: false,
+          error: '',
+          duration: 0,
+          startTime: stuck.startTime,
+          endTime: '0001-01-01T00:00:00Z',
+          output: null
+        }
+      }
+    }
+    return fx.daemon.rc(p, params)
+  }) as RcCaller
+  return { rc, starts, stops }
 }
 
 /**
@@ -1818,13 +1884,15 @@ describe('transfer queue', () => {
   }, 60000)
 
   it('a daily upload limit blocks only the upload lane and is tried again after quotaWaitMs; downloads keep going', async () => {
-    const LIMIT = 'googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded'
     const WAIT = 3000
     const file = put(path.join(tmp, 'pc57', 'photo.jpg'), 'photo')
     await fx.inVault('dl57/doc.txt', 'doc')
     const out = path.join(tmp, 'pc57-out')
     // The first two upload jobs meet Google's daily limit; after that it has passed.
-    const { rc, starts } = failingJobRc((params) => String(params.dstFs).startsWith('gcrypt:'), { error: LIMIT, times: 2 })
+    const { rc, starts } = failingJobRc((params) => String(params.dstFs).startsWith('gcrypt:'), {
+      error: DAILY_LIMIT,
+      times: 2
+    })
     const { q, notified } = newQueue('q57', { rc: () => rc, quotaWaitMs: WAIT })
     q.start()
     const [up] = q.enqueueUpload([file], 'up57')
@@ -1846,14 +1914,15 @@ describe('transfer queue', () => {
     await waitFor(q, up.id, (b) => b.status === 'waiting' && starts.length === 2)
     expect(starts[1]).toBeGreaterThanOrEqual(retryAt)
     expect(q.state.blocked).toEqual({ up: 'waiting-quota' })
-    expect(q.state.quotaRetryAt).toBeGreaterThanOrEqual(starts[1] + WAIT)
+    const retryAgainAt = q.state.quotaRetryAt!
+    expect(retryAgainAt).toBeGreaterThanOrEqual(starts[1] + WAIT)
 
-    // [계속] does not wait for the next try.
-    q.resume()
-
+    // The next wait ends the same way, and by then the limit has passed.
     const end = await settled(q, up.id)
+
     expect(end.status).toBe('done')
-    expect(starts[2] - starts[1]).toBeLessThan(WAIT)
+    expect(starts).toHaveLength(3)
+    expect(starts[2]).toBeGreaterThanOrEqual(retryAgainAt)
     expect([end.doneFiles, end.failed, end.error]).toEqual([1, 0, undefined])
     expect(q.state.blocked).toEqual({})
     expect(q.state.quotaRetryAt).toBeUndefined()
@@ -1862,6 +1931,25 @@ describe('transfer queue', () => {
       [down.id, 'done'],
       [up.id, 'done']
     ])
+  }, 60000)
+
+  it('resume lifts the daily-limit wait and tries again at once', async () => {
+    const file = put(path.join(tmp, 'pc69', 'photo.jpg'), 'photo')
+    const { rc, starts } = failingJobRc((params) => String(params.dstFs).startsWith('gcrypt:'), { error: DAILY_LIMIT })
+    const { q } = newQueue('q69', { rc: () => rc, quotaWaitMs: 60 * 60 * 1000 })
+    q.start()
+    const [up] = q.enqueueUpload([file], 'up69')
+    await waitFor(q, up.id, (b) => b.status === 'waiting' && starts.length === 1, 20000)
+    expect(q.state.blocked).toEqual({ up: 'waiting-quota' })
+
+    q.resume()
+
+    const end = await settled(q, up.id, 20000)
+    expect([end.status, end.doneFiles, end.failed]).toEqual(['done', 1, 0])
+    expect(starts).toHaveLength(2)
+    expect(q.state.blocked).toEqual({})
+    expect(q.state.quotaRetryAt).toBeUndefined()
+    expect(await vaultText('up69/photo.jpg')).toBe('photo')
   }, 60000)
 
   it('an expired Google sign-in blocks both lanes until loginRestored()', async () => {
@@ -2012,6 +2100,91 @@ describe('transfer queue', () => {
     expect(jobs).toHaveLength(2)
     expect(notified.map((x) => x.status)).toEqual(['done'])
     expect((await vaultList('up62')).map((e) => [e.Path, e.Size])).toEqual([['big.bin', 3_000_000]])
+  }, 60000)
+
+  it('a job that does not stop when asked fails its batch, and no second job is started beside it', async () => {
+    const file = put(path.join(tmp, 'pc68', 'photo.jpg'), 'photo')
+    const { rc, starts, stops } = stuckJobRc((params) => String(params.dstFs).startsWith('gcrypt:'))
+    const { q, notified } = newQueue('q68', { rc: () => rc })
+    q.start()
+    const [b] = q.enqueueUpload([file], 'up68')
+    await waitFor(q, b.id, (x) => x.status === 'running' && starts.length === 1)
+
+    q.pause()
+
+    const end = await waitFor(q, b.id, (x) => x.status === 'waiting' || x.status === 'failed', 20000)
+    expect(end.status).toBe('failed')
+    expect(end.error).toBe('보내던 작업이 멈췄는지 확인하지 못했습니다. 잠시 뒤 다시 시도하세요.')
+    expect([end.doneFiles, end.failed]).toEqual([0, 1])
+    expect(stops).toHaveLength(1)
+    // [계속] does not start the batch again beside the job that may still be sending.
+    q.resume()
+    await new Promise((r) => setTimeout(r, 500))
+    expect(starts).toHaveLength(1)
+    expect(q.state.batches.find((x) => x.id === b.id)!.status).toBe('failed')
+    expect(notified.map((x) => x.status)).toEqual(['failed'])
+  }, 60000)
+
+  it('after rclone restarts no job/stop is sent for the old job', async () => {
+    const big = put(path.join(tmp, 'pc66', 'big.bin'), Buffer.alloc(3_000_000, 3))
+    const { rc, stops } = jobRecordingRc()
+    const { q } = newQueue('q66', { rc: () => rc })
+    q.start()
+    await fx.daemon.rc('core/bwlimit', { rate: '300k' })
+    const [b] = q.enqueueUpload([big], 'up66')
+    await waitFor(q, b.id, (x) => x.status === 'running' && x.doneBytes > 0)
+    const restartedAt = Date.now()
+
+    // The restarted rclone numbers its jobs from 1 again: the old number may name another job there.
+    await fx.daemon.restart()
+
+    const end = await settled(q, b.id)
+    expect([end.status, end.doneFiles, end.failed]).toEqual(['done', 1, 0])
+    expect(stops.filter((s) => s.at >= restartedAt)).toEqual([])
+  }, 60000)
+
+  it('a job of the same number on the restarted rclone is neither followed nor stopped', async () => {
+    // A freshly started rclone hands out small job numbers, so the batch's job gets one.
+    await fx.daemon.restart()
+    const big = put(path.join(tmp, 'pc67', 'big.bin'), Buffer.alloc(3_000_000, 8))
+    const decoySrc = path.join(tmp, 'pc67-decoy')
+    put(path.join(decoySrc, 'decoy.bin'), Buffer.alloc(1_000_000, 9))
+    const decoyOut = path.join(tmp, 'pc67-decoy-out')
+    const { rc, jobs, stops, hold, release } = jobRecordingRc()
+    const { q } = newQueue('q67', { rc: () => rc })
+    q.start()
+    await fx.daemon.rc('core/bwlimit', { rate: '300k' })
+    const [b] = q.enqueueUpload([big], 'up67')
+    await waitFor(q, b.id, (x) => x.status === 'running' && x.doneBytes > 0)
+    const [old] = jobs
+
+    // rclone restarts while the queue's calls wait, and on the new rclone another job gets the same number.
+    hold()
+    await fx.daemon.restart()
+    await fx.daemon.rc('core/bwlimit', { rate: '300k' })
+    for (;;) {
+      const { jobid } = await fx.daemon.rc<{ jobid: number }>('rc/noop', { _async: true })
+      if (jobid >= old - 1) break
+    }
+    const decoy = await fx.daemon.rc<{ jobid: number }>('sync/copy', { srcFs: decoySrc, dstFs: decoyOut, _async: true })
+    expect(decoy.jobid).toBe(old)
+    release()
+    await new Promise((r) => setTimeout(r, 500))
+    await fx.daemon.rc('core/bwlimit', { rate: 'off' })
+
+    const end = await settled(q, b.id)
+    expect([end.status, end.doneFiles, end.failed, end.error]).toEqual(['done', 1, 0, undefined])
+    expect(stops.map((s) => s.jobid)).not.toContain(old)
+    // The other job ran to its end undisturbed.
+    const status = (): Promise<{ finished: boolean; success: boolean }> => fx.daemon.rc('job/status', { jobid: decoy.jobid })
+    let other = await status()
+    for (let i = 0; !other.finished && i < 200; i++) {
+      await new Promise((r) => setTimeout(r, 100))
+      other = await status()
+    }
+    expect([other.finished, other.success]).toEqual([true, true])
+    expect(fs.statSync(path.join(decoyOut, 'decoy.bin')).size).toBe(1_000_000)
+    expect((await vaultList('up67')).map((e) => [e.Path, e.Size])).toEqual([['big.bin', 3_000_000]])
   }, 60000)
 
   it('setLimits applies the rate to rclone and keeps it in the state', async () => {

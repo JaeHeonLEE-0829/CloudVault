@@ -14,7 +14,7 @@ import { EventEmitter } from 'node:events'
 import { mkdirSync, readdirSync, rmSync, writeFileSync, type Dirent } from 'node:fs'
 import path from 'node:path'
 import { buildCopy, buildCopyFile, buildMkdir, type RcCommand } from '../rclone/commands'
-import { sleep, type JobStatus, type RcCaller } from '../rclone/client'
+import { RcError, sleep, type JobStatus, type RcCaller } from '../rclone/client'
 import { FULL_MESSAGE, blockerOf, type Blocker } from './blocks'
 import { applyBwLimit } from './bwlimit'
 import { NameSet, freeName } from './names'
@@ -45,6 +45,16 @@ const MAX_POLL_FAILURES = 5
 const PROGRESS_SAVE_MS = 5000
 /** As the migration queue: the daily limit is tried again every hour until it has passed. */
 const QUOTA_WAIT_MS = 60 * 60 * 1000
+/** How long stopJob waits for a job to end. */
+const STOP_WAIT_MS = 5000
+/** A batch whose job may still be sending fails with this, rather than sending again beside it. */
+const STOP_UNCONFIRMED = '보내던 작업이 멈췄는지 확인하지 못했습니다. 잠시 뒤 다시 시도하세요.'
+
+/**
+ * A job as rclone started it: its number, and the rclone process that numbered it. A restarted rclone numbers
+ * its jobs from 1 again, so there the same number can name another job.
+ */
+type Job = { jobid: number; executeId?: string }
 
 const DIRECTIONS: TransferDirection[] = ['up', 'down']
 const POLICIES: readonly ConflictPolicy[] = ['replace', 'skip', 'keepBoth']
@@ -813,7 +823,8 @@ export class TransferQueue extends EventEmitter {
    * Starts one job and follows it until it ends, as the migration's copyJob does: a few failed status reads
    * are tolerated, the batch's numbers come from the group's stats, and a job that succeeded with new errors
    * in its stats has failed. Whatever ends the following early, the job is stopped first: it never runs on
-   * unwatched. 'stopped': the run sends nothing more (it has to end, or met an error that blocks; see run).
+   * unwatched. 'stopped': the run sends nothing more (it has to end, met an error that blocks, or rclone lost
+   * the job; see run).
    */
   private async follow(
     batch: TransferBatch,
@@ -825,41 +836,56 @@ export class TransferQueue extends EventEmitter {
       run.cut = true
       return 'stopped'
     }
-    const { jobid } = await this.rc<{ jobid: number }>(cmd.path, cmd.params)
+    const job = await this.rc<Job>(cmd.path, cmd.params)
+    let result: 'ok' | 'failed' | 'stopped' | 'halted'
     try {
-      return await this.watch(batch, run, jobid, overwriting)
+      result = await this.watch(batch, run, job, overwriting)
     } catch (e) {
-      await this.stopJob(jobid)
+      // Its status can not be read any more. The batch runs again only if rclone shows it no longer has the job;
+      // otherwise it fails with the error.
+      if ((await this.stopJob(job)) === 'gone') {
+        run.lost = true
+        return 'stopped'
+      }
       throw e
     }
+    if (result !== 'halted') return result
+    const end = await this.stopJob(job)
+    // A job that may still be sending: its batch does not wait to run again beside it, it fails (run).
+    if (end === 'unknown' && !this.stopping) throw new Error(STOP_UNCONFIRMED)
+    // A cancelled batch keeps the numbers of what it sent: they are read once more now the job has stopped.
+    if (end === 'ended' && !this.stopping) {
+      const stats = await this.rc<RcStats>('core/stats', { group: run.group }).catch(() => undefined)
+      if (stats) this.progress(batch, run, stats)
+    }
+    run.cut = true
+    return 'stopped'
   }
 
+  /** 'halted': the run has to end (halted()); follow() stops the job. */
   private async watch(
     batch: TransferBatch,
     run: Run,
-    jobid: number,
+    job: Job,
     overwriting: boolean
-  ): Promise<'ok' | 'failed' | 'stopped'> {
+  ): Promise<'ok' | 'failed' | 'stopped' | 'halted'> {
     const pollMs = this.deps.pollMs ?? 1000
     const errorsBefore = run.errors
     let failures = 0
     for (;;) {
-      if (this.halted(batch)) {
-        await this.stopJob(jobid)
-        // A cancelled batch keeps the numbers of what it sent: they are read once more now the job has stopped.
-        if (!this.stopping) {
-          const stats = await this.rc<RcStats>('core/stats', { group: run.group }).catch(() => undefined)
-          if (stats) this.progress(batch, run, stats)
-        }
-        run.cut = true
-        return 'stopped'
-      }
+      if (this.halted(batch)) return 'halted'
       // The stats decide what was sent, so a round whose stats can not be read is read again: after the job
       // has ended, a missed read would show files that did arrive as not sent.
-      let st: JobStatus
+      let st: JobStatus | 'gone'
       let stats: RcStats
       try {
-        st = await this.rc<JobStatus>('job/status', { jobid })
+        st = await this.jobStatus(job)
+        if (st === 'gone') {
+          // rclone went away and came back without the job. Its number may be another job's now: that is neither
+          // read nor stopped. The batch runs again, and its next run sends what did not arrive.
+          run.lost = true
+          return 'stopped'
+        }
         stats = await this.rc<RcStats>('core/stats', { group: run.group })
         failures = 0
       } catch (e) {
@@ -867,8 +893,6 @@ export class TransferQueue extends EventEmitter {
           await this.nap(pollMs, batch)
           continue
         }
-        // rclone went away (and maybe came back without its jobs): the batch runs again.
-        run.lost = true
         throw e
       }
       this.progress(batch, run, stats)
@@ -896,11 +920,41 @@ export class TransferQueue extends EventEmitter {
     }
   }
 
-  private async stopJob(jobid: number): Promise<void> {
-    await this.rc('job/stop', { jobid }).catch(() => undefined)
-    for (let i = 0; i < 25; i++) {
-      const st = await this.rc<JobStatus>('job/status', { jobid }).catch(() => undefined)
-      if (!st || st.finished) return
+  /**
+   * The job's status, or 'gone' when the rclone that answers does not have it: it says there is no such job, or
+   * the job under that number belongs to another rclone process. A read that simply fails throws: rclone may
+   * still be running the job.
+   */
+  private async jobStatus(job: Job): Promise<JobStatus | 'gone'> {
+    let st: JobStatus
+    try {
+      st = await this.rc<JobStatus>('job/status', { jobid: job.jobid })
+    } catch (e) {
+      if (e instanceof RcError && /job not found/i.test(e.message)) return 'gone'
+      throw e
+    }
+    return job.executeId !== undefined && st.executeId !== job.executeId ? 'gone' : st
+  }
+
+  /**
+   * Stops the job and waits until it has ended. job/stop is sent only once a status read shows the job is this
+   * rclone process's. 'ended': it has finished. 'gone': the rclone that answers does not have it. 'unknown':
+   * its end could not be confirmed (no answer, or it kept running), so it may still be sending.
+   */
+  private async stopJob(job: Job): Promise<'ended' | 'gone' | 'unknown'> {
+    const deadline = Date.now() + STOP_WAIT_MS
+    let stopSent = false
+    for (;;) {
+      const st = await this.jobStatus(job).catch(() => undefined)
+      if (st === 'gone') return 'gone'
+      if (st?.finished) return 'ended'
+      if (st && !stopSent) {
+        stopSent = await this.rc('job/stop', { jobid: job.jobid }).then(
+          () => true,
+          () => false
+        )
+      }
+      if (Date.now() >= deadline) return 'unknown'
       await sleep(200)
     }
   }
