@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { unmountWarning, wakeNotice, xdriveNoticeText } from '../src/main/vault/xdriveNotice'
+import { driveTakenText, unmountWarning, wakeNotice, xdriveNoticeText } from '../src/main/vault/xdriveNotice'
 import { forget } from '../src/main/vault/mount'
 import type { RcCaller } from '../src/main/rclone/client'
 
@@ -27,6 +27,16 @@ describe('what the X: drive tells the user', () => {
       '탐색기가 아직 X: 에 복사하고 있는 파일이 1개 있습니다. 지금 해제하면 그 복사는 실패하고, 그 파일은 올라가지 않습니다. 나중에 다시 넣어야 합니다.'
     )
     expect(unmountWarning({ pending: 2, writing: 1 })!.split('\n')).toHaveLength(2)
+  })
+
+  it('says why it did not connect a drive letter another program holds, with the configured letter', () => {
+    expect(driveTakenText('X:')).toBe(
+      'X: 를 다른 프로그램이 쓰고 있어 연결하지 않았습니다. 이전에 켠 rclone 이 남아 있을 수 있습니다. 작업 관리자에서 rclone.exe 를 끝내거나 PC 를 다시 시작한 뒤 다시 시도해 주세요.'
+    )
+    // The letter as the user knows it, however settings.json spells it.
+    expect(driveTakenText('y:\\')).toBe(
+      'Y: 를 다른 프로그램이 쓰고 있어 연결하지 않았습니다. 이전에 켠 rclone 이 남아 있을 수 있습니다. 작업 관리자에서 rclone.exe 를 끝내거나 PC 를 다시 시작한 뒤 다시 시도해 주세요.'
+    )
   })
 })
 

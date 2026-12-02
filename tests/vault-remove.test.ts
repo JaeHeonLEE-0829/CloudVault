@@ -117,6 +117,27 @@ describe('the count before a delete (fake rclone)', () => {
     expect(await late).toEqual({ trash: true })
   })
 
+  it('answers where deleted things go at once, without counting, when asked not to count', async () => {
+    const asked: string[] = []
+    const rc = (async (p: string) => {
+      asked.push(p)
+      if (p === 'config/dump') return { gdrive: { ...dump.gdrive, use_trash: 'false' } }
+      throw new Error('unexpected ' + p)
+    }) as RcCaller
+    expect(await deleteInfo(rc, { vaultRemote: 'gcrypt', driveRemote: 'gdrive', path: '큰 폴더', isDir: true, count: false })).toEqual({ trash: false })
+    expect(await deleteInfo(rc, { vaultRemote: 'gcrypt', driveRemote: 'gdrive', path: 'a.txt', isDir: false, count: false })).toEqual({ trash: false })
+    expect(asked).toEqual(['config/dump', 'config/dump'])
+  })
+
+  it('still fails without counting when it can not read where deleted things go', async () => {
+    const rc = (async (p: string) => {
+      if (p === 'config/dump') throw new Error('connect ECONNREFUSED')
+      throw new Error('unexpected ' + p)
+    }) as RcCaller
+    await expect(deleteInfo(rc, { vaultRemote: 'gcrypt', driveRemote: 'gdrive', path: '큰 폴더', isDir: true, count: false })).rejects.toThrow(new Error('Google Drive 설정(휴지통 사용 여부)을 읽지 못했습니다: connect ECONNREFUSED'))
+    await expect(deleteInfo(rc, { vaultRemote: 'gcrypt', driveRemote: 'gdrive', path: '', isDir: true, count: false })).rejects.toThrow(DELETE_REFUSAL.root)
+  })
+
   it('reads every spelling rclone takes for "false" as no trash', async () => {
     for (const [value, trash] of [['false', false], ['False', false], ['0', false], ['true', true], ['', true]] as const) {
       const rc = (async (p: string) => {

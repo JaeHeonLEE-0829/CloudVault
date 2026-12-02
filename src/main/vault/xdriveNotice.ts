@@ -36,6 +36,23 @@ export function unmountWarning(o: { pending: number; writing: number }): string 
   return lines.length ? lines.join('\n') : null
 }
 
+/** A drive letter as the user knows it: 'x', 'x:' and 'X:\' all become 'X:'. Anything else loses only its trailing separators. */
+export function driveLetter(mountPoint: string): string {
+  const p = mountPoint.trim().replace(/[\\/]+$/, '')
+  return /^[a-z]:?$/i.test(p) ? `${p[0].toUpperCase()}:` : p
+}
+
+/**
+ * Why the drive was not connected: its letter is there although this app's rclone has no mount on it (an rclone
+ * left from a run that ended without shutting down may still hold it, spec 5.1).
+ */
+export function driveTakenText(mountPoint: string): string {
+  return (
+    `${driveLetter(mountPoint)} 를 다른 프로그램이 쓰고 있어 연결하지 않았습니다. 이전에 켠 rclone 이 남아 있을 수 있습니다. ` +
+    '작업 관리자에서 rclone.exe 를 끝내거나 PC 를 다시 시작한 뒤 다시 시도해 주세요.'
+  )
+}
+
 /** Shown once when the PC wakes up from a sleep it went into with work under way. */
 export function wakeNotice(): { title: string; body: string } {
   return { title: 'CloudVault', body: '절전에서 돌아왔습니다. 전송을 이어 갑니다.' }

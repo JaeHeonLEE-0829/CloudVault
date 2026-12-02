@@ -43,7 +43,8 @@ import {
 } from './vault/interrupted'
 import { deleteInfo, deleteVaultPath, refusal, type DeleteContext } from './vault/remove'
 import { PendingDeletes } from './vault/pendingDeletes'
-import { unmountWarning, wakeNotice, xdriveNoticeText } from './vault/xdriveNotice'
+import { driveLetter, driveTakenText, unmountWarning, wakeNotice, xdriveNoticeText } from './vault/xdriveNotice'
+import { stageFs } from './stagefs'
 import { isBusy, quitLines, shouldAutoShow, type Work } from './busy'
 import { placeTransferWindow, TRANSFER_WINDOW } from './transferWindow'
 import type {
@@ -285,9 +286,12 @@ function send<K extends keyof Events>(event: K, payload: Events[K]): void {
   }
 }
 
+/** Reads that are not named like one but come as often (several on every window focus); their failures still log. */
+const QUIET_CHANNELS: readonly string[] = ['fs:list', 'window:autoShow', 'vault:pendingDeletes', 'vault:unmountCheck']
+
 function handle<K extends keyof Api>(channel: K, fn: (arg: Api[K][0]) => Promise<Api[K][1]> | Api[K][1]): void {
   // Polled or trivial reads would drown the log.
-  const quiet = /:(get|status|mountState|usage)$/.test(channel) || channel === 'fs:list'
+  const quiet = /:(get|status|mountState|usage)$/.test(channel) || QUIET_CHANNELS.includes(channel)
   ipcMain.handle(channel, async (_e, arg): Promise<Result<Api[K][1]>> => {
     const started = Date.now()
     if (!quiet) appLog(`${channel} 시작`)
@@ -364,6 +368,9 @@ async function connectDriveOnce(): Promise<void> {
   if (!setup.winfspInstalled()) throw new Error('WinFsp 가 설치되어 있지 않습니다. `winget install WinFsp.WinFsp`')
   // Never touch the cache of a live drive.
   if (await vault.isMounted(daemon.rc, settings.mountPoint)) return
+  // Not ours, yet the letter is there: an rclone left from a run that ended without shutting down may still hold the
+  // drive, with Explorer writing through it. Its cache is neither looked at nor moved (spec 5.1).
+  if (driveExists(settings.mountPoint)) throw new Error(driveTakenText(settings.mountPoint))
   const { cache, dirs } = await readDriveCache()
   let scan: Scan
   try {
@@ -371,8 +378,8 @@ async function connectDriveOnce(): Promise<void> {
   } catch (e) {
     throw new Error(`X: 임시 보관을 확인하지 못해 연결하지 않았습니다: ${cacheFailure(e)}`)
   }
-  // No file names in the log line.
-  for (let i = 0; i < scan.unknown.length; i++) appLog('X: 임시 보관의 기록을 읽지 못함 (판단하지 않음)')
+  // One line with the count, no file names.
+  if (scan.unknown.length) appLog(`X: 임시 보관의 기록을 읽지 못함 (판단하지 않음): ${scan.unknown.length}개`)
   if (scan.interrupted.length) {
     try {
       xdrive.addInterrupted(quarantine(dirs, scan, quarantineDir(cache), stamp(), Date.now()))
@@ -385,6 +392,15 @@ async function connectDriveOnce(): Promise<void> {
   await vault.mount(daemon.rc, settings.vaultRemote, settings.mountPoint)
   driveWanted = true
   void checkCachePath(dirs)
+}
+
+/** Whether the drive (X:\) is there. When that can not even be asked, it is taken as there: its cache is left alone. */
+function driveExists(mountPoint: string): boolean {
+  try {
+    return stageFs.existsSync(`${driveLetter(mountPoint)}\\`)
+  } catch {
+    return true
+  }
 }
 
 const samePath = (p: string): string =>
@@ -465,6 +481,8 @@ const transferActive = (): boolean => xdrive.active() || unfinishedBatches() > 0
 
 /** Opens the transfer window without taking the focus when activity has started (spec 5.3). */
 function autoShowTransfers(): void {
+  // The queues still send updates while the app is being closed: no window opens then.
+  if (quitting) return
   const active = transferActive()
   if (!active) closedThisBurst = false
   const windowOpen = !!transferWin && !transferWin.isDestroyed()
@@ -690,7 +708,8 @@ function registerIpc(): void {
       vaultRemote: settings.vaultRemote,
       driveRemote: settings.driveRemote,
       path: a?.path,
-      isDir: a?.isDir === true
+      isDir: a?.isDir === true,
+      count: a?.count !== false
     })
   )
   handle('vault:delete', (a) => {
@@ -1017,6 +1036,16 @@ function toast(text: () => { title: string; body: string }, target: ScreenId | '
   }
 }
 
+/**
+ * A connect of X: that the user did not start (at start, after rclone came back) failed: the reason goes to app.log
+ * (its sentences hold no names from the cache, see cacheFailure) and, as the screen would show it, to a notification.
+ */
+function connectFailed(what: string, e: unknown): void {
+  const reason = String((e as { message?: unknown } | null | undefined)?.message ?? e)
+  appLog(`${what}: ${reason}`)
+  toast(() => ({ title: 'X: 드라이브', body: reason }), 'transfer-window')
+}
+
 /** Like the migration's blocker, with its own id: an upload of hours must not stop because the PC went to sleep. */
 function keepAwakeForTransfers(awake: boolean): void {
   if (awake && transferBlockerId === undefined) transferBlockerId = powerSaveBlocker.start('prevent-app-suspension')
@@ -1054,6 +1083,8 @@ async function askToQuit(): Promise<void> {
   // The question promises that the pending deletes are dropped: none may be sent while it is open.
   pendingDeletes.hold()
   try {
+    // A fresh look at X: (a second at most), so that a file closed in the last seconds is counted as waiting.
+    await Promise.race([xdrive.poll(), sleep(1000)]).catch(() => undefined)
     const w = work()
     if (isBusy(w)) {
       const r = await dialog.showMessageBox({
@@ -1130,9 +1161,7 @@ async function boot(): Promise<void> {
           if (!up) return
           applyTransferLimits()
           // X: went away with rclone: connected again (through the look for interrupted copies) if it was wanted.
-          if (driveWanted) {
-            void connectDrive().catch((e: any) => appLog(`X: 다시 연결 실패: ${String(e?.message ?? e)}`))
-          }
+          if (driveWanted) void connectDrive().catch((e: unknown) => connectFailed('X: 다시 연결 실패', e))
         })
       }
     }
@@ -1214,8 +1243,11 @@ async function boot(): Promise<void> {
     check: cryptcheckChecker((p, a) => daemon.rc(p, a), transferTmp),
     notify: (b) => {
       toast(() => noticeText(b), 'transfer-window')
-      // X: shows what was uploaded through the app now, not when its directory cache runs out (spec 5.4).
-      if (b.status === 'done' && b.direction === 'up') void vault.forget(daemon.rc, settings.vaultRemote, b.target)
+      // X: shows what was uploaded through the app now, not when its directory cache runs out (spec 5.4). A failed
+      // upload batch has usually uploaded part of its files.
+      if ((b.status === 'done' || b.status === 'failed') && b.direction === 'up') {
+        void vault.forget(daemon.rc, settings.vaultRemote, b.target)
+      }
     }
   })
   // The lane blocks of the previous update. Starting from none, a state loaded already blocked reminds once.
@@ -1293,7 +1325,7 @@ async function boot(): Promise<void> {
   applyTransferLimits()
   // Files a previous run left waiting in the drive's cache are uploaded only while X: is connected (spec 5.1).
   if (xdrive.leftover() > 0 || settings.autoMount) {
-    void connectDrive().catch((e: any) => appLog(`X: 자동 연결 실패: ${String(e?.message ?? e)}`))
+    void connectDrive().catch((e: unknown) => connectFailed('X: 자동 연결 실패', e))
   }
 }
 

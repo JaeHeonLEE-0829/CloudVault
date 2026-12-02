@@ -125,18 +125,21 @@ async function usesTrash(rc: RcCaller, driveRemote: string): Promise<boolean> {
 
 /**
  * What deleting `path` would remove, and whether it goes to the Drive trash. The count is left out when rclone
- * can not give it within `countMs`; failing to read the config rejects, since then the screen can not say where
- * deleted things go. The vault root and paths outside the vault are refused before rclone is asked anything.
+ * can not give it within `countMs`, and not asked for at all with `count: false` (the screen asks for the trash
+ * answer apart, so that a slow count never holds up the delete); failing to read the config rejects, since then
+ * the screen can not say where deleted things go. The vault root and paths outside the vault are refused before
+ * rclone is asked anything.
  */
 export async function deleteInfo(
   rc: RcCaller,
-  o: { vaultRemote: string; driveRemote: string; path: string; isDir: boolean; countMs?: number }
+  o: { vaultRemote: string; driveRemote: string; path: string; isDir: boolean; countMs?: number; count?: boolean }
 ): Promise<{ files?: number; bytes?: number; trash: boolean }> {
   // Even when a caller forgets refusal(), the whole vault is never counted.
   if (o.path === '') throw new Error(DELETE_REFUSAL.root)
   if (!isVaultPath(o.path)) throw new Error(DELETE_REFUSAL.badPath)
   // The config first: when it can not be read, no count is started (nor its timer left running).
   const trash = await usesTrash(rc, o.driveRemote)
+  if (o.count === false) return { trash }
   return { ...(await countOf(rc, o)), trash }
 }
 

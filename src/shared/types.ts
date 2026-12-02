@@ -425,8 +425,11 @@ export type Api = {
   'xdrive:get': [void, XDriveState]
   /** Empties the list of interrupted copies (and removes the files the app set aside for them). */
   'xdrive:clearInterrupted': [void, XDriveState]
-  /** What a delete would remove (the count is left out when rclone can not give it in time) and whether it goes to the trash. */
-  'vault:deleteInfo': [{ path: string; isDir: boolean }, { files?: number; bytes?: number; trash: boolean }]
+  /**
+   * What a delete would remove (the count is left out when rclone can not give it in time) and whether it goes to
+   * the trash. `count: false` (default true): only the trash answer, at once.
+   */
+  'vault:deleteInfo': [{ path: string; isDir: boolean; count?: boolean }, { files?: number; bytes?: number; trash: boolean }]
   /** Schedules the delete; returns what is pending. */
   'vault:delete': [{ path: string; isDir: boolean; name: string }, PendingDelete[]]
   /** `undone` false: it was already being sent, or is not there. */

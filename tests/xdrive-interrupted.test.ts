@@ -75,12 +75,39 @@ describe('scanCache and quarantine', () => {
       '애니/영상01.mkv': { meta: CLOSED, size: 6291456 },
       'done.bin': { meta: UPLOADED, size: 6291456 },
       'empty.txt': { meta: OPEN, size: 0 },
-      'broken.bin': { meta: '{not json', size: 10 }
+      'broken.bin': { meta: '{not json' }
     })
     const scan = scanCache(dirs)
     // A fixed collation: under a Korean default locale Hangul sorts before Latin.
     expect(scan.interrupted.sort((a, b) => a.rel.localeCompare(b.rel, 'en'))).toEqual([{ rel: 'game/resources/app.asar', size: 2048 }, { rel: '애니/영상09.mkv', size: 4096 }])
     expect(scan.unknown).toEqual(['broken.bin'])
+  })
+  // rclone deletes the cache file of a record it can not load when the drive is mounted: set aside, nothing is lost.
+  it('takes a record that does not parse, with bytes in its cache file, for a cut-off copy and moves both', () => {
+    const { root, dirs } = cache({ 'a.bin': { meta: '', size: 5 }, 'b.bin': { meta: CLOSED, size: 6291456 } })
+    const scan = scanCache(dirs)
+    expect(scan).toEqual({ interrupted: [{ rel: 'a.bin', size: 5 }], unknown: [] })
+    const into = path.join(root, 'cache', 'cloudvault-interrupted')
+    expect(quarantine(dirs, scan, into, 's', 9)).toEqual([{ path: 'a.bin', size: 5, at: 9 }])
+    expect(fs.existsSync(path.join(dirs.files, 'a.bin'))).toBe(false)
+    expect(fs.existsSync(path.join(dirs.meta, 'a.bin'))).toBe(false)
+    expect(fs.statSync(path.join(into, 's', 'vfs', 'a.bin')).size).toBe(5)
+    expect(fs.existsSync(path.join(into, 's', 'vfsMeta', 'a.bin'))).toBe(true)
+    expect(fs.existsSync(path.join(dirs.files, 'b.bin'))).toBe(true)
+  })
+  it('does the same for a record the power cut left zero-filled', () => {
+    const { dirs } = cache({ 'sub/z.bin': { meta: '\0'.repeat(130), size: 4096 } })
+    expect(scanCache(dirs)).toEqual({ interrupted: [{ rel: 'sub/z.bin', size: 4096 }], unknown: [] })
+  })
+  it('does not judge a record that does not parse when there is nothing in its cache file', () => {
+    const { dirs } = cache({ 'none.bin': { meta: '{"Dirty":tr' }, 'zero.bin': { meta: '', size: 0 } })
+    const scan = scanCache(dirs)
+    expect(scan.interrupted).toEqual([])
+    expect(scan.unknown.sort()).toEqual(['none.bin', 'zero.bin'])
+  })
+  it('still does not judge a record that parses into another shape, even with a cache file', () => {
+    const { dirs } = cache({ 'odd.bin': { meta: {}, size: 10 } })
+    expect(scanCache(dirs)).toEqual({ interrupted: [], unknown: ['odd.bin'] })
   })
   it('a cache that does not exist yet has nothing', () => {
     expect(scanCache(cacheDirs(path.join(os.tmpdir(), 'cloudvault-no-such-cache'), 'gcrypt'))).toEqual({ interrupted: [], unknown: [] })

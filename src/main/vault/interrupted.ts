@@ -3,7 +3,7 @@
 // next mount rclone uploads its cache file as if it were whole (spec 3, appendix). Before every mount such files
 // are moved out of rclone's vfs and vfsMeta folders into <cache>/cloudvault-interrupted, so that rclone can not see
 // them. A file that was closed and only waits for its upload must never be moved: when in doubt, a record is left
-// where it is.
+// where it is (except a record rclone itself could not load, whose cache file rclone would delete).
 //
 // The cache may hold files named *.asar, which Electron's own fs takes for folders: everything here goes through
 // stageFs. Runs only while no drive is mounted (the caller makes sure).
@@ -36,8 +36,10 @@ export type Scan = { interrupted: { rel: string; size: number }[]; unknown: stri
 
 /**
  * Judges every record under `dirs.meta`. Records that can not be read or have another shape go to `unknown`.
- * Nothing to judge only when the folder does not exist: a cache that can not be read throws (the drive is then
- * not mounted), it is never taken for an empty one.
+ * A record that is not JSON at all (left empty, zero-filled or cut off by a power cut) is the exception when its
+ * cache file holds bytes: rclone deletes the cache file of a record it can not load at the next mount, so such a
+ * file is set aside like a cut-off copy (spec 5.1). Nothing to judge only when the folder does not exist: a cache
+ * that can not be read throws (the drive is then not mounted), it is never taken for an empty one.
  */
 export function scanCache(dirs: CacheDirs): Scan {
   const scan: Scan = { interrupted: [], unknown: [] }
@@ -45,11 +47,20 @@ export function scanCache(dirs: CacheDirs): Scan {
   const rels: string[] = []
   collectFiles(dirs.meta, '', rels)
   for (const rel of rels) {
-    let meta: unknown
+    let text: string
     try {
-      meta = JSON.parse(stageFs.readFileSync(path.join(dirs.meta, rel), 'utf8'))
+      text = stageFs.readFileSync(path.join(dirs.meta, rel), 'utf8')
     } catch {
       scan.unknown.push(rel)
+      continue
+    }
+    let meta: unknown
+    try {
+      meta = JSON.parse(text)
+    } catch {
+      const bytes = cacheFileSize(path.join(dirs.files, rel))
+      if (bytes !== undefined && bytes > 0) scan.interrupted.push({ rel, size: bytes })
+      else scan.unknown.push(rel)
       continue
     }
     const size = cacheFileSize(path.join(dirs.files, rel))

@@ -76,10 +76,15 @@ describe('deleting', () => {
   })
 
   it('words the question for a folder, before and after it has been counted', () => {
+    // Where deleted things go is not known yet: no trash sentence that could then flip.
     expect(deleteDialog({ name: '옛 폴더', isDir: true, size: 0 }, null, false)).toEqual({
       title: '‘옛 폴더’ 폴더를 지울까요?',
-      lines: ['이 폴더와 그 안의 모든 것이 지워집니다: 세는 중…', TRASH_NOTE]
+      lines: ['이 폴더와 그 안의 모든 것이 지워집니다: 세는 중…']
     })
+    expect(deleteDialog({ name: '옛 폴더', isDir: true, size: 0 }, { trash: true }, false).lines).toEqual([
+      '이 폴더와 그 안의 모든 것이 지워집니다: 세는 중…',
+      TRASH_NOTE
+    ])
     expect(
       deleteDialog({ name: '옛 폴더', isDir: true, size: 0 }, { files: 1234, bytes: 5_000_000, trash: true }, true).lines
     ).toEqual([
@@ -87,6 +92,20 @@ describe('deleting', () => {
       TRASH_NOTE,
       MEGA_NOTE
     ])
+  })
+
+  it('says so when a folder could not be counted, instead of counting on forever', () => {
+    expect(deleteDialog({ name: '옛 폴더', isDir: true, size: 0 }, { trash: false }, false, false).lines).toEqual([
+      '이 폴더와 그 안의 모든 것이 지워집니다 (파일이 많아 개수는 세지 못했습니다).',
+      NO_TRASH_NOTE
+    ])
+    expect(deleteDialog({ name: '옛 폴더', isDir: true, size: 0 }, { trash: true }, false, true).lines[0]).toBe(
+      '이 폴더와 그 안의 모든 것이 지워집니다: 세는 중…'
+    )
+    // A count that came is shown whatever `counting` says.
+    expect(deleteDialog({ name: '옛 폴더', isDir: true, size: 0 }, { files: 2, bytes: 10, trash: true }, false, false).lines[0]).toBe(
+      `이 폴더와 그 안의 모든 것이 지워집니다: 파일 ${formatCount(2)}개, 크기 ${formatBytes(10)}.`
+    )
   })
 
   it('words the question for a file that would be gone for good', () => {

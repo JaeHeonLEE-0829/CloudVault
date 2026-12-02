@@ -395,7 +395,10 @@ function Browser({ setTransfers, goTransfers, active, megaConnected, transfers, 
       setListing({ status: 'loaded', entries })
     } catch (e) {
       if (mine !== request.current) return
-      setListing({ status: 'error', message: errorMessage(e) })
+      const error: Listing = { status: 'error', message: errorMessage(e) }
+      // A read the screen started by itself never empties the list on display (spec 5.4): it stays as it is. Only
+      // when there is no list (a read it superseded was still loading) does the error show.
+      setListing((l) => (quiet && l.status === 'loaded' ? l : error))
     }
   }, [])
 
@@ -837,9 +840,9 @@ function PendingDeletes({
 }
 
 /**
- * Asks before a folder is deleted, and before a file is when deleted things would not go to the trash. A folder is
- * counted while the dialog is open; [지우기] waits for that answer, which says where deleted things go. When it can
- * not be read, nothing is promised and nothing is deleted.
+ * Asks before a folder is deleted, and before a file is when deleted things would not go to the trash. Where deleted
+ * things go is asked first and on its own: [지우기] waits only for that answer (when it can not be read, nothing is
+ * promised and nothing is deleted). A folder is counted beside it, and a slow count never holds up the delete.
  */
 function DeleteDialog({
   entry,
@@ -857,10 +860,14 @@ function DeleteDialog({
   onScheduled: (pending: PendingDelete[]) => void
   onClose: () => void
 }) {
+  // null until where deleted things go is known; the first answer that says it stays (it never flips).
   const [info, setInfo] = useState<DeleteInfo | null>(known ?? null)
+  // The count may still come.
+  const [counting, setCounting] = useState(!known)
   const ask = useAction(async () => {
-    const answer = await call('vault:deleteInfo', { path: entry.path, isDir: entry.isDir })
-    setInfo(answer)
+    const answer = await call('vault:deleteInfo', { path: entry.path, isDir: entry.isDir, count: false })
+    // A count that came first already carries the same answer.
+    setInfo((i) => i ?? { trash: answer.trash })
     onInfo(answer)
   })
   const askRun = ask.run
@@ -868,12 +875,32 @@ function DeleteDialog({
     if (!known) void askRun()
   }, [known, askRun])
 
+  // Beside the trash question: when it comes without a count (rclone did not give it in time) or fails, the line
+  // says the folder was not counted.
+  useEffect(() => {
+    if (known) return
+    let open = true
+    call('vault:deleteInfo', { path: entry.path, isDir: entry.isDir }).then(
+      (answer) => {
+        if (!open) return
+        setInfo((i) => ({ files: answer.files, bytes: answer.bytes, trash: i?.trash ?? answer.trash }))
+        setCounting(false)
+      },
+      () => {
+        if (open) setCounting(false)
+      }
+    )
+    return () => {
+      open = false
+    }
+  }, [known, entry.path, entry.isDir])
+
   const remove = useAction(async () => {
     onScheduled(await call('vault:delete', { path: entry.path, isDir: entry.isDir, name: entry.name }))
     onClose()
   })
 
-  const { title, lines } = deleteDialog(entry, info, megaConnected)
+  const { title, lines } = deleteDialog(entry, info, megaConnected, counting)
   return (
     <Modal
       title={title}
@@ -883,7 +910,8 @@ function DeleteDialog({
     >
       {ask.error ? <ErrorText>{ask.error}</ErrorText> : lines.map((line) => <p key={line}>{line}</p>)}
       <div className="row">
-        <Button variant="danger" busy={remove.busy} disabled={!info} onClick={() => void remove.run()}>
+        {/* A failed trash question blocks the delete, even if the count's answer says where things go. */}
+        <Button variant="danger" busy={remove.busy} disabled={!info || !!ask.error} onClick={() => void remove.run()}>
           지우기
         </Button>
         <Button data-autofocus disabled={remove.busy} onClick={onClose}>
