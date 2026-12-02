@@ -10,7 +10,7 @@ import { createRequire } from 'node:module'
 
 export type StageFs = Pick<
   typeof nodeFs,
-  'existsSync' | 'mkdirSync' | 'readdirSync' | 'rmSync' | 'statfsSync' | 'statSync'
+  'existsSync' | 'mkdirSync' | 'readdirSync' | 'readFileSync' | 'renameSync' | 'rmSync' | 'statfsSync' | 'statSync'
 >
 
 /** `electron` is process.versions.electron; `load` loads a module by name. */
