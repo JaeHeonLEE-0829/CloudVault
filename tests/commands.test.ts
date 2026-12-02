@@ -242,4 +242,40 @@ describe('trash restore commands', () => {
     expect(() => buildEncode({ vaultRemote: 'gcrypt', paths: ['a', ''] })).toThrow(ProtectedRemoteError)
     expect(() => buildEncode({ vaultRemote: 'gcrypt', paths: ['a/../b'] })).toThrow(ProtectedRemoteError)
   })
+  it('refuses a backslash in a remote name by the character check itself, not only by the round-trip', () => {
+    // The two checks have different messages: this one must come from the character class.
+    expect(() => trashViewFs({ ...src, dirId: ID, trashed: true, driveRemote: 'g\\x' })).toThrow(/not a drive remote name/)
+    expect(() => trashViewFs({ ...src, dirId: ID, trashed: true, vaultRemote: 'g\\x' })).toThrow(/not a vault remote name/)
+    expect(() => buildEncode({ vaultRemote: 'g\\x', paths: ['a'] })).toThrow(/not a vault remote name/)
+  })
+  it('refuses paths that is not an array', () => {
+    expect(() => buildEncode({ vaultRemote: 'gcrypt', paths: 'a' as never })).toThrow(ProtectedRemoteError)
+  })
+  it('takes only remote names rclone itself would take', () => {
+    const file = (o: object) => () => buildTrashRestoreFile({ ...src, fileId: ID, encPath: 'aaa', protectedRemotes: ['mega'], ...o })
+    const dir = (o: object) => () => buildTrashRestoreDir({ ...src, dirId: ID, encPath: 'aaa', protectedRemotes: ['mega'], ...o })
+    const view = (o: object) => () => trashViewFs({ ...src, dirId: ID, trashed: true, ...o })
+    for (const bad of ["g'x", 'g{abc}', 'g=x', ' gdrive', 'gdrive ', '-g']) {
+      expect(view({ driveRemote: bad })).toThrow(ProtectedRemoteError)
+      expect(view({ vaultRemote: bad })).toThrow(ProtectedRemoteError)
+      expect(file({ driveRemote: bad })).toThrow(ProtectedRemoteError)
+      expect(dir({ driveRemote: bad })).toThrow(ProtectedRemoteError)
+      expect(file({ vaultRemote: bad })).toThrow(ProtectedRemoteError)
+      expect(dir({ vaultRemote: bad })).toThrow(ProtectedRemoteError)
+      expect(() => buildEncode({ vaultRemote: bad, paths: ['a'] })).toThrow(ProtectedRemoteError)
+    }
+    expect(buildEncode({ vaultRemote: 'my crypt', paths: ['a'] }).params.fs).toBe('my crypt:')
+    expect(trashViewFs({ ...src, vaultRemote: 'my crypt', driveRemote: 'g.d+1@x', dirId: ID, trashed: true })).toBe('my crypt,remote="g.d+1@x,trashed_only,root_folder_id=1AbC_def-123:":')
+    expect(buildTrashRestoreFile({ ...src, driveRemote: '드라이브', fileId: ID, encPath: 'aaa', protectedRemotes: [] }).params.fs).toBe('드라이브:')
+    expect(buildTrashRestoreDir({ ...src, driveRemote: 'g.d+1@x', dirId: ID, encPath: 'aaa', protectedRemotes: [] }).params.dstFs).toBe('g.d+1@x,server_side_across_configs:vault/aaa')
+  })
+  it('applies the shared guard in every function', () => {
+    const same = { ...src, driveRemote: 'gcrypt' }
+    expect(() => buildTrashRestoreDir({ ...same, dirId: ID, encPath: 'aaa', protectedRemotes: [] })).toThrow(ProtectedRemoteError)
+    expect(() => trashViewFs({ ...same, dirId: ID, trashed: false })).toThrow(ProtectedRemoteError)
+    for (const bad of ['C', 'g,x']) {
+      expect(() => buildTrashRestoreFile({ ...src, vaultRemote: bad, fileId: ID, encPath: 'aaa', protectedRemotes: [] })).toThrow(ProtectedRemoteError)
+      expect(() => buildTrashRestoreDir({ ...src, vaultRemote: bad, dirId: ID, encPath: 'aaa', protectedRemotes: [] })).toThrow(ProtectedRemoteError)
+    }
+  })
 })

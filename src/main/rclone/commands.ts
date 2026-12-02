@@ -252,12 +252,17 @@ export type TrashSource = { vaultRemote: string; driveRemote: string; vaultFolde
 
 const DRIVE_ID = /^[A-Za-z0-9_-]{8,}$/
 
-/** A plain remote name: not empty, nothing that breaks an fs string, and not a Windows drive letter. */
+/** A plain remote name: rclone's own spelling, nothing that breaks an fs string, and not a Windows drive letter. */
+const REMOTE_NAME = /^[\p{L}\p{N}_.+@][\p{L}\p{N}_.+@ -]*$/u
 function plainRemote(name: string, what: string): string {
-  if (!name || /[:/\,"]/.test(name)) {
+  if (typeof name !== 'string' || !name || /[:/\\,"]/.test(name)) {
     throw new ProtectedRemoteError(`not a ${what} name: ${JSON.stringify(name)}`)
   }
-  // A one-letter name passes the rule above, but rclone reads 'C:' as the local drive C:.
+  if (!REMOTE_NAME.test(name) || name.endsWith(' ')) {
+    throw new ProtectedRemoteError(`not a name rclone allows for a ${what}: ${JSON.stringify(name)}`)
+  }
+  // Rclone reads 'C:' as the local drive C:, so a one-letter name is no remote. This round-trip is also what keeps
+  // `\`, `/`, `:` and `,` out of a name should the checks above ever be loosened: rclone reads `g\x:` as a local path.
   if (remoteOf(name + ':') !== name) throw new ProtectedRemoteError(`'${name}:' is not a ${what}`)
   return name
 }
@@ -290,7 +295,7 @@ export function trashViewFs(o: TrashSource & { dirId: string; trashed: boolean }
 /** Asks the vault remote for the encrypted form of vault paths (read-only). The answer is `{ result: string[] }`, one per path. */
 export function buildEncode(o: { vaultRemote: string; paths: string[] }): RcCommand {
   const vaultRemote = plainRemote(o.vaultRemote, 'vault remote')
-  if (o.paths.length === 0) throw new ProtectedRemoteError('no paths to encode')
+  if (!Array.isArray(o.paths) || o.paths.length === 0) throw new ProtectedRemoteError('no paths to encode')
   const arg = o.paths.map((p) => innerPath(p, 'path'))
   return { path: 'backend/command', params: { command: 'encode', fs: `${vaultRemote}:`, arg } }
 }
