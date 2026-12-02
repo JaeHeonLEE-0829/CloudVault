@@ -133,7 +133,8 @@ describe('the count before a delete (fake rclone)', () => {
       if (p === 'config/dump') throw new Error('connect ECONNREFUSED')
       return { item: null }
     }) as RcCaller
-    await expect(deleteInfo(rc, { vaultRemote: 'gcrypt', driveRemote: 'gdrive', path: 'a.txt', isDir: false })).rejects.toThrow(`${DELETE_ERROR.config}: connect ECONNREFUSED`)
+    // The sentence's full stop gives way to the colon when a reason follows (exact message, not a substring).
+    await expect(deleteInfo(rc, { vaultRemote: 'gcrypt', driveRemote: 'gdrive', path: 'a.txt', isDir: false })).rejects.toThrow(new Error('Google Drive 설정(휴지통 사용 여부)을 읽지 못했습니다: connect ECONNREFUSED'))
   })
 
   it('says so in Korean when a purge job fails without a reason', async () => {

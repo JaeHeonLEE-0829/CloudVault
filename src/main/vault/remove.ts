@@ -114,7 +114,8 @@ async function usesTrash(rc: RcCaller, driveRemote: string): Promise<boolean> {
     dump = await rc('config/dump')
   } catch (e) {
     const reason = e instanceof Error ? e.message : typeof e === 'string' ? e : ''
-    throw new Error(reason ? `${DELETE_ERROR.config}: ${reason}` : DELETE_ERROR.config)
+    // With a reason after it, the sentence's full stop gives way to the colon.
+    throw new Error(reason ? `${DELETE_ERROR.config.replace(/\.$/, '')}: ${reason}` : DELETE_ERROR.config)
   }
   const section = dump?.[driveRemote]
   if (!section) throw new Error(DELETE_ERROR.config)
