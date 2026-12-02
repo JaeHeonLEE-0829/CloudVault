@@ -2560,6 +2560,63 @@ describe('transfer queue', () => {
     expect(notified.map((x) => x.status)).toEqual(['failed', 'done'])
   }, 60000)
 
+  it('a run that starts while rclone does not answer waits for it before its pre-check, and sends nothing until then', async () => {
+    const folder = path.join(tmp, 'pc82', 'docs')
+    put(path.join(folder, 'a.txt'), 'alpha')
+    // rclone does not answer when the batch arrives.
+    const { rc, calls, state } = flakyRc(() => false)
+    state.down = true
+    const logs: string[] = []
+    const { q } = newQueue('q82', { rc: () => rc, log: (l) => logs.push(l), rcloneWaitMs: 100 })
+    q.start()
+    const [b] = q.enqueueUpload([folder], 'up82')
+
+    await sleep(600)
+
+    // The run waits for its rclone: its batch shows it is being checked, and nothing but core/pid has been asked.
+    expect(q.state.batches.map((x) => [x.id, x.status])).toEqual([[b.id, 'scanning']])
+    expect(calls.length).toBeGreaterThanOrEqual(3)
+    expect(calls.filter((c) => c !== 'core/pid')).toEqual([])
+
+    state.down = false
+
+    const end = await settled(q, b.id)
+    expect([end.status, end.doneFiles, end.error]).toEqual(['done', 1, undefined])
+    // A wait before anything started is no run cut off by rclone.
+    expect(logs).toEqual([])
+    expect(await vaultEntries('up82')).toEqual(['docs/', 'docs/a.txt'])
+  }, 60000)
+
+  it("a job whose stop is never confirmed fails its batch even when the run's first core/pid was refused", async () => {
+    const file = put(path.join(tmp, 'pc83', 'photo.jpg'), 'photo')
+    const stuck = stuckJobRc((params) => String(params.dstFs).startsWith('gcrypt:'))
+    // rclone does not answer the run's first question for its process number; from then on the same rclone answers.
+    let refusedPid = false
+    const rc = ((p: string, params?: Record<string, unknown>) => {
+      if (p === 'core/pid' && !refusedPid) {
+        refusedPid = true
+        return Promise.reject(refused())
+      }
+      return stuck.rc(p, params)
+    }) as RcCaller
+    const { q, notified } = newQueue('q83', { rc: () => rc, rcloneWaitMs: 100 })
+    q.start()
+    const [b] = q.enqueueUpload([file], 'up83')
+    await waitFor(q, b.id, (x) => x.status === 'running' && stuck.starts.length === 1)
+
+    q.pause()
+
+    const end = await waitFor(q, b.id, (x) => x.status === 'waiting' || x.status === 'failed', 20000)
+    expect(refusedPid).toBe(true)
+    expect(end.status).toBe('failed')
+    expect(end.error).toBe('보내던 작업이 멈췄는지 확인하지 못했습니다. 잠시 뒤 다시 시도하세요.')
+    // [계속] does not start the batch again beside the job that may still be sending.
+    q.resume()
+    await sleep(500)
+    expect(stuck.starts).toHaveLength(1)
+    expect(notified.map((x) => x.status)).toEqual(['failed'])
+  }, 60000)
+
   it('setLimits applies the rate to rclone and keeps it in the state', async () => {
     const { q } = newQueue('q63')
     const statePath = path.join(tmp, 'q63.json')

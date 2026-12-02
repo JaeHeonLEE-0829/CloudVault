@@ -60,7 +60,10 @@ const PROGRESS_SAVE_MS = 5000
 const QUOTA_WAIT_MS = 60 * 60 * 1000
 /** How long stopJob waits for a job to end. */
 const STOP_WAIT_MS = 5000
-/** A batch whose job may still be sending fails with this, rather than sending again beside it. */
+/**
+ * The error of a run whose job may still be sending: its batch fails with it rather than sending again beside the job,
+ * unless a different rclone process answers by then (the job went away with the old one; run()).
+ */
 const STOP_UNCONFIRMED = '보내던 작업이 멈췄는지 확인하지 못했습니다. 잠시 뒤 다시 시도하세요.'
 /** How long a run that ended with an error waits before it asks again whether rclone answers. */
 const RCLONE_WAIT_MS = 2000
@@ -609,15 +612,6 @@ export class TransferQueue extends EventEmitter {
     })
   }
 
-  /** The process number of the rclone that answers now, or undefined when none does. */
-  private async rclonePid(): Promise<number | undefined> {
-    try {
-      return (await this.rc<{ pid: number }>('core/pid')).pid
-    } catch {
-      return undefined
-    }
-  }
-
   /**
    * The process number of the rclone that answers, asked again every rcloneWaitMs until one does. Undefined once the
    * app quits (stop()), which ends the wait at once. A pause, a block or a cancel do not end it: they take effect once
@@ -625,7 +619,10 @@ export class TransferQueue extends EventEmitter {
    */
   private async answeringPid(): Promise<number | undefined> {
     while (!this.stopping) {
-      const pid = await this.rclonePid()
+      const pid = await this.rc<{ pid: number }>('core/pid').then(
+        (r) => r.pid,
+        () => undefined
+      )
       if (this.stopping) break
       if (pid !== undefined) return pid
       await this.sleepUntil(this.deps.rcloneWaitMs ?? RCLONE_WAIT_MS, () => this.stopping)
@@ -642,8 +639,11 @@ export class TransferQueue extends EventEmitter {
     batch.startedAt ??= Date.now()
     delete batch.error
     this.changed()
-    // The rclone process this run starts with, or undefined when none answers now.
-    const pid = await this.rclonePid()
+    // The run's rclone process. Nothing starts before it is known: only a different process answering after an error
+    // shows that rclone went away, rather than that the run's job may still be running.
+    const pid = await this.answeringPid()
+    // The app quits: the batch keeps its status, as on any stop.
+    if (pid === undefined) return
     const run: Run = {
       group: `transfer-${batch.id}`,
       baseFiles: 0,
@@ -706,15 +706,15 @@ export class TransferQueue extends EventEmitter {
     }
     if (this.cancelling.has(batch.id)) return this.cancelled(batch, run)
     if (this.stopping) return
-    // Whichever step failed: if a different rclone process answers now than at the start (or none answered then),
-    // rclone went away during the run. No answer is not enough to tell, since the same rclone may still be running the
-    // run's job: until one answers, the run is not over and its lane waits with it.
+    // Whichever step failed: if a different rclone process answers now than at the start, rclone went away during the
+    // run. No answer is not enough to tell, since the same rclone may still be running the run's job: until one
+    // answers, the run is not over and its lane waits with it.
     if (run.error && !run.cut && !run.lost) {
       const now = await this.answeringPid()
       // The app quits: the batch keeps its status, as on any stop.
       if (now === undefined) return
       if (this.cancelling.has(batch.id)) return this.cancelled(batch, run)
-      if (pid === undefined || now !== pid) run.lost = true
+      if (now !== pid) run.lost = true
     }
     if (run.lost) {
       const lost = (this.lostRuns.get(batch.id) ?? 0) + 1
@@ -998,7 +998,8 @@ export class TransferQueue extends EventEmitter {
     }
     if (result !== 'halted') return result
     const end = await this.stopJob(job)
-    // A job that may still be sending: its batch does not wait to run again beside it, it fails (run).
+    // A job that may still be sending: the run ends with an error rather than waiting to run again beside it. Its batch
+    // fails, unless a different rclone process answers by then (run).
     if (end === 'unknown' && !this.stopping) throw new Error(STOP_UNCONFIRMED)
     // A cancelled batch keeps the numbers of what it sent: they are read once more now the job has stopped.
     if (end === 'ended' && !this.stopping) {
