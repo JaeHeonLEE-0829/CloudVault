@@ -310,8 +310,11 @@ export type XDriveState = {
   copyingMore: number
 }
 
-/** A delete from the vault that was asked for and is not sent before `commitAt` (epoch ms); it can be taken back until then. */
-export type PendingDelete = { id: string; path: string; name: string; isDir: boolean; commitAt: number }
+/**
+ * A delete from the vault that was asked for and is not sent before `commitAt` (epoch ms); it can be taken back until then.
+ * `sending`: the delete has been sent and can no longer be taken back (true from the moment its ten seconds are over until its outcome).
+ */
+export type PendingDelete = { id: string; path: string; name: string; isDir: boolean; commitAt: number; sending?: boolean }
 
 /** How a pending delete ended once it was sent. `error`: why it was refused or failed. */
 export type DeleteOutcome = { path: string; name: string; ok: boolean; error?: string }
@@ -416,7 +419,8 @@ export type Api = {
   'vault:deleteInfo': [{ path: string; isDir: boolean }, { files?: number; bytes?: number; trash: boolean }]
   /** Schedules the delete; returns what is pending. */
   'vault:delete': [{ path: string; isDir: boolean; name: string }, PendingDelete[]]
-  'vault:undoDelete': [{ id: string }, PendingDelete[]]
+  /** `undone` false: it was already being sent, or is not there. */
+  'vault:undoDelete': [{ id: string }, { undone: boolean; pending: PendingDelete[] }]
   'vault:pendingDeletes': [void, PendingDelete[]]
 }
 

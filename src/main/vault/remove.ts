@@ -16,6 +16,12 @@ export const DELETE_REFUSAL = {
   leftover: 'X: 드라이브에 아직 올라가지 않은 파일이 있습니다. X: 를 연결해 다 올린 뒤에 지워 주세요.'
 } as const
 
+/** Why a delete, or the question before it, could not be carried out (not a refusal of the path). */
+export const DELETE_ERROR = {
+  config: 'Google Drive 설정(휴지통 사용 여부)을 읽지 못했습니다.',
+  noReason: '삭제가 실패했습니다 (rclone 이 사유를 알려 주지 않았습니다).'
+} as const
+
 /** How long deleteInfo waits for the count before it answers without it. */
 const COUNT_MS = 10_000
 /** Deleting one folder is normally a single Drive call: a short poll keeps the screen's answer prompt. */
@@ -98,22 +104,36 @@ async function countOf(
 /** The spellings rclone reads as false for a boolean option (Go's strconv.ParseBool). */
 const FALSE_VALUES = ['0', 'f', 'F', 'false', 'FALSE', 'False']
 
-/** Whether the drive remote moves deleted files to the Drive trash (rclone's default) rather than deleting them for good. */
+/**
+ * Whether the drive remote moves deleted files to the Drive trash (rclone's default) rather than deleting them for
+ * good. Throws DELETE_ERROR.config when that can not be told: the config is unreadable or has no such remote.
+ */
 async function usesTrash(rc: RcCaller, driveRemote: string): Promise<boolean> {
-  const dump = await rc<Record<string, Record<string, string> | undefined>>('config/dump')
-  const value = dump?.[driveRemote]?.use_trash
+  let dump: Record<string, Record<string, string> | undefined> | undefined
+  try {
+    dump = await rc('config/dump')
+  } catch (e) {
+    const reason = e instanceof Error ? e.message : typeof e === 'string' ? e : ''
+    throw new Error(reason ? `${DELETE_ERROR.config}: ${reason}` : DELETE_ERROR.config)
+  }
+  const section = dump?.[driveRemote]
+  if (!section) throw new Error(DELETE_ERROR.config)
+  const value = section.use_trash
   return value === undefined || !FALSE_VALUES.includes(value)
 }
 
 /**
  * What deleting `path` would remove, and whether it goes to the Drive trash. The count is left out when rclone
  * can not give it within `countMs`; failing to read the config rejects, since then the screen can not say where
- * deleted things go.
+ * deleted things go. The vault root and paths outside the vault are refused before rclone is asked anything.
  */
 export async function deleteInfo(
   rc: RcCaller,
   o: { vaultRemote: string; driveRemote: string; path: string; isDir: boolean; countMs?: number }
 ): Promise<{ files?: number; bytes?: number; trash: boolean }> {
+  // Even when a caller forgets refusal(), the whole vault is never counted.
+  if (o.path === '') throw new Error(DELETE_REFUSAL.root)
+  if (!isVaultPath(o.path)) throw new Error(DELETE_REFUSAL.badPath)
   // The config first: when it can not be read, no count is started (nor its timer left running).
   const trash = await usesTrash(rc, o.driveRemote)
   return { ...(await countOf(rc, o)), trash }
@@ -132,5 +152,5 @@ export async function deleteVaultPath(
   const cmd = buildVaultPurge(o)
   const { jobid } = await rc<{ jobid: number }>(cmd.path, cmd.params)
   const st = await waitJob(rc, jobid, { pollMs: PURGE_POLL_MS })
-  if (!st.success) throw new Error(st.error || `rclone job ${jobid} ended without success and without a reason`)
+  if (!st.success) throw new Error(st.error || DELETE_ERROR.noReason)
 }
