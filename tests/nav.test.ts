@@ -1,0 +1,78 @@
+import { describe, expect, it } from 'vitest'
+import type { MigrationItem, MigrationState, SetupStatus } from '../src/shared/types'
+import {
+  MAIN_SCREENS,
+  MIGRATION_GROUP,
+  MIGRATION_SCREENS,
+  dailySetupSteps,
+  groupOpenByDefault,
+  migrationBadge,
+  migrationFinishedOn,
+  openingScreen
+} from '../src/renderer/src/nav'
+
+const item = (status: MigrationItem['status'], finishedAt?: number): MigrationItem => ({
+  id: String(Math.random()),
+  src: 'x',
+  rootFilesOnly: false,
+  status,
+  attempts: 1,
+  finishedAt
+})
+const mig = (phase: MigrationState['phase'], items: MigrationItem[]): MigrationState => ({ phase, items })
+const status = (o: Partial<SetupStatus> = {}): SetupStatus => ({
+  rclonePath: '',
+  rcloneVersion: '',
+  remotes: [],
+  hasSource: true,
+  hasDrive: true,
+  hasVault: true,
+  driveSharedClient: false,
+  vaultResettable: false,
+  recoveryKitSaved: true,
+  winfspInstalled: true,
+  protectedRemotes: [],
+  ...o
+})
+
+describe('side menu grouping', () => {
+  it('keeps the everyday screens and the migration screens in two lists', () => {
+    expect(MAIN_SCREENS.map((s) => s.id)).toEqual(['vault', 'transfers', 'setup'])
+    expect(MIGRATION_SCREENS.map((s) => [s.id, s.label])).toEqual([
+      ['mega', 'MEGA 로그인'],
+      ['migration', '옮기기 (이전)'],
+      ['verify', '옮긴 것 확인 (검증)']
+    ])
+    expect(MIGRATION_GROUP.title).toBe('MEGA에서 옮겨 오기')
+  })
+  it('labels the group by the state of the migration', () => {
+    expect(migrationBadge(null)).toBeNull()
+    expect(migrationBadge(mig('running', [item('running')]))).toEqual({ text: '진행 중', tone: 'info' })
+    expect(migrationBadge(mig('waiting-quota', [item('pending')]))).toEqual({ text: '한도 대기', tone: 'warn' })
+    expect(migrationBadge(mig('paused', [item('pending')]))).toEqual({ text: '일시정지', tone: 'neutral' })
+    expect(migrationBadge(mig('idle', [item('done'), item('error')]))).toEqual({ text: '실패 있음', tone: 'warn' })
+    expect(migrationBadge(mig('finished', [item('done'), item('done')]))).toEqual({ text: '끝남', tone: 'ok' })
+    expect(migrationBadge(mig('idle', []))).toEqual({ text: '시작 전', tone: 'neutral' })
+  })
+  it('knows the day the migration finished, and folds the group only then', () => {
+    const done = mig('finished', [
+      item('done', new Date(2026, 10, 27, 14).getTime()),
+      item('done', new Date(2026, 10, 30, 6, 17).getTime())
+    ])
+    expect(migrationFinishedOn(done)).toBe('2026-11-30')
+    expect(migrationFinishedOn(mig('paused', [item('done', 5), item('pending')]))).toBeNull()
+    expect([groupOpenByDefault(done), groupOpenByDefault(mig('idle', [])), groupOpenByDefault(null)]).toEqual([
+      false,
+      true,
+      true
+    ])
+  })
+  it('counts three everyday steps and opens on the screen that needs attention', () => {
+    expect(dailySetupSteps(status({ hasSource: false }))).toEqual([true, true, true])
+    const done = mig('finished', [item('done', 1)])
+    expect(openingScreen(status({ recoveryKitSaved: false }), done)).toBe('setup')
+    expect(openingScreen(status({ hasSource: false }), done)).toBe('vault')
+    expect(openingScreen(status(), mig('paused', [item('pending')]))).toBe('migration')
+    expect(openingScreen(status(), null)).toBe('vault')
+  })
+})

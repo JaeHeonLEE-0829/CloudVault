@@ -16,7 +16,7 @@ export default function SetupScreen({ status, loading, error, reload }: Props) {
   return (
     <Screen
       title="연결 설정"
-      lead="아래 네 단계를 위에서부터 차례로 마치면 MEGA의 파일을 Google Drive로 암호화해서 옮길 준비가 끝납니다."
+      lead="아래 세 단계를 위에서부터 차례로 마치면 암호화 보관함을 쓸 준비가 끝납니다."
       actions={
         <Button small busy={loading && status !== null} onClick={() => void reload()}>
           상태 다시 확인
@@ -42,9 +42,6 @@ export default function SetupScreen({ status, loading, error, reload }: Props) {
       {status && (
         <>
           <ol className="steps">
-            <li>
-              <MegaStep done={status.hasSource} reload={reload} />
-            </li>
             <li>
               <DriveStep
                 done={status.hasDrive}
@@ -98,114 +95,6 @@ function Step({
 }
 
 type StepProps = { done: boolean; reload: () => Promise<SetupStatus | null> }
-
-function MegaStep({ done, reload }: StepProps) {
-  const [reopen, setReopen] = useState(false)
-  const [user, setUser] = useState('')
-  const [pass, setPass] = useState('')
-  const [code, setCode] = useState('')
-
-  const login = useAction(async () => {
-    await call('setup:createMega', { user: user.trim(), pass, ...(code ? { twoFactor: code } : {}) })
-    setPass('')
-    setCode('')
-    setReopen(false)
-    await reload()
-  })
-
-  const codeValid = code === '' || /^\d{6}$/.test(code)
-  const canSubmit = user.trim() !== '' && pass !== '' && codeValid
-  const showForm = !done || reopen
-
-  return (
-    <Step index={1} title="MEGA 로그인" done={done}>
-      <p className="muted">
-        파일을 가져올 MEGA 계정입니다. 이 앱은 MEGA에서 파일을 <strong>읽기만</strong> 하며, 지우거나 바꾸지 않습니다.
-      </p>
-
-      {done && !reopen && (
-        <div className="row">
-          <span>MEGA 계정이 연결되어 있습니다.</span>
-          <Button small onClick={() => setReopen(true)}>
-            다시 로그인
-          </Button>
-        </div>
-      )}
-
-      {showForm && (
-        <form
-          className="form"
-          onSubmit={(e) => {
-            e.preventDefault()
-            if (canSubmit) void login.run()
-          }}
-        >
-          <label className="field">
-            <span className="field-label">MEGA 이메일</span>
-            <input
-              type="email"
-              value={user}
-              onChange={(e) => setUser(e.target.value)}
-              autoComplete="username"
-              spellCheck={false}
-              disabled={login.busy}
-              placeholder="name@example.com"
-            />
-          </label>
-          <label className="field">
-            <span className="field-label">MEGA 비밀번호</span>
-            <input
-              type="password"
-              value={pass}
-              onChange={(e) => setPass(e.target.value)}
-              autoComplete="current-password"
-              disabled={login.busy}
-            />
-          </label>
-          <label className="field">
-            <span className="field-label">
-              2단계 인증 코드 <span className="optional">선택</span>
-            </span>
-            <input
-              className="input-code"
-              type="text"
-              inputMode="numeric"
-              maxLength={6}
-              value={code}
-              onChange={(e) => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-              autoComplete="one-time-code"
-              disabled={login.busy}
-              placeholder="6자리 숫자"
-              aria-invalid={!codeValid}
-            />
-            <span className="field-hint">
-              MEGA 계정에 2단계 로그인을 켜 둔 경우에만 필요합니다. 인증 앱에 보이는 6자리 숫자를 넣고, 숫자가 바뀌기
-              전에 바로 로그인을 눌러 주세요. 2단계 로그인을 쓰지 않으면 비워 두세요.
-            </span>
-            {!codeValid && <span className="field-hint field-hint-error">숫자 6자리를 모두 입력해 주세요.</span>}
-          </label>
-
-          <div className="row">
-            <Button type="submit" variant="primary" busy={login.busy} disabled={!canSubmit}>
-              {login.busy ? 'MEGA에 로그인하는 중…' : 'MEGA 로그인'}
-            </Button>
-            {login.busy && (
-              <span className="muted">
-                파일이 많은 계정은 전체 목록을 받아오느라 1~2분 넘게 걸립니다. 멈춘 것이 아니니 기다려 주세요.
-              </span>
-            )}
-            {done && !login.busy && (
-              <Button variant="link" onClick={() => setReopen(false)}>
-                취소
-              </Button>
-            )}
-          </div>
-          <ErrorText>{login.error}</ErrorText>
-        </form>
-      )}
-    </Step>
-  )
-}
 
 type DriveConnection = Pick<SetupStatus, 'driveClient' | 'driveClientMasked' | 'driveLoggedInAt' | 'driveLoginExpiry'>
 
@@ -292,7 +181,7 @@ function DriveStep({
   })
 
   return (
-    <Step index={2} title="Google 로그인" done={done}>
+    <Step index={1} title="Google 로그인" done={done}>
       <p className="muted">
         암호화한 파일을 보관할 Google Drive 계정입니다. 버튼을 누르면 인터넷 브라우저가 열리고, 거기에서 Google
         계정으로 로그인한 뒤 접근을 허용하면 됩니다.
@@ -416,7 +305,7 @@ function VaultStep({
   const canSubmit = !manual || (password !== '' && salt !== '')
 
   return (
-    <Step index={3} title="암호화 보관함 만들기" done={done}>
+    <Step index={2} title="암호화 보관함 만들기" done={done}>
       <p className="muted">
         Google Drive 안에 암호화 보관함을 만듭니다. 여기에 들어가는 파일은 내용과 이름이 모두 암호화되어, Google을
         포함해 비밀번호 두 개를 모르는 누구도 볼 수 없습니다.
@@ -425,7 +314,7 @@ function VaultStep({
       {done ? (
         <>
           <p>
-            암호화 보관함이 만들어져 있습니다. 아래 4단계에서 복구 키트를 꼭 저장해 두세요.
+            암호화 보관함이 만들어져 있습니다. 아래 3단계에서 복구 키트를 꼭 저장해 두세요.
           </p>
           {resettable ? (
             <>
@@ -452,7 +341,7 @@ function VaultStep({
           )}
         </>
       ) : !driveReady ? (
-        <p className="locked">2단계 Google 로그인을 먼저 마쳐야 만들 수 있습니다.</p>
+        <p className="locked">1단계 Google 로그인을 먼저 마쳐야 만들 수 있습니다.</p>
       ) : (
         <form
           className="form"
@@ -468,7 +357,7 @@ function VaultStep({
           {!manual && (
             <p>
               지금 설정: <strong>앱이 길고 안전한 비밀번호 두 개를 자동으로 만듭니다.</strong>{' '}
-              <span className="muted">(권장. 만든 값은 4단계 복구 키트 파일에 적혀 나옵니다.)</span>
+              <span className="muted">(권장. 만든 값은 3단계 복구 키트 파일에 적혀 나옵니다.)</span>
             </p>
           )}
 
@@ -534,7 +423,7 @@ function RecoveryKitStep({ done, vaultReady, reload }: StepProps & { vaultReady:
   })
 
   return (
-    <Step index={4} title="복구 키트 저장" done={done}>
+    <Step index={3} title="복구 키트 저장" done={done}>
       <Notice tone="danger" title="보관함 비밀번호 두 개를 잃어버리면 모든 파일을 영원히 잃습니다">
         <p>
           암호화 보관함의 파일은 비밀번호 두 개가 있어야만 열 수 있습니다. 이 PC가 고장 나거나 Windows를 다시 설치한 뒤
@@ -548,7 +437,7 @@ function RecoveryKitStep({ done, vaultReady, reload }: StepProps & { vaultReady:
       </Notice>
 
       {!vaultReady ? (
-        <p className="locked">3단계에서 암호화 보관함을 먼저 만들어야 저장할 수 있습니다.</p>
+        <p className="locked">2단계에서 암호화 보관함을 먼저 만들어야 저장할 수 있습니다.</p>
       ) : (
         <>
           <div className="row">

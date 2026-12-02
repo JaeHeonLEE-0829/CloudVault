@@ -39,17 +39,35 @@ type Props = {
   loadError: string | null
   reload: () => Promise<MigrationState | null>
   goSetup: () => void
+  goMega: () => void
 }
 
-export default function MigrationScreen({ status, statusError, state, setState, loadError, reload, goSetup }: Props) {
+export default function MigrationScreen({ status, statusError, state, setState, loadError, reload, goSetup, goMega }: Props) {
   let body
   if (!status) {
     body = <StatusUnavailable error={statusError} onGoSetup={goSetup} />
-  } else if (!status.hasSource || !status.hasDrive || !status.hasVault) {
+  } else if (!status.hasDrive || !status.hasVault) {
     body = (
       <SetupRequired title="먼저 연결 설정을 마쳐 주세요" onGoSetup={goSetup}>
-        <p>이전을 하려면 MEGA 로그인, Google 로그인, 암호화 보관함 만들기가 모두 끝나 있어야 합니다.</p>
+        <p>옮기기를 하려면 MEGA 로그인, Google 로그인, 암호화 보관함 만들기가 모두 끝나 있어야 합니다.</p>
+        {!status.hasSource && (
+          <p>
+            <Button onClick={goMega}>MEGA 로그인으로 가기</Button>
+          </p>
+        )}
       </SetupRequired>
+    )
+  } else if (!status.hasSource) {
+    body = (
+      <div className="card gate">
+        <h2>먼저 MEGA에 로그인해 주세요</h2>
+        <div className="gate-body">
+          <p>옮겨 올 자료가 있는 MEGA 계정에 로그인해야 옮기기를 할 수 있습니다.</p>
+        </div>
+        <Button variant="primary" onClick={goMega}>
+          MEGA 로그인으로 가기
+        </Button>
+      </div>
     )
   } else if (!status.recoveryKitSaved) {
     body = (
@@ -58,7 +76,7 @@ export default function MigrationScreen({ status, statusError, state, setState, 
           파일은 암호화되어 Google Drive에 올라갑니다. 보관함 비밀번호 두 개를 잃어버리면 옮긴 파일을 영원히 열 수
           없으므로, 이전을 시작하기 전에 복구 키트를 반드시 저장해야 합니다.
         </p>
-        <p>연결 설정 화면의 4단계 ‘복구 키트 저장’을 마치면 이 화면이 열립니다.</p>
+        <p>연결 설정 화면의 3단계 ‘복구 키트 저장’을 마치면 이 화면이 열립니다.</p>
       </SetupRequired>
     )
   } else {
@@ -66,7 +84,7 @@ export default function MigrationScreen({ status, statusError, state, setState, 
   }
 
   return (
-    <Screen title="이전" lead="MEGA의 폴더를 골라 Google Drive의 암호화 보관함으로 복사합니다.">
+    <Screen title="옮기기 (이전)" lead="MEGA의 폴더를 골라 Google Drive의 암호화 보관함으로 복사합니다.">
       {body}
     </Screen>
   )

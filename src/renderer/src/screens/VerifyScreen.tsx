@@ -73,7 +73,7 @@ export default function VerifyScreen({ status, statusError, goSetup }: Props) {
   }
 
   return (
-    <Screen title="검증" lead="MEGA에 있는 파일이 암호화 보관함에 빠짐없이, 똑같이 옮겨졌는지 확인합니다.">
+    <Screen title="옮긴 것 확인 (검증)" lead="MEGA에 있는 파일이 암호화 보관함에 빠짐없이, 똑같이 옮겨졌는지 확인합니다.">
       {body}
     </Screen>
   )
