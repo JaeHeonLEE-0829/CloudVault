@@ -69,15 +69,36 @@ function cacheFileSize(file: string): number | undefined {
   return st?.isFile() ? st.size : undefined
 }
 
-/** Moves each interrupted cache file and its record to <intoDir>/<stamp>/{vfs,vfsMeta}/<rel>. Throws if any can not be moved. */
+/** Thrown by quarantine when a file can not be moved; `moved` holds the files it had already moved. */
+export class QuarantineError extends Error {
+  constructor(
+    message: string,
+    public moved: XDriveInterrupted[],
+    options?: ErrorOptions
+  ) {
+    super(message, options)
+    this.name = 'QuarantineError'
+  }
+}
+
+/**
+ * Moves each interrupted cache file and its record to <intoDir>/<stamp>/{vfs,vfsMeta}/<rel>, in the order of
+ * `scan.interrupted`. Throws a QuarantineError if one can not be moved; what was moved before stays moved.
+ */
 export function quarantine(dirs: CacheDirs, scan: Scan, intoDir: string, stamp: string, now: number): XDriveInterrupted[] {
   const into = path.join(intoDir, stamp)
   const moved: XDriveInterrupted[] = []
   for (const f of scan.interrupted) {
-    // The cache file first: once it is gone, rclone has nothing to upload even if its record stays.
-    moveTo(path.join(dirs.files, f.rel), path.join(into, 'vfs', f.rel))
-    moveTo(path.join(dirs.meta, f.rel), path.join(into, 'vfsMeta', f.rel))
-    moved.push({ path: f.rel, size: f.size, at: now })
+    try {
+      // The cache file first: once it is gone, rclone has nothing to upload even if its record stays, so from
+      // then on the file counts as moved (the user has to be told to copy it again).
+      moveTo(path.join(dirs.files, f.rel), path.join(into, 'vfs', f.rel))
+      moved.push({ path: f.rel, size: f.size, at: now })
+      moveTo(path.join(dirs.meta, f.rel), path.join(into, 'vfsMeta', f.rel))
+    } catch (e) {
+      const reason = e instanceof Error ? e.message : String(e)
+      throw new QuarantineError(`could not move ${f.rel} out of the drive's cache: ${reason}`, moved, { cause: e })
+    }
   }
   return moved
 }

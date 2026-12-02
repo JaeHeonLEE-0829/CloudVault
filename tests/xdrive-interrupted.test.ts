@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { cacheDirs, judge, quarantine, removeQuarantine, scanCache } from '../src/main/vault/interrupted'
+import { cacheDirs, judge, quarantine, QuarantineError, removeQuarantine, scanCache } from '../src/main/vault/interrupted'
 
 // The shapes rclone 1.76 wrote on 2026-12-02 (spec appendix).
 const OPEN = { ModTime: '2026-12-02T09:57:03+09:00', ATime: '2026-12-02T09:57:03+09:00', Size: 0, Rs: null, Fingerprint: '', Dirty: true }
@@ -80,5 +80,41 @@ describe('scanCache and quarantine', () => {
     fs.writeFileSync(into, 'a file where the folder should be')
     expect(() => quarantine(dirs, scanCache(dirs), into, 's', 1)).toThrow()
     expect(fs.existsSync(path.join(dirs.files, 'a.bin'))).toBe(true)
+  })
+  it('says which files it had already moved when a later one can not be moved', () => {
+    const { root, dirs } = cache({ 'a.bin': { meta: OPEN, size: 10 }, 'sub/b.bin': { meta: OPEN, size: 10 } })
+    const into = path.join(root, 'q')
+    fs.mkdirSync(path.join(into, 's', 'vfs'), { recursive: true })
+    fs.writeFileSync(path.join(into, 's', 'vfs', 'sub'), 'a file where a folder is needed')
+    let err: unknown
+    try {
+      quarantine(dirs, { interrupted: [{ rel: 'a.bin', size: 10 }, { rel: 'sub/b.bin', size: 10 }], unknown: [] }, into, 's', 5)
+    } catch (e) {
+      err = e
+    }
+    expect(err).toBeInstanceOf(QuarantineError)
+    expect((err as QuarantineError).moved).toEqual([{ path: 'a.bin', size: 10, at: 5 }])
+    expect(fs.existsSync(path.join(dirs.files, 'sub/b.bin'))).toBe(true)
+  })
+  it('counts a file as moved once its cache file is out, even when its record can not follow', () => {
+    const { root, dirs } = cache({ 'a.bin': { meta: OPEN, size: 10 } })
+    const into = path.join(root, 'q')
+    fs.mkdirSync(path.join(into, 's'), { recursive: true })
+    fs.writeFileSync(path.join(into, 's', 'vfsMeta'), 'a file where a folder is needed')
+    let err: unknown
+    try {
+      quarantine(dirs, scanCache(dirs), into, 's', 5)
+    } catch (e) {
+      err = e
+    }
+    expect(err).toBeInstanceOf(QuarantineError)
+    // Without its cache file rclone has nothing to upload: the user has to be told to copy it again.
+    expect((err as QuarantineError).moved).toEqual([{ path: 'a.bin', size: 10, at: 5 }])
+    expect(fs.existsSync(path.join(dirs.files, 'a.bin'))).toBe(false)
+    expect(fs.existsSync(path.join(into, 's', 'vfs', 'a.bin'))).toBe(true)
+    // The original reason stays readable.
+    const { message, cause } = err as Error
+    expect(message).toContain('a.bin')
+    expect(message).toContain((cause as Error).message)
   })
 })
