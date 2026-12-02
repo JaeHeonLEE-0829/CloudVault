@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import type { RcCaller } from '../src/main/rclone/client'
 import { FAILING_TRIES, XDriveWatcher, isVaultUpload, phaseOf, toFiles, uploadedSince, type DoneEntry, type QueueItem, type StatsEntry, type XDriveNotice } from '../src/main/vault/xdrive'
+import { afterAll, beforeAll, vi } from 'vitest'
 
 const SRC = ':local{R5KD5}://?/C:/Users/x/AppData/Local/rclone/vfs/gcrypt'
 const q = (o: Partial<QueueItem> & { name: string; id: number }): QueueItem => ({ size: 100, expiry: 2.8, tries: 0, delay: 5, uploading: false, ...o })
@@ -148,9 +149,63 @@ describe('XDriveWatcher', () => {
 
 const tmpState = (): string => path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cloudvault-xdrive-')), 'xdrive.json')
 const looks = (w: World): number => w.calls.filter((c) => c === 'vfs/list').length
-const pause = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+// Every folder this file makes (the helpers above included) starts with this prefix, which no other test uses.
+const TMP_PREFIX = 'cloudvault-xdrive-'
+const ownTmp = (): string[] => fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith(TMP_PREFIX))
+let tmpBefore = new Set<string>()
+beforeAll(() => { tmpBefore = new Set(ownTmp()) })
+afterAll(() => {
+  for (const n of ownTmp()) if (!tmpBefore.has(n)) fs.rmSync(path.join(os.tmpdir(), n), { recursive: true, force: true })
+})
 
 describe('XDriveWatcher edges', () => {
+  it('writes how many are left when the drive goes away, by unmount or by rclone staying away', async () => {
+    for (const leave of [(w: World) => { w.vfses = [] }, (w: World) => { w.fail = true }]) {
+      const w = world(); const { x, statePath } = watcher(w)
+      w.queue = [q({ name: 'a', id: 1 })]
+      await x.poll()
+      w.queue = [q({ name: 'a', id: 1 }), q({ name: 'b', id: 2 }), q({ name: 'c', id: 3 })]
+      await x.poll()
+      leave(w)
+      await x.poll(); await x.poll(); await x.poll()
+      expect(JSON.parse(fs.readFileSync(statePath, 'utf8')).pending).toBe(3)
+      expect([x.state.mounted, x.state.leftover]).toEqual([false, 3])
+    }
+  })
+  it('tells about a failing file only once its third try has failed, not while that try runs', async () => {
+    const w = world(); const { x, notices } = watcher(w)
+    w.queue = [q({ name: 'stuck.bin', id: 7, tries: FAILING_TRIES, uploading: true, expiry: -2 })]
+    await x.poll()
+    expect(notices).toEqual([])
+    w.queue = [q({ name: 'stuck.bin', id: 7, tries: FAILING_TRIES, expiry: 40 })]
+    await x.poll(); await x.poll()
+    expect(notices).toEqual([{ kind: 'failing', names: ['stuck.bin'], tries: FAILING_TRIES }])
+  })
+  it('keeps telling when one notice can not be shown, and addInterrupted() does not throw for it', async () => {
+    const w = world(); const told: XDriveNotice[] = []
+    const x = new XDriveWatcher({ rc: () => fakeRc(w), vaultRemote: 'gcrypt', mountPoint: () => 'X:', statePath: tmpState(), notify: (n) => { told.push(n); throw new Error('toast failed') } })
+    w.queue = [q({ name: 'stuck.bin', id: 7, tries: FAILING_TRIES, expiry: 40 })]
+    w.cache = { bytesUsed: 9, erroredFiles: 1, outOfSpace: true }
+    await x.poll()
+    expect(told.map((n) => n.kind)).toEqual(['failing', 'out-of-space'])
+    expect(() => x.addInterrupted([{ path: '애니/영상09.mkv', size: 8388608, at: 5 }])).not.toThrow()
+    expect([told.at(-1), x.state.interrupted.length]).toEqual([{ kind: 'interrupted', count: 1 }, 1])
+  })
+  it('forgets the "all uploaded" it owed when the drive goes away', async () => {
+    const w = world(); const { x, notices, clock } = watcher(w)
+    w.queue = [q({ name: 'a', id: 1, size: 5 })]
+    await x.poll()
+    w.queue = []; w.stat = { a: 5 }; clock.t += 2000
+    await x.poll()
+    w.vfses = []; clock.t += 1000
+    await x.poll()
+    w.vfses = ['gcrypt:']; clock.t += 1000
+    await x.poll()
+    clock.t += 9000
+    await x.poll(); await x.poll()
+    expect(notices).toEqual([])
+  })
   it('takes the drive for gone only after rclone has not answered three looks in a row', async () => {
     const w = world(); const { x } = watcher(w)
     w.queue = [q({ name: 'a', id: 1 })]
@@ -247,18 +302,23 @@ describe('XDriveWatcher edges', () => {
     x.stop()
     expect(JSON.parse(fs.readFileSync(statePath, 'utf8')).pending).toBe(3)
   })
-  it('looks often while there is work, seldom when there is none, and not at all after stop()', async () => {
-    const busy = world(); busy.queue = [q({ name: 'a', id: 1 })]
-    const idle = world()
-    const make = (w: World) => new XDriveWatcher({ rc: () => fakeRc(w), vaultRemote: 'gcrypt', mountPoint: () => 'X:', statePath: tmpState(), pollMs: 5, idlePollMs: 10_000 })
-    const a = make(busy); const b = make(idle)
-    a.start(); b.start()
-    await pause(80)
-    a.stop(); b.stop()
-    const n = looks(busy)
-    expect(n).toBeGreaterThanOrEqual(3)
-    expect(looks(idle)).toBe(1)
-    await pause(40)
-    expect(looks(busy)).toBe(n)
+  it('looks every 2 s while there is work, every 5 s while there is none, and not at all after stop()', async () => {
+    vi.useFakeTimers()
+    try {
+      const busy = world(); busy.queue = [q({ name: 'a', id: 1 })]
+      const idle = world()
+      const make = (w: World) => new XDriveWatcher({ rc: () => fakeRc(w), vaultRemote: 'gcrypt', mountPoint: () => 'X:', statePath: tmpState() })
+      const a = make(busy); const b = make(idle)
+      a.start(); b.start()
+      await vi.advanceTimersByTimeAsync(0)
+      expect([looks(busy), looks(idle)]).toEqual([1, 1])
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect([looks(busy), looks(idle)]).toEqual([6, 3])
+      a.stop(); b.stop()
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect([looks(busy), looks(idle)]).toEqual([6, 3])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

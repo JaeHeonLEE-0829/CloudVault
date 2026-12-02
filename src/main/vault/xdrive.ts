@@ -226,7 +226,7 @@ export class XDriveWatcher extends EventEmitter {
     this.interrupted = [...this.interrupted, ...files]
     this.saveQuietly()
     this.set({ ...this.state, interrupted: this.interrupted })
-    this.deps.notify?.({ kind: 'interrupted', count: files.length })
+    this.tell({ kind: 'interrupted', count: files.length })
   }
 
   clearInterrupted(): void {
@@ -287,7 +287,8 @@ export class XDriveWatcher extends EventEmitter {
         s.name = q.name
         s.size = q.size
       }
-      if (q.tries >= FAILING_TRIES && !s.failingTold) {
+      // rclone counts started tries: while the third one runs, it has not failed three times yet.
+      if (q.tries >= FAILING_TRIES && !q.uploading && !s.failingTold) {
         s.failingTold = true
         failing.push(q.name)
       }
@@ -339,7 +340,16 @@ export class XDriveWatcher extends EventEmitter {
       copying,
       copyingMore
     })
-    for (const n of notices) this.deps.notify?.(n)
+    for (const n of notices) this.tell(n)
+  }
+
+  /** A notice that can not be shown must not stop the other notices, the look, or the caller. */
+  private tell(n: XDriveNotice): void {
+    try {
+      this.deps.notify?.(n)
+    } catch {
+      /* the state already shows what the notice would have said */
+    }
   }
 
   /**
@@ -375,11 +385,17 @@ export class XDriveWatcher extends EventEmitter {
     return out
   }
 
-  /** The drive is not mounted (or rclone stays away): nothing queued is visible, and its ids end with its VFS. */
+  /**
+   * The drive is not mounted (or rclone stays away): nothing queued is visible, and its ids end with its VFS. The
+   * last count seen while mounted is what stays behind in the cache, so it is written now; and the 'all-uploaded'
+   * owed for this connection is dropped, so that it does not fire after the next mount.
+   */
   private leaveDrive(): void {
+    if (this.state.mounted && this.pending() !== this.saved.pending) this.savePending(this.pending())
     this.seen.clear()
     this.queue = []
     this.quietSince = null
+    this.uploadedCount = 0
     this.copyingAskedAt = -Infinity
     this.set(this.unmountedState(this.state.recent))
   }
