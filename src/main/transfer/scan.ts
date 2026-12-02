@@ -73,8 +73,13 @@ export const ONE_AT_A_TIME_BYTES = 16 * 1024 * 1024
 /** How often a content check reads its job's status and result file. */
 const CHECK_POLL_MS = 1000
 
+/** How soon a content check notices that it has to stop, between two reads of its job's status. */
+const STOP_LOOK_MS = 100
+
 /** How long a stopped content check waits for its job to end. */
 const STOP_WAIT_MS = 2000
+
+const STOPPED = '같은 파일인지 비교를 멈췄습니다.'
 
 const trimSlashes = (p: string): string => p.replace(/^\/+|\/+$/g, '')
 
@@ -407,7 +412,8 @@ async function stopJob(rc: RcCaller, job: Job): Promise<void> {
  *
  * cryptcheck writes a line to its `--combined` file as each file is done. The job's status and that file are read
  * every `pollMs` (default CHECK_POLL_MS), and each PC-side name seen there for the first time is one more pair
- * done. Once `shouldStop` holds, the job is stopped and the check rejects.
+ * done. Once `shouldStop` holds (it is looked at every STOP_LOOK_MS), the job is stopped and the check rejects; a
+ * run that has not started yet is not started.
  *
  * The file list holds both names of each pair, and `--ignore-case-sync` lets rclone pair them across letter
  * case (it already pairs across Unicode normalization). rclone reports a pair under its local name.
@@ -430,6 +436,8 @@ export function cryptcheckChecker(rc: RcCaller, tmpDir: string, opts: { pollMs?:
       for (const oneAtATime of [false, true]) {
         const run = pairs.filter((p) => (p.size >= ONE_AT_A_TIME_BYTES) === oneAtATime)
         if (!run.length) continue
+        // A check that has to stop starts no further cryptcheck.
+        if (shouldStop?.()) throw new Error(STOPPED)
         const names = new Set(run.flatMap((p) => [p.local, p.vault]))
         writeFileSync(filesFrom, [...names].map((name) => `${name}\n`).join(''), 'utf8')
         rmSync(combined, { force: true })
@@ -459,7 +467,7 @@ export function cryptcheckChecker(rc: RcCaller, tmpDir: string, opts: { pollMs?:
         for (;;) {
           if (shouldStop?.()) {
             await stopJob(rc, job)
-            throw new Error('같은 파일인지 비교를 멈췄습니다.')
+            throw new Error(STOPPED)
           }
           st = await jobStatus(rc, job)
           // Read after the status: once the job has finished, its result is complete.
@@ -468,7 +476,9 @@ export function cryptcheckChecker(rc: RcCaller, tmpDir: string, opts: { pollMs?:
           for (const line of (result ?? '').split(/\r?\n/)) if (wanted.has(line.slice(2))) seen.add(line.slice(2))
           if (seen.size !== before) onProgress?.(doneBefore + seen.size)
           if (st.finished) break
-          await sleep(pollMs)
+          // The next read comes after pollMs, but a stop is noticed within STOP_LOOK_MS.
+          const next = Date.now() + pollMs
+          while (Date.now() < next && !shouldStop?.()) await sleep(Math.min(STOP_LOOK_MS, next - Date.now()))
         }
         // cryptcheck also exits with an error when it finds differences; only a missing result means it did not run.
         if (result === undefined) {

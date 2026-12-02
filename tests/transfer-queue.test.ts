@@ -845,9 +845,10 @@ describe('transfer queue', () => {
       await Promise.all([up, down].map((b) => waitFor(first.q, b.id, (x) => x.status === 'scanning')))
       while (checks.length < 2) await new Promise((r) => setTimeout(r, 20))
 
+      // The held checks do not stop when asked: stop() gives a content check at most 3 seconds to stop its job.
       const stopped = await Promise.race([
         first.q.stop().then(() => 'stopped'),
-        new Promise((r) => setTimeout(() => r('still waiting'), 2000))
+        new Promise((r) => setTimeout(() => r('still waiting'), 5000))
       ])
 
       expect(stopped).toBe('stopped')
@@ -2536,10 +2537,14 @@ describe('transfer queue', () => {
     const logs: string[] = []
     const { q, notified } = newQueue('q81', { rc: () => rc, log: (l) => logs.push(l), rcloneWaitMs: 100 })
     // The first save of the run after the first restart reaches a listener that throws, as webContents.send does once
-    // the window is gone: that run fails by the exception.
+    // the window is gone: that run fails by the exception. That save is the first to show the batch checking again
+    // after it went back to waiting.
+    let requeued = false
     q.on('update', (s: TransferState) => {
-      if (!breakNextRun || s.batches[0]?.status !== 'scanning') return
-      breakNextRun = false
+      const status = s.batches[0]?.status
+      if (breakNextRun && status === 'waiting') requeued = true
+      if (!requeued || status !== 'scanning') return
+      breakNextRun = requeued = false
       throw new Error('window is gone')
     })
     q.start()
@@ -2615,6 +2620,168 @@ describe('transfer queue', () => {
     await sleep(500)
     expect(stuck.starts).toHaveLength(1)
     expect(notified.map((x) => x.status)).toEqual(['failed'])
+  }, 60000)
+
+  it('[취소] while a run waits for rclone at its start cancels the batch at once', async () => {
+    const folder = path.join(tmp, 'pc84', 'docs')
+    put(path.join(folder, 'a.txt'), 'alpha')
+    // rclone does not answer when the batch arrives, and does not come back.
+    const { rc, calls, state } = flakyRc(() => false)
+    state.down = true
+    const { q, notified } = newQueue('q84', { rc: () => rc, rcloneWaitMs: 100 })
+    q.start()
+    const [b] = q.enqueueUpload([folder], 'up84')
+    await until(() => calls.length >= 2, 'the run to ask for rclone')
+
+    q.cancel(b.id)
+
+    // Nothing has been sent: no answer from rclone is needed.
+    const end = await settled(q, b.id, 2000)
+    expect(end.status).toBe('cancelled')
+    expect(state.down).toBe(true)
+    expect(calls.filter((c) => c.startsWith('operations/'))).toEqual([])
+    expect(notified.map((x) => x.status)).toEqual(['cancelled'])
+  }, 60000)
+
+  it('[일시정지] while a run waits for rclone at its start puts the batch back to waiting at once; after [계속] it is sent', async () => {
+    const folder = path.join(tmp, 'pc85', 'docs')
+    put(path.join(folder, 'a.txt'), 'alpha')
+    // rclone does not answer when the batch arrives.
+    const { rc, calls, state } = flakyRc(() => false)
+    state.down = true
+    const { q } = newQueue('q85', { rc: () => rc, rcloneWaitMs: 100 })
+    q.start()
+    const [b] = q.enqueueUpload([folder], 'up85')
+    await until(() => calls.length >= 2, 'the run to ask for rclone')
+
+    q.pause()
+
+    await waitFor(q, b.id, (x) => x.status === 'waiting', 2000)
+    expect(calls.filter((c) => c !== 'core/pid')).toEqual([])
+
+    // rclone answers again, and [계속].
+    state.down = false
+    q.resume()
+
+    const end = await settled(q, b.id)
+    expect([end.status, end.doneFiles]).toEqual(['done', 1])
+    expect(await vaultEntries('up85')).toEqual(['docs/', 'docs/a.txt'])
+  }, 60000)
+
+  it('a run that has to end by the time rclone answers its first question starts no pre-check', async () => {
+    const folder = path.join(tmp, 'pc86', 'docs')
+    put(path.join(folder, 'a.txt'), 'alpha')
+    // The run's first core/pid is answered only once the test lets it.
+    let answer!: () => void
+    const answered = new Promise<void>((resolve) => (answer = resolve))
+    let asked = false
+    const { rc, calls } = flakyRc(async (p) => {
+      if (p === 'core/pid' && !asked) {
+        asked = true
+        await answered
+      }
+      return false
+    })
+    const { q } = newQueue('q86', { rc: () => rc, rcloneWaitMs: 100 })
+    q.start()
+    const [b] = q.enqueueUpload([folder], 'up86')
+    await until(() => asked, 'the run to ask for rclone')
+
+    q.pause()
+    answer()
+
+    await waitFor(q, b.id, (x) => x.status === 'waiting', 2000)
+    expect(calls.filter((c) => c !== 'core/pid')).toEqual([])
+    q.resume()
+    expect((await settled(q, b.id)).status).toBe('done')
+  }, 60000)
+
+  it('while a run waits for rclone after its error, its batch shows no speed, time left or files being sent', async () => {
+    const big = put(path.join(tmp, 'pc87', 'big.bin'), Buffer.alloc(3_000_000, 9))
+    const { rc, calls, state } = flakyRc(() => false)
+    const { q } = newQueue('q87', { rc: () => rc, rcloneWaitMs: 100 })
+    q.start()
+    await fx.daemon.rc('core/bwlimit', { rate: '300k' })
+    const [b] = q.enqueueUpload([big], 'up87')
+    await waitFor(q, b.id, (x) => x.status === 'running' && x.speed > 0 && (x.current?.length ?? 0) > 0)
+
+    // rclone stops answering while the file is on its way: the run ends with the error and waits for rclone.
+    state.down = true
+
+    const waiting = await waitFor(q, b.id, (x) => x.speed === 0 && x.current === undefined, 20000)
+    expect([waiting.status, waiting.speed, waiting.eta, waiting.current, waiting.currentMore]).toEqual([
+      'running',
+      0,
+      null,
+      undefined,
+      undefined
+    ])
+    const from = calls.length
+    await sleep(300)
+    expect(calls.slice(from).filter((c) => c !== 'core/pid')).toEqual([])
+
+    // The same rclone answers again: the error stands.
+    state.down = false
+    expect((await settled(q, b.id)).status).toBe('failed')
+  }, 60000)
+
+  it('[취소] during the wait for rclone after a run\'s error stands when the app quits before rclone answers', async () => {
+    const folder = path.join(tmp, 'pc88', 'docs')
+    put(path.join(folder, 'a.txt'), 'alpha')
+    // rclone goes away at the first listing and does not come back.
+    let wentAway = false
+    const { rc, state } = flakyRc((p) => {
+      if (wentAway || p !== 'operations/list') return false
+      wentAway = true
+      state.down = true
+      return true
+    })
+    const { q, notified } = newQueue('q88', { rc: () => rc, rcloneWaitMs: 100 })
+    q.start()
+    const [b] = q.enqueueUpload([folder], 'up88')
+    await until(() => wentAway, 'rclone to go away')
+    await sleep(300)
+    q.cancel(b.id)
+    await sleep(300)
+    expect(q.state.batches.find((x) => x.id === b.id)!.status).toBe('scanning')
+
+    await q.stop()
+
+    const saved = JSON.parse(fs.readFileSync(path.join(tmp, 'q88.json'), 'utf8')) as TransferState
+    expect(saved.batches.map((x) => [x.id, x.status])).toEqual([[b.id, 'cancelled']])
+    expect(notified.map((x) => x.status)).toEqual(['cancelled'])
+    // The next start keeps it.
+    const again = newQueue('q88')
+    again.q.start()
+    expect(again.q.state.batches.map((x) => x.status)).toEqual(['cancelled'])
+  }, 60000)
+
+  it('stop() during a content check returns only once the check has stopped its cryptcheck job', async () => {
+    // Four 16 MiB files that the vault holds with the same content at another date: compared one at a time.
+    const folder = path.join(tmp, 'pc89', 'videos')
+    for (let i = 1; i <= 4; i++) {
+      const file = put(path.join(folder, `clip${i}.bin`), Buffer.alloc(16 * MiB, i), FIXED)
+      await fx.toVault(file, `up89/videos/clip${i}.bin`)
+      fs.utimesSync(file, OLD, OLD)
+    }
+    const commandJobs: number[] = []
+    const stops: number[] = []
+    const rc = (async (p: string, params?: Record<string, unknown>) => {
+      if (p === 'job/stop') stops.push(params!.jobid as number)
+      const r = await fx.daemon.rc(p, params)
+      if (p === 'core/command') commandJobs.push((r as { jobid: number }).jobid)
+      return r
+    }) as RcCaller
+    const { q } = newQueue('q89', { rc: () => rc, check: cryptcheckChecker(rc, path.join(tmp, 'q89-tmp'), { pollMs: 20 }) })
+    q.start()
+    const [b] = q.enqueueUpload([folder], 'up89')
+    await waitFor(q, b.id, (x) => x.status === 'scanning' && (x.checking?.done ?? 0) >= 1)
+
+    await q.stop()
+
+    // The cryptcheck is rclone's child, and the app stops rclone right after stop(): that would not end it.
+    expect(stops).toEqual([commandJobs[0]])
+    expect((await fx.daemon.rc<{ finished: boolean }>('job/status', { jobid: commandJobs[0] })).finished).toBe(true)
   }, 60000)
 
   it('setLimits applies the rate to rclone and keeps it in the state', async () => {

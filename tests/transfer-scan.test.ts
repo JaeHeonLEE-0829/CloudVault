@@ -855,4 +855,59 @@ describe('content check', () => {
     expect(same).toEqual(new Set(['Report.TXT']))
     expect(progress.at(-1)).toBe(1)
   }, 60000)
+
+  it('a check notices that it has to stop within a tenth of a second, however far apart its status reads are', async () => {
+    const dir = path.join(tmp, 't28')
+    const pairs = await bigFiles(dir, 't28')
+    const tmpDir = path.join(tmp, 't28-tmp')
+    fs.mkdirSync(tmpDir)
+    let reads = 0
+    let stopSentAt = 0
+    const rc = (async (p: string, params?: Record<string, unknown>) => {
+      if (p === 'job/stop') stopSentAt = Date.now()
+      const r = await daemon.rc(p, params)
+      if (p === 'job/status') reads++
+      return r
+    }) as RcCaller
+    let stop = false
+    // Status reads 10 seconds apart.
+    const check = cryptcheckChecker(rc, tmpDir, { pollMs: 10_000 })(dir, 'gcrypt:t28', pairs, undefined, () => stop)
+    while (reads < 1) await new Promise((r) => setTimeout(r, 5))
+
+    const stoppedAt = Date.now()
+    stop = true
+
+    await expect(check).rejects.toThrow('같은 파일인지 비교를 멈췄습니다.')
+    expect(stopSentAt).toBeGreaterThan(0)
+    expect(stopSentAt - stoppedAt).toBeLessThan(500)
+    expect(fs.readdirSync(tmpDir)).toEqual([])
+  }, 60000)
+
+  it('a check that has to stop once a run has finished does not start its next run', async () => {
+    // The sizes of the pairs split them into two runs; the files themselves are small.
+    const dir = path.join(tmp, 't29')
+    const pairs = [
+      { local: 'small.txt', vault: 'small.txt', size: 10 },
+      { local: 'big.bin', vault: 'big.bin', size: 16 * MiB }
+    ]
+    for (const p of pairs) put(path.join(dir, p.local), `content of ${p.local}`)
+    await daemon.rc('sync/copy', { srcFs: dir, dstFs: 'gcrypt:t29' })
+    const tmpDir = path.join(tmp, 't29-tmp')
+    fs.mkdirSync(tmpDir)
+    let commands = 0
+    let stop = false
+    const rc = (async (p: string, params?: Record<string, unknown>) => {
+      if (p === 'core/command') commands++
+      const r = await daemon.rc(p, params)
+      // The batch has to stop just as the run of the small files has finished.
+      if (p === 'job/status' && (r as { finished: boolean }).finished) stop = true
+      return r
+    }) as RcCaller
+
+    const check = cryptcheckChecker(rc, tmpDir, { pollMs: 20 })(dir, 'gcrypt:t29', pairs, undefined, () => stop)
+
+    await expect(check).rejects.toThrow('같은 파일인지 비교를 멈췄습니다.')
+    expect(commands).toBe(1)
+    expect(fs.readdirSync(tmpDir)).toEqual([])
+  }, 60000)
 })

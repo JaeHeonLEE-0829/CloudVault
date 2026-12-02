@@ -44,7 +44,10 @@ export type TransferDeps = {
   folderFs?: () => Promise<(path: string) => string>
   /** Writes a line to app.log. A failure there is not the transfer's. */
   log?: (line: string) => void
-  /** How long a run that ended with an error waits before it asks again whether rclone answers (default 2 seconds). */
+  /**
+   * How long a run that waits for rclone (at its start, and after it ended with an error) waits before it asks again
+   * whether rclone answers (default 2 seconds).
+   */
   rcloneWaitMs?: number
 }
 
@@ -65,8 +68,13 @@ const STOP_WAIT_MS = 5000
  * unless a different rclone process answers by then (the job went away with the old one; run()).
  */
 const STOP_UNCONFIRMED = '보내던 작업이 멈췄는지 확인하지 못했습니다. 잠시 뒤 다시 시도하세요.'
-/** How long a run that ended with an error waits before it asks again whether rclone answers. */
+/**
+ * How long a run that waits for rclone (at its start, and after it ended with an error) waits before it asks again
+ * whether rclone answers.
+ */
 const RCLONE_WAIT_MS = 2000
+/** How long stop() waits for the content checks of abandoned pre-checks to stop their rclone jobs. */
+const CHECKS_STOP_WAIT_MS = 3000
 /** A batch fails, rather than running again, when rclone's going away cuts off this many of its runs in a row. */
 const MAX_LOST_RUNS = 3
 const LOST_TOO_OFTEN = 'rclone 이 거듭 다시 시작되어 멈췄습니다.'
@@ -183,11 +191,13 @@ export class TransferQueue extends EventEmitter {
   /** Lanes waiting for a batch. */
   private idle = new Set<() => void>()
   /**
-   * Waits that end early: pauses between status reads and pre-checks when their run has to end (halted()), and the
-   * wait for rclone to answer again when the app quits. Each one looks whether it is meant whenever interrupt() is
-   * called.
+   * Waits that end early: pauses between status reads, pre-checks and the wait for rclone at the start of a run when
+   * their run has to end (halted()), and the wait for rclone after a run's error when the app quits. Each one looks
+   * whether it is meant whenever interrupt() is called.
    */
   private waits = new Set<() => void>()
+  /** Pre-checks that runs left behind, until they have settled: their content check may still be stopping its job. */
+  private abandonedChecks = new Set<Promise<void>>()
   /** Running batches the user cancelled; their runs end at their next look. */
   private cancelling = new Set<string>()
   /**
@@ -356,8 +366,10 @@ export class TransferQueue extends EventEmitter {
   }
 
   /**
-   * For closing the app: stops the running jobs and the lanes. A pre-check still running is abandoned, not
-   * waited for. Batches keep their status; the next start() runs the interrupted ones again.
+   * For closing the app: stops the running jobs and the lanes. A pre-check still running is abandoned; its content
+   * check gets up to CHECKS_STOP_WAIT_MS to stop its job, so that job/stop reaches rclone before the app stops it (a
+   * cryptcheck is rclone's child, and ends neither with rclone nor with the app). Batches keep their status, except one
+   * that the user cancelled while its run waited for rclone; the next start() runs the interrupted ones again.
    */
   async stop(): Promise<void> {
     this.stopping = true
@@ -367,6 +379,13 @@ export class TransferQueue extends EventEmitter {
     this.interrupt()
     await Promise.all(this.lanes)
     this.lanes = []
+    if (!this.abandonedChecks.size) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    await Promise.race([
+      Promise.all([...this.abandonedChecks]),
+      new Promise<void>((resolve) => (timer = setTimeout(resolve, CHECKS_STOP_WAIT_MS)))
+    ])
+    clearTimeout(timer)
   }
 
   /**
@@ -613,21 +632,32 @@ export class TransferQueue extends EventEmitter {
   }
 
   /**
-   * The process number of the rclone that answers, asked again every rcloneWaitMs until one does. Undefined once the
-   * app quits (stop()), which ends the wait at once. A pause, a block or a cancel do not end it: they take effect once
-   * rclone answers.
+   * The process number of the rclone that answers, asked again every rcloneWaitMs until one does. Undefined as soon as
+   * `over` holds, which ends the wait at once (interrupt() makes it look): at the start of a run when the run has to
+   * end, after a run's error only when the app quits.
    */
-  private async answeringPid(): Promise<number | undefined> {
-    while (!this.stopping) {
+  private async answeringPid(over: () => boolean): Promise<number | undefined> {
+    while (!over()) {
       const pid = await this.rc<{ pid: number }>('core/pid').then(
         (r) => r.pid,
         () => undefined
       )
-      if (this.stopping) break
+      if (over()) break
       if (pid !== undefined) return pid
-      await this.sleepUntil(this.deps.rcloneWaitMs ?? RCLONE_WAIT_MS, () => this.stopping)
+      await this.sleepUntil(this.deps.rcloneWaitMs ?? RCLONE_WAIT_MS, over)
     }
     return undefined
+  }
+
+  /** Keeps a pre-check that its run left behind until it has settled (stop() waits for it a little). */
+  private abandon(check: Promise<unknown>): void {
+    const settled: Promise<void> = check
+      .then(
+        () => undefined,
+        () => undefined
+      )
+      .finally(() => this.abandonedChecks.delete(settled))
+    this.abandonedChecks.add(settled)
   }
 
   /**
@@ -640,10 +670,11 @@ export class TransferQueue extends EventEmitter {
     delete batch.error
     this.changed()
     // The run's rclone process. Nothing starts before it is known: only a different process answering after an error
-    // shows that rclone went away, rather than that the run's job may still be running.
-    const pid = await this.answeringPid()
+    // shows that rclone went away, rather than that the run's job may still be running. Nothing has been sent yet, so
+    // the wait ends as soon as the run has to end (halted()).
+    const pid = await this.answeringPid(() => this.halted(batch))
     // The app quits: the batch keeps its status, as on any stop.
-    if (pid === undefined) return
+    if (this.stopping) return
     const run: Run = {
       group: `transfer-${batch.id}`,
       baseFiles: 0,
@@ -664,21 +695,24 @@ export class TransferQueue extends EventEmitter {
     /** Conflicts the run ends up asking about. */
     let ask: string[] = []
     try {
-      const scan = await this.unlessHalted(
-        batch,
-        this.preCheck(
-          batch,
-          (done, total) => {
-            if (unwanted()) return
-            batch.checking = { done, total }
-            this.progressed()
-          },
-          unwanted
-        )
-      )
+      // A run that has to end before its pre-check starts is cut without one.
+      const check =
+        pid === undefined || this.halted(batch)
+          ? undefined
+          : this.preCheck(
+              batch,
+              (done, total) => {
+                if (unwanted()) return
+                batch.checking = { done, total }
+                this.progressed()
+              },
+              unwanted
+            )
+      const scan = check && (await this.unlessHalted(batch, check))
       if (!scan || this.halted(batch)) {
         abandoned = true
         run.cut = true
+        if (check && !scan) this.abandon(check)
       } else {
         delete batch.checking
         this.plan(batch, scan)
@@ -710,10 +744,16 @@ export class TransferQueue extends EventEmitter {
     // run. No answer is not enough to tell, since the same rclone may still be running the run's job: until one
     // answers, the run is not over and its lane waits with it.
     if (run.error && !run.cut && !run.lost) {
-      const now = await this.answeringPid()
+      // Meanwhile the batch shows no speed, time left or files of a transfer that may no longer be moving.
+      batch.speed = 0
+      batch.eta = null
+      notSending(batch)
+      this.progressed()
+      const now = await this.answeringPid(() => this.stopping)
+      // [취소] pressed during the wait stands, also when the app quits before rclone answers (rclone goes with it).
+      if (this.cancelling.has(batch.id)) return this.cancelled(batch, run)
       // The app quits: the batch keeps its status, as on any stop.
       if (now === undefined) return
-      if (this.cancelling.has(batch.id)) return this.cancelled(batch, run)
       if (now !== pid) run.lost = true
     }
     if (run.lost) {
