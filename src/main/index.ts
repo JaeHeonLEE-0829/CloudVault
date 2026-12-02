@@ -458,6 +458,14 @@ function copyingNow(): number {
   }
 }
 
+/**
+ * One fresh look at X: (a second at most, never failing) for a step that must count a file closed in the last
+ * seconds: the watcher's last look can be up to 5 s old.
+ */
+function lookAtDriveNow(): Promise<void> {
+  return Promise.race([xdrive.poll(), sleep(1000)]).catch(() => undefined)
+}
+
 /** Batches that are not finished: waiting, being checked, asking, or running. */
 const UNFINISHED: TransferStatus[] = ['waiting', 'scanning', 'asking', 'running']
 const unfinishedBatches = (): number => transferQueue.state.batches.filter((b) => UNFINISHED.includes(b.status)).length
@@ -683,12 +691,19 @@ function registerIpc(): void {
     return mountState()
   })
   handle('vault:unmount', async () => {
+    // Once the drive is gone rclone can no longer be asked for its queue: the watcher keeps for the next start the
+    // count of its last look while mounted, so that look is taken now (a file closed a moment ago is counted).
+    await lookAtDriveNow()
     await vault.unmount(daemon.rc, settings.mountPoint)
     driveWanted = false
+    // The watcher learns now, not at its next look, that the drive is gone, and shows what was left behind.
+    await lookAtDriveNow()
     return mountState()
   })
   handle('vault:unmountCheck', async () => {
     if (!(await vault.isMounted(daemon.rc, settings.mountPoint))) return { warning: null }
+    // A file closed a moment ago is counted as waiting.
+    await lookAtDriveNow()
     return { warning: unmountWarning({ pending: xdrive.pending(), writing: copyingNow() }) }
   })
   handle('xdrive:get', () => xdrive.state)
@@ -1083,8 +1098,8 @@ async function askToQuit(): Promise<void> {
   // The question promises that the pending deletes are dropped: none may be sent while it is open.
   pendingDeletes.hold()
   try {
-    // A fresh look at X: (a second at most), so that a file closed in the last seconds is counted as waiting.
-    await Promise.race([xdrive.poll(), sleep(1000)]).catch(() => undefined)
+    // So that a file closed in the last seconds is counted as waiting.
+    await lookAtDriveNow()
     const w = work()
     if (isBusy(w)) {
       const r = await dialog.showMessageBox({
