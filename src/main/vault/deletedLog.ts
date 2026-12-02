@@ -1,0 +1,105 @@
+// deleted.json: what the app deleted from the vault lately (so that it can be restored without searching), and the
+// folder restore that was cut short. Read leniently, written atomically as xdrive.json is.
+import { EventEmitter } from 'node:events'
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
+import type { DeletedItem, RestoreMarker, TrashRecent } from '../../shared/types'
+
+export const DELETED_KEEP_MS = 30 * 24 * 60 * 60 * 1000
+export const DELETED_MAX = 200
+
+const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
+
+function asItem(v: any): DeletedItem | null {
+  if (!v || typeof v !== 'object') return null
+  if (typeof v.path !== 'string' || typeof v.name !== 'string' || typeof v.isDir !== 'boolean' || !isNum(v.at)) return null
+  if (v.id !== undefined && typeof v.id !== 'string') return null
+  if (v.size !== undefined && !isNum(v.size)) return null
+  const item: DeletedItem = { path: v.path, name: v.name, isDir: v.isDir, at: v.at }
+  if (v.id !== undefined) item.id = v.id
+  if (v.size !== undefined) item.size = v.size
+  return item
+}
+
+function asMarker(v: any): RestoreMarker | null {
+  if (!v || typeof v !== 'object') return null
+  if (typeof v.id !== 'string' || typeof v.path !== 'string' || typeof v.name !== 'string' || !isNum(v.at)) return null
+  return { id: v.id, path: v.path, name: v.name, at: v.at }
+}
+
+/** The saved record; an empty one when the file is missing or does not read as one. Items of the wrong shape are dropped. */
+function load(file: string): { items: DeletedItem[]; restoring: RestoreMarker | null } {
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf8'))
+    if (raw && typeof raw === 'object' && Array.isArray(raw.items)) {
+      const items = raw.items.map(asItem).filter((i: DeletedItem | null): i is DeletedItem => i !== null)
+      return { items, restoring: asMarker(raw.restoring) }
+    }
+    if (raw && typeof raw === 'object') return { items: [], restoring: asMarker(raw.restoring) }
+  } catch {
+    /* missing or damaged: nothing was kept */
+  }
+  return { items: [], restoring: null }
+}
+
+/** Atomic save: write `<file>.tmp`, flush it to disk, then swap it in. */
+function save(file: string, data: { items: DeletedItem[]; restoring: RestoreMarker | null }): void {
+  mkdirSync(path.dirname(file), { recursive: true })
+  const tmp = file + '.tmp'
+  const fd = openSync(tmp, 'w')
+  try {
+    writeFileSync(fd, JSON.stringify({ version: 1, ...data }, null, 2))
+    fsyncSync(fd)
+  } finally {
+    closeSync(fd)
+  }
+  renameSync(tmp, file)
+}
+
+/** What the app deleted from the vault lately (so that it can be restored without searching), and the folder restore that was cut short. Emits 'update'. */
+export class DeletedLog extends EventEmitter {
+  private items: DeletedItem[]
+  private restoring: RestoreMarker | null
+
+  constructor(private file: string, private now: () => number = Date.now) {
+    super()
+    const saved = load(file)
+    this.items = saved.items
+    this.restoring = saved.restoring
+  }
+
+  /** Items of the last 30 days, newest first. */
+  recent(): TrashRecent {
+    return { items: this.fresh(), restoring: this.restoring }
+  }
+
+  add(item: Omit<DeletedItem, 'at'>): void {
+    this.items = [{ ...item, at: this.now() }, ...this.fresh()].slice(0, DELETED_MAX)
+    this.changed()
+  }
+
+  /** Takes out every item with this Drive id. */
+  remove(id: string): void {
+    this.items = this.items.filter((i) => i.id !== id)
+    this.changed()
+  }
+
+  setRestoring(m: RestoreMarker | null): void {
+    this.restoring = m
+    this.changed()
+  }
+
+  private fresh(): DeletedItem[] {
+    const limit = this.now() - DELETED_KEEP_MS
+    return this.items.filter((i) => i.at >= limit)
+  }
+
+  private changed(): void {
+    try {
+      save(this.file, { items: this.items, restoring: this.restoring })
+    } catch {
+      /* the record stays in memory: a delete or a restore does not fail because it could not be written down */
+    }
+    this.emit('update', this.recent())
+  }
+}

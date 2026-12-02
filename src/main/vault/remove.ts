@@ -59,13 +59,17 @@ function vaultPathsOf(b: TransferBatch): string[] {
   })
 }
 
+/** Vault paths touched by the batches that are not finished. */
+export function unfinishedVaultPaths(batches: TransferBatch[]): string[] {
+  return batches.filter((b) => UNFINISHED.includes(b.status)).flatMap(vaultPathsOf)
+}
+
 /** Why `path` may not be deleted now, or null. Checked in the order of DELETE_REFUSAL. */
 export function refusal(path: string, ctx: DeleteContext): string | null {
   if (path === '') return DELETE_REFUSAL.root
   if (!isVaultPath(path)) return DELETE_REFUSAL.badPath
   if (ctx.migrationBusy || ctx.verifyRunning) return DELETE_REFUSAL.busy
-  const touched = ctx.batches.filter((b) => UNFINISHED.includes(b.status)).flatMap(vaultPathsOf)
-  if (touched.some((p) => overlaps(path, p))) return DELETE_REFUSAL.transfer
+  if (unfinishedVaultPaths(ctx.batches).some((p) => overlaps(path, p))) return DELETE_REFUSAL.transfer
   if (ctx.xdrive.mounted) {
     if (ctx.xdrive.queued.some((p) => overlaps(path, p))) return DELETE_REFUSAL.xdrive
   } else if (ctx.xdrive.leftover > 0) {
@@ -104,11 +108,16 @@ async function countOf(
 /** The spellings rclone reads as false for a boolean option (Go's strconv.ParseBool). */
 const FALSE_VALUES = ['0', 'f', 'F', 'false', 'FALSE', 'False']
 
+/** Whether a boolean option's value reads as false for rclone. */
+export function isFalseOption(value: string | undefined): boolean {
+  return value !== undefined && FALSE_VALUES.includes(value)
+}
+
 /**
  * Whether the drive remote moves deleted files to the Drive trash (rclone's default) rather than deleting them for
  * good. Throws DELETE_ERROR.config when that can not be told: the config is unreadable or has no such remote.
  */
-async function usesTrash(rc: RcCaller, driveRemote: string): Promise<boolean> {
+export async function usesTrash(rc: RcCaller, driveRemote: string): Promise<boolean> {
   let dump: Record<string, Record<string, string> | undefined> | undefined
   try {
     dump = await rc('config/dump')
@@ -119,8 +128,7 @@ async function usesTrash(rc: RcCaller, driveRemote: string): Promise<boolean> {
   }
   const section = dump?.[driveRemote]
   if (!section) throw new Error(DELETE_ERROR.config)
-  const value = section.use_trash
-  return value === undefined || !FALSE_VALUES.includes(value)
+  return !isFalseOption(section.use_trash)
 }
 
 /**

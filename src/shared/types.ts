@@ -325,6 +325,21 @@ export type PendingDelete = { id: string; path: string; name: string; isDir: boo
 /** How a pending delete ended once it was sent. `error`: why it was refused or failed. */
 export type DeleteOutcome = { path: string; name: string; ok: boolean; error?: string }
 
+export type TrashStatus = { available: true } | { available: false; reason: string }
+/** One line of the trash view. `live`: a folder that is in the vault now (it can only be entered). Every file is in the trash. */
+export type TrashEntry = { id: string; name: string; isDir: boolean; size: number; modTime: string; live: boolean }
+export type TrashCrumb = { id: string; name: string; live: boolean }
+export type DeletedItem = { id?: string; path: string; name: string; isDir: boolean; size?: number; at: number }
+export type RestoreMarker = { id: string; path: string; name: string; at: number }
+export type TrashRecent = { items: DeletedItem[]; restoring: RestoreMarker | null }
+/** `parentId`: the Drive id of the folder whose trash view showed this line (absent for a restore from the list of what the app deleted, or of the marker). */
+export type RestoreRequest = { id: string; isDir: boolean; name: string; dir: string; parentId?: string; size?: number; rename?: boolean }
+export type RestoreResult =
+  | { result: 'restored'; path: string; name: string; files?: number }
+  | { result: 'exists'; path: string; suggested: string }
+  | { result: 'partial'; path: string; done: number; total: number }
+export type TrashRunning = { id: string; name: string; isDir: boolean; done?: number; total?: number }
+
 export type Settings = {
   /** Files migrated at the same time (default 8). */
   transfers?: number
@@ -437,6 +452,13 @@ export type Api = {
   'vault:pendingDeletes': [void, PendingDelete[]]
   /** What disconnecting X: now would delay or lose (counted afresh); null when nothing, or when X: is not connected. */
   'vault:unmountCheck': [void, { warning: string | null }]
+  'trash:status': [void, TrashStatus]
+  'trash:open': [{ path: string }, { crumbs: TrashCrumb[]; entries: TrashEntry[] }]
+  'trash:list': [{ dirId: string }, TrashEntry[]]
+  'trash:recent': [void, TrashRecent]
+  'trash:restore': [RestoreRequest, RestoreResult]
+  'trash:dropMarker': [void, TrashRecent]
+  'trash:running': [void, { running: TrashRunning | null }]
   /** Opens the transfer window, or brings it to the front. */
   'window:openTransfers': [void, void]
   /** Whether the transfer window opens by itself when a transfer starts. Without `enabled` it only reads the setting. */
@@ -452,6 +474,8 @@ export type Events = {
   'xdrive:update': XDriveState
   /** The pending deletes, and how the delete that was just sent ended. */
   'vault:deletes': { pending: PendingDelete[]; last?: DeleteOutcome }
+  'trash:recent': TrashRecent
+  'trash:running': { running: TrashRunning | null }
   /** Main asks the main window to show a screen (tray menu, a clicked notification). Never sent to the transfer window. */
   'app:navigate': { screen: 'setup' | 'migration' | 'verify' | 'vault' | 'transfers' | 'mega' }
 }
