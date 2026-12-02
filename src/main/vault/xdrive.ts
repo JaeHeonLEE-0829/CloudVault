@@ -147,8 +147,8 @@ export class XDriveWatcher extends EventEmitter {
   private seen = new Map<number, Seen>()
   private queue: QueueItem[] = []
   private failures = 0
-  /** When a look first found the queue empty; null while it holds files. */
-  private emptySince: number | null = null
+  /** When a look first found the queue empty and nothing being copied; null while either holds files. */
+  private quietSince: number | null = null
   /** Files judged 'uploaded' since the last 'all-uploaded' notice. */
   private uploadedCount = 0
   private copyingAskedAt = -Infinity
@@ -309,9 +309,10 @@ export class XDriveWatcher extends EventEmitter {
     const outOfSpace = view.cache.outOfSpace === true
 
     this.uploadedCount += judged.filter((r) => r.result === 'uploaded').length
-    if (queue.length) this.emptySince = null
-    else this.emptySince ??= now
-    if (this.emptySince !== null && now - this.emptySince >= (this.deps.quietMs ?? 8000) && this.uploadedCount > 0) {
+    // Quiet = nothing queued and nothing still being copied in (a big file can be mid-copy after small ones are up).
+    if (queue.length || copying.length + copyingMore > 0) this.quietSince = null
+    else this.quietSince ??= now
+    if (this.quietSince !== null && now - this.quietSince >= (this.deps.quietMs ?? 8000) && this.uploadedCount > 0) {
       notices.push({ kind: 'all-uploaded', count: this.uploadedCount })
       this.uploadedCount = 0
     }
@@ -378,7 +379,7 @@ export class XDriveWatcher extends EventEmitter {
   private leaveDrive(): void {
     this.seen.clear()
     this.queue = []
-    this.emptySince = null
+    this.quietSince = null
     this.copyingAskedAt = -Infinity
     this.set(this.unmountedState(this.state.recent))
   }

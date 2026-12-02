@@ -211,6 +211,26 @@ describe('XDriveWatcher edges', () => {
     await x.poll()
     expect(x.state.copying).toEqual([{ path: 'b', size: 2 }])
   })
+  it('says everything is up only once nothing is being copied either, counting the quiet time from then', async () => {
+    const w = world(); const clock = { t: 1_000_000 }; const notices: XDriveNotice[] = []
+    let writing = [{ rel: 'big.mkv', size: 1 }]
+    const x = new XDriveWatcher({ rc: () => fakeRc(w), vaultRemote: 'gcrypt', mountPoint: () => 'X:', statePath: tmpState(), quietMs: 8000, notify: (n) => notices.push(n), now: () => clock.t, copying: () => writing, copyingMs: 0 })
+    w.queue = [q({ name: 'small.txt', id: 1, size: 5 })]
+    await x.poll()
+    w.queue = []; w.stat = { 'small.txt': 5 }; clock.t += 2000
+    await x.poll()
+    expect(x.state.recent.map((r) => r.result)).toEqual(['uploaded'])
+    for (let i = 0; i < 5; i++) { clock.t += 9000; await x.poll() }
+    expect(notices).toEqual([])
+    writing = []; clock.t += 9000
+    await x.poll()
+    clock.t += 7999
+    await x.poll()
+    expect(notices).toEqual([])
+    clock.t += 1
+    await x.poll(); await x.poll()
+    expect(notices).toEqual([{ kind: 'all-uploaded', count: 1 }])
+  })
   it('takes an unreadable state file for an empty one', () => {
     const statePath = tmpState()
     fs.writeFileSync(statePath, '\0\0\0')
