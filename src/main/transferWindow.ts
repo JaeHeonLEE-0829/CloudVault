@@ -7,16 +7,20 @@ export const TRANSFER_WINDOW = { width: 520, height: 640, minWidth: 400, minHeig
 /** The top strip of the window, where its title bar is: it has to be on a display for the window to be moved. */
 const GRIP_PX = 40
 
+/** How much of the top strip's width one display must show for the saved place to be kept (a sliver can not be grabbed). */
+export const MIN_VISIBLE_PX = 100
+
 const finite = (b: Bounds): boolean => [b.x, b.y, b.width, b.height].every((v) => typeof v === 'number' && Number.isFinite(v))
 
-/** Whether two rectangles share some area. */
-function overlap(a: Bounds, b: Bounds): boolean {
-  return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
+/** Whether display `d` shows at least MIN_VISIBLE_PX of the strip's width, and any of its height. */
+function showsEnough(strip: Bounds, d: Bounds): boolean {
+  const wide = Math.min(strip.x + strip.width, d.x + d.width) - Math.max(strip.x, d.x)
+  return wide >= MIN_VISIBLE_PX && strip.y < d.y + d.height && d.y < strip.y + strip.height
 }
 
 /**
- * The saved place when the top strip of the window (its first 40 px) lies on one of the displays; else the saved
- * size (the default when nothing was saved) without a position. Never smaller than the minimum.
+ * The saved place when one display shows the top strip of the window (its first 40 px) at least 100 px wide; else
+ * the saved size (the default when nothing usable was saved) without a position. Never smaller than the minimum.
  */
 export function placeTransferWindow(
   saved: Bounds | undefined,
@@ -26,6 +30,6 @@ export function placeTransferWindow(
   if (!saved || !finite(saved)) return { width: TRANSFER_WINDOW.width, height: TRANSFER_WINDOW.height }
   const width = Math.max(saved.width, TRANSFER_WINDOW.minWidth)
   const height = Math.max(saved.height, TRANSFER_WINDOW.minHeight)
-  const grip = { x: saved.x, y: saved.y, width, height: GRIP_PX }
-  return displays.some((d) => overlap(grip, d)) ? { x: saved.x, y: saved.y, width, height } : { width, height }
+  const strip = { x: saved.x, y: saved.y, width, height: GRIP_PX }
+  return displays.some((d) => showsEnough(strip, d)) ? { x: saved.x, y: saved.y, width, height } : { width, height }
 }

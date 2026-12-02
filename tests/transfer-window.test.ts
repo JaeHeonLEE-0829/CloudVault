@@ -23,4 +23,14 @@ describe('where the transfer window opens', () => {
     expect(placeTransferWindow({ x: 10, y: 10, width: 50, height: 50 }, [screenA])).toEqual({ x: 10, y: 10, width: 400, height: 320 })
     expect(placeTransferWindow({ x: 100, y: -500, width: 600, height: 700 }, [screenA])).toEqual({ width: 600, height: 700 })
   })
+
+  it('forgets a place where only a sliver of the title bar would show, and keeps one with enough of it', () => {
+    expect(placeTransferWindow({ x: 1915, y: 10, width: 600, height: 700 }, [screenA])).toEqual({ width: 600, height: 700 })
+    expect(placeTransferWindow({ x: 1800, y: 10, width: 600, height: 700 }, [screenA])).toEqual({ x: 1800, y: 10, width: 600, height: 700 })
+  })
+
+  it('opens at the default place and size when what was saved is not a place', () => {
+    expect(placeTransferWindow({ x: '10', y: 10, width: 600, height: 700 } as any, [screenA])).toEqual({ width: 520, height: 640 })
+    expect(placeTransferWindow({ x: 10, y: Number.NaN, width: 600, height: 700 }, [screenA])).toEqual({ width: 520, height: 640 })
+  })
 })

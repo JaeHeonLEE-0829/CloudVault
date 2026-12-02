@@ -562,6 +562,8 @@ function registerIpc(): void {
   handle('setup:resetVault', async () => {
     if (migrationBusy()) throw new Error('이전이 진행 중일 때는 보관함을 다시 만들 수 없습니다.')
     if (await vault.isMounted(daemon.rc, settings.mountPoint)) await vault.unmount(daemon.rc, settings.mountPoint)
+    // A later rclone restart must not connect X: over the vault being reset.
+    driveWanted = false
     await setup.resetVault(daemon.rc, settings)
     // The saved kit holds the old passwords: it must be exported again.
     settings.recoveryKitSaved = false
@@ -856,14 +858,17 @@ function webPreferences(): Electron.WebPreferences {
 /**
  * Windows asks every window whether the session may end (shutdown, restart, log-off). With work under way the app
  * asks Windows to wait, and shows the transfer window: Windows then lets the user cancel or end anyway, and it
- * shows that choice only for an app that has a visible window (spec 5.8). Nothing is done at 'session-end': the
- * state is always saved.
+ * shows that choice only for an app that has a visible window (spec 5.8). The pending deletes are dropped at that
+ * moment: Windows never says when the user cancels the shutdown, so holding them could never end. Nothing is done
+ * at 'session-end': the state is always saved.
  */
 function delayShutdownWhileBusy(w: BrowserWindow): void {
   w.on('query-session-end', (e) => {
     try {
+      // Measured before the deletes are dropped: they count as work under way.
       if (!isBusy(work())) return
       e.preventDefault()
+      pendingDeletes.cancelAll()
       openTransferWindow()
       appLog('PC 종료를 미뤄 달라고 요청함 (진행 중인 일 있음)')
     } catch {
@@ -1030,8 +1035,24 @@ function keepAwakeForXDrive(awake: boolean): void {
   }
 }
 
-/** The tray's '종료': with work under way, asks first what the user wants (spec 5.8). */
-async function quitAsked(): Promise<void> {
+/** The quit question that is open (and the shutdown it may lead to), shared by every '종료' meanwhile. */
+let quitQuestion: Promise<void> | undefined
+
+/**
+ * The tray's '종료': with work under way, asks first what the user wants (spec 5.8). One question at a time: a
+ * '종료' while it is open gets the same promise, so it opens no second dialog and neither holds nor releases the
+ * deletes again. Cleared when the question is over, however it ends, so quitting can never stay disabled.
+ */
+function quitAsked(): Promise<void> {
+  quitQuestion ??= askToQuit().finally(() => {
+    quitQuestion = undefined
+  })
+  return quitQuestion
+}
+
+async function askToQuit(): Promise<void> {
+  // The question promises that the pending deletes are dropped: none may be sent while it is open.
+  pendingDeletes.hold()
   try {
     const w = work()
     if (isBusy(w)) {
@@ -1046,13 +1067,19 @@ async function quitAsked(): Promise<void> {
         cancelId: 1,
         noLink: true
       })
-      // Only '그래도 끄기' quits.
-      if (r.response !== 0) return
+      // Only '그래도 끄기' quits; the deletes go on with the time they had left.
+      if (r.response !== 0) {
+        pendingDeletes.release()
+        return
+      }
     }
   } catch (e: any) {
-    // The user asked to quit: a failed look at the work must not keep the app running.
+    // Taken as '취소': the app keeps running and the deletes go on.
     appLog(`종료 전 확인 실패: ${String(e?.message ?? e)}`)
+    pendingDeletes.release()
+    return
   }
+  // shutdown() drops the held deletes first.
   await shutdown()
 }
 
@@ -1080,6 +1107,8 @@ async function shutdown(): Promise<void> {
   } catch {
     /* the count written at the last change stands */
   }
+  // A delete already being sent ends (and is logged) before rclone is stopped; like the transfer queue, 5 s at most.
+  await Promise.race([pendingDeletes.idle(), sleep(5000)]).catch(() => undefined)
   await queue?.pause().catch(() => undefined)
   // An rc call has no time limit, and one the transfer queue waits on must not keep the app from closing.
   await Promise.race([transferQueue?.stop(), sleep(5000)]).catch(() => undefined)
