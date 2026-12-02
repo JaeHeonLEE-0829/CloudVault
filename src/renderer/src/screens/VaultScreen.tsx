@@ -48,7 +48,7 @@ import {
   withoutPending,
   type DeleteInfo
 } from './vaultView'
-import TrashBrowser from './TrashBrowser'
+import TrashBrowser, { useTrashRestores } from './TrashBrowser'
 import { TRASH_BUTTON } from './trashView'
 
 type Props = {
@@ -84,9 +84,19 @@ export default function VaultScreen({
   const [trashOpen, setTrashOpen] = useState(false)
   // Whether the trash view can be used (null while it is being asked).
   const [trashStatus, setTrashStatus] = useState<TrashStatus | null>(null)
+  // The answers of the restores asked for in the trash view: kept here, they outlive the closing of the view.
+  const restores = useTrashRestores()
+  const resetRestores = restores.reset
   const hasVault = status?.hasVault === true
   useEffect(() => {
-    if (!hasVault) return
+    if (!hasVault) {
+      // No vault (yet, or any more): one set up again opens at its top in the ordinary view, with nothing of this one.
+      setPath('')
+      setTrashOpen(false)
+      setTrashStatus(null)
+      resetRestores()
+      return
+    }
     let open = true
     call('trash:status').then(
       (s) => {
@@ -99,7 +109,7 @@ export default function VaultScreen({
     return () => {
       open = false
     }
-  }, [hasVault])
+  }, [hasVault, resetRestores])
 
   let body
   if (!status) {
@@ -143,6 +153,7 @@ export default function VaultScreen({
           <TrashBrowser
             startPath={path}
             active={active}
+            restores={restores}
             onClose={(livePath) => {
               setPath(livePath)
               setTrashOpen(false)

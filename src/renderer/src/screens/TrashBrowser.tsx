@@ -48,6 +48,8 @@ type Props = {
   active: boolean
   /** Back to the ordinary view, which opens this vault folder. */
   onClose: (livePath: string) => void
+  /** Where the answers of the restores asked for here go; it outlives one opening of the view (useTrashRestores). */
+  restores: TrashRestores
 }
 
 type Listing =
@@ -55,7 +57,7 @@ type Listing =
   | { status: 'error'; message: string }
   | { status: 'loaded'; entries: TrashEntry[] }
 
-/** How the last restore asked for here ended; it stays until the next one is asked for. */
+/** How the last restore asked for ended; it stays until the next one is asked for. */
 type Outcome =
   | { kind: 'restored'; text: string; path: string }
   | { kind: 'partial'; text: string }
@@ -65,6 +67,79 @@ type Outcome =
 type Asking = { req: RestoreRequest; suggested: string }
 
 type Opened = Api['trash:open'][1]
+
+export type TrashRestores = {
+  outcome: Outcome | null
+  asking: Asking | null
+  /** Ids restored for this vault: their lines say so instead of offering a restore again. */
+  restored: ReadonlySet<string>
+  /** The id of the restore whose answer has not come yet. */
+  pendingId: string | null
+  restore: (req: RestoreRequest) => Promise<void>
+  /** Closes the question about a file of the same name; nothing is restored. */
+  dismiss: () => void
+  /** The vault went away: everything is dropped, and so is an answer that comes after this. */
+  reset: () => void
+}
+
+/**
+ * What receives the answers of the restores asked for in the trash view. The vault screen holds it, so that an answer
+ * that comes after the view was closed (a folder restore can take minutes) is there when the view opens again: the
+ * result or failure line, or the question about a file of the same name.
+ */
+export function useTrashRestores(): TrashRestores {
+  const [outcome, setOutcome] = useState<Outcome | null>(null)
+  const [asking, setAsking] = useState<Asking | null>(null)
+  const [restored, setRestored] = useState<ReadonlySet<string>>(() => new Set())
+  const [pendingId, setPendingId] = useState<string | null>(null)
+  // The same as `pendingId`, at once: a second press before the next render sends nothing.
+  const sending = useRef(false)
+  // Which vault the answers belong to; `reset` moves it on.
+  const generation = useRef(0)
+
+  const restore = useCallback(async (req: RestoreRequest): Promise<void> => {
+    if (sending.current) return
+    sending.current = true
+    const mine = generation.current
+    setOutcome(null)
+    setAsking(null)
+    setPendingId(req.id)
+    try {
+      const r = await call('trash:restore', req)
+      if (mine !== generation.current) return
+      if (r.result === 'exists') {
+        setAsking({ req, suggested: r.suggested })
+      } else if (r.result === 'restored') {
+        setRestored((s) => new Set(s).add(req.id))
+        setOutcome({ kind: 'restored', text: resultText(r, req), path: r.path })
+      } else {
+        // The marker stays and comes back with `trash:recent`: its line offers [이어서 되살리기].
+        setOutcome({ kind: 'partial', text: resultText(r, req) })
+      }
+    } catch (e) {
+      if (mine === generation.current) setOutcome({ kind: 'failed', text: failedText(req.name, errorMessage(e)) })
+    } finally {
+      // After a reset the state is no longer this request's.
+      if (mine === generation.current) {
+        sending.current = false
+        setPendingId(null)
+      }
+    }
+  }, [])
+
+  const dismiss = useCallback((): void => setAsking(null), [])
+
+  const reset = useCallback((): void => {
+    generation.current++
+    sending.current = false
+    setOutcome(null)
+    setAsking(null)
+    setRestored(new Set())
+    setPendingId(null)
+  }, [])
+
+  return { outcome, asking, restored, pendingId, restore, dismiss, reset }
+}
 
 // The same rows as the ordinary browser's.
 const ROW_HEIGHT = 38
@@ -79,7 +154,10 @@ const hasId = (d: DeletedItem): d is DeletedItem & { id: string } => typeof d.id
 
 const recentKey = (d: DeletedItem): string => `${d.at}\n${d.path}`
 
-export default function TrashBrowser({ startPath, active, onClose }: Props) {
+export default function TrashBrowser({ startPath, active, onClose, restores }: Props) {
+  // The answers of the restores live in the vault screen: an answer that came while the view was closed shows now.
+  const { outcome, asking, restored, pendingId, restore } = restores
+
   // Where the view is (the first crumb is the vault itself) and what that folder holds.
   const [crumbs, setCrumbs] = useState<TrashCrumb[]>([])
   const [listing, setListing] = useState<Listing>({ status: 'loading' })
@@ -94,14 +172,6 @@ export default function TrashBrowser({ startPath, active, onClose }: Props) {
   // The restore the main process runs now (from this view or an earlier opening of it).
   const [running, setRunning] = useState<TrashRunning | null>(null)
   const runningVersion = useRef(0)
-
-  // The id of the restore asked for here whose answer has not come yet.
-  const [pendingId, setPendingId] = useState<string | null>(null)
-  const sending = useRef(false)
-  const [outcome, setOutcome] = useState<Outcome | null>(null)
-  // Ids restored while this view is open: their lines say so instead of offering a restore again.
-  const [restored, setRestored] = useState<ReadonlySet<string>>(() => new Set())
-  const [asking, setAsking] = useState<Asking | null>(null)
 
   // The line of what the app deleted whose folder is being opened, and why it could not be.
   const [opening, setOpening] = useState<string | null>(null)
@@ -215,33 +285,9 @@ export default function TrashBrowser({ startPath, active, onClose }: Props) {
     }
   }
 
-  const restore = async (req: RestoreRequest): Promise<void> => {
-    if (sending.current) return
-    sending.current = true
-    setOutcome(null)
-    setPendingId(req.id)
-    try {
-      const r = await call('trash:restore', req)
-      if (r.result === 'exists') {
-        setAsking({ req, suggested: r.suggested })
-      } else if (r.result === 'restored') {
-        setRestored((s) => new Set(s).add(req.id))
-        setOutcome({ kind: 'restored', text: resultText(r, req), path: r.path })
-      } else {
-        // The marker stays and comes back with `trash:recent`: its line offers [이어서 되살리기].
-        setOutcome({ kind: 'partial', text: resultText(r, req) })
-      }
-    } catch (e) {
-      setOutcome({ kind: 'failed', text: failedText(req.name, errorMessage(e)) })
-    } finally {
-      sending.current = false
-      setPendingId(null)
-    }
-  }
-
   const dropMarker = useAction(async () => applyRecent(await call('trash:dropMarker')))
 
-  // While one runs, nothing else is restored.
+  // While one runs or its answer is awaited (also from an earlier opening), nothing else is restored.
   const locked = running !== null || pendingId !== null
   const marker = recent?.restoring ?? null
   const { shown, more } = recentShown(recent?.items ?? [], allRecent)
@@ -295,7 +341,8 @@ export default function TrashBrowser({ startPath, active, onClose }: Props) {
   )
 
   // No drop zone: the window refuses a drop here, so the note shows as soon as files are dragged over the view. A press
-  // of any button in it is the next operation, which takes that note away (and the one about a folder not opened).
+  // of any button in it is the next operation, which takes that note away (and the ones about a folder not opened and
+  // a marker not dropped).
   return (
     <>
       <section
@@ -307,6 +354,7 @@ export default function TrashBrowser({ startPath, active, onClose }: Props) {
           if (e.target instanceof Element && e.target.closest('button')) {
             setNoDrop(false)
             setOpenError(null)
+            dropMarker.clearError()
           }
         }}
       >
@@ -334,7 +382,7 @@ export default function TrashBrowser({ startPath, active, onClose }: Props) {
             <Button
               small
               busy={pendingId === marker.id}
-              disabled={locked}
+              disabled={locked || dropMarker.busy}
               onClick={() => void restore({ id: marker.id, isDir: true, name: marker.name, dir: parentOf(marker.path) })}
             >
               이어서 되살리기
@@ -465,20 +513,14 @@ export default function TrashBrowser({ startPath, active, onClose }: Props) {
       </section>
 
       {active && asking && dialog && (
-        <Modal title={dialog.title} onClose={() => setAsking(null)}>
+        <Modal title={dialog.title} onClose={restores.dismiss}>
           <p>{dialog.body}</p>
           <div className="row">
-            <Button
-              variant="primary"
-              disabled={locked}
-              onClick={() => {
-                setAsking(null)
-                void restore({ ...asking.req, rename: true })
-              }}
-            >
+            {/* A restore that is sent closes the question. */}
+            <Button variant="primary" disabled={locked} onClick={() => void restore({ ...asking.req, rename: true })}>
               다른 이름으로 되살리기
             </Button>
-            <Button data-autofocus onClick={() => setAsking(null)}>
+            <Button data-autofocus onClick={restores.dismiss}>
               취소
             </Button>
           </div>

@@ -68,8 +68,8 @@ export function recentShown(items: DeletedItem[], all: boolean): { shown: Delete
 
 export function runningText(r: TrashRunning): string {
   if (!r.isDir) return `‘${r.name}’ 되살리는 중…`
-  const done = `‘${r.name}’ 폴더 되살리는 중… 파일 ${r.done ?? 0}개`
-  return r.total !== undefined ? `${done} / 총 ${r.total}개` : done
+  const done = `‘${r.name}’ 폴더 되살리는 중… 파일 ${formatCount(r.done ?? 0)}개`
+  return r.total !== undefined ? `${done} / 총 ${formatCount(r.total)}개` : done
 }
 
 /** How a restore ended. `o`: what was asked to be restored. `exists` is asked about in a dialog, so it has no line. */

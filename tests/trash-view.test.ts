@@ -64,6 +64,9 @@ describe('trash view', () => {
     expect(runningText({ id: 'i', name: 'a.txt', isDir: false })).toBe('‘a.txt’ 되살리는 중…')
     expect(runningText({ id: 'i', name: '폴더', isDir: true })).toBe('‘폴더’ 폴더 되살리는 중… 파일 0개')
     expect(runningText({ id: 'i', name: '폴더', isDir: true, done: 3, total: 12 })).toBe('‘폴더’ 폴더 되살리는 중… 파일 3개 / 총 12개')
+    expect(runningText({ id: 'i', name: '폴더', isDir: true, done: 1234, total: 56789 })).toBe(
+      `‘폴더’ 폴더 되살리는 중… 파일 ${formatCount(1234)}개 / 총 ${formatCount(56789)}개`
+    )
   })
 
   it('says how a restore ended', () => {
