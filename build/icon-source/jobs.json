@@ -1,0 +1,4 @@
+[{"name":"s16","svg":"icon-16.svg","size":16},{"name":"s20","svg":"icon-16.svg","size":20},
+ {"name":"s24","svg":"icon-32.svg","size":24},{"name":"s32","svg":"icon-32.svg","size":32},
+ {"name":"s40","svg":"icon.svg","size":40},{"name":"s48","svg":"icon.svg","size":48},{"name":"s64","svg":"icon.svg","size":64},
+ {"name":"s128","svg":"icon.svg","size":128},{"name":"s256","svg":"icon.svg","size":256}]
