@@ -244,7 +244,7 @@ export default function App() {
         )}
         {visited.has('verify') && (
           <div className="pane" hidden={screen !== 'verify'}>
-            <VerifyScreen status={status} statusError={statusError} goSetup={goSetup} />
+            <VerifyScreen status={status} statusError={statusError} goSetup={goSetup} goMega={goMega} />
           </div>
         )}
         {visited.has('vault') && (

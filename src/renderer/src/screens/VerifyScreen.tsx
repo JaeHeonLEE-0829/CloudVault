@@ -11,6 +11,7 @@ import {
   Empty,
   ErrorText,
   Loading,
+  MegaRequired,
   Notice,
   ProgressBar,
   Screen,
@@ -23,6 +24,7 @@ type Props = {
   status: SetupStatus | null
   statusError: string | null
   goSetup: () => void
+  goMega: () => void
 }
 
 const KINDS: { kind: VerifyKind; title: string; speed: string; description: string }[] = [
@@ -58,15 +60,26 @@ const pathLabel = (path: string | undefined): string => (path ? path : '전체')
 // Stable loader for useLive.
 const getVerify = (): Promise<VerifyState> => call('verify:get')
 
-export default function VerifyScreen({ status, statusError, goSetup }: Props) {
+export default function VerifyScreen({ status, statusError, goSetup, goMega }: Props) {
   let body
   if (!status) {
     body = <StatusUnavailable error={statusError} onGoSetup={goSetup} />
-  } else if (!status.hasSource || !status.hasVault) {
+  } else if (!status.hasVault) {
     body = (
       <SetupRequired title="먼저 연결 설정을 마쳐 주세요" onGoSetup={goSetup}>
         <p>검증은 MEGA와 암호화 보관함을 서로 비교하는 기능이라, MEGA 로그인과 암호화 보관함 만들기가 끝나 있어야 합니다.</p>
+        {!status.hasSource && (
+          <p>
+            <Button onClick={goMega}>MEGA 로그인으로 가기</Button>
+          </p>
+        )}
       </SetupRequired>
+    )
+  } else if (!status.hasSource) {
+    body = (
+      <MegaRequired onGoMega={goMega}>
+        <p>검증은 MEGA와 암호화 보관함을 서로 비교하는 기능이라, MEGA 계정에 로그인해야 할 수 있습니다.</p>
+      </MegaRequired>
     )
   } else {
     body = <VerifyBody />

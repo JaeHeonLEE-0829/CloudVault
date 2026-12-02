@@ -294,6 +294,19 @@ export function SetupRequired({
   )
 }
 
+/** Shown when only the MEGA login is missing: sends the user to the MEGA login screen. */
+export function MegaRequired({ children, onGoMega }: { children: ReactNode; onGoMega: () => void }) {
+  return (
+    <div className="card gate">
+      <h2>먼저 MEGA에 로그인해 주세요</h2>
+      <div className="gate-body">{children}</div>
+      <Button variant="primary" onClick={onGoMega}>
+        MEGA 로그인으로 가기
+      </Button>
+    </div>
+  )
+}
+
 /** Placeholder for screens that need the setup status before they can decide what to show. */
 export function StatusUnavailable({ error, onGoSetup }: { error: string | null; onGoSetup: () => void }) {
   if (!error) return <Loading>설정 상태를 확인하는 중…</Loading>

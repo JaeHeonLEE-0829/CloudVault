@@ -21,6 +21,7 @@ import {
   ErrorText,
   FolderIcon,
   Loading,
+  MegaRequired,
   Notice,
   ProgressBar,
   Screen,
@@ -49,7 +50,7 @@ export default function MigrationScreen({ status, statusError, state, setState, 
   } else if (!status.hasDrive || !status.hasVault) {
     body = (
       <SetupRequired title="먼저 연결 설정을 마쳐 주세요" onGoSetup={goSetup}>
-        <p>옮기기를 하려면 MEGA 로그인, Google 로그인, 암호화 보관함 만들기가 모두 끝나 있어야 합니다.</p>
+        <p>이전을 하려면 MEGA 로그인, Google 로그인, 암호화 보관함 만들기가 모두 끝나 있어야 합니다.</p>
         {!status.hasSource && (
           <p>
             <Button onClick={goMega}>MEGA 로그인으로 가기</Button>
@@ -59,15 +60,9 @@ export default function MigrationScreen({ status, statusError, state, setState, 
     )
   } else if (!status.hasSource) {
     body = (
-      <div className="card gate">
-        <h2>먼저 MEGA에 로그인해 주세요</h2>
-        <div className="gate-body">
-          <p>옮겨 올 자료가 있는 MEGA 계정에 로그인해야 옮기기를 할 수 있습니다.</p>
-        </div>
-        <Button variant="primary" onClick={goMega}>
-          MEGA 로그인으로 가기
-        </Button>
-      </div>
+      <MegaRequired onGoMega={goMega}>
+        <p>옮겨 올 자료가 있는 MEGA 계정에 로그인해야 옮기기를 할 수 있습니다.</p>
+      </MegaRequired>
     )
   } else if (!status.recoveryKitSaved) {
     body = (
