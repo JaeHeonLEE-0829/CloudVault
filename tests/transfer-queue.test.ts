@@ -2327,4 +2327,37 @@ describe('transfer queue', () => {
     // The removal did fail: the list file is still there (the next start() removes it).
     expect(lists.map((f) => fs.existsSync(f))).toEqual([true])
   }, 60000)
+
+  it('shows which files a running batch is sending now, and nothing once it has finished', async () => {
+    const folder = path.join(tmp, 'pc-current', '묶음')
+    for (const n of ['a.bin', 'b.bin', 'c.bin']) put(path.join(folder, n), Buffer.alloc(400_000, 7))
+    await fx.daemon.rc('core/bwlimit', { rate: '300k' })
+    const { q } = newQueue('qcur')
+    q.start()
+    const [b] = q.enqueueUpload([folder], 'cur1')
+    const running = await waitFor(q, b.id, (x) => x.status === 'running' && (x.current?.length ?? 0) > 0)
+    expect(running.current!.every((f) => /^[abc]\.bin$/.test(f.name) && f.percent >= 0 && f.percent <= 100)).toBe(true)
+    expect(running.current!.length).toBeLessThanOrEqual(4)
+    await fx.daemon.rc('core/bwlimit', { rate: 'off' })
+    const end = await settled(q, b.id)
+    expect([end.status, end.current, end.currentMore]).toEqual(['done', undefined, undefined])
+    const saved = JSON.parse(fs.readFileSync(path.join(tmp, 'qcur.json'), 'utf8')) as TransferState
+    expect(saved.batches.every((x) => !('current' in x) && !('currentMore' in x))).toBe(true)
+  }, 60000)
+
+  it('a second answer to a batch that no longer asks changes nothing', async () => {
+    // Two windows can show the same question: the answer of the second one arrives after the first was applied.
+    const folder = path.join(tmp, 'pc-twice', '답')
+    put(path.join(folder, 'same.txt'), 'pc version')
+    await fx.inVault('twice/답/same.txt', 'vault version!')
+    const { q } = newQueue('qtwice')
+    q.start()
+    const [b] = q.enqueueUpload([folder], 'twice')
+    await waitFor(q, b.id, (x) => x.status === 'asking')
+    q.answer(b.id, 'skip')
+    const end = await settled(q, b.id)
+    expect(() => q.answer(b.id, 'replace')).not.toThrow()
+    const after = q.state.batches.find((x) => x.id === b.id)!
+    expect([after.status, after.policy, after.skipped]).toEqual([end.status, 'skip', end.skipped])
+  }, 60000)
 })

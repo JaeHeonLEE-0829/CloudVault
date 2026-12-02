@@ -240,6 +240,12 @@ export type TransferBatch = {
   speed: number
   eta: number | null
   checking?: { done: number; total: number }
+  /**
+   * Only while 'running', and never saved: the files the batch is sending right now (at most 4, `percent` from
+   * 0 to 100), and how many more are on their way beside them (absent when there are none).
+   */
+  current?: { name: string; percent: number }[]
+  currentMore?: number
   error?: string
   createdAt: number
   startedAt?: number

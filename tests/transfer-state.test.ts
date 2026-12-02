@@ -167,6 +167,16 @@ describe('transfer state', () => {
     }
   })
 
+  it('never writes the files of the moment to disk and drops them from a batch it resets', () => {
+    const file = path.join(dir, 'transfers.json')
+    const s = emptyTransferState()
+    s.batches.push({ ...batch('a', 'running'), current: [{ name: 'a.bin', percent: 40 }], currentMore: 2 })
+    saveTransferState(file, s)
+    expect(readFileSync(file, 'utf8')).not.toContain('current')
+    const reset = resetInterrupted(s)
+    expect([reset.batches[0].current, reset.batches[0].currentMore]).toEqual([undefined, undefined])
+  })
+
   it('nextWaiting returns the first waiting batch of that direction only', () => {
     const s = stateOf(
       batch('u-run', 'running', 'up'),

@@ -15,6 +15,7 @@ import { mkdirSync, readdirSync, rmSync, writeFileSync, type Dirent } from 'node
 import path from 'node:path'
 import { buildCopy, buildCopyFile, buildMkdir, type RcCommand } from '../rclone/commands'
 import { RcError, sleep, type JobStatus, type RcCaller } from '../rclone/client'
+import { transferringOf } from '../rclone/stats'
 import { FULL_MESSAGE, blockerOf, type Blocker } from './blocks'
 import { applyBwLimit } from './bwlimit'
 import { NameSet, freeName } from './names'
@@ -39,6 +40,8 @@ export type TransferDeps = {
 
 /** Most names of failed files a batch keeps. */
 const MAX_FAILED_NAMES = 20
+/** Most files a running batch shows as being sent now; the others are only counted (currentMore). */
+const MAX_CURRENT = 4
 /** Consecutive failed status reads after which a job is stopped instead of being followed any longer. */
 const MAX_POLL_FAILURES = 5
 /** Progress numbers are saved at most this often; status changes are saved at once. */
@@ -60,7 +63,15 @@ const DIRECTIONS: TransferDirection[] = ['up', 'down']
 const POLICIES: readonly ConflictPolicy[] = ['replace', 'skip', 'keepBoth']
 
 /** The parts of core/stats the queue reads. */
-type RcStats = { bytes?: number; transfers?: number; speed?: number; eta?: number | null; errors?: number; lastError?: string }
+type RcStats = {
+  bytes?: number
+  transfers?: number
+  speed?: number
+  eta?: number | null
+  errors?: number
+  lastError?: string
+  transferring?: unknown[]
+}
 
 /** One run of a batch. */
 type Run = {
@@ -109,6 +120,12 @@ function vaultName(p: string): string {
 /** rclone crypt: a 32-byte header, then the data in blocks of up to 64 KiB, each with a 16-byte tag. */
 function encryptedSize(size: number): number {
   return 32 + size + 16 * Math.ceil(size / 65536)
+}
+
+/** The batch leaves 'running': the files it was sending at the moment (progress()) go with it. */
+function notSending(batch: TransferBatch): void {
+  delete batch.current
+  delete batch.currentMore
 }
 
 function missingError(names: string[]): string {
@@ -488,6 +505,7 @@ export class TransferQueue extends EventEmitter {
       batch.eta = null
       batch.finishedAt = Date.now()
       delete batch.checking
+      notSending(batch)
       try {
         this.changed()
       } catch {
@@ -983,6 +1001,14 @@ export class TransferQueue extends EventEmitter {
     batch.doneBytes = Math.min(batch.plannedBytes, run.baseBytes + Math.floor(share * run.sendBytes))
     batch.speed = stats.speed ?? 0
     batch.eta = stats.eta ?? null
+    // rclone names a file by its path below the group's sending folder ('folder/file.bin'); the file's own
+    // name is shown.
+    const moving = transferringOf(stats)
+    batch.current = moving
+      .slice(0, MAX_CURRENT)
+      .map((t) => ({ name: path.posix.basename(t.name), percent: Math.floor(t.percentage) }))
+    if (moving.length > MAX_CURRENT) batch.currentMore = moving.length - MAX_CURRENT
+    else delete batch.currentMore
     run.errors = stats.errors ?? 0
     run.transfers = stats.transfers ?? 0
     this.progressed()
@@ -1016,6 +1042,7 @@ export class TransferQueue extends EventEmitter {
     batch.speed = 0
     batch.eta = null
     delete batch.checking
+    notSending(batch)
     this.changed()
   }
 
@@ -1028,6 +1055,7 @@ export class TransferQueue extends EventEmitter {
     batch.speed = 0
     batch.eta = null
     delete batch.checking
+    notSending(batch)
     try {
       this.changed()
     } finally {

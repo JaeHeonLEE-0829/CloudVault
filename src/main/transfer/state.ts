@@ -38,14 +38,16 @@ export function loadTransferState(file: string): TransferState {
 
 /**
  * Atomic save: write `<path>.tmp`, flush it to disk, then swap it in. Without the flush a power cut soon after
- * the swap can leave the state file empty or zero-filled.
+ * the swap can leave the state file empty or zero-filled. The files a batch is sending at the moment are not
+ * written: they mean nothing once the batch has stopped running.
  */
 export function saveTransferState(file: string, s: TransferState): void {
   mkdirSync(path.dirname(file), { recursive: true })
   const tmp = file + '.tmp'
   const fd = openSync(tmp, 'w')
+  const batches = s.batches.map(({ current: _current, currentMore: _currentMore, ...b }) => b)
   try {
-    writeFileSync(fd, JSON.stringify(s, null, 2))
+    writeFileSync(fd, JSON.stringify({ ...s, batches }, null, 2))
     fsyncSync(fd)
   } finally {
     closeSync(fd)
@@ -59,7 +61,7 @@ export function resetInterrupted(s: TransferState): TransferState {
     ...s,
     batches: s.batches.map((b) => {
       if (b.status !== 'running' && b.status !== 'scanning') return b
-      const { checking: _checking, ...rest } = b
+      const { checking: _checking, current: _current, currentMore: _currentMore, ...rest } = b
       return { ...rest, status: 'waiting', speed: 0, eta: null }
     })
   }
