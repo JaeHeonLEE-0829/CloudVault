@@ -79,9 +79,16 @@ export type RestorerDeps = {
   pollMs?: number
   /** A value for an fs string rclone has not seen before; never the same twice (default freshNonce). */
   nonce?: () => string
+  /** How long a folder restore waits between two looks at a folder Google is still moving to the trash (default 2 s). */
+  settleMs?: number
 }
 
 const POLL_MS = 1000
+/** A folder deleted moments ago (spec 2.1, 4.3): at most this many looks at its live view, SETTLE_MS apart. */
+const SETTLE_LOOKS = 10
+const SETTLE_MS = 2000
+/** Copies sent again for files the trash shows only after a copy (the first one not counted). */
+const MORE_ROUNDS = 4
 const DRIVE_ID = /^[A-Za-z0-9_-]{8,}$/
 const RECURSIVE_FILES = { recurse: true, filesOnly: true, noMimeType: true, noModTime: true }
 /** Runs of folder restores so far in this process: each one counts its files in a stats group of its own. */
@@ -137,6 +144,8 @@ type Run = {
   nonces: { before: string; copy: string; after: string }
   jobid?: number
   stopping: boolean
+  /** Ends a pause at once (stop() was asked). */
+  wake?: () => void
   /** Settles once the restore has ended, however it ended. */
   ended: Promise<void>
 }
@@ -224,6 +233,7 @@ export class TrashRestorer extends EventEmitter {
     const run = this.current
     if (!run) return
     run.stopping = true
+    run.wake?.()
     if (run.jobid !== undefined) await run.rc('job/stop', { jobid: run.jobid }).catch(() => undefined)
     await run.ended
   }
@@ -299,31 +309,53 @@ export class TrashRestorer extends EventEmitter {
     const destBefore = freshVaultFs({ ...src, path: dest, nonce: nonces.before })
     const destAfter = freshVaultFs({ ...src, path: dest, nonce: nonces.after })
     if (!run.resume && (await this.occupied(ask, parentBefore, own))) throw new TrashError(dirExistsText(name))
+    // A folder deleted moments ago: Google flags the files inside as trashed only gradually, and the trash shows only the
+    // flagged ones. Its live view by id shows the others until then.
+    await this.settle(run, trashViewFs({ ...src, dirId: id, trashed: false }))
     // What must be in the vault afterwards: every file under the trashed folder, by its path inside it.
-    const inTrash = await ask<Listing>('operations/list', { fs: trashViewFs({ ...src, dirId: id, trashed: true }), remote: '', opt: RECURSIVE_FILES })
-    const files = [...new Set(listedPaths(inTrash))]
-    const total = files.length
+    const trashedFs = trashViewFs({ ...src, dirId: id, trashed: true })
+    const readTrash = async (): Promise<string[]> => listedPaths(await ask<Listing>('operations/list', { fs: trashedFs, remote: '', opt: RECURSIVE_FILES }))
+    const files = [...new Set(await readTrash())]
     // Going on from its marker, the files an earlier run brought back count as done (spec 4.3).
     const already = run.resume ? await this.alreadyThere(ask, destBefore, files) : 0
-    run.running = { ...run.running, done: already, total }
+    run.running = { ...run.running, done: already, total: files.length }
     this.update()
     const protectedRemotes = await this.deps.protectedRemotes()
     const encPath = await this.encode(ask, src.vaultRemote, dest)
     const group = `trash-restore-${++folderRuns}`
+    // Every round of this attempt sends the same copy: the destination this attempt resolved, and one stats group, so
+    // that the count goes on.
     const cmd = buildTrashRestoreDir({ ...src, dirId: id, encPath, nonce: nonces.copy, protectedRemotes, group })
-    const outcome = await this.copy(run, cmd, {
-      // Written once the command is ready, right before it is sent: a copy that never went out leaves no marker.
-      beforeSend: () => this.deps.log.setRestoring({ id, path: dest, name, at: (this.deps.now ?? Date.now)() }),
-      onTick: async () => {
-        // Files copied so far by this run; a count that can not be read leaves the number as it was.
-        const stats = await run.rc<{ transfers?: unknown }>('core/stats', { group }).catch(() => undefined)
-        const copied = stats?.transfers
-        if (typeof copied !== 'number' || !Number.isFinite(copied) || already + copied === run.running.done) return
-        run.running = { ...run.running, done: already + copied }
-        this.update()
+    const onTick = async (): Promise<void> => {
+      // Files copied so far by this run; a count that can not be read leaves the number as it was.
+      const stats = await run.rc<{ transfers?: unknown }>('core/stats', { group }).catch(() => undefined)
+      const copied = stats?.transfers
+      if (typeof copied !== 'number' || !Number.isFinite(copied) || already + copied === run.running.done) return
+      run.running = { ...run.running, done: already + copied }
+      this.update()
+    }
+    /** The trash still showed new files after the last round allowed. */
+    let growing = false
+    for (let round = 0; ; round++) {
+      const outcome = await this.copy(run, cmd, {
+        // Written once the command is ready, right before the first send: a copy that never went out leaves no marker.
+        beforeSend: round === 0 ? () => this.deps.log.setRestoring({ id, path: dest, name, at: (this.deps.now ?? Date.now)() }) : undefined,
+        onTick
+      })
+      if (outcome === 'stopped') throw new TrashError(RESTORE_ERROR.stopped)
+      // The trash again: files Google has flagged since the list was read are copied by another round.
+      const known = new Set(files)
+      const added = [...new Set(await readTrash())].filter((p) => !known.has(p))
+      if (added.length === 0) break
+      for (const p of added) files.push(p)
+      run.running = { ...run.running, total: files.length }
+      this.update()
+      if (round === MORE_ROUNDS) {
+        growing = true
+        break
       }
-    })
-    if (outcome === 'stopped') throw new TrashError(RESTORE_ERROR.stopped)
+    }
+    const total = files.length
     let found = 0
     if (total === 0) {
       if (!(await itemAt(run.rc, parentAfter, own))?.isDir) throw new TrashError(RESTORE_ERROR.notVerified)
@@ -335,7 +367,9 @@ export class TrashRestorer extends EventEmitter {
       const inVault = new Set(listedPaths(listing))
       found = files.filter((f) => inVault.has(f)).length
     }
-    if (found < total) {
+    // A list that still grew after the last round: what is known may be done, but not the folder (the marker stays, and
+    // [이어서 되살리기] a little later finishes it).
+    if (growing || found < total) {
       await quietly(() => this.deps.forget(dir))
       return { result: 'partial', path: dest, done: found, total }
     }
@@ -376,6 +410,41 @@ export class TrashRestorer extends EventEmitter {
   private async occupied(rc: RcCaller, fs: string, name: string): Promise<boolean> {
     const answer = await rc<{ item?: unknown }>('operations/stat', { fs, remote: name })
     return answer?.item !== null
+  }
+
+  /**
+   * Waits while the folder's live view (`liveFs`, by id, top level) still shows entries Google has not flagged as trashed
+   * yet: at most SETTLE_LOOKS looks, settleMs apart, then it goes on anyway (the readings after each copy catch the rest).
+   * A look that can not be made ends the wait; stop() ends it with RESTORE_ERROR.stopped.
+   */
+  private async settle(run: Run, liveFs: string): Promise<void> {
+    for (let looks = 1; ; looks++) {
+      let entries: number
+      try {
+        const live = await run.ask<Listing>('operations/list', { fs: liveFs, remote: '' })
+        entries = Array.isArray(live?.list) ? live.list.length : 0
+      } catch {
+        halt(run)
+        return
+      }
+      if (entries === 0 || looks >= SETTLE_LOOKS) return
+      await this.pause(run, this.deps.settleMs ?? SETTLE_MS)
+      halt(run)
+    }
+  }
+
+  /** Waits `ms`, or less when stop() is asked meanwhile. */
+  private pause(run: Run, ms: number): Promise<void> {
+    if (run.stopping) return Promise.resolve()
+    return new Promise((resolve) => {
+      const done = (): void => {
+        clearTimeout(timer)
+        run.wake = undefined
+        resolve()
+      }
+      const timer = setTimeout(done, ms)
+      run.wake = done
+    })
   }
 
   /** How many of `files` (paths inside the folder `fs` names) are there now; none when the folder is not in the vault. */
