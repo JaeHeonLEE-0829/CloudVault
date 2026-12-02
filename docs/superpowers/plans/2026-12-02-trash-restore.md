@@ -62,7 +62,7 @@ export function buildTrashRestoreDir(o: TrashSource & { dirId: string; encPath: 
 - `buildTrashRestoreDir` → `{ path: 'sync/copy', params: { srcFs: 'gdrive,trashed_only,server_side_across_configs,root_folder_id=1AbC_def-123:', dstFs: 'gdrive,server_side_across_configs:vault/aaa/bbb', createEmptySrcDirs: true, _async: true, _config: { IgnoreExisting: true, Transfers: 4, Checkers: 8, LowLevelRetries: 20 } } }` (+ `_group` 이 주어지면)
 
 거절 (모두 `ProtectedRemoteError`; 네 함수가 함께 쓰는 확인 하나로 만든다):
-- `vaultRemote`·`driveRemote`: 비었거나 `: / \ , "` 가 들어 있거나, `remoteOf(name + ':') !== name` (한 글자 이름). `driveRemote === vaultRemote` 도 거절. (`buildEncode` 는 `vaultRemote` 만 본다.)
+- `vaultRemote`·`driveRemote`: 비었거나 `: / \ , "` 가 들어 있거나, `remoteOf(name + ':') !== name` (한 글자 이름), 또는 rclone 의 이름 규칙 `/^[\p{L}\p{N}_.+@][\p{L}\p{N}_.+@ -]*$/u` (빈칸으로 끝나지 않음) 에 맞지 않으면 거절 (검토 결정 2026-12-02). `driveRemote === vaultRemote` 도 거절. (`buildEncode` 는 `vaultRemote` 만 본다.)
 - `vaultFolder`·`encPath`·`buildEncode` 의 각 경로: 빈 문자열이거나 `isVaultPath` 가 아니면 거절. `paths` 가 빈 배열이면 거절.
 - `dirId`·`fileId`: `/^[A-Za-z0-9_-]{8,}$/` 가 아니면 거절.
 - 쓰기 둘: `assertWritable(<받는 쪽 fs>, protectedRemotes)`.
@@ -166,7 +166,8 @@ export type TrashCrumb = { id: string; name: string; live: boolean }
 export type DeletedItem = { id?: string; path: string; name: string; isDir: boolean; size?: number; at: number }
 export type RestoreMarker = { id: string; path: string; name: string; at: number }
 export type TrashRecent = { items: DeletedItem[]; restoring: RestoreMarker | null }
-export type RestoreRequest = { id: string; isDir: boolean; name: string; dir: string; size?: number; rename?: boolean }
+/** `parentId`: the Drive id of the folder whose trash view showed this line (absent for a restore from the list of what the app deleted, or of the marker). */
+export type RestoreRequest = { id: string; isDir: boolean; name: string; dir: string; parentId?: string; size?: number; rename?: boolean }
 export type RestoreResult =
   | { result: 'restored'; path: string; name: string; files?: number }
   | { result: 'exists'; path: string; suggested: string }
@@ -338,16 +339,20 @@ it('goes on when the file can not be written', () => { /* file path inside a fol
 - Test: `tests/trash-restore.test.ts`
 
 **Interfaces:**
-- Consumes: Task 1 (`buildEncode`, `buildTrashRestoreFile`, `buildTrashRestoreDir`, `trashViewFs`, `TrashSource`), Task 2 (`liveItem`, `restoreName`, `RESTORE_REFUSAL`, `DeletedLog`, 자료형), `waitJob`·`RcCaller` (`src/main/rclone/client.ts`), `isVaultPath`.
+- Consumes: Task 1 (`buildEncode`, `buildTrashRestoreFile`, `buildTrashRestoreDir`, `trashViewFs`, `TrashSource`, `ProtectedRemoteError`), Task 2 (`liveItem`, `listTrash`, `restoreName`, `RESTORE_REFUSAL`, `DeletedLog`, 자료형), `waitJob`·`RcCaller` (`src/main/rclone/client.ts`), `isVaultPath`.
 - Produces:
 ```ts
 export const RESTORE_ERROR = {
   gone: '휴지통에서 찾지 못했습니다 (30일이 지났거나 이미 비워졌습니다).',
+  noSpace: 'Google Drive 저장 공간이 부족합니다.',
+  dailyLimit: 'Google 의 하루 올리기·복사 한도에 걸렸습니다. 내일 다시 해 주세요.',
   notVerified: '되살린 것을 보관함에서 확인하지 못했습니다.',
   noReason: '되살리기가 실패했습니다 (rclone 이 사유를 알려 주지 않았습니다).',
   stopped: '되살리기를 멈췄습니다. 다시 누르면 이어서 합니다.',
   badRequest: '되살릴 항목이 올바르지 않습니다.'
 } as const
+/** rclone's reason, made fit for the screen and the log: a known cause gets its sentence; in anything else every run of 20 or more letters, digits, '_' or '-' (a Drive id, an encrypted name) becomes '…'. */
+export function restoreReason(raw: string | undefined): string
 export const dirExistsText = (name: string): string => `‘${name}’ 폴더가 이미 보관함에 있습니다. 폴더 안으로 들어가 필요한 파일을 되살려 주세요.`
 export type RestorerDeps = {
   rc: () => RcCaller
@@ -378,6 +383,10 @@ export class TrashRestorer extends EventEmitter {
 1. 요청 확인: `id` 가 `/^[A-Za-z0-9_-]{8,}$/`, `name` 이 비어 있지 않고 `/`·`\` 가 없으며 `.`·`..` 가 아님, `dir` 이 `isVaultPath` — 아니면 `RESTORE_ERROR.badRequest`. 받는 경로 `dest = dir === '' ? name : dir + '/' + name`.
 2. 이미 도는 중이면 `RESTORE_REFUSAL.running` 으로 던진다. `deps.refusal(dest)` 가 글을 주면 그 글로 던진다.
 3. 도는 것으로 표시 (`'update'`), 끝나면 (성공·실패·던짐 모두) 해제 (`'update'` — `running: null`).
+3b. **출처 확인** (설계서 4.3 — 어떤 쓰기 호출보다 먼저): ID 는 다음 둘 중 하나일 때만 받는다. 아니면 `RESTORE_ERROR.badRequest`.
+   - `deps.log.recent()` 의 `items` 에 같은 `id` 가 같은 `isDir` 로 있거나, `restoring` 의 `id` 가 같고 `isDir` 가 참이다 (이때는 rclone 을 부르지 않는다).
+   - `req.parentId` 가 있고, `listTrash(rc, src, req.parentId)` 의 결과에 같은 `id`·같은 `isDir` 인 줄이 있으며, 폴더라면 그 줄의 `live` 가 거짓이다. (`parentId` 의 꼴이 틀려 만드는 함수가 거절해도 `badRequest`.)
+3c. 명령을 만드는 함수가 던지는 `ProtectedRemoteError` 는 어디서든 `RESTORE_ERROR.badRequest` 로 바꿔 던진다 (그 글에는 거절된 값이 들어 있다).
 4. **파일** (`isDir` 가 아님):
    a. `liveItem(dest)` 가 있으면 — `rename` 이 아니면 `{ result: 'exists', path: dest, suggested }` 를 돌려준다 (`suggested = restoreName(name, 그 폴더의 지금 이름들)`; 이름들은 `operations/list { fs: '<vaultRemote>:', remote: dir, opt: { noMimeType: true, noModTime: true } }`). `rename` 이면 `name ← suggested`, `dest` 를 다시 만들고 `deps.refusal(dest)` 를 다시 본다.
    b. `protectedRemotes` 를 읽고, 암호화된 경로를 얻고 (`buildEncode` → `result[0]`, 문자열이 아니거나 비면 `RESTORE_ERROR.noReason`), `buildTrashRestoreFile` 로 명령을 만든다.
@@ -392,11 +401,25 @@ export class TrashRestorer extends EventEmitter {
    d. 암호화된 경로, `buildTrashRestoreDir` (`group` 은 실행마다 새 이름), 보내고 `waitJob`. 도는 동안 `core/stats { group }` 의 `transfers` 로 `done` 을 갱신해 `'update'` 를 낸다 (읽지 못하면 그대로 둔다). 실패하면 사유로 던진다 — **기록은 남는다**.
    e. 확인: `operations/list { fs: '<vaultRemote>:', remote: dest, opt: { recurse: true, filesOnly: true, noMimeType: true, noModTime: true } }` 의 `Path` 들에 b 의 경로가 모두 있는지. `total === 0` 이면 `liveItem(dest)` 가 폴더인지.
    f. 모두 있으면: `setRestoring(null)`, `log.remove(id)`, `forget(dir)`, `appLog('보관함 되살림: ' + dest + ' (폴더)')`, `{ result: 'restored', path: dest, name, files: total }`. 빠진 것이 있으면: `forget(dir)`, `{ result: 'partial', path: dest, done, total }` — 기록은 남는다.
-6. **사유**: 작업의 `error` (또는 던져진 오류의 글)가 `/couldn't find id|notFound|Error 404/i` 에 맞으면 `RESTORE_ERROR.gone`, 비었으면 `RESTORE_ERROR.noReason`, 그 밖에는 rclone 의 글 그대로.
+6. **사유** (`restoreReason` — rclone 이 준 글은 이 함수를 거치지 않고는 던지지 않는다. 작업의 `error` 든, rc 호출이 던진 오류든): `/couldn't find id|notFound|Error 404/i` → `gone` / `/storageQuotaExceeded/i` → `noSpace` / `/userRateLimitExceeded|rateLimitExceeded|dailyLimitExceeded|User rate limit/i` → `dailyLimit` / 비었음 → `noReason` / 그 밖에는 `raw.replace(/[A-Za-z0-9_-]{20,}/g, '…')`. 이 순서로.
 7. `stop()`: 도는 작업이 있으면 `job/stop { jobid }` (실패는 삼킨다) 를 보내고 `waitJob` 이 `shouldStop` 으로 끝나게 한다. 그때 `restore()` 는 `RESTORE_ERROR.stopped` 로 던진다. 도는 것이 없으면 아무것도 하지 않는다.
 
-- [ ] **Step 1: 실패하는 테스트를 쓴다** — `tests/trash-restore.test.ts` (가짜 rc 가 부른 순서를 적는다. `DeletedLog` 는 임시 폴더의 진짜 것)
+- [ ] **Step 1: 실패하는 테스트를 쓴다** — `tests/trash-restore.test.ts` (가짜 rc 가 부른 순서를 적는다. `DeletedLog` 는 임시 폴더의 진짜 것. 아래 테스트들은 따로 말이 없으면 그 ID 를 `log.add({ id, … })` 로 먼저 적어 둔다 — 출처 확인이 rclone 을 부르지 않게)
 ```ts
+it('takes an id only when the app\'s own record or the trash listing vouches for it', async () => {
+  // not in the log, no parentId -> badRequest, no rc call at all
+  // parentId given: listTrash(parentId) holds { id: FILE, isDir: false } -> goes on (the two operations/list calls come first)
+  // parentId given but the listing has no such id / has it as a folder while isDir is false / has it as a LIVE folder for a folder restore -> badRequest, and neither encode nor copyid nor sync/copy is ever called
+  // parentId 'a,b' (the builder refuses) -> badRequest
+})
+it('never lets a Drive id or an encrypted name reach the message', () => {
+  expect(restoreReason('failed copyid "1AbCdEfGhIjKlMnOpQrStUvWxYz012345" to "gdrive:vault/0pfm97f651e0gmdm8533f5oh14/cbbg8rlhf80i01m0hei56u43j0": googleapi: Error 403: forbidden')).toBe('failed copyid "…" to "gdrive:vault/…/…": googleapi: Error 403: forbidden')
+  expect(restoreReason("couldn't find id: googleapi: Error 404: File not found: 1AbC., notFound")).toBe(RESTORE_ERROR.gone)
+  expect(restoreReason('googleapi: Error 403: The user\'s Drive storage quota has been exceeded., storageQuotaExceeded')).toBe(RESTORE_ERROR.noSpace)
+  expect(restoreReason('googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded')).toBe(RESTORE_ERROR.dailyLimit)
+  expect([restoreReason(''), restoreReason(undefined)]).toEqual([RESTORE_ERROR.noReason, RESTORE_ERROR.noReason])
+})
+it('turns a refusal of the command builders into its own sentence', async () => { /* source() gives a driveRemote that is protected -> rejects RESTORE_ERROR.badRequest, and the message holds neither the id nor the remote name */ })
 it('restores one file by its id: encode, look, copy, check, then tell everyone', async () => {
   // stat dest -> null (twice), encode -> ['ENC'], copyid -> {jobid: 7}, job/status -> success, stat dest -> { ID, Size: 4, IsDir: false }
   expect(await r.restore({ id: FILE, isDir: false, name: 'a.txt', dir: '사진', size: 4 })).toEqual({ result: 'restored', path: '사진/a.txt', name: 'a.txt' })
@@ -421,7 +444,7 @@ it('says so when the trash no longer has it', async () => {
   // job error: "couldn't find id: googleapi: Error 404: File not found: X., notFound"
   await expect(r.restore(fileReq)).rejects.toThrow(RESTORE_ERROR.gone)
 })
-it('passes on rclone\'s reason, and has a sentence when there is none', async () => {})
+it('passes rclone\'s reason through restoreReason, whether the job failed or the call itself threw', async () => {})
 it('restores one thing at a time', async () => { /* second restore() while the first waits on its job -> rejects RESTORE_REFUSAL.running; after the first ends a new one is accepted */ })
 it('asks the caller\'s rule before anything is sent, and again for the new name', async () => {})
 it('refuses a request that is not a name inside the vault', async () => { /* id 'a,b', name 'a/b', name '..', dir 'a/../b' -> badRequest, no rc call */ })
@@ -561,7 +584,7 @@ export function markerText(m: RestoreMarker): string                    // `‘$
   - `최근에 앱에서 지운 것` 구역: `call('trash:recent')` 로 읽고 이벤트 `trash:recent` 로 받는다. `recentShown` 대로 줄 + [더 보기]. 줄: `recentLine`, [`RESTORE_BUTTON`] (`id` 가 있을 때만; → `trash:restore { id, isDir, name, dir: parentOf(path), size }`), [있던 폴더 열기] (→ `trash:open { path: parentOf(path) }`, 실패하면 그 글을 `ErrorText` 로). 항목이 없으면 구역 제목과 줄은 없고 `RECENT_NOTE` 만 보인다.
   - 위치: `휴지통` › 마디들 (첫 마디 `보관함`). 휴지통에 있는 폴더의 마디에는 `TRASH_BADGE`. 마디를 누르면 `call('trash:list', { dirId })` 로 그 폴더를 읽고 뒤의 마디를 버린다.
   - 목록: 처음에 `call('trash:open', { path: startPath })` (실패하면 — 그 폴더가 없어졌으면 — `''` 로 한 번 더). 줄: 폴더는 이름을 누르면 들어간다 (`trash:list`, 마디를 잇는다: `{ id, name, live }`), 휴지통의 폴더에는 `TRASH_BADGE` 와 [`RESTORE_BUTTON`]; 파일은 이름·크기·수정한 날짜·[`RESTORE_BUTTON`]. 이번에 되살린 ID 의 줄은 단추 대신 `RESTORED_MARK`. 줄의 열쇠는 `id`.
-  - [`RESTORE_BUTTON`] → `call('trash:restore', { id, isDir, name, dir: crumbPath(crumbs), size })`. 답이 `exists` 면 `Modal` (`existsDialog`, [다른 이름으로 되살리기] → 같은 요청에 `rename: true`, [취소] `data-autofocus`). 던져진 오류는 `failedText`.
+  - [`RESTORE_BUTTON`] → `call('trash:restore', { id, isDir, name, dir: crumbPath(crumbs), parentId: 지금 폴더(마지막 마디)의 id, size })` (목록의 줄에서는 `parentId` 를 반드시 보낸다. '최근에 앱에서 지운 것'과 [이어서 되살리기] 에서는 보내지 않는다 — 주 프로세스가 자기 기록으로 확인한다). 답이 `exists` 면 `Modal` (`existsDialog`, [다른 이름으로 되살리기] → 같은 요청에 `rename: true`, [취소] `data-autofocus`). 던져진 오류는 `failedText`.
   - 도는 중 (`trash:running` 을 `call` 로 처음 읽고 이벤트로 받는다) 에는 모든 [`RESTORE_BUTTON`]·[이어서 되살리기] 가 꺼진다.
   - 읽는 중 `TRASH_LOADING`, 실패 `trashLoadError` + [다시 시도], 비었으면 `TRASH_EMPTY`.
   - 파일을 끌어다 놓으면 올리지 않고 `TRASH_NO_DROP` 을 보인다 (다음 조작 때 지운다).
