@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { RcCaller } from '../src/main/rclone/client'
 import { ProtectedRemoteError } from '../src/main/rclone/commands'
 import { DeletedLog } from '../src/main/vault/deletedLog'
-import { RESTORE_ERROR, TrashError, TrashRestorer, dirExistsText, restoreReason, screenError, type RestorerDeps } from '../src/main/vault/restore'
+import { RESTORE_ERROR, TrashError, TrashRestorer, dirExistsText, markerBusyText, restoreReason, screenError, type RestorerDeps } from '../src/main/vault/restore'
 import { RESTORE_REFUSAL, TRASH_ERROR, TRASH_UNAVAILABLE } from '../src/main/vault/trash'
 import type { RestoreRequest } from '../src/shared/types'
 
@@ -262,13 +262,17 @@ it('checks the destination again right before the copy', async () => {
   expect(await t.r.restore(fileReq)).toEqual({ result: 'exists', path: '사진/a.txt', suggested: 'a (되살림).txt' })
   expect(paths(t.calls)).toEqual(['operations/stat', 'backend/command', 'operations/stat', 'operations/list'])
   expect(copyidArgs(t.calls)).toBeUndefined()
-  // A file that shows up while anything else before the copy is awaited is seen by that last look.
+  // A file that shows up while anything else before the copy is awaited is seen by that last look. The file shows up
+  // when that step ENDS (a moment later), so a version that only starts the step before the look and awaits it after
+  // the look sends the copyid onto the file.
+  const later = () => new Promise((resolve) => setTimeout(resolve, 5))
   for (const showsUpIn of ['protectedRemotes', 'encode']) {
     let there = false
     const u = make(
       {
         ...fileRun({ 'operations/stat': () => (there ? statItem('사진/a.txt', { size: 9 }) : nothing) }),
-        'backend/command encode': () => {
+        'backend/command encode': async () => {
+          await later()
           if (showsUpIn === 'encode') there = true
           return { result: ['ENC'] }
         },
@@ -276,6 +280,7 @@ it('checks the destination again right before the copy', async () => {
       },
       {
         protectedRemotes: async () => {
+          await later()
           if (showsUpIn === 'protectedRemotes') there = true
           return ['mega']
         }
@@ -286,9 +291,26 @@ it('checks the destination again right before the copy', async () => {
   }
 })
 
+it('counts anything at the destination as there, even without an id', async () => {
+  const noId = (remote: string, isDir = false) => ({ item: { Path: remote, Name: remote.split('/').pop(), Size: isDir ? -1 : 9, IsDir: isDir } })
+  // The first look.
+  const first = make({ ...fileRun({ 'operations/stat': () => noId('사진/a.txt') }), 'operations/list': () => listed('사진/a.txt') })
+  expect(await first.r.restore(fileReq)).toEqual({ result: 'exists', path: '사진/a.txt', suggested: 'a (되살림).txt' })
+  expect(copyidArgs(first.calls)).toBeUndefined()
+  // The last look before the copyid.
+  const last = make({ ...fileRun({ 'operations/stat': inTurn(nothing, noId('사진/a.txt')) }), 'operations/list': () => listed('사진/a.txt') })
+  expect(await last.r.restore(fileReq)).toEqual({ result: 'exists', path: '사진/a.txt', suggested: 'a (되살림).txt' })
+  expect(copyidArgs(last.calls)).toBeUndefined()
+  // The look for a folder of that name.
+  const folder = make(dirRun({ 'operations/stat': () => noId('폴더', true) }))
+  await expect(folder.r.restore(dirReq)).rejects.toThrow(new Error(dirExistsText('폴더')))
+  expect(paths(folder.calls)).toEqual(['operations/stat'])
+})
+
 it('restores under the free name when asked to', async () => {
   let copied = false
   let pathWhileCopying: string | null = null
+  let nameWhileCopying: string | undefined
   const asked: string[] = []
   const t = make(
     {
@@ -298,6 +320,7 @@ it('restores under the free name when asked to', async () => {
       'backend/command copyid': () => {
         copied = true
         pathWhileCopying = t.r.runningPath()
+        nameWhileCopying = t.r.running()?.name
         return { jobid: 7 }
       },
       'job/status': () => job()
@@ -310,8 +333,24 @@ it('restores under the free name when asked to', async () => {
   const sent = t.calls.findIndex(([p, q]) => p === 'backend/command' && q?.command === 'copyid')
   expect(t.calls[sent - 1]).toEqual(['operations/stat', { fs: 'gcrypt:', remote: '사진/a (되살림).txt' }])
   expect(asked).toEqual(['사진/a.txt', '사진/a (되살림).txt'])
-  expect(pathWhileCopying).toBe('사진/a (되살림).txt')
+  expect([pathWhileCopying, nameWhileCopying]).toEqual(['사진/a (되살림).txt', 'a (되살림).txt'])
+  expect(t.updates).toEqual([{ running: { id: FILE, name: 'a.txt', isDir: false } }, { running: { id: FILE, name: 'a (되살림).txt', isDir: false } }, { running: null }])
   expect([t.forgot, t.logged]).toEqual([['사진'], ['보관함 되살림: 사진/a (되살림).txt (파일)']])
+})
+
+it('offers the next free name, from the original one, when the free name is taken by the last look', async () => {
+  // Someone saves 'a (되살림).txt' in 사진 while the restore under that name is being prepared.
+  let taken = false
+  const t = make({
+    'operations/stat': (p) => (p.remote === '사진/a.txt' || (p.remote === '사진/a (되살림).txt' && taken) ? statItem(p.remote, { size: 9 }) : nothing),
+    'operations/list': () => (taken ? listed('사진/a.txt', '사진/a (되살림).txt') : listed('사진/a.txt')),
+    'backend/command encode': () => {
+      taken = true
+      return { result: ['ENC2'] }
+    }
+  })
+  expect(await t.r.restore({ ...fileReq, rename: true })).toEqual({ result: 'exists', path: '사진/a (되살림).txt', suggested: 'a (되살림 2).txt' })
+  expect(copyidArgs(t.calls)).toBeUndefined()
 })
 
 it('fails when the copy can not be found afterwards, or has another size', async () => {
@@ -321,6 +360,7 @@ it('fails when the copy can not be found afterwards, or has another size', async
     expect(t.logged).toEqual([])
     expect(recentIds()).toContain(FILE)
     expect(t.r.running()).toBeNull()
+    expect(t.updates.at(-1)).toEqual({ running: null })
   }
   // Without a size to compare, the file being there is enough.
   const t = make(fileRun({ 'operations/stat': inTurn(nothing, nothing, statItem('사진/a.txt', { size: 5 })) }))
@@ -373,6 +413,16 @@ it('restores one thing at a time', async () => {
   expect([t.r.running(), t.r.runningPath()]).toEqual([null, null])
   recordFile()
   expect((await t.r.restore(fileReq)).result).toBe('restored')
+  // The config is read anew for every restore, once (the refused one read nothing).
+  expect(t.timeline.filter((s) => s === 'source')).toHaveLength(2)
+
+  // Two calls in the same tick: the second is refused.
+  recordFile()
+  const u = make(fileRun())
+  const [a, b] = await Promise.allSettled([u.r.restore(fileReq), u.r.restore(dirReq)])
+  expect(a).toEqual({ status: 'fulfilled', value: { result: 'restored', path: '사진/a.txt', name: 'a.txt' } })
+  expect(b).toMatchObject({ status: 'rejected', reason: { message: RESTORE_REFUSAL.running } })
+  expect(u.timeline.filter((s) => s === 'source')).toHaveLength(1)
 })
 
 it('asks the caller\'s rule before anything is sent, and again for the new name', async () => {
@@ -439,6 +489,7 @@ it('says partly when files are missing afterwards, and keeps the marker', async 
   expect(log.recent().restoring).toEqual({ id: DIR, path: '폴더', name: '폴더', at: 1000 })
   expect([t.forgot, t.logged]).toEqual([[''], []])
   expect(recentIds()).toContain(DIR)
+  expect(t.updates.at(-1)).toEqual({ running: null })
 })
 
 it('keeps the marker when the copy fails', async () => {
@@ -457,23 +508,52 @@ it('keeps the marker when the copy fails', async () => {
 
 it('will not restore a folder over one that is in the vault, unless it is the restore that was cut short', async () => {
   expect(dirExistsText('폴더')).toBe('‘폴더’ 폴더가 이미 보관함에 있습니다. 폴더 안으로 들어가 필요한 파일을 되살려 주세요.')
-  // A folder or a file of that name is there; a marker of another folder does not count.
-  for (const [there, marker] of [
-    [statItem('폴더', { isDir: true }), null],
-    [statItem('폴더'), null],
-    [statItem('폴더', { isDir: true }), { id: OTHER, path: '다른', name: '다른', at: 5 }]
-  ] as const) {
-    log.setRestoring(marker)
+  // A folder or a file of that name is there.
+  for (const there of [statItem('폴더', { isDir: true }), statItem('폴더')]) {
     const t = make(dirRun({ 'operations/stat': () => there }))
     await expect(t.r.restore(dirReq)).rejects.toThrow(new Error(dirExistsText('폴더')))
     expect(paths(t.calls)).toEqual(['operations/stat'])
-    expect(log.recent().restoring).toEqual(marker)
+    expect(log.recent().restoring).toBeNull()
   }
   log.setRestoring({ id: DIR, path: '폴더', name: '폴더', at: 5 })
   const t = make(dirRun({ 'operations/stat': () => statItem('폴더', { isDir: true }) }))
   expect(await t.r.restore(dirReq)).toEqual({ result: 'restored', path: '폴더', name: '폴더', files: 2 })
   expect(syncCopyParams(t.calls)?._config).toMatchObject({ IgnoreExisting: true })
   expect(log.recent().restoring).toBeNull()
+})
+
+it('goes on with the folder restore that was cut short where it went, and takes no other folder meanwhile', async () => {
+  expect(markerBusyText('옛 폴더')).toBe('‘옛 폴더’ 폴더를 되살리다 멈춘 기록이 있습니다. 먼저 ‘이어서 되살리기’나 ‘그만두기’를 눌러 주세요.')
+  const marker = { id: DIR, path: '사진/옛 폴더', name: '옛 폴더', at: 5 }
+  // Another folder while the marker is there: refused before anything is asked or sent.
+  log.setRestoring(marker)
+  log.add({ id: OTHER, path: '다른', name: '다른', isDir: true })
+  const other = make(dirRun())
+  await expect(other.r.restore({ id: OTHER, isDir: true, name: '다른', dir: '' })).rejects.toThrow(new Error(markerBusyText('옛 폴더')))
+  expect([other.timeline, other.updates, log.recent().restoring]).toEqual([[], [], marker])
+
+  // A file is not held up by the marker.
+  const file = make(fileRun())
+  expect((await file.r.restore(fileReq)).result).toBe('restored')
+
+  // The marked folder goes to the marker's place and name, whatever the request says.
+  const asked: string[] = []
+  let whileCopying: unknown
+  const t = make(
+    dirRun({
+      'operations/list': (p) => (p.fs === trashedFs(DIR) ? listed('b.txt') : p.fs === 'gcrypt:' && p.remote === '사진/옛 폴더' ? listed('사진/옛 폴더/b.txt') : new Error('unexpected list ' + p.fs + ' ' + p.remote)),
+      'sync/copy': () => {
+        whileCopying = [t.r.runningPath(), t.r.running()?.name, log.recent().restoring]
+        return { jobid: 9 }
+      }
+    }),
+    { refusal: (p) => (asked.push(p), null) }
+  )
+  expect(await t.r.restore({ id: DIR, isDir: true, name: '폴더', dir: '' })).toEqual({ result: 'restored', path: '사진/옛 폴더', name: '옛 폴더', files: 1 })
+  expect(asked).toEqual(['사진/옛 폴더'])
+  expect(commandArgs(t.calls, 'encode')).toEqual(['사진/옛 폴더'])
+  expect(whileCopying).toEqual(['사진/옛 폴더', '옛 폴더', { id: DIR, path: '사진/옛 폴더', name: '옛 폴더', at: 1000 }])
+  expect([t.forgot, t.logged, log.recent().restoring]).toEqual([['사진'], ['보관함 되살림: 사진/옛 폴더 (폴더)'], null])
 })
 
 it('restores an empty folder', async () => {
@@ -532,13 +612,14 @@ it('stops the job when the app quits, and the marker stays', async () => {
   expect(t.calls).toContainEqual(['job/stop', { jobid: 9 }])
   expect(log.recent().restoring).toEqual({ id: DIR, path: '폴더', name: '폴더', at: 1000 })
   expect(paths(t.calls).filter((p) => p === 'operations/list')).toHaveLength(1)
+  expect(t.updates.at(-1)).toEqual({ running: null })
   // With nothing running, stop() does nothing.
   const asked = t.calls.length
   await t.r.stop()
   expect(t.calls).toHaveLength(asked)
 })
 
-it('sends no copy once the app quits before it was sent', async () => {
+it('sends nothing more once the app quits before the copy was sent, and leaves no marker', async () => {
   let listedNow!: () => void
   const listing = new Promise<void>((resolve) => (listedNow = resolve))
   const t = make(
@@ -555,6 +636,158 @@ it('sends no copy once the app quits before it was sent', async () => {
   listedNow()
   await stopping
   expect((await outcome).message).toBe(RESTORE_ERROR.stopped)
-  expect(paths(t.calls)).not.toContain('sync/copy')
+  // Not even the encoding goes out.
+  expect(paths(t.calls)).toEqual(['operations/stat', 'operations/list'])
+  expect([t.r.running(), log.recent().restoring]).toEqual([null, null])
+  // A file restore stopped before its copy: nothing more is sent, and it is not looked for afterwards.
+  let looked!: () => void
+  const looking = new Promise<void>((resolve) => (looked = resolve))
+  const f = make(
+    fileRun({
+      'operations/stat': async () => {
+        await looking
+        return nothing
+      }
+    })
+  )
+  const fileOutcome = failure(f.r.restore(fileReq))
+  await vi.waitFor(() => expect(paths(f.calls)).toContain('operations/stat'))
+  const fileStopping = f.r.stop()
+  looked()
+  await fileStopping
+  expect((await fileOutcome).message).toBe(RESTORE_ERROR.stopped)
+  expect(paths(f.calls)).toEqual(['operations/stat'])
+})
+
+it('leaves no marker for a folder copy that was never sent', async () => {
+  // The builder refuses (a protected drive remote).
+  const refused = make(dirRun({ 'operations/list': () => listed('b.txt') }), {
+    source: async () => ({ vaultRemote: 'gcrypt', driveRemote: 'megadrive', vaultFolder: 'vault' }),
+    protectedRemotes: async () => ['megadrive']
+  })
+  await expect(refused.r.restore(dirReq)).rejects.toThrow(new Error(RESTORE_ERROR.badRequest))
+  expect(log.recent().restoring).toBeNull()
+  // The encoding fails.
+  const unencoded = make(dirRun({ 'backend/command encode': () => new Error('encode failed') }))
+  await expect(unencoded.r.restore(dirReq)).rejects.toThrow(new Error('encode failed'))
+  expect(log.recent().restoring).toBeNull()
+  expect([paths(refused.calls), paths(unencoded.calls)].flat()).not.toContain('sync/copy')
+})
+
+it('finishes a file restore that the app stopped after its copy was made, and says stopped when it was not', async () => {
+  // The copyid job is done, but the stop comes before the next poll: waitJob ends as stopped without reading it.
+  for (const [after, size, outcome] of [
+    [statItem('사진/a.txt'), 4, 'restored'],
+    [statItem('사진/a.txt'), undefined, 'restored'],
+    [nothing, 4, 'stopped'],
+    [statItem('사진/a.txt', { size: 3 }), 4, 'stopped'],
+    [new Error('rclone is gone'), 4, 'stopped']
+  ] as const) {
+    log.remove(FILE)
+    recordFile()
+    const t = make(
+      fileRun({
+        'operations/stat': inTurn(nothing, nothing, after),
+        'job/status': () => job({ finished: false, success: false }),
+        'job/stop': () => ({})
+      })
+    )
+    const done = t.r.restore({ ...fileReq, size }).then((v) => v.result, (e: Error) => e.message)
+    await vi.waitFor(() => expect(paths(t.calls)).toContain('job/status'))
+    await t.r.stop()
+    if (outcome === 'restored') {
+      expect(await done).toBe('restored')
+      expect([t.forgot, t.logged, recentIds()]).toEqual([['사진'], ['보관함 되살림: 사진/a.txt (파일)'], [DIR]])
+    } else {
+      expect(await done).toBe(RESTORE_ERROR.stopped)
+      expect([t.logged, recentIds()]).toEqual([[], [FILE, DIR]])
+    }
+    expect(t.updates.at(-1)).toEqual({ running: null })
+  }
+})
+
+it('stops as well when asked twice, or while the copy is being sent', async () => {
+  // Twice.
+  const twice = make(dirRun({ 'job/status': () => job({ finished: false, success: false }), 'job/stop': () => ({}), 'core/stats': () => stats(0) }))
+  const first = failure(twice.r.restore(dirReq))
+  await vi.waitFor(() => expect(paths(twice.calls)).toContain('job/status'))
+  await Promise.all([twice.r.stop(), twice.r.stop()])
+  expect((await first).message).toBe(RESTORE_ERROR.stopped)
+  expect(twice.r.running()).toBeNull()
+
+  // While the send is under way: the job it starts is stopped as soon as its number is known.
+  let sendDone!: () => void
+  const sending = new Promise<void>((resolve) => (sendDone = resolve))
+  const inFlight = make(
+    dirRun({
+      'sync/copy': async () => {
+        await sending
+        return { jobid: 9 }
+      },
+      'job/status': () => job({ finished: false, success: false }),
+      'job/stop': () => ({}),
+      'core/stats': () => stats(0)
+    })
+  )
+  const second = failure(inFlight.r.restore(dirReq))
+  await vi.waitFor(() => expect(paths(inFlight.calls)).toContain('sync/copy'))
+  const stopping = inFlight.r.stop()
+  sendDone()
+  await stopping
+  expect((await second).message).toBe(RESTORE_ERROR.stopped)
+  expect(inFlight.calls).toContainEqual(['job/stop', { jobid: 9 }])
+  // The copy went out, so the marker stays for it.
+  expect(log.recent().restoring?.id).toBe(DIR)
+})
+
+it('stops the job when its end can no longer be followed', async () => {
+  const t = make(dirRun({ 'job/status': () => new Error(`connection refused while polling ${DIR}`), 'job/stop': () => ({}) }))
+  expect((await failure(t.r.restore(dirReq))).message).toBe('connection refused while polling …')
+  expect(paths(t.calls).slice(-2)).toEqual(['job/status', 'job/stop'])
+  expect(t.calls.at(-1)).toEqual(['job/stop', { jobid: 9 }])
   expect(t.r.running()).toBeNull()
+  // The stop failing as well changes nothing about the answer.
+  const u = make(fileRun({ 'job/status': () => new Error('connection refused'), 'job/stop': () => new Error('connection refused') }))
+  expect((await failure(u.r.restore(fileReq))).message).toBe('connection refused')
+  expect(u.calls.at(-1)).toEqual(['job/stop', { jobid: 7 }])
+})
+
+it('does not let telling others about a restore change its outcome', async () => {
+  // A forget that fails, a log line that throws.
+  const t = make(fileRun(), {
+    forget: async () => {
+      throw new Error('vfs/forget failed')
+    },
+    appLog: () => {
+      throw new Error('disk full')
+    }
+  })
+  expect(await t.r.restore(fileReq)).toEqual({ result: 'restored', path: '사진/a.txt', name: 'a.txt' })
+  expect(recentIds()).toEqual([DIR])
+  const d = make(dirRun(), {
+    forget: async () => {
+      throw new Error('vfs/forget failed')
+    },
+    appLog: () => {
+      throw new Error('disk full')
+    }
+  })
+  expect(await d.r.restore(dirReq)).toEqual({ result: 'restored', path: '폴더', name: '폴더', files: 2 })
+  expect(log.recent().restoring).toBeNull()
+
+  // A listener that throws on every update: the outcome stands, and the others still hear.
+  recordFile()
+  const l = make(fileRun())
+  l.r.prependListener('update', () => {
+    throw new Error('window gone')
+  })
+  expect(await l.r.restore(fileReq)).toEqual({ result: 'restored', path: '사진/a.txt', name: 'a.txt' })
+  expect(l.updates).toEqual([{ running: { id: FILE, name: 'a.txt', isDir: false } }, { running: null }])
+  recordFile()
+  const lf = make(fileRun({ 'operations/stat': inTurn(nothing, nothing, nothing) }))
+  lf.r.prependListener('update', () => {
+    throw new Error('window gone')
+  })
+  await expect(lf.r.restore(fileReq)).rejects.toThrow(new Error(RESTORE_ERROR.notVerified))
+  expect([lf.r.running(), lf.updates.at(-1)]).toEqual([null, { running: null }])
 })

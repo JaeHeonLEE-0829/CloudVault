@@ -2,15 +2,17 @@
 // Google addressed by Drive id (the commands and fs strings come from commands.ts). The order of the calls keeps
 // three promises:
 // - nothing in the vault is overwritten: a file's destination is looked at as the last call before the copyid is
-//   sent, with nothing awaited between the two; a folder copy leaves the files that exist as they are;
+//   sent, with nothing awaited between the two, and anything there counts; a folder copy leaves the files that exist
+//   as they are;
 // - only what was chosen comes back: an id is taken only when the app's own record, or the trash listing of the
 //   folder it was shown in, vouches for it as that kind, and a folder only while it is in the trash;
 // - it is never called restored when it is not: the vault is looked at afterwards.
-// One restore at a time. A folder restore leaves a marker in deleted.json until every file it should bring back is
-// in the vault, so that one cut short can be finished later. No error leaves here without screenError (rclone's
-// text holds Drive ids and encrypted paths), and app.log gets the vault path only.
+// One restore at a time. A folder restore writes a marker in deleted.json right before its copy is sent and keeps it
+// until every file it should bring back is in the vault, so that one cut short can be finished later (at the
+// marker's place). Once stop() is asked nothing more goes out towards a copy. No error leaves here without
+// screenError (rclone's text holds Drive ids and encrypted paths), and app.log gets the vault path only.
 import { EventEmitter } from 'node:events'
-import { waitJob, type RcCaller } from '../rclone/client'
+import { waitJob, type JobStatus, type RcCaller } from '../rclone/client'
 import { ProtectedRemoteError, buildEncode, buildTrashRestoreDir, buildTrashRestoreFile, trashViewFs, type RcCommand, type TrashSource } from '../rclone/commands'
 import { isVaultPath } from '../transfer/paths'
 import type { RestoreRequest, RestoreResult, TrashRunning } from '../../shared/types'
@@ -57,6 +59,8 @@ export function screenError(e: unknown): Error {
 }
 
 export const dirExistsText = (name: string): string => `‘${name}’ 폴더가 이미 보관함에 있습니다. 폴더 안으로 들어가 필요한 파일을 되살려 주세요.`
+/** Another folder may not be restored while one restore is cut short: its marker would be lost. */
+export const markerBusyText = (name: string): string => `‘${name}’ 폴더를 되살리다 멈춘 기록이 있습니다. 먼저 ‘이어서 되살리기’나 ‘그만두기’를 눌러 주세요.`
 
 export type RestorerDeps = {
   rc: () => RcCaller
@@ -81,13 +85,14 @@ let folderRuns = 0
 type Listing = { list?: { Path?: unknown; Name?: unknown }[] }
 const listedPaths = (l: Listing | undefined): string[] => (l?.list ?? []).map((e) => e.Path).filter((p): p is string => typeof p === 'string' && p !== '')
 const joinPath = (dir: string, name: string): string => (dir === '' ? name : `${dir}/${name}`)
+const parentOf = (path: string): string => (path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '')
+const isName = (name: unknown): name is string => typeof name === 'string' && name !== '' && name !== '.' && name !== '..' && !/[/\\]/.test(name)
 
 /** The vault path a request restores to, or null when it is not one Drive id and one name inside the vault. */
 function destinationOf(req: RestoreRequest | null | undefined): string | null {
   if (!req || typeof req.id !== 'string' || !DRIVE_ID.test(req.id)) return null
-  const { name, dir } = req
-  if (typeof name !== 'string' || name === '' || name === '.' || name === '..' || /[/\\]/.test(name)) return null
-  return isVaultPath(dir) ? joinPath(dir, name) : null
+  if (!isName(req.name) || !isVaultPath(req.dir)) return null
+  return joinPath(req.dir, req.name)
 }
 
 /** Throws the caller's refusal (a fixed sentence of RESTORE_REFUSAL, which screenError lets through). */
@@ -95,16 +100,34 @@ function refuse(why: string | null): void {
   if (why) throw new Error(why)
 }
 
+/** A step after the restore is done (telling others about it): its failure must not make a restore that happened look failed. */
+async function quietly(step: () => unknown): Promise<void> {
+  try {
+    await step()
+  } catch {
+    // The restore stands; only the news of it was lost.
+  }
+}
+
 /** The restore under way. */
 type Run = {
   rc: RcCaller
+  /** rclone for every call on the way to the copy: it refuses once stop() was asked. */
+  ask: RcCaller
   running: TrashRunning
   /** The vault path restored to (it changes when a file is restored under a free name). */
   path: string
+  /** A folder restore that goes on from its marker. */
+  resume: boolean
   jobid?: number
   stopping: boolean
   /** Settles once the restore has ended, however it ended. */
   ended: Promise<void>
+}
+
+/** Throws RESTORE_ERROR.stopped once stop() was asked: from then on nothing more goes out towards a copy. */
+function halt(run: Run): void {
+  if (run.stopping) throw new TrashError(RESTORE_ERROR.stopped)
 }
 
 /** Restores one thing at a time out of the Drive trash. Emits 'update' with `{ running: TrashRunning | null }`. */
@@ -128,20 +151,38 @@ export class TrashRestorer extends EventEmitter {
     let run: Run | undefined
     let ended = (): void => undefined
     try {
-      const dest = destinationOf(req)
+      let dest = destinationOf(req)
       if (dest === null) throw new TrashError(RESTORE_ERROR.badRequest)
       if (this.current) throw new Error(RESTORE_REFUSAL.running)
+      let name = req.name
+      let resume = false
+      if (req.isDir === true) {
+        const marker = this.deps.log.recent().restoring
+        // One folder restore cut short at a time: another one would write over its marker.
+        if (marker && marker.id !== req.id) throw new TrashError(markerBusyText(marker.name))
+        if (marker) {
+          // The restore that was cut short goes on where it went, whatever place and name the request carries.
+          if (marker.path === '' || !isVaultPath(marker.path) || !isName(marker.name)) throw new TrashError(RESTORE_ERROR.badRequest)
+          dest = marker.path
+          name = marker.name
+          resume = true
+        }
+      }
       refuse(this.deps.refusal(dest))
-      run = {
-        rc: this.deps.rc(),
-        running: { id: req.id, name: req.name, isDir: req.isDir },
+      const rc = this.deps.rc()
+      const started: Run = {
+        rc,
+        ask: (path, params) => (started.stopping ? Promise.reject(new TrashError(RESTORE_ERROR.stopped)) : rc(path, params)),
+        running: { id: req.id, name, isDir: req.isDir },
         path: dest,
+        resume,
         stopping: false,
         ended: new Promise<void>((resolve) => (ended = resolve))
       }
+      run = started
       this.current = run
       this.update()
-      const src = await this.vouchedSource(run.rc, req)
+      const src = await this.vouchedSource(run.ask, req)
       return await (req.isDir ? this.restoreDir(run, src, req) : this.restoreFile(run, src, req))
     } catch (e) {
       throw screenError(e)
@@ -183,82 +224,122 @@ export class TrashRestorer extends EventEmitter {
   }
 
   private async restoreFile(run: Run, src: TrashSource, req: RestoreRequest): Promise<RestoreResult> {
-    const { rc } = run
-    let name = req.name
-    let dest = run.path
-    if (await liveItem(rc, src.vaultRemote, dest)) {
-      const suggested = await this.freeName(rc, src.vaultRemote, req.dir, name)
-      if (!req.rename) return { result: 'exists', path: dest, suggested }
-      name = suggested
-      dest = joinPath(req.dir, name)
-      refuse(this.deps.refusal(dest))
-      run.path = dest
+    const { ask } = run
+    const vault = src.vaultRemote
+    // Every free name is made from the name the file had: after 'a (되살림).txt' comes 'a (되살림 2).txt'.
+    const freeName = (): Promise<string> => this.freeName(ask, vault, req.dir, req.name)
+    if (await this.occupied(ask, vault, run.path)) {
+      const suggested = await freeName()
+      if (!req.rename) return { result: 'exists', path: run.path, suggested }
+      const renamed = joinPath(req.dir, suggested)
+      refuse(this.deps.refusal(renamed))
+      run.path = renamed
+      run.running = { ...run.running, name: suggested }
+      this.update()
     }
+    const dest = run.path
+    const name = run.running.name
     const protectedRemotes = await this.deps.protectedRemotes()
-    const encPath = await this.encode(rc, src.vaultRemote, dest)
+    const encPath = await this.encode(ask, vault, dest)
     const cmd = buildTrashRestoreFile({ ...src, fileId: req.id, encPath, protectedRemotes })
     // A copyid overwrites what is there: this look is the last call before it is sent, and nothing is awaited between.
-    if (await liveItem(rc, src.vaultRemote, dest)) return { result: 'exists', path: dest, suggested: await this.freeName(rc, src.vaultRemote, req.dir, name) }
-    await this.copy(run, cmd)
-    const copied = await liveItem(rc, src.vaultRemote, dest)
-    if (!copied || copied.isDir || (req.size !== undefined && copied.size !== req.size)) throw new TrashError(RESTORE_ERROR.notVerified)
-    await this.deps.forget(req.dir)
-    this.deps.log.remove(req.id)
-    this.deps.appLog(`보관함 되살림: ${dest} (파일)`)
+    if (await this.occupied(ask, vault, dest)) return { result: 'exists', path: dest, suggested: await freeName() }
+    const outcome = await this.copy(run, cmd)
+    // Stopped while it was waited for, the copy may still have been made (the place was free right before it was
+    // sent): one look tells which.
+    const copied = await liveItem(run.rc, vault, dest).catch((e: unknown) => {
+      if (outcome === 'stopped') return null
+      throw e
+    })
+    if (!copied || copied.isDir || (req.size !== undefined && copied.size !== req.size)) {
+      throw new TrashError(outcome === 'stopped' ? RESTORE_ERROR.stopped : RESTORE_ERROR.notVerified)
+    }
+    await quietly(() => this.deps.forget(req.dir))
+    await quietly(() => this.deps.log.remove(req.id))
+    await quietly(() => this.deps.appLog(`보관함 되살림: ${dest} (파일)`))
     return { result: 'restored', path: dest, name }
   }
 
   private async restoreDir(run: Run, src: TrashSource, req: RestoreRequest): Promise<RestoreResult> {
-    const { rc } = run
-    const { id, name, dir } = req
+    const { ask } = run
+    const vault = src.vaultRemote
+    const { id } = req
     const dest = run.path
-    const resume = this.deps.log.recent().restoring?.id === id
-    if (!resume && (await liveItem(rc, src.vaultRemote, dest))) throw new TrashError(dirExistsText(name))
+    const name = run.running.name
+    const dir = parentOf(dest)
+    if (!run.resume && (await this.occupied(ask, vault, dest))) throw new TrashError(dirExistsText(name))
     // What must be in the vault afterwards: every file under the trashed folder, by its path inside it.
-    const inTrash = await rc<Listing>('operations/list', { fs: trashViewFs({ ...src, dirId: id, trashed: true }), remote: '', opt: RECURSIVE_FILES })
+    const inTrash = await ask<Listing>('operations/list', { fs: trashViewFs({ ...src, dirId: id, trashed: true }), remote: '', opt: RECURSIVE_FILES })
     const files = [...new Set(listedPaths(inTrash))]
     const total = files.length
-    this.deps.log.setRestoring({ id, path: dest, name, at: (this.deps.now ?? Date.now)() })
     run.running = { ...run.running, done: 0, total }
     this.update()
     const protectedRemotes = await this.deps.protectedRemotes()
-    const encPath = await this.encode(rc, src.vaultRemote, dest)
+    const encPath = await this.encode(ask, vault, dest)
     const group = `trash-restore-${++folderRuns}`
     const cmd = buildTrashRestoreDir({ ...src, dirId: id, encPath, protectedRemotes, group })
-    await this.copy(run, cmd, async () => {
-      // Files copied so far; a count that can not be read leaves the number as it was.
-      const stats = await rc<{ transfers?: unknown }>('core/stats', { group }).catch(() => undefined)
-      const done = stats?.transfers
-      if (typeof done !== 'number' || !Number.isFinite(done) || done === run.running.done) return
-      run.running = { ...run.running, done }
-      this.update()
+    const outcome = await this.copy(run, cmd, {
+      // Written once the command is ready, right before it is sent: a copy that never went out leaves no marker.
+      beforeSend: () => this.deps.log.setRestoring({ id, path: dest, name, at: (this.deps.now ?? Date.now)() }),
+      onTick: async () => {
+        // Files copied so far; a count that can not be read leaves the number as it was.
+        const stats = await run.rc<{ transfers?: unknown }>('core/stats', { group }).catch(() => undefined)
+        const done = stats?.transfers
+        if (typeof done !== 'number' || !Number.isFinite(done) || done === run.running.done) return
+        run.running = { ...run.running, done }
+        this.update()
+      }
     })
+    if (outcome === 'stopped') throw new TrashError(RESTORE_ERROR.stopped)
     let found = 0
     if (total === 0) {
-      if (!(await liveItem(rc, src.vaultRemote, dest))?.isDir) throw new TrashError(RESTORE_ERROR.notVerified)
+      if (!(await liveItem(run.rc, vault, dest))?.isDir) throw new TrashError(RESTORE_ERROR.notVerified)
     } else {
       // rclone gives each Path from the root of the fs: the folder's own path comes first.
-      const inVault = new Set(listedPaths(await rc<Listing>('operations/list', { fs: `${src.vaultRemote}:`, remote: dest, opt: RECURSIVE_FILES })))
+      const inVault = new Set(listedPaths(await run.rc<Listing>('operations/list', { fs: `${vault}:`, remote: dest, opt: RECURSIVE_FILES })))
       found = files.filter((f) => inVault.has(`${dest}/${f}`)).length
     }
     if (found < total) {
-      await this.deps.forget(dir)
+      await quietly(() => this.deps.forget(dir))
       return { result: 'partial', path: dest, done: found, total }
     }
-    this.deps.log.setRestoring(null)
-    this.deps.log.remove(id)
-    await this.deps.forget(dir)
-    this.deps.appLog(`보관함 되살림: ${dest} (폴더)`)
+    await quietly(() => this.deps.log.setRestoring(null))
+    await quietly(() => this.deps.log.remove(id))
+    await quietly(() => this.deps.forget(dir))
+    await quietly(() => this.deps.appLog(`보관함 되살림: ${dest} (폴더)`))
     return { result: 'restored', path: dest, name, files: total }
   }
 
-  /** Sends the copy and waits for its end. Nothing is sent once stop() was asked. */
-  private async copy(run: Run, cmd: RcCommand, onTick?: () => Promise<void>): Promise<void> {
-    if (run.stopping) throw new TrashError(RESTORE_ERROR.stopped)
+  /**
+   * Sends the copy and waits for its end: 'done', or 'stopped' when stop() ended the wait. Nothing is sent once stop()
+   * was asked; `beforeSend` runs right before the send, with nothing awaited between. When the job's end can no longer
+   * be followed (a poll failed), the job is stopped as well as can be before the error goes on: a later attempt must
+   * not run beside it. Throws rclone's reason (screened) when the copy failed.
+   */
+  private async copy(run: Run, cmd: RcCommand, o: { beforeSend?: () => void; onTick?: () => Promise<void> } = {}): Promise<'done' | 'stopped'> {
+    halt(run)
+    o.beforeSend?.()
     const { jobid } = await run.rc<{ jobid: number }>(cmd.path, cmd.params)
     run.jobid = jobid
-    const st = await waitJob(run.rc, jobid, { pollMs: this.deps.pollMs ?? POLL_MS, shouldStop: () => run.stopping, onTick })
-    if (!st.success) throw new TrashError(run.stopping ? RESTORE_ERROR.stopped : restoreReason(st.error))
+    let st: JobStatus & { stopped: boolean }
+    try {
+      st = await waitJob(run.rc, jobid, { pollMs: this.deps.pollMs ?? POLL_MS, shouldStop: () => run.stopping, onTick: o.onTick })
+    } catch (e) {
+      await run.rc('job/stop', { jobid }).catch(() => undefined)
+      throw e
+    }
+    if (st.success) return 'done'
+    if (run.stopping) return 'stopped'
+    throw new TrashError(restoreReason(st.error))
+  }
+
+  /**
+   * Whether anything is at this vault path now. Only rclone's `item: null` counts as free: this is the look that keeps a
+   * copy from overwriting, so an item without an id, or an answer without an item, counts as there.
+   */
+  private async occupied(rc: RcCaller, vaultRemote: string, path: string): Promise<boolean> {
+    const answer = await rc<{ item?: unknown }>('operations/stat', { fs: `${vaultRemote}:`, remote: path })
+    return answer?.item !== null
   }
 
   /** The encrypted form of a vault path, as the vault remote gives it. */
@@ -276,7 +357,15 @@ export class TrashRestorer extends EventEmitter {
     return restoreName(name, (answer?.list ?? []).map((e) => e.Name).filter((n): n is string => typeof n === 'string'))
   }
 
+  /** Tells each listener on its own: one that throws (a window that is gone) must not change a restore's outcome or keep the others from hearing. */
   private update(): void {
-    this.emit('update', { running: this.running() })
+    const payload = { running: this.running() }
+    for (const listener of this.rawListeners('update')) {
+      try {
+        Reflect.apply(listener, this, [payload])
+      } catch {
+        // What runs is what it is; a listener's failure changes nothing about it.
+      }
+    }
   }
 }
