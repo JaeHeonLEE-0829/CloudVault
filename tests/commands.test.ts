@@ -4,12 +4,16 @@ import {
   buildCheck,
   buildCopy,
   buildCopyFile,
+  buildEncode,
   buildMkdir,
+  buildTrashRestoreDir,
+  buildTrashRestoreFile,
   buildVaultDeleteFile,
   buildVaultPurge,
   computeProtected,
   ProtectedRemoteError,
-  remoteOf
+  remoteOf,
+  trashViewFs
 } from '../src/main/rclone/commands'
 
 describe('remoteOf', () => {
@@ -176,5 +180,66 @@ describe('computeProtected', () => {
     expect(p.sort()).toEqual(['mega', 'megaalias', 'megacrypt', 'megadav', 'old', 'uni'].sort())
     expect(p).not.toContain('gdrive')
     expect(p).not.toContain('gcrypt')
+  })
+})
+
+describe('trash restore commands', () => {
+  const src = { vaultRemote: 'gcrypt', driveRemote: 'gdrive', vaultFolder: 'vault' }
+  const ID = '1AbC_def-123'
+
+  it('names one Drive folder by its id, as the trash sees it or as the vault has it', () => {
+    expect(trashViewFs({ ...src, dirId: ID, trashed: true })).toBe('gcrypt,remote="gdrive,trashed_only,root_folder_id=1AbC_def-123:":')
+    expect(trashViewFs({ ...src, dirId: ID, trashed: false })).toBe('gcrypt,remote="gdrive,root_folder_id=1AbC_def-123:":')
+  })
+  it('asks the vault remote for encrypted paths', () => {
+    expect(buildEncode({ vaultRemote: 'gcrypt', paths: ['사진/a.txt', 'b'] })).toEqual({ path: 'backend/command', params: { command: 'encode', fs: 'gcrypt:', arg: ['사진/a.txt', 'b'] } })
+  })
+  it('restores one file by its id into the vault folder of the Drive remote', () => {
+    expect(buildTrashRestoreFile({ ...src, fileId: ID, encPath: 'aaa/bbb', protectedRemotes: ['mega'] })).toEqual({
+      path: 'backend/command',
+      params: { command: 'copyid', fs: 'gdrive:', arg: [ID, 'gdrive:vault/aaa/bbb'], _async: true }
+    })
+  })
+  it('restores one folder by its id, leaving files that exist alone', () => {
+    const cmd = buildTrashRestoreDir({ ...src, dirId: ID, encPath: 'aaa', protectedRemotes: ['mega'], group: 'g1' })
+    expect(cmd).toEqual({
+      path: 'sync/copy',
+      params: {
+        srcFs: 'gdrive,trashed_only,server_side_across_configs,root_folder_id=1AbC_def-123:',
+        dstFs: 'gdrive,server_side_across_configs:vault/aaa',
+        createEmptySrcDirs: true, _async: true, _group: 'g1',
+        _config: { IgnoreExisting: true, Transfers: 4, Checkers: 8, LowLevelRetries: 20 }
+      }
+    })
+    expect('_group' in buildTrashRestoreDir({ ...src, dirId: ID, encPath: 'aaa', protectedRemotes: [] }).params).toBe(false)
+  })
+  it('refuses anything that could reach outside the vault folder or break the fs string', () => {
+    const file = (o: object) => () => buildTrashRestoreFile({ ...src, fileId: ID, encPath: 'aaa', protectedRemotes: ['mega'], ...o })
+    const dir = (o: object) => () => buildTrashRestoreDir({ ...src, dirId: ID, encPath: 'aaa', protectedRemotes: ['mega'], ...o })
+    const view = (o: object) => () => trashViewFs({ ...src, dirId: ID, trashed: true, ...o })
+    for (const bad of ['', 'a,b', 'a"b', 'a:b', 'a/b', 'short', '1AbC_def-123:', '../1AbC_def-123']) {
+      expect(file({ fileId: bad })).toThrow(ProtectedRemoteError)
+      expect(dir({ dirId: bad })).toThrow(ProtectedRemoteError)
+      expect(view({ dirId: bad })).toThrow(ProtectedRemoteError)
+    }
+    for (const bad of ['', '..', 'a/../b', '/a', 'a/', 'a\\b', 'a//b']) {
+      expect(file({ encPath: bad })).toThrow(ProtectedRemoteError)
+      expect(dir({ encPath: bad })).toThrow(ProtectedRemoteError)
+      expect(file({ vaultFolder: bad })).toThrow(ProtectedRemoteError)
+      expect(dir({ vaultFolder: bad })).toThrow(ProtectedRemoteError)
+    }
+    for (const bad of ['', 'C', 'g,x', 'g"x', 'g:x', 'g/x', 'g\\x']) {
+      expect(file({ driveRemote: bad })).toThrow(ProtectedRemoteError)
+      expect(dir({ driveRemote: bad })).toThrow(ProtectedRemoteError)
+      expect(view({ driveRemote: bad })).toThrow(ProtectedRemoteError)
+      expect(view({ vaultRemote: bad })).toThrow(ProtectedRemoteError)
+      expect(() => buildEncode({ vaultRemote: bad, paths: ['a'] })).toThrow(ProtectedRemoteError)
+    }
+    expect(file({ driveRemote: 'gcrypt' })).toThrow(ProtectedRemoteError) // the two remotes must differ
+    expect(file({ driveRemote: 'mega' })).toThrow(ProtectedRemoteError) // protected
+    expect(dir({ driveRemote: 'MEGA' })).toThrow(ProtectedRemoteError)
+    expect(() => buildEncode({ vaultRemote: 'gcrypt', paths: [] })).toThrow(ProtectedRemoteError)
+    expect(() => buildEncode({ vaultRemote: 'gcrypt', paths: ['a', ''] })).toThrow(ProtectedRemoteError)
+    expect(() => buildEncode({ vaultRemote: 'gcrypt', paths: ['a/../b'] })).toThrow(ProtectedRemoteError)
   })
 })

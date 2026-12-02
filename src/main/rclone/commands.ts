@@ -3,6 +3,7 @@
 // and the only bulk transfer verb is sync/copy (never sync/sync or sync/move).
 // The single move that exists (buildStageMove) can only start from the app's own local staging folder.
 // Deletes exist only as buildVaultDeleteFile / buildVaultPurge: one path inside the vault remote, never its root.
+// Restores from the Drive trash exist only as buildTrashRestoreFile / buildTrashRestoreDir: into the vault folder of the wrapped Drive remote.
 import path from 'node:path'
 import { isVaultPath } from '../transfer/paths'
 
@@ -244,4 +245,76 @@ export function buildCheck(o: { srcFs: string; dstFs: string; download: boolean 
     _config: config
   }
   return { path: 'operations/check', params }
+}
+
+/** The vault's crypt remote and what it wraps: folder `vaultFolder` of the Google Drive remote `driveRemote`. */
+export type TrashSource = { vaultRemote: string; driveRemote: string; vaultFolder: string }
+
+const DRIVE_ID = /^[A-Za-z0-9_-]{8,}$/
+
+/** A plain remote name: not empty, nothing that breaks an fs string, and not a Windows drive letter. */
+function plainRemote(name: string, what: string): string {
+  if (!name || /[:/\,"]/.test(name)) {
+    throw new ProtectedRemoteError(`not a ${what} name: ${JSON.stringify(name)}`)
+  }
+  // A one-letter name passes the rule above, but rclone reads 'C:' as the local drive C:.
+  if (remoteOf(name + ':') !== name) throw new ProtectedRemoteError(`'${name}:' is not a ${what}`)
+  return name
+}
+
+/** A non-empty path inside a folder: no '..', no '.', no empty parts, no backslash. */
+function innerPath(p: string, what: string): string {
+  if (p === '' || !isVaultPath(p)) throw new ProtectedRemoteError(`not a ${what} inside the vault: ${JSON.stringify(p)}`)
+  return p
+}
+
+function driveId(id: string): string {
+  if (typeof id !== 'string' || !DRIVE_ID.test(id)) throw new ProtectedRemoteError(`not a Drive id: ${JSON.stringify(id)}`)
+  return id
+}
+
+/** The one guard of the four trash functions: checks the names and paths, returns the checked remote names and folder. */
+function trashGuard(o: TrashSource): TrashSource {
+  const vaultRemote = plainRemote(o.vaultRemote, 'vault remote')
+  const driveRemote = plainRemote(o.driveRemote, 'drive remote')
+  if (driveRemote === vaultRemote) throw new ProtectedRemoteError('the vault remote and the drive remote must differ')
+  return { vaultRemote, driveRemote, vaultFolder: innerPath(o.vaultFolder, 'vault folder') }
+}
+
+/** Read-only fs of ONE Drive folder, named by its id and seen through the vault's encryption: what is in the trash there (`trashed`), or what is in the vault now. */
+export function trashViewFs(o: TrashSource & { dirId: string; trashed: boolean }): string {
+  const g = trashGuard(o)
+  return `${g.vaultRemote},remote="${g.driveRemote},${o.trashed ? 'trashed_only,' : ''}root_folder_id=${driveId(o.dirId)}:":`
+}
+
+/** Asks the vault remote for the encrypted form of vault paths (read-only). The answer is `{ result: string[] }`, one per path. */
+export function buildEncode(o: { vaultRemote: string; paths: string[] }): RcCommand {
+  const vaultRemote = plainRemote(o.vaultRemote, 'vault remote')
+  if (o.paths.length === 0) throw new ProtectedRemoteError('no paths to encode')
+  const arg = o.paths.map((p) => innerPath(p, 'path'))
+  return { path: 'backend/command', params: { command: 'encode', fs: `${vaultRemote}:`, arg } }
+}
+
+/** Copies ONE file out of the trash, named by its Drive id, to an encrypted path inside the vault folder, inside Google. Overwrites what is there: the caller checks first. */
+export function buildTrashRestoreFile(o: TrashSource & { fileId: string; encPath: string; protectedRemotes: string[] }): RcCommand {
+  const g = trashGuard(o)
+  const dst = `${g.driveRemote}:${g.vaultFolder}/${innerPath(o.encPath, 'path')}`
+  assertWritable(dst, o.protectedRemotes)
+  return { path: 'backend/command', params: { command: 'copyid', fs: `${g.driveRemote}:`, arg: [driveId(o.fileId), dst], _async: true } }
+}
+
+/** Copies one trashed folder, named by its Drive id, with everything in it to an encrypted path inside the vault folder, inside Google. Files that exist are left as they are. */
+export function buildTrashRestoreDir(o: TrashSource & { dirId: string; encPath: string; protectedRemotes: string[]; group?: string }): RcCommand {
+  const g = trashGuard(o)
+  const dstFs = `${g.driveRemote},server_side_across_configs:${g.vaultFolder}/${innerPath(o.encPath, 'path')}`
+  assertWritable(dstFs, o.protectedRemotes)
+  const params: Record<string, unknown> = {
+    srcFs: `${g.driveRemote},trashed_only,server_side_across_configs,root_folder_id=${driveId(o.dirId)}:`,
+    dstFs,
+    createEmptySrcDirs: true,
+    _async: true,
+    _config: { IgnoreExisting: true, Transfers: 4, Checkers: 8, LowLevelRetries: 20 }
+  }
+  if (o.group) params._group = o.group
+  return { path: 'sync/copy', params }
 }
