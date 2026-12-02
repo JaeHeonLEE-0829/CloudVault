@@ -342,6 +342,8 @@ async function vaultList(vaultDir: string): Promise<VaultEntry[]> {
 const nfd = (s: string): string => s.normalize('NFD')
 const nfc = (s: string): string => s.normalize('NFC')
 
+const MiB = 1024 * 1024
+
 describe('transfer queue', () => {
   it('uploads a dropped folder and counts what it sent', async () => {
     const root = path.join(tmp, 'pc1')
@@ -1663,6 +1665,38 @@ describe('transfer queue', () => {
     // What was sent stays; the big file did not arrive, and the removed batch never ran.
     expect(await vaultEntries('up50')).toEqual(['album/', 'album/photo1.jpg', 'album/photo2.jpg', 'album/photo3.jpg'])
     expect(notified.map((b) => [b.id, b.status])).toEqual([[running.id, 'cancelled']])
+  }, 60000)
+
+  it('cancelling a batch during its content check stops the cryptcheck job', async () => {
+    // Four 16 MiB files that the vault holds with the same content at another date: compared one at a time.
+    const folder = path.join(tmp, 'pc73', 'videos')
+    for (let i = 1; i <= 4; i++) {
+      const file = put(path.join(folder, `clip${i}.bin`), Buffer.alloc(16 * MiB, i), FIXED)
+      await fx.toVault(file, `up73/videos/clip${i}.bin`)
+      fs.utimesSync(file, OLD, OLD)
+    }
+    const commandJobs: number[] = []
+    const stops: number[] = []
+    const rc = (async (p: string, params?: Record<string, unknown>) => {
+      if (p === 'job/stop') stops.push(params!.jobid as number)
+      const r = await fx.daemon.rc(p, params)
+      if (p === 'core/command') commandJobs.push((r as { jobid: number }).jobid)
+      return r
+    }) as RcCaller
+    const { q } = newQueue('q73', { rc: () => rc, check: cryptcheckChecker(rc, path.join(tmp, 'q73-tmp'), { pollMs: 20 }) })
+    q.start()
+    const [b] = q.enqueueUpload([folder], 'up73')
+    await waitFor(q, b.id, (x) => x.status === 'scanning' && (x.checking?.done ?? 0) >= 1)
+
+    q.cancel(b.id)
+
+    expect((await settled(q, b.id)).status).toBe('cancelled')
+    await until(() => stops.includes(commandJobs[0]), 'job/stop of the content check', 5000)
+    // rclone ends the cryptcheck process shortly after job/stop.
+    const status = (): Promise<{ finished: boolean }> => fx.daemon.rc('job/status', { jobid: commandJobs[0] })
+    const end = Date.now() + 5000
+    while (!(await status()).finished && Date.now() < end) await new Promise((r) => setTimeout(r, 50))
+    expect((await status()).finished).toBe(true)
   }, 60000)
 
   it('cancelling a batch that waits for an answer ends it as cancelled and sends nothing', async () => {

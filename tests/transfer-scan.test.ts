@@ -5,9 +5,10 @@
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { RcloneDaemon } from '../src/main/rclone/daemon'
-import type { RcCaller } from '../src/main/rclone/client'
+import { RcError, type RcCaller } from '../src/main/rclone/client'
 import * as setup from '../src/main/setup'
 import {
+  ONE_AT_A_TIME_BYTES,
   cryptcheckChecker,
   pairKey,
   scanBatch,
@@ -102,6 +103,20 @@ function recordingChecker(): { checker: ContentChecker; asked: ContentPair[][] }
     return real(localRoot, vaultRoot, pairs, onProgress)
   }
   return { checker, asked }
+}
+
+const MiB = 1024 * 1024
+
+/** Four 16 MiB files of other bytes in `dir` and the same in the vault folder `vaultDir`, the PC copies dated OLD. */
+async function bigFiles(dir: string, vaultDir: string): Promise<ContentPair[]> {
+  const pairs: ContentPair[] = []
+  for (let i = 1; i <= 4; i++) {
+    put(path.join(dir, `big${i}.bin`), Buffer.alloc(16 * MiB, i))
+    pairs.push({ local: `big${i}.bin`, vault: `big${i}.bin`, size: 16 * MiB })
+  }
+  await daemon.rc('sync/copy', { srcFs: dir, dstFs: `gcrypt:${vaultDir}` })
+  for (const p of pairs) fs.utimesSync(path.join(dir, p.local), OLD, OLD)
+  return pairs
 }
 
 describe('pre-transfer scan', () => {
@@ -567,7 +582,7 @@ describe('pre-transfer scan', () => {
     ])
     expect(sorted(up.newFiles)).toEqual(['fresh.txt', 'other.txt'])
     expect(sorted(up.identical)).toEqual(['same.txt', 'there.txt'])
-    expect(asked).toEqual([[{ local: 'same.txt', vault: 'same.txt' }]])
+    expect(asked).toEqual([[{ local: 'same.txt', vault: 'same.txt', size: 12 }]])
     // Whether the folder is there is still asked from the top of the vault; it is listed by the batch's string.
     expect(vaultSide(0)).toEqual([
       ['operations/stat', 'gcrypt:'],
@@ -610,13 +625,16 @@ describe('content check', () => {
       return daemon.rc(p, params)
     }) as RcCaller
 
-    const same = await cryptcheckChecker(rc, tmpDir)(dir, 'gcrypt:t12', [{ local: 'x.txt', vault: 'x.txt' }])
+    const same = await cryptcheckChecker(rc, tmpDir)(dir, 'gcrypt:t12', [{ local: 'x.txt', vault: 'x.txt', size: 7 }])
 
     expect(same).toEqual(new Set(['x.txt']))
     expect(commands).toHaveLength(1)
     expect(commands[0].command).toBe('cryptcheck')
+    expect(commands[0]._async).toBe(true)
     const arg = commands[0].arg as string[]
     expect(arg.slice(0, 3)).toEqual([dir, 'gcrypt:t12', '--one-way'])
+    // A small file: rclone's own number of checkers.
+    expect(arg).not.toContain('--checkers')
     const config = arg[arg.indexOf('--config') + 1]
     expect(path.dirname(path.resolve(config))).toBe(path.resolve(tmpDir))
     expect(path.resolve(config).toLowerCase()).not.toBe(path.resolve(conf).toLowerCase())
@@ -633,7 +651,7 @@ describe('content check', () => {
       return daemon.rc(p, params)
     }) as RcCaller
     await expect(
-      cryptcheckChecker(failing, tmpDir)(dir, 'gcrypt:t12', [{ local: 'x.txt', vault: 'x.txt' }])
+      cryptcheckChecker(failing, tmpDir)(dir, 'gcrypt:t12', [{ local: 'x.txt', vault: 'x.txt', size: 7 }])
     ).rejects.toThrow('rclone went away')
     expect(fs.readdirSync(tmpDir)).toEqual([])
   }, 60000)
@@ -645,12 +663,47 @@ describe('content check', () => {
     fs.mkdirSync(tmpDir)
 
     await expect(
-      cryptcheckChecker(daemon.rc, tmpDir)(dir, 'nosuchremote:t13', [{ local: 'x.txt', vault: 'x.txt' }])
+      cryptcheckChecker(daemon.rc, tmpDir)(dir, 'nosuchremote:t13', [{ local: 'x.txt', vault: 'x.txt', size: 1 }])
     ).rejects.toThrow(/nosuchremote/)
     expect(fs.readdirSync(tmpDir)).toEqual([])
   }, 60000)
 
-  it('a long list is checked in several rclone runs that report progress and add up', async () => {
+  it('files of 16 MiB and more are compared one at a time, in a run after the smaller ones', async () => {
+    // The files themselves are small: the sizes of the pairs split them.
+    const dir = path.join(tmp, 't22')
+    const pairs = [
+      { local: 'big1.bin', vault: 'big1.bin', size: 16 * MiB },
+      { local: 'small.txt', vault: 'small.txt', size: 10 },
+      { local: 'edge.txt', vault: 'edge.txt', size: 16 * MiB - 1 },
+      { local: 'big2.bin', vault: 'big2.bin', size: 20 * MiB }
+    ]
+    for (const p of pairs) put(path.join(dir, p.local), `content of ${p.local}`)
+    await daemon.rc('sync/copy', { srcFs: dir, dstFs: 'gcrypt:t22' })
+    // Each run's flags, and its file list as it is when the run starts.
+    const runs: { arg: string[]; listed: string[] }[] = []
+    const rc = (async (p: string, params?: Record<string, unknown>) => {
+      if (p === 'core/command') {
+        const arg = params!.arg as string[]
+        const list = fs.readFileSync(arg[arg.indexOf('--files-from-raw') + 1], 'utf8')
+        runs.push({ arg, listed: list.split('\n').filter(Boolean).sort() })
+      }
+      return daemon.rc(p, params)
+    }) as RcCaller
+
+    const same = await cryptcheckChecker(rc, checkTmp)(dir, 'gcrypt:t22', pairs)
+
+    expect(same).toEqual(new Set(['big1.bin', 'small.txt', 'edge.txt', 'big2.bin']))
+    expect(runs.map((r) => r.listed)).toEqual([
+      ['edge.txt', 'small.txt'],
+      ['big1.bin', 'big2.bin']
+    ])
+    expect(runs[0].arg).not.toContain('--checkers')
+    const i = runs[1].arg.indexOf('--checkers')
+    expect(runs[1].arg.slice(i, i + 2)).toEqual(['--checkers', '1'])
+    expect(ONE_AT_A_TIME_BYTES).toBe(16 * 1024 * 1024)
+  }, 60000)
+
+  it('a long list is checked in one run, and its progress rises as files finish and ends at the total', async () => {
     const dir = path.join(tmp, 't15')
     const rels: string[] = []
     for (let i = 0; i < 250; i++) {
@@ -668,16 +721,138 @@ describe('content check', () => {
     }) as RcCaller
     const progress: number[] = []
 
-    const pairs = rels.map((rel) => ({ local: rel, vault: rel }))
+    const pairs = rels.map((rel) => ({ local: rel, vault: rel, size: fs.statSync(path.join(dir, rel)).size }))
 
     const same = await cryptcheckChecker(rc, checkTmp)(dir, 'gcrypt:t15', pairs, (done) => progress.push(done))
 
     expect(same.size).toBe(249)
     expect(same.has('many/f7.txt')).toBe(false)
-    expect(same.has('many/f249.txt')).toBe(true)
-    expect(runs).toBeGreaterThan(1)
-    expect(progress).toHaveLength(runs)
+    expect(runs).toBe(1)
     expect(progress.at(-1)).toBe(250)
     expect(progress).toEqual([...progress].sort((x, y) => x - y))
   }, 90000)
+
+  it('while big files are compared, progress rises file by file', async () => {
+    const dir = path.join(tmp, 't23')
+    const pairs = await bigFiles(dir, 't23')
+    const progress: number[] = []
+
+    const same = await cryptcheckChecker(daemon.rc, checkTmp, { pollMs: 20 })(dir, 'gcrypt:t23', pairs, (done) =>
+      progress.push(done)
+    )
+
+    expect(same.size).toBe(4)
+    expect(progress.at(-1)).toBe(4)
+    expect(progress.some((d) => d > 0 && d < 4)).toBe(true)
+    expect(progress).toEqual([...progress].sort((x, y) => x - y))
+  }, 60000)
+
+  it('shouldStop stops the cryptcheck job: job/stop is sent, the job ends, the check rejects and leaves no temporary file', async () => {
+    const dir = path.join(tmp, 't24')
+    const pairs = await bigFiles(dir, 't24')
+    const tmpDir = path.join(tmp, 't24-tmp')
+    fs.mkdirSync(tmpDir)
+    let started: { jobid: number } | undefined
+    const stops: unknown[] = []
+    const rc = (async (p: string, params?: Record<string, unknown>) => {
+      if (p === 'job/stop') stops.push(params!.jobid)
+      const r = await daemon.rc(p, params)
+      if (p === 'core/command') started = r
+      return r
+    }) as RcCaller
+    // Stopped as soon as the first file is done.
+    let stop = false
+
+    const check = cryptcheckChecker(rc, tmpDir, { pollMs: 20 })(
+      dir,
+      'gcrypt:t24',
+      pairs,
+      (done) => {
+        if (done >= 1) stop = true
+      },
+      () => stop
+    )
+
+    await expect(check).rejects.toThrow('같은 파일인지 비교를 멈췄습니다.')
+    expect(stops).toEqual([started!.jobid])
+    expect((await daemon.rc<{ finished: boolean }>('job/status', { jobid: started!.jobid })).finished).toBe(true)
+    expect(fs.readdirSync(tmpDir)).toEqual([])
+  }, 60000)
+
+  it('a check that has to stop sends no job/stop when the job under its number is another rclone process', async () => {
+    const dir = path.join(tmp, 't27')
+    const pairs = await bigFiles(dir, 't27')
+    const tmpDir = path.join(tmp, 't27-tmp')
+    fs.mkdirSync(tmpDir)
+    let stop = false
+    const stops: unknown[] = []
+    /** Whether the job was really still running at each status read after the check had to stop. */
+    const runningWhenStopping: boolean[] = []
+    const rc = (async (p: string, params?: Record<string, unknown>) => {
+      if (p === 'job/stop') stops.push(params!.jobid)
+      const r = await daemon.rc(p, params)
+      if (p !== 'job/status' || !stop) return r
+      runningWhenStopping.push(!(r as { finished: boolean }).finished)
+      // From now on another rclone process answers: the job under that number is not the check's.
+      return { ...r, executeId: 'another' }
+    }) as RcCaller
+
+    const check = cryptcheckChecker(rc, tmpDir, { pollMs: 20 })(
+      dir,
+      'gcrypt:t27',
+      pairs,
+      (done) => {
+        if (done >= 1) stop = true
+      },
+      () => stop
+    )
+
+    await expect(check).rejects.toThrow('같은 파일인지 비교를 멈췄습니다.')
+    expect(stops).toEqual([])
+    expect(runningWhenStopping[0]).toBe(true)
+  }, 60000)
+
+  it('a check whose job the answering rclone does not have fails with the restart sentence', async () => {
+    const dir = path.join(tmp, 't25')
+    put(path.join(dir, 'x.txt'), 'x marks', OLD)
+    await inVault('t25/x.txt', 'x marks')
+    const tmpDir = path.join(tmp, 't25-tmp')
+    fs.mkdirSync(tmpDir)
+    const restarted: RcCaller[] = [
+      // It has no job of that number.
+      (async (p: string, params?: Record<string, unknown>) => {
+        if (p === 'job/status') throw new RcError('job not found', 500, 'job/status')
+        return daemon.rc(p, params)
+      }) as RcCaller,
+      // The job of that number belongs to another rclone process.
+      (async (p: string, params?: Record<string, unknown>) => {
+        const r = await daemon.rc(p, params)
+        return p === 'job/status' ? { ...r, executeId: 'another' } : r
+      }) as RcCaller
+    ]
+
+    for (const rc of restarted) {
+      await expect(
+        cryptcheckChecker(rc, tmpDir)(dir, 'gcrypt:t25', [{ local: 'x.txt', vault: 'x.txt', size: 7 }])
+      ).rejects.toThrow('같은 파일인지 비교하지 못했습니다: rclone 이 다시 시작되었습니다.')
+      expect(fs.readdirSync(tmpDir)).toEqual([])
+    }
+  }, 60000)
+
+  it('progress reaches the total even for a pair spelled differently on each side', async () => {
+    const dir = path.join(tmp, 't26')
+    put(path.join(dir, 'Report.TXT'), 'quarterly report', OLD)
+    await inVault('t26/report.txt', 'quarterly report')
+    const progress: number[] = []
+
+    const same = await cryptcheckChecker(daemon.rc, checkTmp)(
+      dir,
+      'gcrypt:t26',
+      [{ local: 'Report.TXT', vault: 'report.txt', size: 16 }],
+      (done) => progress.push(done)
+    )
+
+    expect(same).toEqual(new Set(['Report.TXT']))
+    expect(progress.at(-1)).toBe(1)
+  }, 60000)
 })

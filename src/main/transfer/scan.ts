@@ -1,11 +1,13 @@
 // Pre-transfer scan: pairs the files being sent with what the receiving side already holds, and sorts each
 // one into new / identical / conflict. Read-only: it lists and stats through rclone and, for files whose
 // size matches but whose time does not, runs `rclone cryptcheck`, which reads only the vault file's header.
+// That comparison is an rclone job followed file by file: files of 16 MiB and more are compared one at a
+// time after the smaller ones, and the job is stopped when its batch has to stop.
 import { randomBytes } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { joinFs } from '../rclone/commands'
-import type { RcCaller } from '../rclone/client'
+import { RcError, sleep, type JobStatus, type RcCaller } from '../rclone/client'
 import type { TransferBatch } from '../../shared/types'
 
 /**
@@ -35,15 +37,23 @@ export type ScanResult = {
   totalBytes: number
 }
 
-/** One file on each side, relative to `localRoot` / `vaultRoot`, each named as it is on its side. */
-export type ContentPair = { local: string; vault: string }
+/**
+ * One file on each side, relative to `localRoot` / `vaultRoot`, each named as it is on its side. `size`: the
+ * sending side's size (only files of the same size on both sides are compared).
+ */
+export type ContentPair = { local: string; vault: string; size: number }
 
-/** Returns the `local` paths whose content equals the paired vault file. */
+/**
+ * Returns the `local` paths whose content equals the paired vault file. `onProgress` gets the number of pairs
+ * compared so far, rising as files are done. Once `shouldStop` holds, the comparison is stopped and the check
+ * rejects.
+ */
 export type ContentChecker = (
   localRoot: string,
   vaultRoot: string,
   pairs: ContentPair[],
-  onProgress?: (done: number) => void
+  onProgress?: (done: number) => void,
+  shouldStop?: () => boolean
 ) => Promise<Set<string>>
 
 /** One side is always local Windows, so rclone pairs names after NFC normalization, ignoring letter case. */
@@ -57,8 +67,14 @@ type RcItem = { Path: string; Name: string; Size: number; ModTime: string; IsDir
 /** Files of the same size whose times differ by at most this much are the same file. */
 const SAME_TIME_MS = 1000
 
-/** Paths given to one cryptcheck run; progress is reported after each run. */
-const CHECK_CHUNK = 200
+/** Files of at least this size are compared one at a time, in a cryptcheck run after the smaller ones. */
+export const ONE_AT_A_TIME_BYTES = 16 * 1024 * 1024
+
+/** How often a content check reads its job's status and result file. */
+const CHECK_POLL_MS = 1000
+
+/** How long a stopped content check waits for its job to end. */
+const STOP_WAIT_MS = 2000
 
 const trimSlashes = (p: string): string => p.replace(/^\/+|\/+$/g, '')
 
@@ -183,6 +199,7 @@ function emptyFolders(picked: string, entries: RcItem[]): string[] {
 /**
  * `folderFs` names a vault folder (the upload's receiving folder, the download's sending folders): the app gives each
  * batch strings rclone has not seen before, so that a folder deleted and made again since is found as it is now.
+ * `shouldStop` goes to the content check: once it holds, the comparison stops and the scan rejects.
  */
 export async function scanBatch(
   rc: RcCaller,
@@ -190,7 +207,8 @@ export async function scanBatch(
   batch: TransferBatch,
   check: ContentChecker,
   onChecking?: (done: number, total: number) => void,
-  folderFs: (path: string) => string = (p) => joinFs(vaultRemote, p)
+  folderFs: (path: string) => string = (p) => joinFs(vaultRemote, p),
+  shouldStop?: () => boolean
 ): Promise<ScanResult> {
   const up = batch.direction === 'up'
   const dstFs = up ? folderFs(trimSlashes(batch.target)) : batch.target
@@ -296,7 +314,8 @@ export async function scanBatch(
       else if (!peer) result.newFiles.push(f.rel)
       else if (peer.size !== f.size) result.conflicts.push(f.rel)
       else if (Math.abs(Date.parse(peer.modTime) - Date.parse(f.modTime)) <= SAME_TIME_MS) result.identical.push(f.rel)
-      else pending.push({ rel: f.rel, pair: up ? { local: f.rel, vault: peer.rel } : { local: peer.rel, vault: f.rel } })
+      // `f` is the sending side's file in both directions.
+      else pending.push({ rel: f.rel, pair: { local: up ? f.rel : peer.rel, vault: up ? peer.rel : f.rel, size: f.size } })
     }
     return pending
   })
@@ -323,7 +342,7 @@ export async function scanBatch(
     const [localRoot, vaultRoot] = up ? [g.srcFs, g.dstFs] : [g.dstFs, g.srcFs]
     const offset = base
     const pairs = pending.map((p) => p.pair)
-    const same = await check(localRoot, vaultRoot, pairs, (done) => onChecking?.(offset + done, total))
+    const same = await check(localRoot, vaultRoot, pairs, (done) => onChecking?.(offset + done, total), shouldStop)
     for (const p of pending) (same.has(p.pair.local) ? result.identical : result.conflicts).push(p.rel)
     base += pending.length
   }
@@ -336,16 +355,66 @@ function lastLine(output: string | undefined): string {
   return line.replace(/^\d{4}\/\d\d\/\d\d \d\d:\d\d:\d\d /, '')
 }
 
+/** A content check's job: its number, and the rclone process that numbered it. */
+type Job = { jobid: number; executeId: string }
+
+const RESTARTED = '같은 파일인지 비교하지 못했습니다: rclone 이 다시 시작되었습니다.'
+
 /**
- * Compares content with `rclone cryptcheck`, run by the daemon as a separate process. That process gets a
- * temporary copy of the daemon's config through `--config`: without the flag it would read the user's own
- * rclone.conf, and with the real file it could rewrite it (token refresh). Every temporary file is removed.
+ * The status of a content check's job. When the rclone that answers does not have the job (it says there is no
+ * such job, or the job under that number belongs to another rclone process), rclone was started again. A read
+ * that simply fails throws its own error.
+ */
+async function jobStatus(rc: RcCaller, job: Job): Promise<JobStatus> {
+  let st: JobStatus
+  try {
+    st = await rc<JobStatus>('job/status', { jobid: job.jobid })
+  } catch (e) {
+    if (e instanceof RcError && /job not found/i.test(e.message)) throw new Error(RESTARTED)
+    throw e
+  }
+  if (st.executeId !== job.executeId) throw new Error(RESTARTED)
+  return st
+}
+
+/**
+ * Stops the job and waits a little for it to end, so that it lets go of its files. As the queue's stopJob does,
+ * job/stop is sent only once a status read shows the job is this rclone process's and still running: under that
+ * number the answering rclone may hold another process's job. A failed read sends nothing; a failed job/stop is
+ * ignored.
+ */
+async function stopJob(rc: RcCaller, job: Job): Promise<void> {
+  const st = await jobStatus(rc, job).catch(() => undefined)
+  if (!st || st.finished) return
+  await rc('job/stop', { jobid: job.jobid }).catch(() => undefined)
+  const end = Date.now() + STOP_WAIT_MS
+  for (;;) {
+    const now = await jobStatus(rc, job).catch(() => undefined)
+    if (!now || now.finished || Date.now() >= end) return
+    await sleep(100)
+  }
+}
+
+/**
+ * Compares content with `rclone cryptcheck`, run by the daemon as a separate process (an async job of
+ * core/command). That process gets a temporary copy of the daemon's config through `--config`: without the flag it
+ * would read the user's own rclone.conf, and with the real file it could rewrite it (token refresh). The temporary
+ * files are removed; one that a cryptcheck still running holds is left for the queue's next start().
+ *
+ * Files under ONE_AT_A_TIME_BYTES are compared first, by rclone's default number of checkers: for them fetching
+ * each vault file's header is most of the time, so several at once go faster. The others follow in a run of their
+ * own with `--checkers 1`: for them reading is most of the time, and a hard disk reads one file at a time faster.
+ *
+ * cryptcheck writes a line to its `--combined` file as each file is done. The job's status and that file are read
+ * every `pollMs` (default CHECK_POLL_MS), and each PC-side name seen there for the first time is one more pair
+ * done. Once `shouldStop` holds, the job is stopped and the check rejects.
  *
  * The file list holds both names of each pair, and `--ignore-case-sync` lets rclone pair them across letter
  * case (it already pairs across Unicode normalization). rclone reports a pair under its local name.
  */
-export function cryptcheckChecker(rc: RcCaller, tmpDir: string): ContentChecker {
-  return async (localRoot, vaultRoot, pairs, onProgress) => {
+export function cryptcheckChecker(rc: RcCaller, tmpDir: string, opts: { pollMs?: number } = {}): ContentChecker {
+  const pollMs = opts.pollMs ?? CHECK_POLL_MS
+  return async (localRoot, vaultRoot, pairs, onProgress, shouldStop) => {
     const same = new Set<string>()
     if (!pairs.length) return same
     mkdirSync(tmpDir, { recursive: true })
@@ -356,19 +425,23 @@ export function cryptcheckChecker(rc: RcCaller, tmpDir: string): ContentChecker 
     try {
       const paths = await rc<{ config: string }>('config/paths')
       copyFileSync(paths.config, config)
-      for (let i = 0; i < pairs.length; i += CHECK_CHUNK) {
-        const chunk = pairs.slice(i, i + CHECK_CHUNK)
-        const names = new Set(chunk.flatMap((p) => [p.local, p.vault]))
+      /** Pairs that the runs before this one compared. */
+      let doneBefore = 0
+      for (const oneAtATime of [false, true]) {
+        const run = pairs.filter((p) => (p.size >= ONE_AT_A_TIME_BYTES) === oneAtATime)
+        if (!run.length) continue
+        const names = new Set(run.flatMap((p) => [p.local, p.vault]))
         writeFileSync(filesFrom, [...names].map((name) => `${name}\n`).join(''), 'utf8')
         rmSync(combined, { force: true })
         // Flags go in `arg`: `opt` turns into `--key value` pairs, which breaks flags without a value.
-        const out = await rc<{ error?: boolean; result?: string }>('core/command', {
+        const job = await rc<Job>('core/command', {
           command: 'cryptcheck',
           arg: [
             localRoot,
             vaultRoot,
             '--one-way',
             '--ignore-case-sync',
+            ...(oneAtATime ? ['--checkers', '1'] : []),
             '--files-from-raw',
             filesFrom,
             '--combined',
@@ -376,20 +449,48 @@ export function cryptcheckChecker(rc: RcCaller, tmpDir: string): ContentChecker 
             '--config',
             config
           ],
-          returnType: 'COMBINED_OUTPUT'
+          returnType: 'COMBINED_OUTPUT',
+          _async: true
         })
+        const wanted = new Set(run.map((p) => p.local))
+        const seen = new Set<string>()
+        let st: JobStatus
+        let result: string | undefined
+        for (;;) {
+          if (shouldStop?.()) {
+            await stopJob(rc, job)
+            throw new Error('같은 파일인지 비교를 멈췄습니다.')
+          }
+          st = await jobStatus(rc, job)
+          // Read after the status: once the job has finished, its result is complete.
+          result = existsSync(combined) ? readFileSync(combined, 'utf8') : undefined
+          const before = seen.size
+          for (const line of (result ?? '').split(/\r?\n/)) if (wanted.has(line.slice(2))) seen.add(line.slice(2))
+          if (seen.size !== before) onProgress?.(doneBefore + seen.size)
+          if (st.finished) break
+          await sleep(pollMs)
+        }
         // cryptcheck also exits with an error when it finds differences; only a missing result means it did not run.
-        if (!existsSync(combined)) throw new Error(`같은 파일인지 비교하지 못했습니다: ${lastLine(out.result)}`)
-        const wanted = new Set(chunk.map((p) => p.local))
-        for (const line of readFileSync(combined, 'utf8').split(/\r?\n/)) {
+        if (result === undefined) {
+          throw new Error(`같은 파일인지 비교하지 못했습니다: ${st.error || lastLine(st.output?.result)}`)
+        }
+        for (const line of result.split(/\r?\n/)) {
           // '= path' is the same content; '*', '-', '+' and '!' lines are not.
           if (line.startsWith('= ') && wanted.has(line.slice(2))) same.add(line.slice(2))
         }
-        onProgress?.(i + chunk.length)
+        // The whole run is done, also a pair that rclone did not name by its PC-side name.
+        doneBefore += run.length
+        onProgress?.(doneBefore)
       }
       return same
     } finally {
-      for (const f of [config, filesFrom, combined]) rmSync(f, { force: true })
+      for (const f of [config, filesFrom, combined]) {
+        try {
+          rmSync(f, { force: true })
+        } catch {
+          /* held by a cryptcheck that has not ended yet (Windows): the queue's next start() removes it */
+        }
+      }
     }
   }
 }

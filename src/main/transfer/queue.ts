@@ -548,9 +548,9 @@ export class TransferQueue extends EventEmitter {
   }
 
   /**
-   * The work's result, or undefined as soon as the run of `batch` has to end. Work that can not be cancelled (a
-   * pre-check) is then abandoned: whatever it ends with is ignored, including a failure because rclone went
-   * away while the app quits.
+   * The work's result, or undefined as soon as the run of `batch` has to end. Work that can not be cancelled at
+   * once (a pre-check: its content comparison stops only at its next look) is then abandoned: whatever it ends
+   * with is ignored, including a failure because rclone went away while the app quits.
    */
   private unlessHalted<T>(batch: TransferBatch, work: Promise<T>): Promise<T | undefined> {
     return new Promise((resolve, reject) => {
@@ -595,16 +595,25 @@ export class TransferQueue extends EventEmitter {
       listFiles: []
     }
     let abandoned = false
+    /**
+     * The pre-check is no longer wanted: the run has to end, or has left it behind. halted() alone can be over before
+     * the content check looks again: a cancelled batch leaves `cancelling` as soon as its run has ended.
+     */
+    const unwanted = (): boolean => abandoned || this.halted(batch)
     /** Conflicts the run ends up asking about. */
     let ask: string[] = []
     try {
       const scan = await this.unlessHalted(
         batch,
-        this.preCheck(batch, (done, total) => {
-          if (abandoned || this.halted(batch)) return
-          batch.checking = { done, total }
-          this.progressed()
-        })
+        this.preCheck(
+          batch,
+          (done, total) => {
+            if (unwanted()) return
+            batch.checking = { done, total }
+            this.progressed()
+          },
+          unwanted
+        )
       )
       if (!scan || this.halted(batch)) {
         abandoned = true
@@ -651,10 +660,17 @@ export class TransferQueue extends EventEmitter {
     this.settle(batch, 'asking')
   }
 
-  /** The pre-check, with the batch's own vault folder strings when there are any (a failure to get them fails nothing). */
-  private async preCheck(batch: TransferBatch, onChecking: (done: number, total: number) => void): Promise<ScanResult> {
+  /**
+   * The pre-check, with the batch's own vault folder strings when there are any (a failure to get them fails nothing).
+   * Its content comparison stops once `shouldStop` holds.
+   */
+  private async preCheck(
+    batch: TransferBatch,
+    onChecking: (done: number, total: number) => void,
+    shouldStop: () => boolean
+  ): Promise<ScanResult> {
     const folderFs = this.deps.folderFs ? await this.deps.folderFs().catch(() => undefined) : undefined
-    return scanBatch(this.rc, this.deps.vaultRemote, batch, this.deps.check, onChecking, folderFs)
+    return scanBatch(this.rc, this.deps.vaultRemote, batch, this.deps.check, onChecking, folderFs, shouldStop)
   }
 
   /** The first pre-check fixes what the batch is about; later runs (after a restart) keep those numbers. */
