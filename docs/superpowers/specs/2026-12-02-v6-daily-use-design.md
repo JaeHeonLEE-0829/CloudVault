@@ -108,7 +108,7 @@ MEGA → Google 이전은 2026-11-30 에 끝났고, 이제 이 앱은 암호화 
   - `mounted`, `mountPoint`, `waiting`·`uploading`·`errored`(수), `files`(올리는 중 먼저, 그다음 곧 시작할 순서, 최대 100개: `path`, `size`, `phase`, `tries`, `startsInSec?`, `percent?`, `speed?`, `etaSec?`), `more`(목록에 못 넣은 수), `recent`(최근 끝난 것 100개까지, 메모리에만: `path`, `size`, `at`, `result: 'uploaded' | 'removed'`), `cacheBytes`, `outOfSpace`, `leftover?`(아래 '다음 시작'), `interrupted`(끊겨서 올리지 않은 파일: `path`, `size`, `at` — `xdrive.json` 에 남아 사용자가 지울 때까지 보인다).
   - IPC `xdrive:clearInterrupted` — 목록을 비우고 `xdrive-interrupted` 폴더의 반쪽 파일들을 지운다 (앱이 옮겨 둔 자기 폴더만).
 - 알림 (글은 `src/main/transfer/notice.ts` 옆에 순수 함수로, 누르면 전송 창):
-  - 모두 올라감: 대기 목록이 비고 약 8초 그대로이며 지난 알림 뒤에 올라간 것이 1개 이상일 때 `X: 드라이브: 파일 N개가 모두 올라갔습니다`.
+  - 모두 올라감: 대기 목록이 비고 **복사 중인 파일도 없는 채로** 약 8초 그대로이며 지난 알림 뒤에 올라간 것이 1개 이상일 때 `X: 드라이브: 파일 N개가 모두 올라갔습니다`. (탐색기가 큰 파일을 아직 복사하고 있는 동안에는 '모두 올라갔다'고 하지 않는다.)
   - 계속 실패: 어떤 파일의 시도 횟수가 처음 3이 될 때 `X: 드라이브: ‘이름’을 올리지 못하고 있습니다 (3번 시도). 계속 다시 시도합니다.` (같은 때 여러 개면 하나로 묶는다. 파일당 한 번.)
   - 공간 부족: `outOfSpace` 가 참으로 바뀔 때 `X: 드라이브: 임시 보관 공간(C:)이 부족해 올리기가 멈췄습니다`.
 - 대기·진행이 있는 동안 PC 가 절전에 들어가지 않게 한다 (이전·전송 큐와 별개의 `powerSaveBlocker`).
