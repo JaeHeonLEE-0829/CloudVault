@@ -5,6 +5,8 @@ import {
   buildCopy,
   buildCopyFile,
   buildMkdir,
+  buildVaultDeleteFile,
+  buildVaultPurge,
   computeProtected,
   ProtectedRemoteError,
   remoteOf
@@ -132,6 +134,29 @@ describe('MEGA protection invariant', () => {
     for (const download of [false, true]) {
       expect(buildCheck({ srcFs: 'mega:', dstFs: 'gcrypt:', download }).params._config).toMatchObject({ UseListR: true })
     }
+  })
+})
+
+describe('vault delete builders', () => {
+  const prot = ['mega']
+  it('build a delete of one file and a purge of one folder inside the vault remote', () => {
+    expect(buildVaultDeleteFile({ vaultRemote: 'gcrypt', path: '애니/메모: 1.txt', protectedRemotes: prot })).toEqual({ path: 'operations/deletefile', params: { fs: 'gcrypt:', remote: '애니/메모: 1.txt' } })
+    expect(buildVaultPurge({ vaultRemote: 'gcrypt', path: '애니/옛 폴더', protectedRemotes: prot })).toEqual({ path: 'operations/purge', params: { fs: 'gcrypt:', remote: '애니/옛 폴더', _async: true } })
+  })
+  it.each(['', 'mega', 'MEGA', ':local', 'gcrypt:other', 'a/b', 'a\\b', 'a,b=c'])('refuse %j as the remote to delete in', (remote) => {
+    expect(() => buildVaultDeleteFile({ vaultRemote: remote, path: 'a.txt', protectedRemotes: prot })).toThrow(ProtectedRemoteError)
+    expect(() => buildVaultPurge({ vaultRemote: remote, path: 'a', protectedRemotes: prot })).toThrow(ProtectedRemoteError)
+  })
+  it.each(['', '/', 'a/', '/a', 'a//b', '../a', 'a/../b', 'a\\b', '.'])('refuse the path %j (the vault root can never be deleted)', (p) => {
+    expect(() => buildVaultDeleteFile({ vaultRemote: 'gcrypt', path: p, protectedRemotes: prot })).toThrow(ProtectedRemoteError)
+    expect(() => buildVaultPurge({ vaultRemote: 'gcrypt', path: p, protectedRemotes: prot })).toThrow(ProtectedRemoteError)
+  })
+  it('refuse a vault remote that is itself protected (a vault wrapped around the source)', () => {
+    expect(() => buildVaultPurge({ vaultRemote: 'gcrypt', path: 'a', protectedRemotes: ['mega', 'gcrypt'] })).toThrow(ProtectedRemoteError)
+  })
+  it('refuse a one-letter remote name: rclone reads "C:" as the local drive C:', () => {
+    expect(() => buildVaultDeleteFile({ vaultRemote: 'C', path: 'Windows/a.txt', protectedRemotes: prot })).toThrow(ProtectedRemoteError)
+    expect(() => buildVaultPurge({ vaultRemote: 'C', path: 'Windows', protectedRemotes: prot })).toThrow(ProtectedRemoteError)
   })
 })
 

@@ -2,7 +2,9 @@
 // Invariant: a protected remote (the MEGA source) is never a write target,
 // and the only bulk transfer verb is sync/copy (never sync/sync or sync/move).
 // The single move that exists (buildStageMove) can only start from the app's own local staging folder.
+// Deletes exist only as buildVaultDeleteFile / buildVaultPurge: one path inside the vault remote, never its root.
 import path from 'node:path'
+import { isVaultPath } from '../transfer/paths'
 
 export type RcCommand = { path: string; params: Record<string, unknown> }
 
@@ -194,6 +196,36 @@ export function buildStageMove(o: {
   }
   if (o.group) params._group = o.group
   return { path: 'operations/movefile', params }
+}
+
+type VaultDelete = { vaultRemote: string; path: string; protectedRemotes: string[] }
+
+/**
+ * The fs of a delete: the vault remote's root, named by the remote alone so that no other fs can be passed in.
+ * Refuses a name that is not a plain remote name, a protected remote, and the vault root itself.
+ */
+function vaultDeleteFs(o: VaultDelete): string {
+  if (!o.vaultRemote || /[:/\\,]/.test(o.vaultRemote)) {
+    throw new ProtectedRemoteError(`not a remote name to delete in: ${JSON.stringify(o.vaultRemote)}`)
+  }
+  const fs = `${o.vaultRemote}:`
+  // A one-letter name passes the rule above, but rclone reads 'C:' as the local drive C:.
+  if (remoteOf(fs) !== o.vaultRemote) throw new ProtectedRemoteError(`'${fs}' is not a remote to delete in`)
+  assertWritable(fs, o.protectedRemotes)
+  if (o.path === '' || !isVaultPath(o.path)) {
+    throw new ProtectedRemoteError(`not a path inside the vault: ${JSON.stringify(o.path)}`)
+  }
+  return fs
+}
+
+/** Deletes one file of the vault. */
+export function buildVaultDeleteFile(o: VaultDelete): RcCommand {
+  return { path: 'operations/deletefile', params: { fs: vaultDeleteFs(o), remote: o.path } }
+}
+
+/** Deletes one folder of the vault with everything in it, as a job. */
+export function buildVaultPurge(o: VaultDelete): RcCommand {
+  return { path: 'operations/purge', params: { fs: vaultDeleteFs(o), remote: o.path, _async: true } }
 }
 
 /**

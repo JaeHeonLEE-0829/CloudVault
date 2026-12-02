@@ -310,6 +310,12 @@ export type XDriveState = {
   copyingMore: number
 }
 
+/** A delete from the vault that was asked for and is not sent before `commitAt` (epoch ms); it can be taken back until then. */
+export type PendingDelete = { id: string; path: string; name: string; isDir: boolean; commitAt: number }
+
+/** How a pending delete ended once it was sent. `error`: why it was refused or failed. */
+export type DeleteOutcome = { path: string; name: string; ok: boolean; error?: string }
+
 export type Settings = {
   /** Files migrated at the same time (default 8). */
   transfers?: number
@@ -406,6 +412,12 @@ export type Api = {
   'xdrive:get': [void, XDriveState]
   /** Empties the list of interrupted copies (and removes the files the app set aside for them). */
   'xdrive:clearInterrupted': [void, XDriveState]
+  /** What a delete would remove (the count is left out when rclone can not give it in time) and whether it goes to the trash. */
+  'vault:deleteInfo': [{ path: string; isDir: boolean }, { files?: number; bytes?: number; trash: boolean }]
+  /** Schedules the delete; returns what is pending. */
+  'vault:delete': [{ path: string; isDir: boolean; name: string }, PendingDelete[]]
+  'vault:undoDelete': [{ id: string }, PendingDelete[]]
+  'vault:pendingDeletes': [void, PendingDelete[]]
 }
 
 export type Events = {
@@ -415,6 +427,8 @@ export type Events = {
   'backup:update': BackupState
   'transfer:update': TransferState
   'xdrive:update': XDriveState
+  /** The pending deletes, and how the delete that was just sent ended. */
+  'vault:deletes': { pending: PendingDelete[]; last?: DeleteOutcome }
   /** Main asks the window to show a screen (tray menu, a clicked notification). */
   'app:navigate': { screen: 'setup' | 'migration' | 'verify' | 'vault' | 'transfers' }
 }

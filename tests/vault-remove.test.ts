@@ -1,0 +1,174 @@
+// Deleting from the vault: the refusal rules (pure), and the count, the trash question and the delete itself
+// against a real `rclone rcd` with the fake cloud and vault of transfer-fixture.ts.
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import type { RcCaller } from '../src/main/rclone/client'
+import { DELETE_REFUSAL, deleteInfo, deleteVaultPath, overlaps, refusal, type DeleteContext } from '../src/main/vault/remove'
+import type { TransferBatch } from '../src/shared/types'
+import { openVault, type VaultFixture } from './transfer-fixture'
+
+const batch = (o: Partial<TransferBatch>): TransferBatch => ({ id: 'b', direction: 'up', sources: [], target: '', name: 'n', status: 'running', plannedFiles: 0, plannedBytes: 0, doneFiles: 0, doneBytes: 0, skipped: 0, failed: 0, failedNames: [], speed: 0, eta: null, createdAt: 0, ...o })
+const free: DeleteContext = { migrationBusy: false, verifyRunning: false, batches: [], xdrive: { mounted: true, queued: [], leftover: 0 } }
+
+describe('overlaps', () => {
+  it('is true for the same path, a parent and a child, whatever the spelling', () => {
+    expect(overlaps('애니/영상', '애니/영상')).toBe(true)
+    expect(overlaps('애니', '애니/영상/01.mkv')).toBe(true)
+    expect(overlaps('애니/영상/01.mkv', '애니')).toBe(true)
+    expect(overlaps('Docs/A', 'docs/a/b')).toBe(true)
+    expect(overlaps('애니'.normalize('NFD'), '애니'.normalize('NFC') + '/x')).toBe(true)
+  })
+  it('is false for siblings and for names that only start alike', () => {
+    expect(overlaps('애니/영상', '애니/사진')).toBe(false)
+    expect(overlaps('ab', 'a')).toBe(false)
+    expect(overlaps('a/bc', 'a/b')).toBe(false)
+  })
+})
+
+describe('refusal', () => {
+  it('lets a free path through', () => expect(refusal('애니/옛 폴더', free)).toBeNull())
+  it('refuses a bad path and the root', () => {
+    expect(refusal('../x', free)).toBe(DELETE_REFUSAL.badPath)
+    expect(refusal('', free)).toBe(DELETE_REFUSAL.root)
+  })
+  it('refuses while the migration or a verification runs', () => {
+    expect(refusal('a', { ...free, migrationBusy: true })).toBe(DELETE_REFUSAL.busy)
+    expect(refusal('a', { ...free, verifyRunning: true })).toBe(DELETE_REFUSAL.busy)
+  })
+  it('refuses what an unfinished transfer touches, and only that', () => {
+    const up = batch({ direction: 'up', sources: ['C:\\pc\\여행 사진'], target: '사진', status: 'waiting' })
+    const down = batch({ direction: 'down', sources: ['문서/2024'], target: 'D:\\받기', status: 'asking' })
+    const ctx = { ...free, batches: [up, down, batch({ direction: 'up', sources: ['C:\\pc\\끝난것'], target: '', status: 'done' })] }
+    expect(refusal('사진', ctx)).toBe(DELETE_REFUSAL.transfer)
+    expect(refusal('사진/여행 사진/2024', ctx)).toBe(DELETE_REFUSAL.transfer)
+    expect(refusal('문서', ctx)).toBe(DELETE_REFUSAL.transfer)
+    expect(refusal('사진/다른 폴더', ctx)).toBeNull()
+    expect(refusal('끝난것', ctx)).toBeNull()
+  })
+  it('refuses what the drive is still uploading, and everything while unknown files are left', () => {
+    expect(refusal('애니', { ...free, xdrive: { mounted: true, queued: ['애니/영상01.mkv'], leftover: 0 } })).toBe(DELETE_REFUSAL.xdrive)
+    expect(refusal('문서', { ...free, xdrive: { mounted: true, queued: ['애니/영상01.mkv'], leftover: 0 } })).toBeNull()
+    expect(refusal('문서', { ...free, xdrive: { mounted: false, queued: [], leftover: 2 } })).toBe(DELETE_REFUSAL.leftover)
+  })
+  it('takes an upload into the vault root by its name alone, and every unfinished status', () => {
+    for (const status of ['waiting', 'scanning', 'asking', 'running'] as const) {
+      const ctx = { ...free, batches: [batch({ direction: 'up', sources: ['D:\\받은 것\\영상\\'], target: '', status })] }
+      expect(refusal('영상/01.mkv', ctx)).toBe(DELETE_REFUSAL.transfer)
+    }
+    for (const status of ['done', 'failed', 'cancelled'] as const) {
+      const ctx = { ...free, batches: [batch({ direction: 'up', sources: ['D:\\받은 것\\영상'], target: '', status })] }
+      expect(refusal('영상/01.mkv', ctx)).toBeNull()
+    }
+  })
+})
+
+describe('the count before a delete (fake rclone)', () => {
+  const dump = { gdrive: { type: 'drive', client_id: 'x', scope: 'drive', token: '{}' } }
+  afterEach(() => vi.useRealTimers())
+
+  it('leaves the count out when rclone can not give it, and still says where deleted things go', async () => {
+    const rc = (async (p: string) => {
+      if (p === 'config/dump') return dump
+      if (p === 'operations/size') throw new Error('directory not found')
+      if (p === 'operations/stat') return { item: null }
+      throw new Error('unexpected ' + p)
+    }) as RcCaller
+    expect(await deleteInfo(rc, { vaultRemote: 'gcrypt', driveRemote: 'gdrive', path: '없는 폴더', isDir: true })).toEqual({ trash: true })
+    expect(await deleteInfo(rc, { vaultRemote: 'gcrypt', driveRemote: 'gdrive', path: '없는.txt', isDir: false })).toEqual({ trash: true })
+  })
+
+  it('stops waiting for a slow count after countMs, leaving no timer and no unhandled rejection behind', async () => {
+    vi.useFakeTimers()
+    let fail!: (e: Error) => void
+    const rc = (async (p: string) => {
+      if (p === 'config/dump') return dump
+      if (p === 'operations/size') return new Promise((_, reject) => (fail = reject))
+      throw new Error('unexpected ' + p)
+    }) as RcCaller
+    const info = deleteInfo(rc, { vaultRemote: 'gcrypt', driveRemote: 'gdrive', path: '큰 폴더', isDir: true, countMs: 3000 })
+    let settled = false
+    void info.then(() => (settled = true))
+    await vi.advanceTimersByTimeAsync(2999)
+    expect(settled).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await info).toEqual({ trash: true })
+    expect(vi.getTimerCount()).toBe(0)
+    fail(new Error('context canceled'))
+    await vi.advanceTimersByTimeAsync(0)
+  })
+
+  it('waits ten seconds for the count by default, and clears its timer when the count comes first', async () => {
+    vi.useFakeTimers()
+    let answer!: (v: unknown) => void
+    const rc = (async (p: string) => {
+      if (p === 'config/dump') return dump
+      if (p === 'operations/size') return new Promise<unknown>((resolve) => (answer = resolve))
+      throw new Error('unexpected ' + p)
+    }) as RcCaller
+    const info = deleteInfo(rc, { vaultRemote: 'gcrypt', driveRemote: 'gdrive', path: '큰 폴더', isDir: true })
+    await vi.advanceTimersByTimeAsync(9999)
+    answer({ count: 3, bytes: 300, sizeless: 0 })
+    expect(await info).toEqual({ files: 3, bytes: 300, trash: true })
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('reads every spelling rclone takes for "false" as no trash', async () => {
+    for (const [value, trash] of [['false', false], ['False', false], ['0', false], ['true', true], ['', true]] as const) {
+      const rc = (async (p: string) => {
+        if (p === 'config/dump') return { gdrive: { ...dump.gdrive, use_trash: value } }
+        if (p === 'operations/stat') return { item: { Path: 'a.txt', Name: 'a.txt', Size: 5, MimeType: 'text/plain', ModTime: '2026-12-02T00:00:00Z', IsDir: false } }
+        throw new Error('unexpected ' + p)
+      }) as RcCaller
+      expect(await deleteInfo(rc, { vaultRemote: 'gcrypt', driveRemote: 'gdrive', path: 'a.txt', isDir: false })).toEqual({ files: 1, bytes: 5, trash })
+    }
+  })
+
+  it('fails when it can not read where deleted things go', async () => {
+    const rc = (async (p: string) => {
+      if (p === 'config/dump') throw new Error('connect ECONNREFUSED')
+      return { item: null }
+    }) as RcCaller
+    await expect(deleteInfo(rc, { vaultRemote: 'gcrypt', driveRemote: 'gdrive', path: 'a.txt', isDir: false })).rejects.toThrow('ECONNREFUSED')
+  })
+})
+
+describe('with a real vault', () => {
+  let fx: VaultFixture
+  beforeAll(async () => {
+    fx = await openVault('cloudvault-remove-')
+  }, 60000)
+  afterAll(async () => {
+    await fx?.close()
+  })
+
+  const names = async (dir: string) => ((await fx.daemon.rc<{ list: { Path: string }[] }>('operations/list', { fs: 'gcrypt:', remote: dir })).list ?? []).map((e) => e.Path).sort()
+  it('deletes one file and leaves its neighbours', async () => {
+    await fx.inVault('del1/a.txt', 'alpha'); await fx.inVault('del1/b.txt', 'beta')
+    await deleteVaultPath(fx.daemon.rc, { vaultRemote: 'gcrypt', path: 'del1/a.txt', isDir: false, protectedRemotes: ['src'] })
+    expect(await names('del1')).toEqual(['del1/b.txt'])
+  })
+  it('deletes a folder with everything in it', async () => {
+    await fx.inVault('del2/옛 폴더/x.txt', 'x'); await fx.inVault('del2/옛 폴더/sub/y.txt', 'yy'); await fx.inVault('del2/keep.txt', 'k')
+    await deleteVaultPath(fx.daemon.rc, { vaultRemote: 'gcrypt', path: 'del2/옛 폴더', isDir: true, protectedRemotes: ['src'] })
+    expect(await names('del2')).toEqual(['del2/keep.txt'])
+  })
+  it('counts what a folder holds and the size of a file, and reads where deleted things go', async () => {
+    await fx.inVault('del3/a.txt', 'alpha'); await fx.inVault('del3/sub/b.txt', 'beta!')
+    expect(await deleteInfo(fx.daemon.rc, { vaultRemote: 'gcrypt', driveRemote: 'gdrive', path: 'del3', isDir: true })).toEqual({ files: 2, bytes: 10, trash: true })
+    expect(await deleteInfo(fx.daemon.rc, { vaultRemote: 'gcrypt', driveRemote: 'gdrive', path: 'del3/a.txt', isDir: false })).toEqual({ files: 1, bytes: 5, trash: true })
+  })
+  it('says deleted things are gone for good when the drive remote does not use the trash', async () => {
+    const rc = (async (p: string, a?: any) => (p === 'config/dump' ? { gdrive: { type: 'drive', use_trash: 'false' } } : fx.daemon.rc(p, a))) as RcCaller
+    expect((await deleteInfo(rc, { vaultRemote: 'gcrypt', driveRemote: 'gdrive', path: 'del3/a.txt', isDir: false })).trash).toBe(false)
+  })
+  it('fails with rclone\'s reason when what it should delete is not there', async () => {
+    // rclone's own words (the purge job's error, the deletefile answer), not a sentence of the app's.
+    await expect(deleteVaultPath(fx.daemon.rc, { vaultRemote: 'gcrypt', path: 'del4/없는 폴더', isDir: true, protectedRemotes: ['src'] })).rejects.toThrow(/cannot find the path|not found/)
+    await expect(deleteVaultPath(fx.daemon.rc, { vaultRemote: 'gcrypt', path: 'del4/없는.txt', isDir: false, protectedRemotes: ['src'] })).rejects.toThrow(/cannot find the path|not found/)
+  })
+  it('never sends a delete the builders refuse', async () => {
+    await fx.inVault('del5/a.txt', 'alpha')
+    await expect(deleteVaultPath(fx.daemon.rc, { vaultRemote: 'gcrypt', path: 'del5/a.txt', isDir: false, protectedRemotes: ['gcrypt'] })).rejects.toThrow()
+    await expect(deleteVaultPath(fx.daemon.rc, { vaultRemote: 'gcrypt', path: '', isDir: true, protectedRemotes: ['src'] })).rejects.toThrow()
+    expect(await names('del5')).toEqual(['del5/a.txt'])
+  })
+})
