@@ -1,8 +1,9 @@
 // Copies into the vault drive (X:) that were cut off. Explorer writes into rclone's VFS cache; a file that was
 // never closed keeps the record rclone wrote when it was opened ({"Size":0,"Rs":null,"Dirty":true}), and at the
 // next mount rclone uploads its cache file as if it were whole (spec 3, appendix). Before every mount such files
-// are moved out of the cache, so that rclone can not see them. A file that was closed and only waits for its
-// upload must never be moved: when in doubt, a record is left where it is.
+// are moved out of rclone's vfs and vfsMeta folders into <cache>/cloudvault-interrupted, so that rclone can not see
+// them. A file that was closed and only waits for its upload must never be moved: when in doubt, a record is left
+// where it is.
 //
 // The cache may hold files named *.asar, which Electron's own fs takes for folders: everything here goes through
 // stageFs. Runs only while no drive is mounted (the caller makes sure).
@@ -33,11 +34,17 @@ export function judge(meta: unknown, fileSize: number | undefined): MetaVerdict 
 /** `rel`: '/' separated, relative to the cache dirs. */
 export type Scan = { interrupted: { rel: string; size: number }[]; unknown: string[] }
 
-/** Judges every record under `dirs.meta`. Records that can not be read or have another shape go to `unknown`. */
+/**
+ * Judges every record under `dirs.meta`. Records that can not be read or have another shape go to `unknown`.
+ * Nothing to judge only when the folder does not exist: a cache that can not be read throws (the drive is then
+ * not mounted), it is never taken for an empty one.
+ */
 export function scanCache(dirs: CacheDirs): Scan {
   const scan: Scan = { interrupted: [], unknown: [] }
-  if (!stageFs.existsSync(dirs.meta)) return scan
-  for (const rel of records(dirs.meta, '')) {
+  if (stageFs.statSync(dirs.meta, { throwIfNoEntry: false }) === undefined) return scan
+  const rels: string[] = []
+  collectFiles(dirs.meta, '', rels)
+  for (const rel of rels) {
     let meta: unknown
     try {
       meta = JSON.parse(stageFs.readFileSync(path.join(dirs.meta, rel), 'utf8'))
@@ -53,15 +60,16 @@ export function scanCache(dirs: CacheDirs): Scan {
   return scan
 }
 
-/** The '/' separated paths of all files under `dir`. */
-function records(dir: string, prefix: string): string[] {
-  const out: string[] = []
+/**
+ * Adds the '/' separated paths of all files under `dir` to `out`. One list for the whole walk: spreading a
+ * sub-folder's list into push() would throw a RangeError for a very large folder.
+ */
+function collectFiles(dir: string, prefix: string, out: string[]): void {
   for (const e of stageFs.readdirSync(dir, { withFileTypes: true })) {
     const rel = prefix ? `${prefix}/${e.name}` : e.name
-    if (e.isDirectory()) out.push(...records(path.join(dir, e.name), rel))
+    if (e.isDirectory()) collectFiles(path.join(dir, e.name), rel, out)
     else if (e.isFile()) out.push(rel)
   }
-  return out
 }
 
 function cacheFileSize(file: string): number | undefined {
@@ -108,7 +116,12 @@ function moveTo(from: string, to: string): void {
   stageFs.renameSync(from, to)
 }
 
-/** Deletes everything under intoDir (the app's own folder). */
-export function removeQuarantine(intoDir: string): void {
-  stageFs.rmSync(intoDir, { recursive: true, force: true })
+/** The folder interrupted files are moved to: <cacheRoot>/cloudvault-interrupted (beside rclone's vfs and vfsMeta, same volume). */
+export function quarantineDir(cacheRoot: string): string {
+  return path.join(cacheRoot, 'cloudvault-interrupted')
+}
+
+/** Deletes the quarantine folder of `cacheRoot` and nothing else: it works the path out itself, so a caller can never hand it rclone's own cache. */
+export function removeQuarantine(cacheRoot: string): void {
+  stageFs.rmSync(quarantineDir(cacheRoot), { recursive: true, force: true })
 }
