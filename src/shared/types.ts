@@ -257,6 +257,59 @@ export type TransferState = {
   limits: { uploadMBps?: number; downloadMBps?: number }
 }
 
+/**
+ * One file in rclone's upload queue of the mounted drive. 'waiting': not tried yet (starts in `startsInSec`);
+ * 'uploading': being sent now; 'retrying': failed at least once and waits for the next try.
+ */
+export type XDrivePhase = 'waiting' | 'uploading' | 'retrying'
+
+export type XDriveFile = {
+  /** rclone's queue id. */
+  id: number
+  /** Path inside the vault ('/' separated). */
+  path: string
+  size: number
+  phase: XDrivePhase
+  tries: number
+  startsInSec?: number
+  /** Set while uploading, when rclone's stats name the file: 0-100, bytes/s, seconds (null = unknown). */
+  percent?: number
+  speed?: number
+  etaSec?: number | null
+}
+
+/** A file that left the queue: sent to the vault, or removed before it was sent. */
+export type XDriveRecent = { path: string; size: number; at: number; result: 'uploaded' | 'removed' }
+
+/** A file whose copy into the drive was cut short; it was set aside, not uploaded. */
+export type XDriveInterrupted = { path: string; size: number; at: number }
+
+/** What the mounted drive (X:) is doing. */
+export type XDriveState = {
+  mounted: boolean
+  mountPoint: string
+  /** Every file in the queue that is not being sent (retrying ones included). */
+  waiting: number
+  uploading: number
+  /** rclone's count of files whose upload failed. */
+  errored: number
+  /** Uploading files first, then in the order they start. At most 100; `more` counts the rest. */
+  files: XDriveFile[]
+  more: number
+  /** Newest first, at most 100, kept in memory only. */
+  recent: XDriveRecent[]
+  /** Bytes in rclone's cache of the drive. */
+  cacheBytes: number
+  outOfSpace: boolean
+  /** Only while not mounted and a previous run left files waiting to be uploaded: how many. */
+  leftover?: number
+  /** Kept in xdrive.json until the user clears the list. */
+  interrupted: XDriveInterrupted[]
+  /** Files Explorer is still writing into the drive. At most 20; `copyingMore` counts the rest. */
+  copying: { path: string; size: number }[]
+  copyingMore: number
+}
+
 export type Settings = {
   /** Files migrated at the same time (default 8). */
   transfers?: number
@@ -350,6 +403,9 @@ export type Api = {
   'transfer:resume': [void, TransferState]
   /** MB/s per direction; a missing, zero or negative value means no limit. */
   'transfer:setLimits': [{ uploadMBps?: number; downloadMBps?: number }, TransferState]
+  'xdrive:get': [void, XDriveState]
+  /** Empties the list of interrupted copies (and removes the files the app set aside for them). */
+  'xdrive:clearInterrupted': [void, XDriveState]
 }
 
 export type Events = {
@@ -358,6 +414,7 @@ export type Events = {
   'sub:update': SubscriptionState
   'backup:update': BackupState
   'transfer:update': TransferState
+  'xdrive:update': XDriveState
   /** Main asks the window to show a screen (tray menu, a clicked notification). */
   'app:navigate': { screen: 'setup' | 'migration' | 'verify' | 'vault' | 'transfers' }
 }
