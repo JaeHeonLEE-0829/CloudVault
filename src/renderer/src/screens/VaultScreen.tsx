@@ -7,6 +7,7 @@ import type {
   SetupStatus,
   SubscriptionState,
   TransferState,
+  TrashStatus,
   Usage,
   XDriveState
 } from '../../../shared/types'
@@ -47,6 +48,8 @@ import {
   withoutPending,
   type DeleteInfo
 } from './vaultView'
+import TrashBrowser from './TrashBrowser'
+import { TRASH_BUTTON } from './trashView'
 
 type Props = {
   status: SetupStatus | null
@@ -76,6 +79,28 @@ export default function VaultScreen({
   transfers,
   xdrive
 }: Props) {
+  // The folder the browser shows; the trash view starts there and sends it back to a folder of its own.
+  const [path, setPath] = useState('')
+  const [trashOpen, setTrashOpen] = useState(false)
+  // Whether the trash view can be used (null while it is being asked).
+  const [trashStatus, setTrashStatus] = useState<TrashStatus | null>(null)
+  const hasVault = status?.hasVault === true
+  useEffect(() => {
+    if (!hasVault) return
+    let open = true
+    call('trash:status').then(
+      (s) => {
+        if (open) setTrashStatus(s)
+      },
+      (e: unknown) => {
+        if (open) setTrashStatus({ available: false, reason: errorMessage(e) })
+      }
+    )
+    return () => {
+      open = false
+    }
+  }, [hasVault])
+
   let body
   if (!status) {
     body = <StatusUnavailable error={statusError} onGoSetup={goSetup} />
@@ -99,14 +124,31 @@ export default function VaultScreen({
           <UsageCard />
         </div>
         <SubscriptionCard sub={subscription} backup={backup} />
+        {/* Hidden, not taken away, while the trash view is shown: its pending deletes and notices stay. Shown again it
+            reads its folder anew: the one the trash view sends it to, and the same one too (it becomes active again). */}
         <Browser
+          hidden={trashOpen}
+          path={path}
+          setPath={setPath}
+          trashStatus={trashStatus}
+          onOpenTrash={() => setTrashOpen(true)}
           setTransfers={setTransfers}
           goTransfers={goTransfers}
-          active={active}
+          active={active && !trashOpen}
           megaConnected={status.hasSource}
           transfers={transfers}
           xdrive={xdrive}
         />
+        {trashOpen && (
+          <TrashBrowser
+            startPath={path}
+            active={active}
+            onClose={(livePath) => {
+              setPath(livePath)
+              setTrashOpen(false)
+            }}
+          />
+        )}
       </>
     )
   }
@@ -340,6 +382,14 @@ type Pending = { list: PendingDelete[]; at: number }
 type Confirming = { entry: DirEntry; info?: DeleteInfo }
 
 type BrowserProps = {
+  /** True while the trash view takes its place. */
+  hidden: boolean
+  /** The folder on display, owned by the vault screen so that the trash view can send the browser to a folder. */
+  path: string
+  setPath: (path: string) => void
+  /** Whether the trash view can be used; null while it is being asked (nothing is shown then). */
+  trashStatus: TrashStatus | null
+  onOpenTrash: () => void
   setTransfers: (s: TransferState) => void
   goTransfers: () => void
   active: boolean
@@ -349,8 +399,19 @@ type BrowserProps = {
   xdrive: XDriveState | null
 }
 
-function Browser({ setTransfers, goTransfers, active, megaConnected, transfers, xdrive }: BrowserProps) {
-  const [path, setPath] = useState('')
+function Browser({
+  hidden,
+  path,
+  setPath,
+  trashStatus,
+  onOpenTrash,
+  setTransfers,
+  goTransfers,
+  active,
+  megaConnected,
+  transfers,
+  xdrive
+}: BrowserProps) {
   const [listing, setListing] = useState<Listing>({ status: 'loading' })
   const [download, setDownload] = useState<DownloadNote | null>(null)
   const [upload, setUpload] = useState<UploadNote | null>(null)
@@ -654,6 +715,7 @@ function Browser({ setTransfers, goTransfers, active, megaConnected, transfers, 
     <>
       <section
         className={cx('card browser', dragging && 'is-dragging')}
+        hidden={hidden}
         data-dropzone
         onDragEnter={onDragEnter}
         onDragOver={onDragOver}
@@ -667,6 +729,12 @@ function Browser({ setTransfers, goTransfers, active, megaConnected, transfers, 
             <Button small busy={listing.status === 'loading'} onClick={() => void load(path)}>
               새로 고침
             </Button>
+            {trashStatus?.available === true && (
+              <Button small onClick={onOpenTrash}>
+                {TRASH_BUTTON}
+              </Button>
+            )}
+            {trashStatus?.available === false && <span className="muted small">{trashStatus.reason}</span>}
           </div>
         </div>
 
