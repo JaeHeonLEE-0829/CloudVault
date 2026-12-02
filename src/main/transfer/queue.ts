@@ -36,6 +36,11 @@ export type TransferDeps = {
   quotaWaitMs?: number
   /** Called once each time a batch becomes done, failed, cancelled or asking. */
   notify?: (b: TransferBatch) => void
+  /**
+   * How a batch names its vault folders: asked once per pre-check, so that every string of a batch is the same and no
+   * two batches share one (spec 2.1). Without it, or when it fails, the vault remote and the path, as ever.
+   */
+  folderFs?: () => Promise<(path: string) => string>
 }
 
 /** Most names of failed files a batch keeps. */
@@ -595,7 +600,7 @@ export class TransferQueue extends EventEmitter {
     try {
       const scan = await this.unlessHalted(
         batch,
-        scanBatch(this.rc, this.deps.vaultRemote, batch, this.deps.check, (done, total) => {
+        this.preCheck(batch, (done, total) => {
           if (abandoned || this.halted(batch)) return
           batch.checking = { done, total }
           this.progressed()
@@ -644,6 +649,12 @@ export class TransferQueue extends EventEmitter {
     // As finish() does: a run that sent the rest leaves its counts in the group.
     await this.rc('core/stats-delete', { group: run.group }).catch(() => undefined)
     this.settle(batch, 'asking')
+  }
+
+  /** The pre-check, with the batch's own vault folder strings when there are any (a failure to get them fails nothing). */
+  private async preCheck(batch: TransferBatch, onChecking: (done: number, total: number) => void): Promise<ScanResult> {
+    const folderFs = this.deps.folderFs ? await this.deps.folderFs().catch(() => undefined) : undefined
+    return scanBatch(this.rc, this.deps.vaultRemote, batch, this.deps.check, onChecking, folderFs)
   }
 
   /** The first pre-check fixes what the batch is about; later runs (after a restart) keep those numbers. */

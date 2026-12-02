@@ -199,6 +199,25 @@ describe('with a real vault', () => {
     expect(await deleteInfo(fx.daemon.rc, { vaultRemote: 'gcrypt', driveRemote: 'gdrive', path: 'del3', isDir: true })).toEqual({ files: 2, bytes: 10, trash: true })
     expect(await deleteInfo(fx.daemon.rc, { vaultRemote: 'gcrypt', driveRemote: 'gdrive', path: 'del3/a.txt', isDir: false })).toEqual({ files: 1, bytes: 5, trash: true })
   })
+  it('counts a folder by the string it is given for it, and by the vault remote and the path without one', async () => {
+    await fx.inVault('del6/a.txt', 'alpha'); await fx.inVault('del6/sub/b.txt', 'beta!')
+    const asked: [string, unknown][] = []
+    const rc = (async (p: string, a?: any) => {
+      if (p !== 'config/dump') asked.push([p, a?.fs])
+      return fx.daemon.rc(p, a)
+    }) as RcCaller
+    // As the app does it: a string rclone has not seen before for each delete dialog (spec 2.1).
+    const named = (p: string) => `gcrypt,remote="gdrive,description=del-6:vault":${p}`
+    expect(await deleteInfo(rc, { vaultRemote: 'gcrypt', driveRemote: 'gdrive', path: 'del6', isDir: true, folderFs: named })).toEqual({ files: 2, bytes: 10, trash: true })
+    expect(await deleteInfo(rc, { vaultRemote: 'gcrypt', driveRemote: 'gdrive', path: 'del6', isDir: true })).toEqual({ files: 2, bytes: 10, trash: true })
+    // A file is looked at from the top of the vault, as before.
+    expect(await deleteInfo(rc, { vaultRemote: 'gcrypt', driveRemote: 'gdrive', path: 'del6/a.txt', isDir: false, folderFs: named })).toEqual({ files: 1, bytes: 5, trash: true })
+    expect(asked).toEqual([
+      ['operations/size', named('del6')],
+      ['operations/size', 'gcrypt:del6'],
+      ['operations/stat', 'gcrypt:']
+    ])
+  })
   it('says deleted things are gone for good when the drive remote does not use the trash', async () => {
     const rc = (async (p: string, a?: any) => (p === 'config/dump' ? { gdrive: { type: 'drive', use_trash: 'false' } } : fx.daemon.rc(p, a))) as RcCaller
     expect((await deleteInfo(rc, { vaultRemote: 'gcrypt', driveRemote: 'gdrive', path: 'del3/a.txt', isDir: false })).trash).toBe(false)

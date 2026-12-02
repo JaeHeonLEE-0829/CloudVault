@@ -2360,4 +2360,73 @@ describe('transfer queue', () => {
     const after = q.state.batches.find((x) => x.id === b.id)!
     expect([after.status, after.policy, after.skipped]).toEqual([end.status, 'skip', end.skipped])
   }, 60000)
+
+  it('asks for the strings of its vault folders once per batch, and uses the plain ones when it can not have them', async () => {
+    // As the app does it: strings rclone has not seen before, new for every batch (spec 2.1).
+    const named = (n: number, p: string): string => `gcrypt,remote="gdrive,description=qfresh-${n}:vault":${p}`
+    const calls: [string, Record<string, any> | undefined][] = []
+    const rc = ((p: string, params?: Record<string, unknown>) => {
+      calls.push([p, params])
+      return fx.daemon.rc(p, params)
+    }) as RcCaller
+    const copies = (from: number): [unknown, unknown][] => calls.slice(from).filter(([p]) => p === 'sync/copy').map(([, q]) => [q?.srcFs, q?.dstFs])
+    let asked = 0
+    const { q } = newQueue('qfresh', {
+      rc: () => rc,
+      folderFs: async () => {
+        const n = ++asked
+        return (p) => named(n, p)
+      }
+    })
+    q.start()
+
+    // An upload from two parent folders: two groups, one string for the batch.
+    const one = put(path.join(tmp, 'pc-fresh', 'one', 'a.txt'), 'alpha')
+    const two = put(path.join(tmp, 'pc-fresh', 'two', 'b.txt'), 'beta')
+    const [first] = q.enqueueUpload([one, two], 'fresh1')
+    expect((await settled(q, first.id)).status).toBe('done')
+    expect(asked).toBe(1)
+    expect(copies(0)).toEqual([
+      [path.dirname(one), named(1, 'fresh1')],
+      [path.dirname(two), named(1, 'fresh1')]
+    ])
+    expect(await vaultEntries('fresh1')).toEqual(['a.txt', 'b.txt'])
+
+    // The next batch into the same folder: a string of its own, for the listing of the folder as for the copy.
+    const three = put(path.join(tmp, 'pc-fresh', 'c.txt'), 'gamma')
+    let from = calls.length
+    const [second] = q.enqueueUpload([three], 'fresh1')
+    expect((await settled(q, second.id)).status).toBe('done')
+    expect(asked).toBe(2)
+    expect(calls.slice(from).filter(([p]) => p === 'operations/list').map(([, q]) => q?.fs)).toEqual([named(2, 'fresh1')])
+    expect(copies(from)).toEqual([[path.dirname(three), named(2, 'fresh1')]])
+
+    // A download reads from its folder by the batch's string.
+    const out = path.join(tmp, 'pc-fresh-out')
+    from = calls.length
+    const [third] = q.enqueueDownload([{ path: 'fresh1/a.txt', isDir: false }], out)
+    expect((await settled(q, third.id)).status).toBe('done')
+    expect(asked).toBe(3)
+    expect(copies(from)).toEqual([[named(3, 'fresh1'), out]])
+    expect(fs.readFileSync(path.join(out, 'a.txt'), 'utf8')).toBe('alpha')
+
+    // Strings that can not be had: the batch runs with the plain ones.
+    const failing = recordingRc()
+    const { q: plain } = newQueue('qfresh-plain', {
+      rc: () => (p, params) => {
+        calls.push([p, params])
+        return failing.rc(p, params)
+      },
+      folderFs: async () => {
+        throw new Error('config/dump failed')
+      }
+    })
+    plain.start()
+    from = calls.length
+    const [fourth] = plain.enqueueUpload([put(path.join(tmp, 'pc-fresh-plain', 'd.txt'), 'delta')], 'fresh2')
+    const end = await settled(plain, fourth.id)
+    expect([end.status, end.error]).toEqual(['done', undefined])
+    expect(copies(from)).toEqual([[path.join(tmp, 'pc-fresh-plain'), 'gcrypt:fresh2']])
+    expect(await vaultEntries('fresh2')).toEqual(['d.txt'])
+  }, 60000)
 })

@@ -95,12 +95,14 @@ async function within<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
 
 const isCount = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0
 
+/** `folderFs` names the folder that is counted (the app gives each delete dialog a string rclone has not seen before). */
 async function countOf(
   rc: RcCaller,
-  o: { vaultRemote: string; path: string; isDir: boolean; countMs?: number }
+  o: { vaultRemote: string; path: string; isDir: boolean; countMs?: number; folderFs?: (path: string) => string }
 ): Promise<{ files?: number; bytes?: number }> {
+  const folderFs = o.folderFs ?? ((p: string) => `${o.vaultRemote}:${p}`)
   const asked = o.isDir
-    ? rc<{ count?: number; bytes?: number }>('operations/size', { fs: `${o.vaultRemote}:${o.path}` }).then((r) =>
+    ? rc<{ count?: number; bytes?: number }>('operations/size', { fs: folderFs(o.path) }).then((r) =>
         isCount(r?.count) && isCount(r?.bytes) ? { files: r.count, bytes: r.bytes } : {}
       )
     : rc<{ item: { Size?: number } | null }>('operations/stat', { fs: `${o.vaultRemote}:`, remote: o.path }).then((r) =>
@@ -140,11 +142,12 @@ export async function usesTrash(rc: RcCaller, driveRemote: string): Promise<bool
  * can not give it within `countMs`, and not asked for at all with `count: false` (the screen asks for the trash
  * answer apart, so that a slow count never holds up the delete); failing to read the config rejects, since then
  * the screen can not say where deleted things go. The vault root and paths outside the vault are refused before
- * rclone is asked anything.
+ * rclone is asked anything. A folder is counted through `folderFs` when it is given (spec 2.1: a string rclone has seen
+ * may still lead to a folder that has since gone to the trash, and count it as empty).
  */
 export async function deleteInfo(
   rc: RcCaller,
-  o: { vaultRemote: string; driveRemote: string; path: string; isDir: boolean; countMs?: number; count?: boolean }
+  o: { vaultRemote: string; driveRemote: string; path: string; isDir: boolean; countMs?: number; count?: boolean; folderFs?: (path: string) => string }
 ): Promise<{ files?: number; bytes?: number; trash: boolean }> {
   // Even when a caller forgets refusal(), the whole vault is never counted.
   if (o.path === '') throw new Error(DELETE_REFUSAL.root)

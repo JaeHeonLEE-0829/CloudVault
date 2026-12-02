@@ -71,11 +71,33 @@ export async function vaultRootId(rc: RcCaller, src: TrashSource): Promise<strin
 
 /** The Drive id of a path that is in the vault now, or null when there is none. `path` is never ''. */
 export async function liveItem(rc: RcCaller, vaultRemote: string, path: string): Promise<{ id: string; isDir: boolean; size: number } | null> {
-  const r = await rc<{ item?: { ID?: unknown; IsDir?: unknown; Size?: unknown } | null }>('operations/stat', { fs: `${vaultRemote}:`, remote: path })
+  return itemAt(rc, `${vaultRemote}:`, path)
+}
+
+/** What is at `remote` inside the folder `fs` names now (an id, its kind and size), or null when there is nothing with an id. */
+export async function itemAt(rc: RcCaller, fs: string, remote: string): Promise<{ id: string; isDir: boolean; size: number } | null> {
+  const r = await rc<{ item?: { ID?: unknown; IsDir?: unknown; Size?: unknown } | null }>('operations/stat', { fs, remote })
   const item = r?.item
   if (!item || typeof item.ID !== 'string') return null
   const size = typeof item.Size === 'number' && Number.isFinite(item.Size) && item.Size >= 0 ? item.Size : 0
   return { id: item.ID, isDir: item.IsDir === true, size }
+}
+
+/** Nonces handed out so far by this process. */
+let nonces = 0
+
+/**
+ * A value for an fs string rclone has not seen before (freshVaultFs and the restore builders, spec 2.1): the time and a
+ * count, in the rule's alphabet, never the same twice in one process. It is 21 characters long, so restoreReason hides it
+ * like an id wherever rclone's text quotes it.
+ */
+export function freshNonce(): string {
+  return `cv-${Date.now().toString(36).padStart(9, '0')}-${(++nonces).toString(36).padStart(8, '0')}`
+}
+
+/** rclone's answer when a listing reaches a folder that is not there (spec 2.1). */
+export function isDirNotFound(e: unknown): boolean {
+  return /directory not found/i.test(e instanceof Error ? e.message : String(e))
 }
 
 const collator = new Intl.Collator('ko', { numeric: true, sensitivity: 'base' })

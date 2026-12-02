@@ -56,6 +56,20 @@ function save(file: string, data: { items: DeletedItem[]; restoring: RestoreMark
   renameSync(tmp, file)
 }
 
+/**
+ * The record of one delete (spec 4.2): named by the last part of its path (not by what the window called it), with the
+ * Drive id and size read right before the delete only when that was a thing of the same kind (file / folder) — another
+ * thing's id must never vouch for what was deleted.
+ */
+export function deletedRecord(d: { path: string; isDir: boolean }, live: { id: string; isDir: boolean; size: number } | null): Omit<DeletedItem, 'at'> {
+  const record: Omit<DeletedItem, 'at'> = { path: d.path, name: d.path.slice(d.path.lastIndexOf('/') + 1), isDir: d.isDir }
+  if (live && live.isDir === d.isDir) {
+    record.id = live.id
+    record.size = live.size
+  }
+  return record
+}
+
 /** What the app deleted from the vault lately (so that it can be restored without searching), and the folder restore that was cut short. Emits 'update'. */
 export class DeletedLog extends EventEmitter {
   private items: DeletedItem[]
@@ -86,6 +100,13 @@ export class DeletedLog extends EventEmitter {
 
   setRestoring(m: RestoreMarker | null): void {
     this.restoring = m
+    this.changed()
+  }
+
+  /** The vault was made anew: nothing of the old one may be restored into it (its files are under other passwords). */
+  clear(): void {
+    this.items = []
+    this.restoring = null
     this.changed()
   }
 

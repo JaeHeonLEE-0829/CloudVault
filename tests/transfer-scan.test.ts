@@ -537,6 +537,59 @@ describe('pre-transfer scan', () => {
     ])
     expect(sorted(r.newFiles)).toEqual(['a.txt', 'b.txt', 'c.txt'])
   }, 60000)
+
+  it('a batch can name its vault folders by strings of its own: the groups and every look into those folders use them', async () => {
+    // As the app does it: one string rclone has not seen before for the batch's vault folders (spec 2.1).
+    const named = (p: string): string => `gcrypt,remote="gdrive,description=scan-15:vault":${p}`
+    const calls: [string, Record<string, unknown> | undefined][] = []
+    const rc = ((p: string, params?: Record<string, unknown>) => {
+      calls.push([p, params])
+      return daemon.rc(p, params)
+    }) as RcCaller
+    const vaultSide = (from: number): [string, unknown][] =>
+      calls.slice(from).filter(([, q]) => String(q?.fs).startsWith('gcrypt')).map(([p, q]) => [p, q?.fs])
+
+    // Upload: into the receiving folder, from two parent folders (two groups, one string).
+    const p1 = path.join(tmp, 't15', 'p1')
+    const p2 = path.join(tmp, 't15', 'p2')
+    const fresh = put(path.join(p1, 'fresh.txt'), 'hello')
+    const there = put(path.join(p1, 'there.txt'), 'already')
+    const other = put(path.join(p2, 'other.txt'), 'o')
+    // Same content at another time: the content check (a separate rclone) is given the batch's string as well.
+    const same = put(path.join(p1, 'same.txt'), 'same content', OLD)
+    await toVault(there, 't15/there.txt')
+    await inVault('t15/same.txt', 'same content', FIXED)
+    const { checker, asked } = recordingChecker()
+    const up = await scanBatch(rc, 'gcrypt', batch('up', [fresh, there, other, same], 't15'), checker, undefined, named)
+    expect(up.groups.map((g) => [g.srcFs, g.dstFs])).toEqual([
+      [p1, named('t15')],
+      [p2, named('t15')]
+    ])
+    expect(sorted(up.newFiles)).toEqual(['fresh.txt', 'other.txt'])
+    expect(sorted(up.identical)).toEqual(['same.txt', 'there.txt'])
+    expect(asked).toEqual([[{ local: 'same.txt', vault: 'same.txt' }]])
+    // Whether the folder is there is still asked from the top of the vault; it is listed by the batch's string.
+    expect(vaultSide(0)).toEqual([
+      ['operations/stat', 'gcrypt:'],
+      ['operations/list', named('t15')]
+    ])
+
+    // Download: the picks are looked at and listed in their folder by the batch's string.
+    await inVault('t15dl/docs/a.txt', 'alpha', FIXED)
+    const out = path.join(tmp, 't15-out')
+    const from = calls.length
+    const down = await scanBatch(rc, 'gcrypt', batch('down', ['t15dl/docs'], out), noCheck, undefined, named)
+    expect(down.groups.map((g) => [g.srcFs, g.dstFs])).toEqual([[named('t15dl'), out]])
+    expect(down.newFiles).toEqual(['docs/a.txt'])
+    expect(vaultSide(from)).toEqual([
+      ['operations/stat', named('t15dl')],
+      ['operations/list', named('t15dl')]
+    ])
+
+    // Without it, the plain strings as before.
+    const plain = await scanBatch(daemon.rc, 'gcrypt', batch('down', ['t15dl/docs'], out), noCheck)
+    expect(plain.groups.map((g) => [g.srcFs, g.dstFs])).toEqual([['gcrypt:t15dl', out]])
+  }, 60000)
 })
 
 describe('content check', () => {

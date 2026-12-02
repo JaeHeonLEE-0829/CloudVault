@@ -10,6 +10,7 @@ import {
   TRASH_NO_DROP,
   canRestore,
   crumbPath,
+  entryDate,
   existsDialog,
   failedText,
   liveReturnPath,
@@ -42,6 +43,12 @@ describe('trash view', () => {
   it('offers a restore for every file and for a folder only when it is in the trash', () => {
     const e = (o: Partial<TrashEntry>): TrashEntry => ({ id: 'x', name: 'n', isDir: false, size: 1, modTime: '', live: false, ...o })
     expect([canRestore(e({})), canRestore(e({ isDir: true })), canRestore(e({ isDir: true, live: true }))]).toEqual([true, true, false])
+  })
+
+  it('dates every line but a live folder, so that two trashed folders of one name can be told apart', () => {
+    const modTime = '2026-12-01T03:04:05Z'
+    const e = (o: Partial<TrashEntry>): TrashEntry => ({ id: 'x', name: 'n', isDir: false, size: 1, modTime, live: false, ...o })
+    expect([entryDate(e({})), entryDate(e({ isDir: true })), entryDate(e({ isDir: true, live: true }))]).toEqual([formatDateTime(modTime), formatDateTime(modTime), ''])
   })
 
   it('words a line of what the app deleted lately', () => {

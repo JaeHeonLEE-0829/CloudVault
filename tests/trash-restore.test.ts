@@ -8,7 +8,7 @@ import type { RcCaller } from '../src/main/rclone/client'
 import { ProtectedRemoteError } from '../src/main/rclone/commands'
 import { DeletedLog } from '../src/main/vault/deletedLog'
 import { RESTORE_ERROR, TrashError, TrashRestorer, dirExistsText, markerBusyText, restoreReason, screenError, type RestorerDeps } from '../src/main/vault/restore'
-import { RESTORE_REFUSAL, TRASH_ERROR, TRASH_UNAVAILABLE } from '../src/main/vault/trash'
+import { RESTORE_REFUSAL, TRASH_ERROR, TRASH_UNAVAILABLE, freshNonce } from '../src/main/vault/trash'
 import type { RestoreRequest } from '../src/shared/types'
 
 // Drive ids as Google gives them: long enough that restoreReason hides them.
@@ -19,7 +19,15 @@ const OTHER = '1OtherOtherOtherOtherOther01'
 const COPY = '1CopyCopyCopyCopyCopyCopy001'
 const SRC = { vaultRemote: 'gcrypt', driveRemote: 'gdrive', vaultFolder: 'vault' }
 const trashedFs = (id: string) => `gcrypt,remote="gdrive,trashed_only,root_folder_id=${id}:":`
+/** A vault folder by a string rclone has not seen before (spec 2.1), written out by hand. */
+const fresh = (dir: string, nonce: string) => `gcrypt,remote="gdrive,description=${nonce}:vault":${dir}`
+/** The vault folder a fresh string names, whatever its nonce; null for any other string. */
+const freshDir = (fs: unknown): string | null => /^gcrypt,remote="gdrive,description=[A-Za-z0-9-]+:vault":(.+)$/.exec(String(fs))?.[1] ?? null
+/** The nonce of a fresh string or of a restore's destination string. */
+const nonceIn = (fs: unknown): string | undefined => /description=([A-Za-z0-9-]+):/.exec(String(fs))?.[1]
 const RECURSIVE = { recurse: true, filesOnly: true, noMimeType: true, noModTime: true }
+/** What rclone answers for a folder a fresh string can not find (spec 2.1). */
+const dirNotFound = () => new Error('directory not found')
 
 type Params = Record<string, any>
 type Call = [string, Params | undefined]
@@ -55,10 +63,11 @@ const fileRun = (over: Record<string, Answer> = {}): Record<string, Answer> => (
   'job/status': () => job(),
   ...over
 })
-/** A folder restore: the trashed folder holds b.txt and twice 안쪽/c.txt; afterwards the vault has both. */
+/** A folder restore: the trashed folder holds b.txt and twice 안쪽/c.txt; afterwards the vault has both (paths relative to the folder). */
 const dirRun = (over: Record<string, Answer> = {}): Record<string, Answer> => ({
   'operations/stat': () => nothing,
-  'operations/list': (p) => (p.fs === trashedFs(DIR) ? listed('b.txt', '안쪽/c.txt', '안쪽/c.txt') : p.fs === 'gcrypt:' ? listed('폴더/b.txt', '폴더/안쪽/c.txt') : new Error('unexpected fs ' + p.fs)),
+  'operations/list': (p) =>
+    p.fs === trashedFs(DIR) ? listed('b.txt', '안쪽/c.txt', '안쪽/c.txt') : freshDir(p.fs) === '폴더' && p.remote === '' ? listed('b.txt', '안쪽/c.txt') : new Error('unexpected fs ' + p.fs),
   'backend/command encode': () => ({ result: ['ENC'] }),
   'sync/copy': () => ({ jobid: 9 }),
   'job/status': () => job({}),
@@ -82,6 +91,8 @@ beforeEach(() => {
 afterEach(() => rmSync(tmp, { recursive: true, force: true }))
 
 function make(answers: Record<string, Answer>, deps: Partial<RestorerDeps> = {}) {
+  // n1, n2, n3 for the first restore (looks before the copy, the copy, looks after it), n4 … for the next one.
+  let nonces = 0
   const calls: Call[] = []
   /** Every rc call and every call to a dependency, in order. */
   const timeline: string[] = []
@@ -111,6 +122,7 @@ function make(answers: Record<string, Answer>, deps: Partial<RestorerDeps> = {})
     appLog: (line) => logged.push(line),
     now: () => 1000,
     pollMs: 1,
+    nonce: () => `n${++nonces}`,
     ...deps
   })
   r.on('update', (e) => updates.push(structuredClone(e)))
@@ -157,7 +169,7 @@ it('takes an id only when the app\'s own record or the trash listing vouches for
   const line = (id: string, isDir: boolean) => ({ Path: isDir ? '폴더' : 'a.txt', Name: isDir ? '폴더' : 'a.txt', Size: isDir ? -1 : 4, ModTime: '2026-12-01T00:00:00Z', IsDir: isDir, ID: id })
   const shows = (trashed: object[], live: object[] = []): Record<string, Answer> => ({
     'operations/list': (p) =>
-      p.fs === trashedFs(PARENT) ? { list: trashed } : p.fs === liveFs ? { list: live } : p.fs === trashedFs(DIR) ? listed('b.txt') : p.fs === 'gcrypt:' ? listed('폴더/b.txt') : new Error('unexpected fs ' + p.fs)
+      p.fs === trashedFs(PARENT) ? { list: trashed } : p.fs === liveFs ? { list: live } : p.fs === trashedFs(DIR) ? listed('b.txt') : freshDir(p.fs) === '폴더' ? listed('b.txt') : new Error('unexpected fs ' + p.fs)
   })
   const file = make({ ...fileRun(), ...shows([line(FILE, false)]) }, { log: emptyLog() })
   expect(await file.r.restore({ ...fileReq, parentId: PARENT })).toEqual({ result: 'restored', path: '사진/a.txt', name: 'a.txt' })
@@ -234,9 +246,15 @@ it('restores one file by its id: encode, look, copy, check, then tell everyone',
   const t = make(fileRun())
   expect(await t.r.restore({ id: FILE, isDir: false, name: 'a.txt', dir: '사진', size: 4 })).toEqual({ result: 'restored', path: '사진/a.txt', name: 'a.txt' })
   expect(paths(t.calls)).toEqual(['operations/stat', 'backend/command' /* encode */, 'operations/stat', 'backend/command' /* copyid */, 'job/status', 'operations/stat'])
-  expect(t.calls.filter(([p]) => p === 'operations/stat').map(([, q]) => q)).toEqual([0, 1, 2].map(() => ({ fs: 'gcrypt:', remote: '사진/a.txt' })))
+  // The looks reach the destination's folder by strings rclone has not seen: one for the looks before the copy, one for
+  // the look after it.
+  expect(t.calls.filter(([p]) => p === 'operations/stat').map(([, q]) => q)).toEqual([
+    { fs: 'gcrypt,remote="gdrive,description=n1:vault":사진', remote: 'a.txt' },
+    { fs: 'gcrypt,remote="gdrive,description=n1:vault":사진', remote: 'a.txt' },
+    { fs: 'gcrypt,remote="gdrive,description=n3:vault":사진', remote: 'a.txt' }
+  ])
   expect(commandArgs(t.calls, 'encode')).toEqual(['사진/a.txt'])
-  expect(copyidArgs(t.calls)).toEqual([FILE, 'gdrive:vault/ENC'])
+  expect(copyidArgs(t.calls)).toEqual([FILE, 'gdrive,server_side_across_configs,description=n2:vault/ENC'])
   expect(t.calls[4]).toEqual(['job/status', { jobid: 7 }])
   expect([t.forgot, t.logged]).toEqual([['사진'], ['보관함 되살림: 사진/a.txt (파일)']])
   expect(t.updates).toEqual([{ running: { id: FILE, name: 'a.txt', isDir: false } }, { running: null }])
@@ -246,12 +264,12 @@ it('restores one file by its id: encode, look, copy, check, then tell everyone',
 })
 
 it('never copies over a file that is there: it answers with a free name instead', async () => {
-  const t = make({ ...fileRun({ 'operations/stat': () => statItem('사진/a.txt', { size: 9 }) }), 'operations/list': () => listed('사진/a.txt', '사진/a (되살림).txt') })
+  const t = make({ ...fileRun({ 'operations/stat': () => statItem('a.txt', { size: 9 }) }), 'operations/list': () => listed('a.txt', 'a (되살림).txt') })
   expect(await t.r.restore({ id: FILE, isDir: false, name: 'a.txt', dir: '사진' })).toEqual({ result: 'exists', path: '사진/a.txt', suggested: 'a (되살림 2).txt' })
   expect(paths(t.calls)).not.toContain('backend/command')
   expect(t.calls).toEqual([
-    ['operations/stat', { fs: 'gcrypt:', remote: '사진/a.txt' }],
-    ['operations/list', { fs: 'gcrypt:', remote: '사진', opt: { noMimeType: true, noModTime: true } }]
+    ['operations/stat', { fs: fresh('사진', 'n1'), remote: 'a.txt' }],
+    ['operations/list', { fs: fresh('사진', 'n1'), remote: '', opt: { noMimeType: true, noModTime: true } }]
   ])
   expect([t.forgot, t.logged, recentIds()]).toEqual([[], [], [DIR, FILE]])
   expect(t.updates.at(-1)).toEqual({ running: null })
@@ -314,8 +332,8 @@ it('restores under the free name when asked to', async () => {
   const asked: string[] = []
   const t = make(
     {
-      'operations/stat': (p) => (p.remote === '사진/a.txt' ? statItem('사진/a.txt', { size: 9 }) : p.remote === '사진/a (되살림).txt' && copied ? statItem('사진/a (되살림).txt') : nothing),
-      'operations/list': () => listed('사진/a.txt'),
+      'operations/stat': (p) => (p.remote === 'a.txt' ? statItem('a.txt', { size: 9 }) : p.remote === 'a (되살림).txt' && copied ? statItem('a (되살림).txt') : nothing),
+      'operations/list': () => listed('a.txt'),
       'backend/command encode': (p) => ({ result: [p.arg[0] === '사진/a (되살림).txt' ? 'ENC2' : 'ENC'] }),
       'backend/command copyid': () => {
         copied = true
@@ -329,9 +347,9 @@ it('restores under the free name when asked to', async () => {
   )
   expect(await t.r.restore({ ...fileReq, rename: true })).toEqual({ result: 'restored', path: '사진/a (되살림).txt', name: 'a (되살림).txt' })
   expect(commandArgs(t.calls, 'encode')).toEqual(['사진/a (되살림).txt'])
-  expect(copyidArgs(t.calls)).toEqual([FILE, 'gdrive:vault/ENC2'])
+  expect(copyidArgs(t.calls)).toEqual([FILE, 'gdrive,server_side_across_configs,description=n2:vault/ENC2'])
   const sent = t.calls.findIndex(([p, q]) => p === 'backend/command' && q?.command === 'copyid')
-  expect(t.calls[sent - 1]).toEqual(['operations/stat', { fs: 'gcrypt:', remote: '사진/a (되살림).txt' }])
+  expect(t.calls[sent - 1]).toEqual(['operations/stat', { fs: fresh('사진', 'n1'), remote: 'a (되살림).txt' }])
   expect(asked).toEqual(['사진/a.txt', '사진/a (되살림).txt'])
   expect([pathWhileCopying, nameWhileCopying]).toEqual(['사진/a (되살림).txt', 'a (되살림).txt'])
   expect(t.updates).toEqual([{ running: { id: FILE, name: 'a.txt', isDir: false } }, { running: { id: FILE, name: 'a (되살림).txt', isDir: false } }, { running: null }])
@@ -342,8 +360,8 @@ it('offers the next free name, from the original one, when the free name is take
   // Someone saves 'a (되살림).txt' in 사진 while the restore under that name is being prepared.
   let taken = false
   const t = make({
-    'operations/stat': (p) => (p.remote === '사진/a.txt' || (p.remote === '사진/a (되살림).txt' && taken) ? statItem(p.remote, { size: 9 }) : nothing),
-    'operations/list': () => (taken ? listed('사진/a.txt', '사진/a (되살림).txt') : listed('사진/a.txt')),
+    'operations/stat': (p) => (p.remote === 'a.txt' || (p.remote === 'a (되살림).txt' && taken) ? statItem(p.remote, { size: 9 }) : nothing),
+    'operations/list': () => (taken ? listed('a.txt', 'a (되살림).txt') : listed('a.txt')),
     'backend/command encode': () => {
       taken = true
       return { result: ['ENC2'] }
@@ -472,19 +490,21 @@ it('restores a folder: marker first, copy, then every file is looked for', async
   expect(await t.r.restore({ id: DIR, isDir: true, name: '폴더', dir: '' })).toEqual({ result: 'restored', path: '폴더', name: '폴더', files: 2 })
   expect(markerWhenCopyWasSent).toEqual({ id: DIR, path: '폴더', name: '폴더', at: 1000 })
   expect(log.recent().restoring).toBeNull()
-  expect(syncCopyParams(t.calls)).toMatchObject({ srcFs: `gdrive,trashed_only,server_side_across_configs,root_folder_id=${DIR}:`, dstFs: 'gdrive,server_side_across_configs:vault/ENC', _config: { IgnoreExisting: true } })
+  expect(syncCopyParams(t.calls)).toMatchObject({ srcFs: `gdrive,trashed_only,server_side_across_configs,root_folder_id=${DIR}:`, dstFs: 'gdrive,server_side_across_configs,description=n2:vault/ENC', _config: { IgnoreExisting: true } })
   expect(paths(t.calls)).toEqual(['operations/stat', 'operations/list', 'backend/command', 'sync/copy', 'job/status', 'core/stats', 'operations/list'])
+  // The folder is at the top of the vault: it is looked for there by the plain string.
   expect(t.calls[0]).toEqual(['operations/stat', { fs: 'gcrypt:', remote: '폴더' }])
   expect(t.calls[1]).toEqual(['operations/list', { fs: trashedFs(DIR), remote: '', opt: RECURSIVE }])
   expect(commandArgs(t.calls, 'encode')).toEqual(['폴더'])
-  expect(t.calls.at(-1)).toEqual(['operations/list', { fs: 'gcrypt:', remote: '폴더', opt: RECURSIVE }])
+  // Afterwards the folder itself is read, by a string of its own: each Path is relative to it.
+  expect(t.calls.at(-1)).toEqual(['operations/list', { fs: 'gcrypt,remote="gdrive,description=n3:vault":폴더', remote: '', opt: RECURSIVE }])
   expect([t.forgot, t.logged]).toEqual([[''], ['보관함 되살림: 폴더 (폴더)']])
   expect(recentIds()).toEqual([FILE])
 })
 
 it('says partly when files are missing afterwards, and keeps the marker', async () => {
   // 안쪽/c.txt came back as c.txt one level up: it is not where it belongs.
-  const t = make(dirRun({ 'operations/list': (p) => (p.fs === trashedFs(DIR) ? listed('b.txt', '안쪽/c.txt', '안쪽/c.txt') : listed('폴더/b.txt', '폴더/c.txt')) }))
+  const t = make(dirRun({ 'operations/list': (p) => (p.fs === trashedFs(DIR) ? listed('b.txt', '안쪽/c.txt', '안쪽/c.txt') : listed('b.txt', 'c.txt')) }))
   expect(await t.r.restore(dirReq)).toEqual({ result: 'partial', path: '폴더', done: 1, total: 2 })
   expect(log.recent().restoring).toEqual({ id: DIR, path: '폴더', name: '폴더', at: 1000 })
   expect([t.forgot, t.logged]).toEqual([[''], []])
@@ -541,7 +561,7 @@ it('goes on with the folder restore that was cut short where it went, and takes 
   let whileCopying: unknown
   const t = make(
     dirRun({
-      'operations/list': (p) => (p.fs === trashedFs(DIR) ? listed('b.txt') : p.fs === 'gcrypt:' && p.remote === '사진/옛 폴더' ? listed('사진/옛 폴더/b.txt') : new Error('unexpected list ' + p.fs + ' ' + p.remote)),
+      'operations/list': (p) => (p.fs === trashedFs(DIR) ? listed('b.txt') : freshDir(p.fs) === '사진/옛 폴더' && p.remote === '' ? listed('b.txt') : new Error('unexpected list ' + p.fs + ' ' + p.remote)),
       'sync/copy': () => {
         whileCopying = [t.r.runningPath(), t.r.running()?.name, log.recent().restoring]
         return { jobid: 9 }
@@ -568,6 +588,15 @@ it('restores an empty folder', async () => {
   const u = make(dirRun({ 'operations/list': empty, 'operations/stat': () => nothing, 'core/stats': () => stats(0) }))
   await expect(u.r.restore(dirReq)).rejects.toThrow(new Error(RESTORE_ERROR.notVerified))
   expect(log.recent().restoring?.id).toBe(DIR)
+  // Below the top, the folder is looked for through its parent: before the copy by one fresh string, after it by another.
+  const deep = emptyLog()
+  deep.add({ id: DIR, path: '사진/빈', name: '빈', isDir: true })
+  const v = make(dirRun({ 'operations/list': empty, 'operations/stat': inTurn(nothing, statItem('빈', { isDir: true })), 'core/stats': () => stats(0) }), { log: deep })
+  expect(await v.r.restore({ ...dirReq, dir: '사진', name: '빈' })).toEqual({ result: 'restored', path: '사진/빈', name: '빈', files: 0 })
+  expect(v.calls.filter(([p]) => p === 'operations/stat').map(([, q]) => q)).toEqual([
+    { fs: 'gcrypt,remote="gdrive,description=n1:vault":사진', remote: '빈' },
+    { fs: 'gcrypt,remote="gdrive,description=n3:vault":사진', remote: '빈' }
+  ])
 })
 
 it('shows how many files of a folder are done while it runs', async () => {
@@ -790,4 +819,178 @@ it('does not let telling others about a restore change its outcome', async () =>
   })
   await expect(lf.r.restore(fileReq)).rejects.toThrow(new Error(RESTORE_ERROR.notVerified))
   expect([lf.r.running(), lf.updates.at(-1)]).toEqual([null, { running: null }])
+})
+
+it('hands out nonces of the rule, never the same one twice, and restoreReason hides one quoted in rclone\'s text', () => {
+  const seen = new Set<string>()
+  for (let i = 0; i < 1000; i++) {
+    const n = freshNonce()
+    expect(n).toMatch(/^[A-Za-z0-9-]{1,40}$/)
+    seen.add(n)
+  }
+  expect(seen.size).toBe(1000)
+  // rclone's texts can quote an fs string: the nonce there is a run that restoreReason hides.
+  const n = freshNonce()
+  const reason = restoreReason(`failed to make remote "gdrive,description=${n}:vault" to wrap: googleapi: Error 500: backendError`)
+  expect(reason).toBe('failed to make remote "gdrive,description=…:vault" to wrap: googleapi: Error 500: backendError')
+})
+
+it('uses one new nonce for the looks before the copy, another for the copy, another for the look after it, and none in two restores', async () => {
+  // The process's own nonces (no `nonce` dependency). Each restore finds a.txt taken and restores under a free name.
+  const there = new Set(['a.txt'])
+  const t = make(
+    {
+      'operations/stat': (p) => (there.has(p.remote) ? statItem(p.remote, { size: p.remote === 'a.txt' ? 9 : 4 }) : nothing),
+      'operations/list': () => listed(...there),
+      'backend/command encode': () => ({ result: ['ENC'] }),
+      'backend/command copyid': () => {
+        there.add(t.r.running()!.name)
+        return { jobid: 7 }
+      },
+      'job/status': () => job()
+    },
+    { nonce: undefined }
+  )
+  const groups: { before: (string | undefined)[]; copy: string | undefined; after: string | undefined }[] = []
+  for (const suggested of ['a (되살림).txt', 'a (되살림 2).txt']) {
+    recordFile()
+    const from = t.calls.length
+    expect(await t.r.restore({ ...fileReq, rename: true })).toEqual({ result: 'restored', path: `사진/${suggested}`, name: suggested })
+    const mine = t.calls.slice(from)
+    // stat (taken), list (free name), encode, stat (the last look), copyid, job/status, stat (afterwards).
+    expect(paths(mine)).toEqual(['operations/stat', 'operations/list', 'backend/command', 'operations/stat', 'backend/command', 'job/status', 'operations/stat'])
+    const looks = mine.filter(([p]) => p === 'operations/stat' || p === 'operations/list').map(([, q]) => nonceIn(q?.fs))
+    groups.push({ before: looks.slice(0, 3), copy: nonceIn(copyidArgs(mine)?.[1]), after: looks[3] })
+  }
+  for (const g of groups) {
+    // Every look before the copy goes by the same string; the copy and the look after it each by one of their own.
+    expect(new Set(g.before).size).toBe(1)
+    expect(new Set([g.before[0], g.copy, g.after]).size).toBe(3)
+  }
+  const all = groups.flatMap((g) => [g.before[0], g.copy, g.after])
+  expect(all.every((n) => typeof n === 'string' && /^[A-Za-z0-9-]{1,40}$/.test(n))).toBe(true)
+  expect(new Set(all).size).toBe(6)
+})
+
+it('looks at the destination by its own folder\'s fresh string as the last thing before the copyid is sent', async () => {
+  const deep = emptyLog()
+  deep.add({ id: FILE, path: '사진/여행/a.txt', name: 'a.txt', isDir: false, size: 4 })
+  const t = make(fileRun(), { log: deep })
+  expect(await t.r.restore({ ...fileReq, dir: '사진/여행' })).toEqual({ result: 'restored', path: '사진/여행/a.txt', name: 'a.txt' })
+  // Nothing at all (no rclone call, no dependency) between the last look and the send.
+  const sent = t.timeline.indexOf('backend/command copyid')
+  expect(t.timeline.slice(sent - 2, sent + 1)).toEqual(['backend/command encode', 'operations/stat', 'backend/command copyid'])
+  const at = t.calls.findIndex(([p, q]) => p === 'backend/command' && q?.command === 'copyid')
+  expect(t.calls[at - 1]).toEqual(['operations/stat', { fs: 'gcrypt,remote="gdrive,description=n1:vault":사진/여행', remote: 'a.txt' }])
+  expect(copyidArgs(t.calls)).toEqual([FILE, 'gdrive,server_side_across_configs,description=n2:vault/ENC'])
+  expect(t.calls.at(-1)).toEqual(['operations/stat', { fs: 'gcrypt,remote="gdrive,description=n3:vault":사진/여행', remote: 'a.txt' }])
+  expect(t.forgot).toEqual(['사진/여행'])
+})
+
+it('looks at a file at the top of the vault by the plain string', async () => {
+  const top = emptyLog()
+  top.add({ id: FILE, path: 'a.txt', name: 'a.txt', isDir: false, size: 4 })
+  const taken = make({ ...fileRun({ 'operations/stat': () => statItem('a.txt', { size: 9 }) }), 'operations/list': () => listed('a.txt') }, { log: top })
+  expect(await taken.r.restore({ ...fileReq, dir: '' })).toEqual({ result: 'exists', path: 'a.txt', suggested: 'a (되살림).txt' })
+  expect(taken.calls).toEqual([
+    ['operations/stat', { fs: 'gcrypt:', remote: 'a.txt' }],
+    ['operations/list', { fs: 'gcrypt:', remote: '', opt: { noMimeType: true, noModTime: true } }]
+  ])
+  const t = make(fileRun(), { log: top })
+  expect(await t.r.restore({ ...fileReq, dir: '' })).toEqual({ result: 'restored', path: 'a.txt', name: 'a.txt' })
+  expect(t.calls.filter(([p]) => p === 'operations/stat').map(([, q]) => q)).toEqual([0, 1, 2].map(() => ({ fs: 'gcrypt:', remote: 'a.txt' })))
+  // The copy's destination is new all the same.
+  expect(copyidArgs(t.calls)).toEqual([FILE, 'gdrive,server_side_across_configs,description=n2:vault/ENC'])
+  expect(t.forgot).toEqual([''])
+})
+
+it('offers the plain free name when the folder can not be listed because it is not in the vault', async () => {
+  const t = make({ ...fileRun({ 'operations/stat': () => statItem('a.txt', { size: 9 }) }), 'operations/list': dirNotFound })
+  expect(await t.r.restore(fileReq)).toEqual({ result: 'exists', path: '사진/a.txt', suggested: 'a (되살림).txt' })
+  // Any other failure of that listing is a failure.
+  const u = make({ ...fileRun({ 'operations/stat': () => statItem('a.txt', { size: 9 }) }), 'operations/list': () => new Error('connection refused') })
+  expect((await failure(u.r.restore(fileReq))).message).toBe('connection refused')
+})
+
+it('says it could not check a folder restore when the folder is not in the vault afterwards, and keeps the marker', async () => {
+  const t = make(dirRun({ 'operations/list': (p) => (p.fs === trashedFs(DIR) ? listed('b.txt') : dirNotFound()) }))
+  await expect(t.r.restore(dirReq)).rejects.toThrow(new Error(RESTORE_ERROR.notVerified))
+  expect(t.calls.at(-1)).toEqual(['operations/list', { fs: fresh('폴더', 'n3'), remote: '', opt: RECURSIVE }])
+  expect(log.recent().restoring).toEqual({ id: DIR, path: '폴더', name: '폴더', at: 1000 })
+  expect([t.logged, recentIds()]).toEqual([[], [DIR, FILE]])
+  expect(t.updates.at(-1)).toEqual({ running: null })
+})
+
+it('restores a recorded id to the recorded place, whatever place and name the request carries', async () => {
+  // A file: recorded at 사진/a.txt, asked for as 다른/b.txt.
+  const asked: string[] = []
+  const t = make(fileRun(), { refusal: (p) => (asked.push(p), null) })
+  expect(await t.r.restore({ ...fileReq, dir: '다른', name: 'b.txt' })).toEqual({ result: 'restored', path: '사진/a.txt', name: 'a.txt' })
+  expect(asked).toEqual(['사진/a.txt'])
+  expect(t.updates[0]).toEqual({ running: { id: FILE, name: 'a.txt', isDir: false } })
+  expect(t.calls.filter(([p]) => p === 'operations/stat').map(([, q]) => q)).toEqual([
+    { fs: fresh('사진', 'n1'), remote: 'a.txt' },
+    { fs: fresh('사진', 'n1'), remote: 'a.txt' },
+    { fs: fresh('사진', 'n3'), remote: 'a.txt' }
+  ])
+  expect(commandArgs(t.calls, 'encode')).toEqual(['사진/a.txt'])
+  expect([t.forgot, t.logged]).toEqual([['사진'], ['보관함 되살림: 사진/a.txt (파일)']])
+  // Taken there: the free name is made from the recorded name, in the recorded folder.
+  recordFile()
+  const u = make({ ...fileRun({ 'operations/stat': () => statItem('a.txt', { size: 9 }) }), 'operations/list': () => listed('a.txt') })
+  expect(await u.r.restore({ ...fileReq, dir: '다른', name: 'b.txt' })).toEqual({ result: 'exists', path: '사진/a.txt', suggested: 'a (되살림).txt' })
+  expect(u.calls[1]).toEqual(['operations/list', { fs: fresh('사진', 'n1'), remote: '', opt: { noMimeType: true, noModTime: true } }])
+  // A folder: recorded at 폴더, asked for as 사진/다른.
+  const d = make(dirRun())
+  expect(await d.r.restore({ ...dirReq, dir: '사진', name: '다른' })).toEqual({ result: 'restored', path: '폴더', name: '폴더', files: 2 })
+  expect(d.calls[0]).toEqual(['operations/stat', { fs: 'gcrypt:', remote: '폴더' }])
+  expect(commandArgs(d.calls, 'encode')).toEqual(['폴더'])
+  // A record whose path is not a place inside the vault: refused before anything is asked.
+  for (const bad of ['', 'a/../b', '/a', 'a\\b']) {
+    const odd = emptyLog()
+    odd.add({ id: FILE, path: bad, name: 'b', isDir: false })
+    const v = make(fileRun(), { log: odd })
+    await expect(v.r.restore(fileReq)).rejects.toThrow(new Error(RESTORE_ERROR.badRequest))
+    expect([v.calls, v.timeline, v.updates]).toEqual([[], [], []])
+  }
+})
+
+it('counts what an earlier run brought back when a folder restore goes on from its marker', async () => {
+  log.setRestoring({ id: DIR, path: '폴더', name: '폴더', at: 5 })
+  const t = make(
+    dirRun({
+      'operations/list': (p) =>
+        p.fs === trashedFs(DIR)
+          ? listed('b.txt', '안쪽/c.txt', 'd.txt')
+          : p.fs === fresh('폴더', 'n1')
+            ? listed('b.txt', 'other.txt') // b.txt came back before; other.txt is none of the folder's
+            : p.fs === fresh('폴더', 'n3')
+              ? listed('b.txt', '안쪽/c.txt', 'd.txt', 'other.txt')
+              : new Error('unexpected fs ' + p.fs),
+      'job/status': inTurn(job({ finished: false, success: false }), job()),
+      'core/stats': inTurn(stats(1), stats(2))
+    })
+  )
+  expect(await t.r.restore(dirReq)).toEqual({ result: 'restored', path: '폴더', name: '폴더', files: 3 })
+  const running = { id: DIR, name: '폴더', isDir: true }
+  expect(t.updates).toEqual([
+    { running },
+    { running: { ...running, done: 1, total: 3 } },
+    { running: { ...running, done: 2, total: 3 } },
+    { running: { ...running, done: 3, total: 3 } },
+    { running: null }
+  ])
+  // Read before the copy, by the folder's own string of the looks before it.
+  expect(t.calls.filter(([p]) => p === 'operations/list').map(([, q]) => q)).toEqual([
+    { fs: trashedFs(DIR), remote: '', opt: RECURSIVE },
+    { fs: fresh('폴더', 'n1'), remote: '', opt: RECURSIVE },
+    { fs: fresh('폴더', 'n3'), remote: '', opt: RECURSIVE }
+  ])
+  expect(paths(t.calls).indexOf('operations/list', 1)).toBeLessThan(paths(t.calls).indexOf('sync/copy'))
+  // A folder that is not in the vault yet holds none of them.
+  recordDir()
+  log.setRestoring({ id: DIR, path: '폴더', name: '폴더', at: 5 })
+  const u = make(dirRun({ 'operations/list': (p) => (p.fs === trashedFs(DIR) ? listed('b.txt') : p.fs === fresh('폴더', 'n1') ? dirNotFound() : listed('b.txt')) }))
+  expect(await u.r.restore(dirReq)).toEqual({ result: 'restored', path: '폴더', name: '폴더', files: 1 })
+  expect(u.updates[1]).toEqual({ running: { ...running, done: 0, total: 1 } })
 })

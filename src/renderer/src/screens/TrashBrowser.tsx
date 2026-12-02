@@ -12,7 +12,7 @@ import type {
   TrashRunning
 } from '../../../shared/types'
 import { call, subscribe } from '../api'
-import { formatBytes, formatDateTime } from '../format'
+import { formatBytes } from '../format'
 import { errorMessage, useAction } from '../useAction'
 import { Badge, Button, Empty, ErrorText, FileIcon, FolderIcon, Loading, Modal, Spinner, VirtualList } from '../ui'
 import {
@@ -29,6 +29,7 @@ import {
   TRASH_TITLE,
   canRestore,
   crumbPath,
+  entryDate,
   existsDialog,
   failedText,
   liveReturnPath,
@@ -57,7 +58,7 @@ type Listing =
   | { status: 'error'; message: string }
   | { status: 'loaded'; entries: TrashEntry[] }
 
-/** How the last restore asked for ended; it stays until the next one is asked for. */
+/** How the last restore asked for ended; it stays until the next one is asked for, or the view that showed it is closed. */
 type Outcome =
   | { kind: 'restored'; text: string; path: string }
   | { kind: 'partial'; text: string }
@@ -78,6 +79,12 @@ export type TrashRestores = {
   restore: (req: RestoreRequest) => Promise<void>
   /** Closes the question about a file of the same name; nothing is restored. */
   dismiss: () => void
+  /**
+   * The trash view was closed (either way): the result line, the question and the restored marks go with it — unless an
+   * answer is awaited (`pendingId`), in which case nothing goes: that answer shows at the next opening, and goes when
+   * that opening is closed.
+   */
+  closed: () => void
   /** The vault went away: everything is dropped, and so is an answer that comes after this. */
   reset: () => void
 }
@@ -85,7 +92,8 @@ export type TrashRestores = {
 /**
  * What receives the answers of the restores asked for in the trash view. The vault screen holds it, so that an answer
  * that comes after the view was closed (a folder restore can take minutes) is there when the view opens again: the
- * result or failure line, or the question about a file of the same name.
+ * result or failure line, or the question about a file of the same name. It is dropped when the view that showed it is
+ * closed, so that a result from days ago does not show at every opening (spec 4.3).
  */
 export function useTrashRestores(): TrashRestores {
   const [outcome, setOutcome] = useState<Outcome | null>(null)
@@ -129,6 +137,14 @@ export function useTrashRestores(): TrashRestores {
 
   const dismiss = useCallback((): void => setAsking(null), [])
 
+  const closed = useCallback((): void => {
+    // `sending` is `pendingId !== null` as of now (the state may not have been rendered yet).
+    if (sending.current) return
+    setOutcome(null)
+    setAsking(null)
+    setRestored(new Set())
+  }, [])
+
   const reset = useCallback((): void => {
     generation.current++
     sending.current = false
@@ -138,7 +154,7 @@ export function useTrashRestores(): TrashRestores {
     setPendingId(null)
   }, [])
 
-  return { outcome, asking, restored, pendingId, restore, dismiss, reset }
+  return { outcome, asking, restored, pendingId, restore, dismiss, closed, reset }
 }
 
 // The same rows as the ordinary browser's.
@@ -326,7 +342,7 @@ export default function TrashBrowser({ startPath, active, onClose, restores }: P
         {e.isDir && !e.live && <Badge tone="warn">{TRASH_BADGE}</Badge>}
       </span>
       <span className="browser-size">{e.isDir ? '' : formatBytes(e.size)}</span>
-      <span className="browser-date">{e.isDir ? '' : formatDateTime(e.modTime)}</span>
+      <span className="browser-date">{entryDate(e)}</span>
       <span className="browser-action">
         {canRestore(e) &&
           (restored.has(e.id) ? (

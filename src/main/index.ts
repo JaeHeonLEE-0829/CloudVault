@@ -17,7 +17,7 @@ import { appendFileSync, mkdirSync, readdirSync, readFileSync, statfsSync, write
 import path from 'node:path'
 import { RcloneDaemon } from './rclone/daemon'
 import { sleep } from './rclone/client'
-import { joinFs } from './rclone/commands'
+import { freshVaultFs, joinFs } from './rclone/commands'
 import { classifyError, isTransient, MigrationQueue, type FastRunner } from './migration/queue'
 import { BIG_FILE_MIN, runFast } from './migration/fast'
 import { MegaCmd } from './megacmd'
@@ -43,8 +43,9 @@ import {
 } from './vault/interrupted'
 import { deleteInfo, deleteVaultPath, refusal, usesTrash, type DeleteContext } from './vault/remove'
 import { PendingDeletes } from './vault/pendingDeletes'
-import { DeletedLog } from './vault/deletedLog'
+import { DeletedLog, deletedRecord } from './vault/deletedLog'
 import {
+  freshNonce,
   listTrash,
   liveItem,
   openTrash,
@@ -54,7 +55,7 @@ import {
   trashStatus,
   type RestoreContext
 } from './vault/trash'
-import { screenError, TrashRestorer } from './vault/restore'
+import { RESTORE_ERROR, screenError, TrashError, TrashRestorer } from './vault/restore'
 import { driveLetter, driveTakenText, unmountWarning, wakeNotice, xdriveNoticeText } from './vault/xdriveNotice'
 import { stageFs } from './stagefs'
 import { isBusy, quitLines, shouldAutoShow, type Work } from './busy'
@@ -543,6 +544,25 @@ function parentOf(p: string): string {
   return i < 0 ? '' : p.slice(0, i)
 }
 
+/**
+ * How one piece of work (a transfer batch, a delete dialog's count) names vault folders: by strings rclone has not seen
+ * before, with one nonce for the piece of work (spec 2.1, 5). A string rclone has seen may still lead to a folder that
+ * has since gone to the trash. When the vault is not a crypt over a Drive folder with a trash, the plain strings as ever
+ * (a deleted folder is then not kept under its old id).
+ */
+async function folderFs(): Promise<(p: string) => string> {
+  const nonce = freshNonce()
+  try {
+    const src = await trashSource(daemon.rc, settings.vaultRemote)
+    // Checked once here (the names, the nonce, the vault folder): a config the builder refuses keeps the plain strings
+    // rather than failing every folder of the batch.
+    freshVaultFs({ ...src, path: '', nonce })
+    return (p) => freshVaultFs({ ...src, path: p, nonce })
+  } catch {
+    return (p) => joinFs(settings.vaultRemote, p)
+  }
+}
+
 /** Sends a pending delete when its ten seconds are over. Its error message reaches the screen. */
 async function commitDelete(d: PendingDelete): Promise<void> {
   const protectedRemotes = await protectedNow()
@@ -553,8 +573,7 @@ async function commitDelete(d: PendingDelete): Promise<void> {
     usesTrash(daemon.rc, settings.driveRemote).catch(() => false)
   ])
   // Something of the other kind at this path is not what goes to the trash: its id must never vouch for this item.
-  const id = live?.isDir === d.isDir ? live.id : undefined
-  const size = live?.isDir === d.isDir ? live.size : undefined
+  const record = deletedRecord(d, live)
   // Checked again: ten seconds have passed, and a transfer may have started on this path meanwhile.
   const why = refusal(d.path, deleteContext())
   if (why) throw new Error(why)
@@ -563,7 +582,7 @@ async function commitDelete(d: PendingDelete): Promise<void> {
   appLog(`보관함 삭제: ${d.path} (${d.isDir ? '폴더' : '파일'})`)
   if (trash) {
     try {
-      deletedLog.add({ id, path: d.path, name: d.name, isDir: d.isDir, size })
+      deletedLog.add(record)
     } catch {
       /* the delete has happened; only the way to restore it without searching is lost */
     }
@@ -650,6 +669,8 @@ function registerIpc(): void {
     // A later rclone restart must not connect X: over the vault being reset.
     driveWanted = false
     await setup.resetVault(daemon.rc, settings)
+    // Nothing of the old vault (encrypted under the old passwords) may be restored into the new one (spec 4.2).
+    deletedLog.clear()
     // The saved kit holds the old passwords: it must be exported again.
     settings.recoveryKitSaved = false
     saveSettings()
@@ -777,15 +798,19 @@ function registerIpc(): void {
     xdrive.clearInterrupted()
     return xdrive.state
   })
-  handle('vault:deleteInfo', (a) =>
-    deleteInfo(daemon.rc, {
+  handle('vault:deleteInfo', async (a) => {
+    const isDir = a?.isDir === true
+    const count = a?.count !== false
+    return deleteInfo(daemon.rc, {
       vaultRemote: settings.vaultRemote,
       driveRemote: settings.driveRemote,
       path: a?.path,
-      isDir: a?.isDir === true,
-      count: a?.count !== false
+      isDir,
+      count,
+      // A folder is counted by a string of this dialog's own (spec 2.1).
+      folderFs: isDir && count ? await folderFs() : undefined
     })
-  )
+  })
   handle('vault:delete', (a) => {
     const why = refusal(a?.path, deleteContext())
     if (why) throw new Error(why)
@@ -804,8 +829,14 @@ function registerIpc(): void {
     screened(async () => listTrash(daemon.rc, await trashSource(daemon.rc, settings.vaultRemote), a?.dirId))
   )
   handle('trash:recent', () => deletedLog.recent())
-  // The request goes on as it came: the restorer checks it.
-  handle('trash:restore', (a) => screened(() => restorer.restore(a)))
+  // The request goes on as it came: the restorer checks it. None is taken while the app quits: rclone's stop would cut
+  // it short unseen (spec 5).
+  handle('trash:restore', (a) =>
+    screened(async () => {
+      if (quitting) throw new TrashError(RESTORE_ERROR.stopped)
+      return restorer.restore(a)
+    })
+  )
   handle('trash:dropMarker', () => {
     // Dropped under a running folder restore, the marker could no longer resume it.
     if (restorer.running() !== null) throw new Error(RESTORE_REFUSAL.running)
@@ -1294,7 +1325,9 @@ async function boot(): Promise<void> {
     refusal: (p) => restoreRefusal(p, restoreContext()),
     log: deletedLog,
     forget: (dir) => vault.forget(daemon.rc, settings.vaultRemote, dir),
-    appLog
+    appLog,
+    // The one nonce maker of the process: the batches and delete dialogs draw from it too.
+    nonce: freshNonce
   })
   deletedLog.on('update', () => {
     try {
@@ -1366,6 +1399,8 @@ async function boot(): Promise<void> {
     protectedRemotes: protectedNow,
     // Through daemon.rc at each call: a restarted rclone has another address.
     check: cryptcheckChecker((p, a) => daemon.rc(p, a), transferTmp),
+    // Each batch names its vault folders by strings of its own (spec 2.1).
+    folderFs,
     notify: (b) => {
       toast(() => noticeText(b), 'transfer-window')
       // X: shows what was uploaded through the app now, not when its directory cache runs out (spec 5.4). A failed

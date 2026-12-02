@@ -48,6 +48,11 @@ export function canRestore(e: TrashEntry): boolean {
   return !e.isDir || !e.live
 }
 
+/** The date column: the last change of a file or of a folder in the trash (two trashed folders of one name are told apart by it); a live folder shows none. */
+export function entryDate(e: TrashEntry): string {
+  return e.isDir && e.live ? '' : formatDateTime(e.modTime)
+}
+
 /** The folder that holds `path` ('' = the top of the vault). */
 export function parentOf(path: string): string {
   const i = path.lastIndexOf('/')

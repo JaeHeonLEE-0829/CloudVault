@@ -180,20 +180,25 @@ function emptyFolders(picked: string, entries: RcItem[]): string[] {
   return dirs.filter((d) => !withFiles.has(d))
 }
 
+/**
+ * `folderFs` names a vault folder (the upload's receiving folder, the download's sending folders): the app gives each
+ * batch strings rclone has not seen before, so that a folder deleted and made again since is found as it is now.
+ */
 export async function scanBatch(
   rc: RcCaller,
   vaultRemote: string,
   batch: TransferBatch,
   check: ContentChecker,
-  onChecking?: (done: number, total: number) => void
+  onChecking?: (done: number, total: number) => void,
+  folderFs: (path: string) => string = (p) => joinFs(vaultRemote, p)
 ): Promise<ScanResult> {
   const up = batch.direction === 'up'
-  const dstFs = up ? joinFs(vaultRemote, trimSlashes(batch.target)) : batch.target
+  const dstFs = up ? folderFs(trimSlashes(batch.target)) : batch.target
 
   const picks = new Map<string, string[]>()
   for (const source of batch.sources) {
     const [parent, name] = up ? [path.dirname(source), path.basename(source)] : splitVaultPath(source)
-    pushTo(picks, up ? parent : joinFs(vaultRemote, parent), name)
+    pushTo(picks, up ? parent : folderFs(parent), name)
   }
 
   // Receiving side: the folder's own entries, plus the contents of every folder that pairs with a picked one

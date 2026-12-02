@@ -84,7 +84,8 @@ export default function VaultScreen({
   const [trashOpen, setTrashOpen] = useState(false)
   // Whether the trash view can be used (null while it is being asked).
   const [trashStatus, setTrashStatus] = useState<TrashStatus | null>(null)
-  // The answers of the restores asked for in the trash view: kept here, they outlive the closing of the view.
+  // The answers of the restores asked for in the trash view: kept here, an answer awaited when the view closes outlives
+  // the closing and shows at the next opening.
   const restores = useTrashRestores()
   const resetRestores = restores.reset
   const hasVault = status?.hasVault === true
@@ -155,6 +156,8 @@ export default function VaultScreen({
             active={active}
             restores={restores}
             onClose={(livePath) => {
+              // [보관함으로 돌아가기] and [그 폴더 보기] alike: what the view showed goes with it, unless an answer is awaited.
+              restores.closed()
               setPath(livePath)
               setTrashOpen(false)
             }}

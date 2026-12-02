@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
-import { DELETED_KEEP_MS, DELETED_MAX, DeletedLog } from '../src/main/vault/deletedLog'
+import { DELETED_KEEP_MS, DELETED_MAX, DeletedLog, deletedRecord } from '../src/main/vault/deletedLog'
 
 const DAY = 24 * 60 * 60 * 1000
 let dir: string
@@ -98,6 +98,36 @@ it('remembers the folder restore that was cut short across a restart', () => {
   expect(new DeletedLog(file, clock().now).recent().restoring).toEqual(m)
   log.setRestoring(null)
   expect(new DeletedLog(file, clock().now).recent().restoring).toBeNull()
+})
+
+it('forgets everything when the vault is made anew, on disk too, and tells its listeners', () => {
+  const log = new DeletedLog(file, clock().now)
+  log.add(item(1))
+  log.add({ path: 'a/noid', name: 'noid', isDir: true })
+  log.setRestoring({ id: 'DIRDIR01', path: 'a/폴더', name: '폴더', at: 5 })
+  const heard: unknown[] = []
+  log.on('update', (r) => heard.push(r))
+  log.clear()
+  const empty = { items: [], restoring: null }
+  expect(log.recent()).toEqual(empty)
+  expect(heard).toEqual([empty])
+  expect(new DeletedLog(file, clock().now).recent()).toEqual(empty)
+  const onDisk = JSON.parse(readFileSync(file, 'utf8'))
+  expect([onDisk.items, onDisk.restoring]).toEqual([[], null])
+})
+
+it('records a delete under the last part of its path, with the id and size only of a thing of the same kind', () => {
+  const live = (isDir: boolean) => ({ id: 'LIVEID01', isDir, size: isDir ? 0 : 7 })
+  // A file and a folder: the name is the path's, whatever the window called it.
+  expect(deletedRecord({ path: '사진/여행/a.txt', isDir: false }, live(false))).toStrictEqual({ id: 'LIVEID01', path: '사진/여행/a.txt', name: 'a.txt', isDir: false, size: 7 })
+  expect(deletedRecord({ path: '사진/옛 폴더', isDir: true }, live(true))).toStrictEqual({ id: 'LIVEID01', path: '사진/옛 폴더', name: '옛 폴더', isDir: true, size: 0 })
+  // Nothing read before the delete: no id, no size.
+  expect(deletedRecord({ path: '사진/a.txt', isDir: false }, null)).toStrictEqual({ path: '사진/a.txt', name: 'a.txt', isDir: false })
+  // Something of the other kind was at that path: its id must never vouch for what was deleted.
+  expect(deletedRecord({ path: '사진/a', isDir: false }, live(true))).toStrictEqual({ path: '사진/a', name: 'a', isDir: false })
+  expect(deletedRecord({ path: '사진/a', isDir: true }, live(false))).toStrictEqual({ path: '사진/a', name: 'a', isDir: true })
+  // At the top of the vault the name is the whole path.
+  expect(deletedRecord({ path: '맨 위.txt', isDir: false }, live(false))).toStrictEqual({ id: 'LIVEID01', path: '맨 위.txt', name: '맨 위.txt', isDir: false, size: 7 })
 })
 
 it('goes on when the file can not be written', () => {
