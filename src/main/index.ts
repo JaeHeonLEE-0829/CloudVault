@@ -12,6 +12,7 @@ import {
   shell,
   Tray
 } from 'electron'
+import appIcon from '../../build/icon.ico?asset'
 import { createHash } from 'node:crypto'
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, statfsSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
@@ -975,18 +976,6 @@ function registerIpc(): void {
   })
 }
 
-function trayIcon(): Electron.NativeImage {
-  const size = 16
-  const buf = Buffer.alloc(size * size * 4)
-  for (let i = 0; i < size * size; i++) {
-    const x = i % size
-    const y = Math.floor(i / size)
-    const inside = x >= 2 && x < 14 && y >= 4 && y < 13
-    buf.set(inside ? [0xd9, 0x8a, 0x2f, 0xff] : [0, 0, 0, 0], i * 4) // BGRA
-  }
-  return nativeImage.createFromBitmap(buf, { width: size, height: size })
-}
-
 /** The same for both windows. */
 function webPreferences(): Electron.WebPreferences {
   return {
@@ -1026,6 +1015,7 @@ function createWindow(show: boolean): void {
     minWidth: 960,
     minHeight: 640,
     show,
+    icon: appIcon,
     title: 'CloudVault',
     autoHideMenuBar: true,
     webPreferences: webPreferences()
@@ -1067,6 +1057,7 @@ function openTransferWindow(o?: { inactive?: boolean }): void {
     minWidth: TRANSFER_WINDOW.minWidth,
     minHeight: TRANSFER_WINDOW.minHeight,
     show: false,
+    icon: appIcon,
     title: 'CloudVault 전송',
     autoHideMenuBar: true,
     webPreferences: webPreferences()
@@ -1432,7 +1423,7 @@ async function boot(): Promise<void> {
 
   registerIpc()
 
-  tray = new Tray(trayIcon())
+  tray = new Tray(nativeImage.createFromPath(appIcon))
   tray.setToolTip('CloudVault')
   tray.setContextMenu(
     Menu.buildFromTemplate([
