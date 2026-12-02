@@ -6,6 +6,7 @@ import {
   batchPercent,
   conflictPreview,
   conflictTexts,
+  currentFilesText,
   failedNamesText,
   filesText,
   frontIds,
@@ -349,6 +350,29 @@ describe('parseLimit', () => {
       expect(r.ok, text).toBe(false)
       if (!r.ok) expect(r.error).toBe('0.1에서 1000 사이로 적어 주세요. 제한하지 않으려면 칸을 비워 두세요.')
     }
+  })
+})
+
+describe('currentFilesText', () => {
+  it('lists the files a batch is sending now', () => {
+    expect(currentFilesText(batch({ status: 'running' }))).toBeNull()
+    expect(
+      currentFilesText(
+        batch({
+          status: 'running',
+          current: [
+            { name: 'IMG_0412.jpg', percent: 80 },
+            { name: 'IMG_0413.jpg', percent: 10 }
+          ],
+          currentMore: 2
+        })
+      )
+    ).toBe('지금 옮기는 파일: IMG_0412.jpg 80% · IMG_0413.jpg 10% · 외 2개')
+    expect(currentFilesText(batch({ status: 'running', current: [{ name: 'a.bin', percent: 5 }] }))).toBe('지금 옮기는 파일: a.bin 5%')
+  })
+
+  it('is nothing between two jobs, when the list is empty', () => {
+    expect(currentFilesText(batch({ status: 'running', current: [] }))).toBeNull()
   })
 })
 

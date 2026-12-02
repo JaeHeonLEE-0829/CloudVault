@@ -1650,6 +1650,52 @@ input[type='checkbox'] {
   gap: 6px;
 }
 
+/* X: section: its head carries the summary and the warnings; its list scrolls so the app's list stays near. */
+
+.xd-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+}
+
+.xd-list {
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.xd-mark {
+  color: var(--tone);
+}
+
+.xd-more {
+  padding: 6px 12px 6px 44px;
+  font-size: 13px;
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+}
+
+.xd-more:last-child {
+  border-bottom: 0;
+}
+
+/* The transfer window (`?window=transfers`): the transfers screen alone, in a small window. */
+
+body:has(> #root > .tw) {
+  min-width: 0;
+  min-height: 0;
+}
+
+.tw {
+  height: 100%;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
+
+.tw .screen {
+  padding: 16px 16px 24px;
+}
+
 .modal {
   width: min(560px, calc(100vw - 48px));
   max-height: calc(100vh - 48px);

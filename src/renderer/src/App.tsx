@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { Events, MigrationState, SetupStatus, TransferState } from '../../shared/types'
+import type { Events, MigrationState, SetupStatus, TransferState, XDriveState } from '../../shared/types'
 import { call, subscribe } from './api'
 import { errorMessage, useAction } from './useAction'
 import { useLive } from './useLive'
-import { Button, ErrorText, cx } from './ui'
+import { Button, ErrorText, cx, useNoDropNavigation } from './ui'
 import { SubscriptionBanner } from './subscription'
 import SetupScreen from './screens/SetupScreen'
 import MigrationScreen from './screens/MigrationScreen'
@@ -27,6 +27,7 @@ const getMigration = (): Promise<MigrationState> => call('migration:get')
 const getSubscription = () => call('sub:get')
 const getBackup = () => call('backup:get')
 const getTransfers = (): Promise<TransferState> => call('transfer:get')
+const getXDrive = (): Promise<XDriveState> => call('xdrive:get')
 
 function setupSteps(s: SetupStatus): boolean[] {
   return [s.hasSource, s.hasDrive, s.hasVault, s.recoveryKitSaved]
@@ -56,6 +57,8 @@ export default function App() {
   const backup = useLive('backup:update', getBackup)
   // Kept here, not in the transfers screen: the menu note needs it before that screen is first opened.
   const transfers = useLive('transfer:update', getTransfers)
+  // What X: is doing. Kept here too: the vault screen is going to need it beside the transfers screen.
+  const xdrive = useLive('xdrive:update', getXDrive)
 
   const show = useCallback((id: ScreenId) => {
     setScreen(id)
@@ -109,19 +112,7 @@ export default function App() {
   }, [status, migration.settled, migration.state, show])
 
   // Dropping a file anywhere outside the upload area must not make the window navigate to it.
-  useEffect(() => {
-    const block = (e: DragEvent): void => {
-      e.preventDefault()
-      const overDropZone = e.target instanceof Element && e.target.closest('[data-dropzone]') !== null
-      if (!overDropZone && e.dataTransfer) e.dataTransfer.dropEffect = 'none'
-    }
-    window.addEventListener('dragover', block)
-    window.addEventListener('drop', block)
-    return () => {
-      window.removeEventListener('dragover', block)
-      window.removeEventListener('drop', block)
-    }
-  }, [])
+  useNoDropNavigation()
 
   const openLog = useAction(() => call('app:openLog'))
 
@@ -229,7 +220,7 @@ export default function App() {
         )}
         {visited.has('transfers') && (
           <div className="pane" hidden={screen !== 'transfers'}>
-            <TransfersScreen live={transfers} active={screen === 'transfers'} />
+            <TransfersScreen live={transfers} xdrive={xdrive} active={screen === 'transfers'} />
           </div>
         )}
       </main>

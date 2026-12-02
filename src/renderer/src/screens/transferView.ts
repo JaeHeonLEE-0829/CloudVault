@@ -1,6 +1,6 @@
-// What the transfers screen shows: the text and numbers of a batch's row, its buttons, the notices above the
-// list, the menu note and the check of the speed-limit fields. Pure functions, so they can be tested without
-// a window; TransfersScreen.tsx draws them.
+// What the transfers screen shows: the text and numbers of a batch's row (and the files it sends right now), its
+// buttons, the notices above the list, the menu note and the check of the speed-limit fields. Pure functions, so
+// they can be tested without a window; TransfersScreen.tsx draws them. The X: section has its own: xdriveView.ts.
 import type { TransferBatch, TransferState } from '../../../shared/types'
 import { formatCount } from '../format'
 import type { Tone } from '../ui'
@@ -121,6 +121,17 @@ export function failedNamesText(b: TransferBatch): string | null {
   // The batch keeps only some names; `failed` is the true count when it is the larger one.
   const p = preview(b.failedNames, FAILED_NAMES, Math.max(b.failed, b.failedNames.length))
   return `실패한 파일: ${p.names.join(', ')}${p.more > 0 ? ` 외 ${formatCount(p.more)}개` : ''}`
+}
+
+/**
+ * '지금 옮기는 파일: IMG_0412.jpg 80% · IMG_0413.jpg 10% · 외 2개' — under a running batch. Null when it sends
+ * nothing right now (also between two of its jobs, when the list is empty).
+ */
+export function currentFilesText(b: TransferBatch): string | null {
+  if (!b.current?.length) return null
+  const parts = b.current.map((f) => `${f.name} ${f.percent}%`)
+  if (b.currentMore) parts.push(`외 ${formatCount(b.currentMore)}개`)
+  return `지금 옮기는 파일: ${parts.join(' · ')}`
 }
 
 /** The names the conflict dialog lists. */

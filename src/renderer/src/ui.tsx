@@ -1,6 +1,7 @@
 // Small shared building blocks. No external UI library: plain elements + styles.css.
 import {
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -119,6 +120,66 @@ export function ProgressBar({
       <div className="bar-fill" style={indeterminate ? undefined : { width: `${v}%` }} />
     </div>
   )
+}
+
+/**
+ * A modal <dialog>, open while it is mounted. The parent mounts it only while this screen is on display: a
+ * modal dialog inside a hidden screen would be invisible yet keep the whole window inert. It is never closed
+ * by a call here (a close event queued by a StrictMode re-run would close it again); unmounting takes it out
+ * of the window, and a close the browser does by itself (Escape) is reported through onClose.
+ */
+export function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+  const ref = useRef<HTMLDialogElement>(null)
+  const opener = useRef<Element | null>(null)
+  if (opener.current === null) opener.current = document.activeElement
+  const titleId = useId()
+
+  useEffect(() => {
+    const d = ref.current
+    if (!d) return
+    if (!d.open) d.showModal()
+    d.querySelector<HTMLElement>('[data-autofocus]')?.focus()
+    return () => {
+      // A real unmount (not a StrictMode re-run): give the focus back to what opened the dialog.
+      if (!d.isConnected && opener.current instanceof HTMLElement) opener.current.focus()
+    }
+  }, [])
+
+  return (
+    <dialog
+      ref={ref}
+      className="modal"
+      aria-labelledby={titleId}
+      onCancel={(e) => {
+        e.preventDefault()
+        onClose()
+      }}
+      onClose={onClose}
+    >
+      <h2 id={titleId}>{title}</h2>
+      {children}
+    </dialog>
+  )
+}
+
+/**
+ * A file dropped where nothing takes it must not make the window navigate to it. Elements marked
+ * `data-dropzone` keep receiving drops.
+ */
+export function useNoDropNavigation(): void {
+  useEffect(() => {
+    const block = (e: DragEvent): void => {
+      e.preventDefault()
+      const overDropZone = e.target instanceof Element && e.target.closest('[data-dropzone]') !== null
+      if (!overDropZone && e.dataTransfer) e.dataTransfer.dropEffect = 'none'
+    }
+    window.addEventListener('dragover', block)
+    window.addEventListener('drop', block)
+    return () => {
+      window.removeEventListener('dragover', block)
+      window.removeEventListener('drop', block)
+    }
+  }, [])
 }
 
 /** Current time, re-rendering every `intervalMs` while `active`. For countdowns and elapsed timers. */

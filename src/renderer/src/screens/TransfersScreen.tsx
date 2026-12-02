@@ -1,10 +1,30 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
-import type { ConflictPolicy, TransferBatch, TransferState } from '../../../shared/types'
+import { useEffect, useId, useState, type ReactNode } from 'react'
+import type {
+  ConflictPolicy,
+  TransferBatch,
+  TransferState,
+  XDriveFile,
+  XDrivePhase,
+  XDriveState
+} from '../../../shared/types'
 import { call } from '../api'
 import { formatCount, formatEta, formatSpeed } from '../format'
 import { useAction } from '../useAction'
 import type { Live } from '../useLive'
-import { Badge, Button, Empty, ErrorText, Loading, Notice, ProgressBar, Screen, cx } from '../ui'
+import {
+  Badge,
+  Button,
+  Empty,
+  ErrorText,
+  Loading,
+  Modal,
+  Notice,
+  ProgressBar,
+  Screen,
+  Spinner,
+  cx,
+  type Tone
+} from '../ui'
 import {
   ACTION_LABEL,
   RETRY_HINT,
@@ -13,6 +33,7 @@ import {
   batchPercent,
   conflictPreview,
   conflictTexts,
+  currentFilesText,
   destination,
   failedNamesText,
   filesText,
@@ -26,15 +47,34 @@ import {
   statusTone,
   type LimitInput
 } from './transferView'
+import {
+  AUTO_SHOW_LABEL,
+  XDRIVE_COPYING,
+  XDRIVE_HINT,
+  interruptedText,
+  leftoverText,
+  showsXDrive,
+  xdriveFileStatus,
+  xdriveRecentText,
+  xdriveSummary,
+  xdriveWarnings
+} from './xdriveView'
 
 type Props = {
-  /** Owned by App, so the menu note and a notification click work before this screen is first opened. */
+  /**
+   * Owned by the window (App, or the transfer window), so the menu note and a notification click work before
+   * this screen is first opened.
+   */
   live: Live<TransferState>
+  /** What X: is doing; owned by the window, like `live`. */
+  xdrive: Live<XDriveState>
   /** True while this screen is the one on display. Its dialogs exist only then (see Modal). */
   active: boolean
+  /** Drawn alone in the transfer window: it has no [전송 창으로 보기]. */
+  standalone?: boolean
 }
 
-export default function TransfersScreen({ live, active }: Props) {
+export default function TransfersScreen({ live, xdrive, active, standalone }: Props) {
   const { state, set } = live
   const retryLoad = useAction(live.reload)
   const [choosing, setChoosing] = useState<string | null>(null)
@@ -43,6 +83,7 @@ export default function TransfersScreen({ live, active }: Props) {
   const pause = useAction(async () => set(await call('transfer:pause')))
   const resume = useAction(async () => set(await call('transfer:resume')))
   const clear = useAction(async () => set(await call('transfer:clearFinished')))
+  const openWindow = useAction(() => call('window:openTransfers'))
 
   // The dialog shows the batch as it is now; once the batch no longer asks (answered, cancelled), it closes.
   const asking = state?.batches.find((b) => b.id === choosing && b.status === 'asking')
@@ -54,9 +95,21 @@ export default function TransfersScreen({ live, active }: Props) {
   const limit = state ? limitText(state.limits) : null
   const front = state ? frontIds(state) : new Set<string>()
 
-  const actions = buttons && (
+  // The speed limit holds for X: and the app alike, so it sits at the top.
+  const actions = (
     <div className="row row-tight">
-      <Button onClick={() => setEditingLimits(true)}>속도 제한…</Button>
+      {state && <Button onClick={() => setEditingLimits(true)}>속도 제한…</Button>}
+      {!standalone && (
+        <Button busy={openWindow.busy} onClick={() => void openWindow.run()}>
+          전송 창으로 보기
+        </Button>
+      )}
+    </div>
+  )
+
+  // Pausing and clearing act on the app's queue only: rclone has no way to pause what X: uploads.
+  const queueActions = buttons && (
+    <div className="row row-tight">
       {buttons.pause && (
         <Button busy={pause.busy} onClick={() => void pause.run()}>
           일시정지
@@ -79,47 +132,57 @@ export default function TransfersScreen({ live, active }: Props) {
       lead="보관함에 올리거나 이 PC로 내려받는 파일의 진행과 결과를 한곳에서 봅니다."
       actions={actions}
     >
-      {live.error && (
-        <Notice
-          tone="danger"
-          title="전송 상태를 불러오지 못했습니다."
-          action={
-            <Button small busy={retryLoad.busy} onClick={() => void retryLoad.run()}>
-              다시 시도
-            </Button>
-          }
-        >
-          <p>{live.error}</p>
-        </Notice>
+      <ErrorText>{openWindow.error}</ErrorText>
+      {limit && (
+        <div className="row">
+          <Badge tone="warn">{limit}</Badge>
+        </div>
       )}
 
-      {!state && !live.error && <Loading>전송 상태를 불러오는 중…</Loading>}
+      <XDriveSection live={xdrive} />
 
-      {state && (
-        <>
-          {limit && (
-            <div className="row">
-              <Badge tone="warn">{limit}</Badge>
-            </div>
-          )}
-          <ErrorText>{pause.error}</ErrorText>
-          <ErrorText>{resume.error}</ErrorText>
-          <ErrorText>{clear.error}</ErrorText>
+      <section className="card">
+        <div className="card-head">
+          <div className="row">
+            <h2>앱으로 올리기·내려받기</h2>
+            {state && state.batches.length > 0 && (
+              <span className="muted">{formatCount(state.batches.length)}개 항목</span>
+            )}
+          </div>
+          {queueActions}
+        </div>
 
-          {laneNotices(state).map((n) => (
-            <Notice key={n.text} tone={n.tone}>
-              <p>{n.text}</p>
-            </Notice>
-          ))}
+        {live.error && (
+          <Notice
+            tone="danger"
+            title="전송 상태를 불러오지 못했습니다."
+            action={
+              <Button small busy={retryLoad.busy} onClick={() => void retryLoad.run()}>
+                다시 시도
+              </Button>
+            }
+          >
+            <p>{live.error}</p>
+          </Notice>
+        )}
 
-          {state.batches.length === 0 ? (
-            <Empty>전송한 것이 없습니다. ‘보관함’ 화면에 파일을 끌어다 놓거나 [내려받기]를 눌러 보세요.</Empty>
-          ) : (
-            <section className="card">
-              <div className="card-head">
-                <h2>전송 목록</h2>
-                <span className="muted">{formatCount(state.batches.length)}개 항목</span>
-              </div>
+        {!state && !live.error && <Loading>전송 상태를 불러오는 중…</Loading>}
+
+        {state && (
+          <>
+            <ErrorText>{pause.error}</ErrorText>
+            <ErrorText>{resume.error}</ErrorText>
+            <ErrorText>{clear.error}</ErrorText>
+
+            {laneNotices(state).map((n) => (
+              <Notice key={n.text} tone={n.tone}>
+                <p>{n.text}</p>
+              </Notice>
+            ))}
+
+            {state.batches.length === 0 ? (
+              <Empty>전송한 것이 없습니다. ‘보관함’ 화면에 파일을 끌어다 놓거나 [내려받기]를 눌러 보세요.</Empty>
+            ) : (
               <ul className="tr-list">
                 {state.batches.map((b) => (
                   <BatchRow
@@ -131,18 +194,183 @@ export default function TransfersScreen({ live, active }: Props) {
                   />
                 ))}
               </ul>
-            </section>
-          )}
+            )}
+          </>
+        )}
+      </section>
 
-          {active && asking && (
-            <ConflictDialog key={asking.id} batch={asking} onApplied={set} onClose={() => setChoosing(null)} />
-          )}
-          {active && editingLimits && (
-            <LimitsDialog limits={state.limits} onApplied={set} onClose={() => setEditingLimits(false)} />
-          )}
-        </>
+      <AutoShowCheck active={active} />
+
+      {state && active && asking && (
+        <ConflictDialog key={asking.id} batch={asking} onApplied={set} onClose={() => setChoosing(null)} />
+      )}
+      {state && active && editingLimits && (
+        <LimitsDialog limits={state.limits} onApplied={set} onClose={() => setEditingLimits(false)} />
       )}
     </Screen>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// X: drive
+// ---------------------------------------------------------------------------
+
+const FILE_TONE: Record<XDrivePhase, Tone> = { uploading: 'info', waiting: 'neutral', retrying: 'warn' }
+
+/** What Explorer copies into X: and how rclone uploads it, from the copy to the end. */
+function XDriveSection({ live }: { live: Live<XDriveState> }) {
+  const { state: s, set } = live
+  const clearList = useAction(async () => set(await call('xdrive:clearInterrupted')))
+  const connect = useAction(() => call('vault:mount'))
+
+  if (!s || !showsXDrive(s)) return null
+
+  const warnings = xdriveWarnings(s)
+  const interrupted = interruptedText(s.interrupted)
+  const leftover = !s.mounted && s.leftover ? s.leftover : 0
+  const hasRows = s.copying.length + s.copyingMore + s.files.length + s.more + s.recent.length > 0
+
+  return (
+    <section className="card">
+      <div className="xd-head">
+        <h2>X: 드라이브</h2>
+        {/* Nothing is counted while the drive is not connected. */}
+        {s.mounted && <span className="muted">{xdriveSummary(s)}</span>}
+        {warnings.map((w) => (
+          <Badge key={w} tone="warn">
+            {w}
+          </Badge>
+        ))}
+      </div>
+
+      {interrupted && (
+        <Notice
+          tone="warn"
+          action={
+            <Button small busy={clearList.busy} onClick={() => void clearList.run()}>
+              목록 지우기
+            </Button>
+          }
+        >
+          <p>{interrupted}</p>
+        </Notice>
+      )}
+      <ErrorText>{clearList.error}</ErrorText>
+
+      {leftover > 0 && (
+        <Notice
+          tone="warn"
+          action={
+            <Button small variant="primary" busy={connect.busy} onClick={() => void connect.run()}>
+              X: 연결
+            </Button>
+          }
+        >
+          <p>{leftoverText(leftover)}</p>
+        </Notice>
+      )}
+      <ErrorText>{connect.error}</ErrorText>
+
+      {hasRows && (
+        <ul className="tr-list xd-list">
+          {s.copying.map((c) => (
+            <XDriveRow key={c.path} mark="⋯" tone="neutral" path={c.path}>
+              <span className="tr-status tone-neutral">{XDRIVE_COPYING}</span>
+            </XDriveRow>
+          ))}
+          {s.copyingMore > 0 && <li className="xd-more">외 {formatCount(s.copyingMore)}개 복사 중</li>}
+          {s.files.map((f) => (
+            <XDriveFileRow key={f.id} file={f} />
+          ))}
+          {s.more > 0 && <li className="xd-more">외 {formatCount(s.more)}개 대기</li>}
+          {s.recent.map((r) => {
+            const tone = r.result === 'uploaded' ? 'ok' : 'neutral'
+            return (
+              <XDriveRow key={`${r.at}:${r.path}`} mark={r.result === 'uploaded' ? '✓' : '–'} tone={tone} path={r.path}>
+                <span className={cx('tr-status', `tone-${tone}`)}>{xdriveRecentText(r)}</span>
+              </XDriveRow>
+            )
+          })}
+        </ul>
+      )}
+
+      <p className="muted small">{XDRIVE_HINT}</p>
+    </section>
+  )
+}
+
+function XDriveRow({ mark, tone, path, children }: { mark: string; tone: Tone; path: string; children: ReactNode }) {
+  return (
+    <li className="tr-row">
+      <span className={cx('tr-dir', 'xd-mark', `tone-${tone}`)} aria-hidden="true">
+        {mark}
+      </span>
+      <div className="tr-main">
+        <span className="tr-name" title={path}>
+          {path}
+        </span>
+        <div className="tr-info">{children}</div>
+      </div>
+    </li>
+  )
+}
+
+function XDriveFileRow({ file: f }: { file: XDriveFile }) {
+  const tone = FILE_TONE[f.phase]
+  return (
+    <XDriveRow mark="↑" tone="info" path={f.path}>
+      <span className={cx('tr-status', `tone-${tone}`)}>{xdriveFileStatus(f)}</span>
+      {/* Without a percentage (rclone's stats did not name the file) it is just '올리는 중'. */}
+      {f.phase === 'uploading' && f.percent !== undefined && (
+        <>
+          <span className="tr-bar">
+            <ProgressBar value={f.percent} tone="info" label={`‘${f.path}’ 진행률`} />
+          </span>
+          <span className="tr-num">{Math.floor(f.percent)}%</span>
+          {f.speed !== undefined && <span className="tr-num">{formatSpeed(f.speed)}</span>}
+          {f.etaSec !== undefined && <span className="tr-num">{formatEta(f.etaSec)}</span>}
+        </>
+      )}
+    </XDriveRow>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Opening the transfer window by itself
+// ---------------------------------------------------------------------------
+
+/** The setting is shown in both windows; each reads it again when it comes into view or gets the focus. */
+function AutoShowCheck({ active }: { active: boolean }) {
+  const [enabled, setEnabled] = useState<boolean | null>(null)
+  const load = useAction(async () => setEnabled((await call('window:autoShow', {})).enabled))
+  const change = useAction(async (next: boolean) =>
+    setEnabled((await call('window:autoShow', { enabled: next })).enabled)
+  )
+  const loadRun = load.run
+
+  useEffect(() => {
+    if (!active) return
+    void loadRun()
+    const onFocus = (): void => void loadRun()
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
+  }, [active, loadRun])
+
+  return (
+    <>
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={enabled ?? false}
+          disabled={enabled === null || change.busy}
+          onChange={(e) => void change.run(e.target.checked)}
+        />
+        <span>{AUTO_SHOW_LABEL}</span>
+        {change.busy && <Spinner />}
+      </label>
+      <ErrorText>{load.error}</ErrorText>
+      <ErrorText>{change.error}</ErrorText>
+    </>
   )
 }
 
@@ -174,6 +402,8 @@ function BatchRow({
   const running = batch.status === 'running'
   const failed = batch.status === 'failed'
   const failedNames = failed ? failedNamesText(batch) : null
+  // Absent between two of the batch's jobs: then no line at all.
+  const current = running ? currentFilesText(batch) : null
 
   return (
     <li className="tr-row">
@@ -207,6 +437,7 @@ function BatchRow({
             </>
           )}
         </div>
+        {current && <p className="tr-detail">{current}</p>}
         {failed && (
           <>
             {failedNames && <p className="tr-detail">{failedNames}</p>}
@@ -245,46 +476,6 @@ function BatchRow({
 // ---------------------------------------------------------------------------
 // Dialogs
 // ---------------------------------------------------------------------------
-
-/**
- * A modal <dialog>, open while it is mounted. The parent mounts it only while this screen is on display: a
- * modal dialog inside a hidden screen would be invisible yet keep the whole window inert. It is never closed
- * by a call here (a close event queued by a StrictMode re-run would close it again); unmounting takes it out
- * of the window, and a close the browser does by itself (Escape) is reported through onClose.
- */
-function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
-  const ref = useRef<HTMLDialogElement>(null)
-  const opener = useRef<Element | null>(null)
-  if (opener.current === null) opener.current = document.activeElement
-  const titleId = useId()
-
-  useEffect(() => {
-    const d = ref.current
-    if (!d) return
-    if (!d.open) d.showModal()
-    d.querySelector<HTMLElement>('[data-autofocus]')?.focus()
-    return () => {
-      // A real unmount (not a StrictMode re-run): give the focus back to what opened the dialog.
-      if (!d.isConnected && opener.current instanceof HTMLElement) opener.current.focus()
-    }
-  }, [])
-
-  return (
-    <dialog
-      ref={ref}
-      className="modal"
-      aria-labelledby={titleId}
-      onCancel={(e) => {
-        e.preventDefault()
-        onClose()
-      }}
-      onClose={onClose}
-    >
-      <h2 id={titleId}>{title}</h2>
-      {children}
-    </dialog>
-  )
-}
 
 function ConflictDialog({
   batch,

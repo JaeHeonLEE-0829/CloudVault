@@ -6,13 +6,13 @@ import '@vitejs/plugin-react/preamble'
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import App from './App'
+import TransfersWindow from './TransfersWindow'
 import './styles.css'
 
 const root = document.getElementById('root')
 if (!root) throw new Error('#root element is missing from index.html')
 
-createRoot(root).render(
-  <StrictMode>
-    <App />
-  </StrictMode>
-)
+// The main process opens the transfer window with the same page and `?window=transfers`.
+const transferWindow = new URLSearchParams(location.search).get('window') === 'transfers'
+
+createRoot(root).render(<StrictMode>{transferWindow ? <TransfersWindow /> : <App />}</StrictMode>)

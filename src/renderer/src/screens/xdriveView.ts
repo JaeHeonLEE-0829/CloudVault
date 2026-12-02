@@ -1,0 +1,94 @@
+// What the X: section of the transfers screen shows: the drive's summary line, its warnings, the words of each
+// file's stage and the lines about interrupted copies and files a previous run left. Pure functions, so they can
+// be tested without a window; TransfersScreen.tsx draws them.
+import type { XDriveFile, XDriveInterrupted, XDriveRecent, XDriveState } from '../../../shared/types'
+import { formatBytes, formatCount } from '../format'
+
+export const XDRIVE_HINT =
+  '탐색기로 X: 에 넣은 파일입니다. 같은 이름이 있으면 탐색기가 묻고, 바꾸면 통째로 다시 올립니다. ‘같으면 건너뛰기’와 내용 비교는 보관함 화면에 끌어다 놓을 때만 됩니다. X: 올리기는 일시정지할 수 없습니다 (속도 제한은 함께 걸립니다).'
+export const XDRIVE_COPYING = '탐색기에서 복사 중'
+export const AUTO_SHOW_LABEL = '전송이 시작되면 전송 창 띄우기'
+
+/** Interrupted files named before '외 n개'. */
+const INTERRUPTED_NAMES = 5
+
+const pad = (n: number): string => String(n).padStart(2, '0')
+
+/** Epoch ms -> 'HH:MM', local time. */
+function clock(ms: number): string {
+  const d = new Date(ms)
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+/** Epoch ms -> 'MM-DD HH:MM', local time. */
+function dayAndClock(ms: number): string {
+  const d = new Date(ms)
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${clock(ms)}`
+}
+
+/** The section shows while the drive is connected, or while there is still something to tell about it. */
+export function showsXDrive(s: XDriveState | null): boolean {
+  if (!s) return false
+  return (
+    s.mounted || s.copying.length > 0 || s.recent.length > 0 || s.interrupted.length > 0 || (s.leftover ?? 0) > 0
+  )
+}
+
+/** '복사 중 1 · 올리는 중 1 · 대기 3 · 임시 보관 27.4 MB'; '복사 중' only while Explorer is writing a file. */
+export function xdriveSummary(s: XDriveState): string {
+  const copying = s.copying.length + s.copyingMore
+  const parts = [
+    `올리는 중 ${formatCount(s.uploading)}`,
+    `대기 ${formatCount(s.waiting)}`,
+    `임시 보관 ${formatBytes(s.cacheBytes)}`
+  ]
+  if (copying > 0) parts.unshift(`복사 중 ${formatCount(copying)}`)
+  return parts.join(' · ')
+}
+
+/** Shown in the warning colour in the section's head. */
+export function xdriveWarnings(s: XDriveState): string[] {
+  const out: string[] = []
+  const retrying = s.files.filter((f) => f.phase === 'retrying').length
+  // The list holds at most 100 files; rclone's own count is the true one when it is the larger.
+  const failing = Math.max(retrying, s.errored)
+  if (failing > 0) out.push(`올리지 못한 파일 ${formatCount(failing)}개 (다시 시도 중)`)
+  if (s.outOfSpace) out.push('임시 보관 공간 부족')
+  return out
+}
+
+export function xdriveFileStatus(f: XDriveFile): string {
+  switch (f.phase) {
+    case 'uploading':
+      return '올리는 중'
+    case 'waiting':
+      return f.startsInSec !== undefined ? `대기 (${f.startsInSec}초 뒤 시작)` : '대기'
+    case 'retrying': {
+      // rclone's `tries` counts the tries already started: the next one is tries + 1.
+      const next = `${f.tries + 1}번째`
+      return f.startsInSec !== undefined ? `다시 시도 대기 (${next}, ${f.startsInSec}초 뒤)` : `다시 시도 대기 (${next})`
+    }
+  }
+}
+
+/** '올라감 09:21' | '올리기 전에 지워짐 09:07' (local time). */
+export function xdriveRecentText(r: XDriveRecent): string {
+  return `${r.result === 'uploaded' ? '올라감' : '올리기 전에 지워짐'} ${clock(r.at)}`
+}
+
+/** The line about copies that were cut short; null when there are none. Each name carries when it was cut. */
+export function interruptedText(list: XDriveInterrupted[]): string | null {
+  if (list.length === 0) return null
+  const names = list.slice(0, INTERRUPTED_NAMES).map((f) => `${f.path} (${dayAndClock(f.at)})`)
+  const more = list.length - names.length
+  return (
+    `복사가 끊겨 올리지 않은 파일 ${formatCount(list.length)}개: ${names.join(', ')}` +
+    (more > 0 ? ` 외 ${formatCount(more)}개` : '') +
+    ' — 탐색기에서 다시 넣어 주세요.'
+  )
+}
+
+/** Shown while the drive is not connected and a previous run left files that were not uploaded. */
+export function leftoverText(n: number): string {
+  return `X: 가 연결되어 있지 않습니다. 지난번에 넣은 파일 ${formatCount(n)}개가 아직 올라가지 않았습니다.`
+}
