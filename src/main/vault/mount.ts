@@ -27,6 +27,19 @@ export async function unmount(rc: RcCaller, mountPoint: string): Promise<void> {
   await rc('mount/unmount', { mountPoint })
 }
 
+/**
+ * Tells the drive that folder `dir` of the vault changed (an upload or a delete through the app), so that X: shows
+ * it now rather than when its directory cache runs out (5 minutes). Any failure is swallowed: rclone answers with
+ * an error while the drive is not mounted, and the cache runs out by itself anyway.
+ */
+export async function forget(rc: RcCaller, vaultRemote: string, dir: string): Promise<void> {
+  try {
+    await rc('vfs/forget', { fs: `${vaultRemote}:`, dir })
+  } catch {
+    /* not mounted, or rclone is away */
+  }
+}
+
 export async function usage(rc: RcCaller, driveRemote: string): Promise<Usage> {
   const r = await rc<Usage>('operations/about', { fs: `${driveRemote}:` })
   return { total: r.total, used: r.used, free: r.free }

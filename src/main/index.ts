@@ -6,7 +6,9 @@ import {
   Menu,
   nativeImage,
   Notification,
+  powerMonitor,
   powerSaveBlocker,
+  screen,
   shell,
   Tray
 } from 'electron'
@@ -28,16 +30,34 @@ import { cryptcheckChecker } from './transfer/scan'
 import { applyBwLimit } from './transfer/bwlimit'
 import { loginNotice, needsAwake, newlyNeedsLogin, noticeText } from './transfer/notice'
 import { isVaultPath } from './transfer/paths'
+import { XDriveWatcher } from './vault/xdrive'
+import {
+  cacheDirs,
+  QuarantineError,
+  quarantine,
+  quarantineDir,
+  removeQuarantine,
+  scanCache,
+  type CacheDirs,
+  type Scan
+} from './vault/interrupted'
+import { deleteInfo, deleteVaultPath, refusal, type DeleteContext } from './vault/remove'
+import { PendingDeletes } from './vault/pendingDeletes'
+import { unmountWarning, wakeNotice, xdriveNoticeText } from './vault/xdriveNotice'
+import { isBusy, quitLines, shouldAutoShow, type Work } from './busy'
+import { placeTransferWindow, TRANSFER_WINDOW } from './transferWindow'
 import type {
   Api,
   Events,
   FastSettings,
   MountState,
+  PendingDelete,
   Result,
   Settings,
   SetupStatus,
   SubscriptionState,
   TransferState,
+  TransferStatus,
   Usage
 } from '../shared/types'
 
@@ -53,6 +73,8 @@ const DEFAULT_SETTINGS: Settings = {
 }
 
 let win: BrowserWindow | undefined
+/** The second, small window that shows only the transfers (spec 5.3). Gone (destroyed) once the user closes it. */
+let transferWin: BrowserWindow | undefined
 let tray: Tray | undefined
 let daemon: RcloneDaemon
 let queue: MigrationQueue
@@ -64,6 +86,17 @@ let quitting = false
 let blockerId: number | undefined
 /** The transfer queue's own power-save blocker, apart from the migration's. */
 let transferBlockerId: number | undefined
+let xdrive: XDriveWatcher
+/** X:'s own power-save blocker, apart from the migration's and the transfer queue's (spec 5.1). */
+let xdriveBlockerId: number | undefined
+/** X: was connected by the app and has not been disconnected by the user since: it comes back with rclone. */
+let driveWanted = false
+/** The transfer window was closed during the current activity: it does not open by itself again until that ends. */
+let closedThisBurst = false
+/** Whether there was work under way when the PC went to sleep. */
+let busyAtSuspend = false
+/** Deletes from the vault wait ten seconds before they are sent (spec 5.5); quitting drops those not yet sent. */
+const pendingDeletes = new PendingDeletes({ commit: (d) => commitDelete(d) })
 let lastUsage: Usage | undefined
 let lastNotifiedDay = ''
 const megacmd = new MegaCmd()
@@ -237,8 +270,19 @@ function saveSettings(): void {
   writeFileSync(settingsPath(), JSON.stringify(settings, null, 2))
 }
 
+/**
+ * To every open window; 'app:navigate' only to the main window (the transfer window has no screens). A window that
+ * is closing is skipped, and nothing throws out of here: listeners of the queues call this.
+ */
 function send<K extends keyof Events>(event: K, payload: Events[K]): void {
-  if (win && !win.isDestroyed()) win.webContents.send(event, payload)
+  const targets = event === 'app:navigate' ? [win] : [win, transferWin]
+  for (const w of targets) {
+    try {
+      if (w && !w.isDestroyed() && !w.webContents.isDestroyed()) w.webContents.send(event, payload)
+    } catch {
+      /* the window is going away; the next update reaches the next one */
+    }
+  }
 }
 
 function handle<K extends keyof Api>(channel: K, fn: (arg: Api[K][0]) => Promise<Api[K][1]> | Api[K][1]): void {
@@ -269,6 +313,189 @@ async function mountState(): Promise<MountState> {
     mountPoint: settings.mountPoint,
     autoMount: settings.autoMount
   }
+}
+
+/** rclone's cache folder and X:'s part of it, from the last connect (or clear) that asked rclone; the X: watcher reads it. */
+let driveCache: { cache: string; dirs: CacheDirs } | undefined
+
+async function readDriveCache(): Promise<{ cache: string; dirs: CacheDirs }> {
+  const { cache } = await daemon.rc<{ cache: string }>('config/paths')
+  driveCache = { cache, dirs: cacheDirs(cache, settings.vaultRemote) }
+  return driveCache
+}
+
+/**
+ * Why a look at, or a move in, X:'s cache failed, without any path: file-system errors name the file, and these
+ * reasons reach app.log (handle() and the connect at start log them), which never holds names from the cache.
+ */
+function cacheFailure(e: unknown): string {
+  const cause = e instanceof QuarantineError ? e.cause : e
+  const code = (cause as { code?: unknown } | null | undefined)?.code
+  if (typeof code === 'string' && code) return code
+  // Not from the file system (stageFs errors all carry a code): no path in it.
+  return cause instanceof Error ? cause.message : String(cause)
+}
+
+/** <날짜-시각> of a quarantine folder, local time: 2026-12-02_09-57-03. */
+function stamp(d = new Date()): string {
+  const two = (n: number): string => String(n).padStart(2, '0')
+  return (
+    `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}_` +
+    `${two(d.getHours())}-${two(d.getMinutes())}-${two(d.getSeconds())}`
+  )
+}
+
+/** The connect under way, shared by a second call while it runs. */
+let connecting: Promise<void> | undefined
+
+/**
+ * The only way the app connects X: (the button, the connect at start, the reconnect after rclone came back).
+ * One at a time: a second connect beside the first would no longer find the files the first one set aside, and
+ * turn the drive down.
+ */
+function connectDrive(): Promise<void> {
+  connecting ??= connectDriveOnce().finally(() => {
+    connecting = undefined
+  })
+  return connecting
+}
+
+async function connectDriveOnce(): Promise<void> {
+  if (!setup.winfspInstalled()) throw new Error('WinFsp 가 설치되어 있지 않습니다. `winget install WinFsp.WinFsp`')
+  // Never touch the cache of a live drive.
+  if (await vault.isMounted(daemon.rc, settings.mountPoint)) return
+  const { cache, dirs } = await readDriveCache()
+  let scan: Scan
+  try {
+    scan = scanCache(dirs)
+  } catch (e) {
+    throw new Error(`X: 임시 보관을 확인하지 못해 연결하지 않았습니다: ${cacheFailure(e)}`)
+  }
+  // No file names in the log line.
+  for (let i = 0; i < scan.unknown.length; i++) appLog('X: 임시 보관의 기록을 읽지 못함 (판단하지 않음)')
+  if (scan.interrupted.length) {
+    try {
+      xdrive.addInterrupted(quarantine(dirs, scan, quarantineDir(cache), stamp(), Date.now()))
+    } catch (e) {
+      // What was moved before the failure is still told; nothing half-copied is left to be uploaded: no mount.
+      if (e instanceof QuarantineError && e.moved.length) xdrive.addInterrupted(e.moved)
+      throw new Error(`복사가 끊긴 파일을 따로 옮기지 못해 X: 를 연결하지 않았습니다: ${cacheFailure(e)}`)
+    }
+  }
+  await vault.mount(daemon.rc, settings.vaultRemote, settings.mountPoint)
+  driveWanted = true
+  void checkCachePath(dirs)
+}
+
+const samePath = (p: string): string =>
+  path.win32.normalize(p.replace(/^\\\\\?\\/, '')).replace(/[\\/]+$/, '').toLowerCase()
+
+/** If rclone's cache of the drive is not the folder the app looks in, the look for interrupted copies sees nothing. */
+async function checkCachePath(dirs: CacheDirs): Promise<void> {
+  try {
+    const stats = await daemon.rc<{ diskCache?: { path?: unknown } }>('vfs/stats', { fs: `${settings.vaultRemote}:` })
+    const actual = stats.diskCache?.path
+    if (typeof actual === 'string' && samePath(actual) !== samePath(dirs.files)) {
+      appLog(`X: 임시 보관 폴더가 예상과 다름 (rclone: ${actual}, 앱이 보는 곳: ${dirs.files}) - 끊긴 복사를 가려내지 못함`)
+    }
+  } catch {
+    /* rclone is away: the next connect looks again */
+  }
+}
+
+/** Ask the cache for files being copied into X: no more often than 20 times the last look took (2 s to 60 s). */
+const COPYING_LOOK_FACTOR = 20
+const COPYING_MIN_MS = 2_000
+const COPYING_MAX_MS = 60_000
+
+/**
+ * The X: watcher's view of the files Explorer is writing into the drive. Looking through a cache of thousands of
+ * records takes time on the main thread, so a slow look is repeated less often: until then the last answer stands.
+ */
+function copyingLooker(): () => { rel: string; size: number }[] {
+  let last: { rel: string; size: number }[] = []
+  let nextAt = 0
+  return () => {
+    if (!driveCache || Date.now() < nextAt) return last
+    const started = Date.now()
+    try {
+      last = scanCache(driveCache.dirs).interrupted
+    } finally {
+      const took = Date.now() - started
+      nextAt = Date.now() + Math.min(COPYING_MAX_MS, Math.max(COPYING_MIN_MS, took * COPYING_LOOK_FACTOR))
+    }
+    return last
+  }
+}
+
+/**
+ * Files Explorer is writing into X: right now, counted afresh (while the drive is connected, an unclosed record is
+ * one being written). The watcher's last count when the cache can not be read.
+ */
+function copyingNow(): number {
+  const last = xdrive.state.copying.length + xdrive.state.copyingMore
+  if (!driveCache) return last
+  try {
+    return scanCache(driveCache.dirs).interrupted.length
+  } catch {
+    return last
+  }
+}
+
+/** Batches that are not finished: waiting, being checked, asking, or running. */
+const UNFINISHED: TransferStatus[] = ['waiting', 'scanning', 'asking', 'running']
+const unfinishedBatches = (): number => transferQueue.state.batches.filter((b) => UNFINISHED.includes(b.status)).length
+
+/** Everything under way that quitting, a shutdown or a sleep would cut short (spec 5.8). */
+function work(): Work {
+  return {
+    transfers: unfinishedBatches(),
+    xdrivePending: xdrive.pending(),
+    xdriveCopying: xdrive.state.mounted ? copyingNow() : 0,
+    migrating: migrationBusy(),
+    verifying: verifier.state.running,
+    backingUp: backup.state.running,
+    // A delete being sent can not be cancelled by quitting: it is not one of those that are dropped.
+    pendingDeletes: pendingDeletes.list().filter((d) => !d.sending).length
+  }
+}
+
+/** Activity that opens the transfer window by itself: X: copying, waiting or uploading, or an unfinished batch. */
+const transferActive = (): boolean => xdrive.active() || unfinishedBatches() > 0
+
+/** Opens the transfer window without taking the focus when activity has started (spec 5.3). */
+function autoShowTransfers(): void {
+  const active = transferActive()
+  if (!active) closedThisBurst = false
+  const windowOpen = !!transferWin && !transferWin.isDestroyed()
+  if (shouldAutoShow({ active, windowOpen, closedThisBurst, enabled: settings.showTransferWindow !== false })) {
+    openTransferWindow({ inactive: true })
+  }
+}
+
+const deleteContext = (): DeleteContext => ({
+  migrationBusy: migrationBusy(),
+  verifyRunning: verifier.state.running,
+  batches: transferQueue.state.batches,
+  xdrive: { mounted: xdrive.state.mounted, queued: xdrive.queuedPaths(), leftover: xdrive.leftover() }
+})
+
+/** The folder a vault path lies in ('' for the root). */
+function parentOf(p: string): string {
+  const i = p.lastIndexOf('/')
+  return i < 0 ? '' : p.slice(0, i)
+}
+
+/** Sends a pending delete when its ten seconds are over. Its error message reaches the screen. */
+async function commitDelete(d: PendingDelete): Promise<void> {
+  const protectedRemotes = await protectedNow()
+  // Checked again: ten seconds have passed, and a transfer may have started on this path meanwhile.
+  const why = refusal(d.path, deleteContext())
+  if (why) throw new Error(why)
+  await deleteVaultPath(daemon.rc, { vaultRemote: settings.vaultRemote, path: d.path, isDir: d.isDir, protectedRemotes })
+  // A record that helps bring it back from the Drive trash.
+  appLog(`보관함 삭제: ${d.path} (${d.isDir ? '폴더' : '파일'})`)
+  await vault.forget(daemon.rc, settings.vaultRemote, parentOf(d.path))
 }
 
 function remoteName(which: 'source' | 'vault'): string {
@@ -432,14 +659,47 @@ function registerIpc(): void {
 
   handle('vault:mountState', mountState)
   handle('vault:mount', async () => {
-    if (!setup.winfspInstalled()) throw new Error('WinFsp 가 설치되어 있지 않습니다. `winget install WinFsp.WinFsp`')
-    await vault.mount(daemon.rc, settings.vaultRemote, settings.mountPoint)
+    await connectDrive()
     return mountState()
   })
   handle('vault:unmount', async () => {
     await vault.unmount(daemon.rc, settings.mountPoint)
+    driveWanted = false
     return mountState()
   })
+  handle('vault:unmountCheck', async () => {
+    if (!(await vault.isMounted(daemon.rc, settings.mountPoint))) return { warning: null }
+    return { warning: unmountWarning({ pending: xdrive.pending(), writing: copyingNow() }) }
+  })
+  handle('xdrive:get', () => xdrive.state)
+  handle('xdrive:clearInterrupted', async () => {
+    const { cache } = driveCache ?? (await readDriveCache())
+    try {
+      removeQuarantine(cache)
+    } catch (e) {
+      // The list stays while the files it tells about are still there.
+      throw new Error(`복사가 끊긴 파일을 지우지 못했습니다: ${cacheFailure(e)}`)
+    }
+    xdrive.clearInterrupted()
+    return xdrive.state
+  })
+  handle('vault:deleteInfo', (a) =>
+    deleteInfo(daemon.rc, {
+      vaultRemote: settings.vaultRemote,
+      driveRemote: settings.driveRemote,
+      path: a?.path,
+      isDir: a?.isDir === true
+    })
+  )
+  handle('vault:delete', (a) => {
+    const why = refusal(a?.path, deleteContext())
+    if (why) throw new Error(why)
+    pendingDeletes.add({ path: a.path, name: a.name, isDir: a.isDir === true })
+    return pendingDeletes.list()
+  })
+  // A delete that is already being sent is not undone: the screen must not show it as taken back.
+  handle('vault:undoDelete', (a) => ({ undone: pendingDeletes.undo(a?.id), pending: pendingDeletes.list() }))
+  handle('vault:pendingDeletes', () => pendingDeletes.list())
   handle('vault:setAutoMount', async (a) => {
     settings.autoMount = a.enabled
     saveSettings()
@@ -560,6 +820,15 @@ function registerIpc(): void {
     await transferQueue.setLimits(a)
     return transferQueue.state
   })
+
+  handle('window:openTransfers', () => openTransferWindow())
+  handle('window:autoShow', (a) => {
+    if (typeof a?.enabled === 'boolean') {
+      settings.showTransferWindow = a.enabled
+      saveSettings()
+    }
+    return { enabled: settings.showTransferWindow !== false }
+  })
 }
 
 function trayIcon(): Electron.NativeImage {
@@ -574,6 +843,35 @@ function trayIcon(): Electron.NativeImage {
   return nativeImage.createFromBitmap(buf, { width: size, height: size })
 }
 
+/** The same for both windows. */
+function webPreferences(): Electron.WebPreferences {
+  return {
+    preload: path.join(__dirname, '../preload/index.js'),
+    contextIsolation: true,
+    nodeIntegration: false,
+    sandbox: false
+  }
+}
+
+/**
+ * Windows asks every window whether the session may end (shutdown, restart, log-off). With work under way the app
+ * asks Windows to wait, and shows the transfer window: Windows then lets the user cancel or end anyway, and it
+ * shows that choice only for an app that has a visible window (spec 5.8). Nothing is done at 'session-end': the
+ * state is always saved.
+ */
+function delayShutdownWhileBusy(w: BrowserWindow): void {
+  w.on('query-session-end', (e) => {
+    try {
+      if (!isBusy(work())) return
+      e.preventDefault()
+      openTransferWindow()
+      appLog('PC 종료를 미뤄 달라고 요청함 (진행 중인 일 있음)')
+    } catch {
+      /* the session ends as Windows wants */
+    }
+  })
+}
+
 function createWindow(show: boolean): void {
   win = new BrowserWindow({
     width: 1120,
@@ -583,12 +881,7 @@ function createWindow(show: boolean): void {
     show,
     title: 'CloudVault',
     autoHideMenuBar: true,
-    webPreferences: {
-      preload: path.join(__dirname, '../preload/index.js'),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: false
-    }
+    webPreferences: webPreferences()
   })
   win.on('close', (e) => {
     if (quitting) return
@@ -596,9 +889,86 @@ function createWindow(show: boolean): void {
     e.preventDefault()
     win?.hide()
   })
+  delayShutdownWhileBusy(win)
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   if (process.env.ELECTRON_RENDERER_URL) void win.loadURL(process.env.ELECTRON_RENDERER_URL)
   else void win.loadFile(path.join(__dirname, '../renderer/index.html'))
+}
+
+/** How long moves and resizes of the transfer window are gathered before its place is saved. */
+const PLACE_SAVE_MS = 500
+
+/**
+ * Opens the transfer window, or brings it to the front (unless `inactive`: then one that is open is left as it
+ * is). A new one opens where the user last left it, or at the default place; with `inactive` it does not take
+ * the focus. Closing it closes only this window.
+ */
+function openTransferWindow(o?: { inactive?: boolean }): void {
+  if (transferWin && !transferWin.isDestroyed()) {
+    if (!o?.inactive) {
+      transferWin.show()
+      transferWin.focus()
+    }
+    return
+  }
+  const place = placeTransferWindow(
+    settings.transferWindow,
+    screen.getAllDisplays().map((d) => d.workArea)
+  )
+  const w = new BrowserWindow({
+    ...place,
+    minWidth: TRANSFER_WINDOW.minWidth,
+    minHeight: TRANSFER_WINDOW.minHeight,
+    show: false,
+    title: 'CloudVault 전송',
+    autoHideMenuBar: true,
+    webPreferences: webPreferences()
+  })
+  transferWin = w
+  let saveTimer: ReturnType<typeof setTimeout> | undefined
+  const savePlace = (): void => {
+    saveTimer = undefined
+    try {
+      // The place it has when it is neither minimized nor maximized.
+      settings.transferWindow = w.getNormalBounds()
+      saveSettings()
+    } catch (e: any) {
+      appLog(`전송 창 위치 저장 실패: ${String(e?.message ?? e)}`)
+    }
+  }
+  const placeChanged = (): void => {
+    clearTimeout(saveTimer)
+    saveTimer = setTimeout(savePlace, PLACE_SAVE_MS)
+  }
+  w.on('move', placeChanged)
+  w.on('resize', placeChanged)
+  w.on('close', () => {
+    // A move just before closing is not lost.
+    if (saveTimer !== undefined) {
+      clearTimeout(saveTimer)
+      savePlace()
+    }
+  })
+  w.on('closed', () => {
+    if (transferWin === w) transferWin = undefined
+    try {
+      // Closed during an activity: not opened by itself again until that activity is over.
+      if (transferActive()) closedThisBurst = true
+    } catch {
+      /* the window is closed either way */
+    }
+  })
+  delayShutdownWhileBusy(w)
+  w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  if (process.env.ELECTRON_RENDERER_URL) {
+    const url = new URL(process.env.ELECTRON_RENDERER_URL)
+    url.searchParams.set('window', 'transfers')
+    void w.loadURL(url.toString())
+  } else {
+    void w.loadFile(path.join(__dirname, '../renderer/index.html'), { query: { window: 'transfers' } })
+  }
+  if (o?.inactive) w.showInactive()
+  else w.show()
 }
 
 function showWindow(): void {
@@ -618,16 +988,24 @@ function showScreen(screen: ScreenId): void {
 }
 
 /**
- * A notification that opens `screen` when clicked. Nothing may throw out of here: the callers are the transfer
- * queue and its listener, and a notification that can not be shown is not the transfer's failure.
+ * A notification that opens `target` when clicked: a screen of the main window, or the transfer window. Nothing may
+ * throw out of here: the callers are the transfer queue, the X: watcher and their listeners, and a notification
+ * that can not be shown is not their failure.
  */
-function toast(text: () => { title: string; body: string }, screen: ScreenId): void {
+function toast(text: () => { title: string; body: string }, target: ScreenId | 'transfer-window'): void {
   try {
     if (!Notification.isSupported()) return
     const { title, body } = text()
     if (!title) return
     const n = new Notification({ title, body })
-    n.on('click', () => showScreen(screen))
+    n.on('click', () => {
+      try {
+        if (target === 'transfer-window') openTransferWindow()
+        else showScreen(target)
+      } catch {
+        /* nothing opens this time */
+      }
+    })
     n.show()
   } catch {
     /* no notification this time */
@@ -641,6 +1019,41 @@ function keepAwakeForTransfers(awake: boolean): void {
     powerSaveBlocker.stop(transferBlockerId)
     transferBlockerId = undefined
   }
+}
+
+/** X:'s own blocker: while files are copied in, wait or upload, the PC does not go to sleep by itself (spec 5.1). */
+function keepAwakeForXDrive(awake: boolean): void {
+  if (awake && xdriveBlockerId === undefined) xdriveBlockerId = powerSaveBlocker.start('prevent-app-suspension')
+  if (!awake && xdriveBlockerId !== undefined) {
+    powerSaveBlocker.stop(xdriveBlockerId)
+    xdriveBlockerId = undefined
+  }
+}
+
+/** The tray's '종료': with work under way, asks first what the user wants (spec 5.8). */
+async function quitAsked(): Promise<void> {
+  try {
+    const w = work()
+    if (isBusy(w)) {
+      const r = await dialog.showMessageBox({
+        type: 'warning',
+        title: 'CloudVault 종료',
+        message: '아직 진행 중인 일이 있습니다.',
+        detail: quitLines(w).join('\n'),
+        // Ordinary buttons in the spec's order; Enter and Esc both mean '취소'.
+        buttons: ['그래도 끄기', '취소'],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true
+      })
+      // Only '그래도 끄기' quits.
+      if (r.response !== 0) return
+    }
+  } catch (e: any) {
+    // The user asked to quit: a failed look at the work must not keep the app running.
+    appLog(`종료 전 확인 실패: ${String(e?.message ?? e)}`)
+  }
+  await shutdown()
 }
 
 /** How long a failed speed-limit apply waits before its one more try. */
@@ -658,7 +1071,15 @@ function applyTransferLimits(retry = true): void {
 }
 
 async function shutdown(): Promise<void> {
+  // Quitting drops the deletes not sent yet: they are never sent (spec 5.5).
+  pendingDeletes.cancelAll()
   quitting = true
+  try {
+    // Writes how many X: files are left, for the next start.
+    xdrive?.stop()
+  } catch {
+    /* the count written at the last change stands */
+  }
   await queue?.pause().catch(() => undefined)
   // An rc call has no time limit, and one the transfer queue waits on must not keep the app from closing.
   await Promise.race([transferQueue?.stop(), sleep(5000)]).catch(() => undefined)
@@ -677,12 +1098,36 @@ async function boot(): Promise<void> {
     onExit: () => {
       if (!quitting) {
         void daemon.keepStarting(() => quitting).then((up) => {
-          if (up) applyTransferLimits()
+          if (!up) return
+          applyTransferLimits()
+          // X: went away with rclone: connected again (through the look for interrupted copies) if it was wanted.
+          if (driveWanted) {
+            void connectDrive().catch((e: any) => appLog(`X: 다시 연결 실패: ${String(e?.message ?? e)}`))
+          }
         })
       }
     }
   })
   await daemon.start()
+
+  xdrive = new XDriveWatcher({
+    rc: () => daemon.rc,
+    vaultRemote: settings.vaultRemote,
+    mountPoint: () => settings.mountPoint,
+    statePath: path.join(userData(), 'xdrive.json'),
+    copying: copyingLooker(),
+    notify: (n) => toast(() => xdriveNoticeText(n), 'transfer-window')
+  })
+  xdrive.on('update', (s) => {
+    send('xdrive:update', s)
+    try {
+      keepAwakeForXDrive(xdrive.active())
+      autoShowTransfers()
+    } catch {
+      /* a listener's failure must not reach the watcher, nor the connect that told it about interrupted copies */
+    }
+  })
+  pendingDeletes.on('update', (e) => send('vault:deletes', e))
 
   queue = new MigrationQueue({
     rc: () => daemon.rc,
@@ -738,7 +1183,11 @@ async function boot(): Promise<void> {
     protectedRemotes: protectedNow,
     // Through daemon.rc at each call: a restarted rclone has another address.
     check: cryptcheckChecker((p, a) => daemon.rc(p, a), transferTmp),
-    notify: (b) => toast(() => noticeText(b), 'transfers')
+    notify: (b) => {
+      toast(() => noticeText(b), 'transfer-window')
+      // X: shows what was uploaded through the app now, not when its directory cache runs out (spec 5.4).
+      if (b.status === 'done' && b.direction === 'up') void vault.forget(daemon.rc, settings.vaultRemote, b.target)
+    }
   })
   // The lane blocks of the previous update. Starting from none, a state loaded already blocked reminds once.
   let blockedBefore: TransferState['blocked'] = {}
@@ -753,6 +1202,7 @@ async function boot(): Promise<void> {
       if (newlyNeedsLogin(blockedBefore, state.blocked)) toast(loginNotice, 'setup')
       blockedBefore = { ...state.blocked }
       keepAwakeForTransfers(needsAwake(state))
+      autoShowTransfers()
     } catch {
       /* a listener's failure must not reach the queue */
     }
@@ -765,11 +1215,32 @@ async function boot(): Promise<void> {
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: '열기', click: showWindow },
-      { label: '전송 관리자', click: () => showScreen('transfers') },
-      { label: '종료', click: () => void shutdown() }
+      { label: '전송 관리자', click: () => openTransferWindow() },
+      { label: '종료', click: () => void quitAsked() }
     ])
   )
   tray.on('click', showWindow)
+
+  // A sleep the user chose can be neither stopped nor asked about: work goes on where it was after waking up.
+  powerMonitor.on('suspend', () => {
+    try {
+      busyAtSuspend = isBusy(work())
+    } catch {
+      busyAtSuspend = false
+    }
+  })
+  powerMonitor.on('resume', () => {
+    try {
+      if (busyAtSuspend) {
+        busyAtSuspend = false
+        toast(wakeNotice, 'transfer-window')
+        openTransferWindow({ inactive: true })
+      }
+    } catch {
+      /* the transfer screens show the state anyway */
+    }
+    void xdrive.poll()
+  })
 
   createWindow(!process.argv.includes('--hidden'))
 
@@ -784,9 +1255,16 @@ async function boot(): Promise<void> {
     // The rest of the app works without it (a state file that can not be written, for example).
     appLog(`전송 큐 시작 실패: ${String(e?.message ?? e)}`)
   }
+  try {
+    xdrive.start()
+  } catch (e: any) {
+    // X: itself works without the watcher.
+    appLog(`X: 지켜보기 시작 실패: ${String(e?.message ?? e)}`)
+  }
   applyTransferLimits()
-  if (settings.autoMount && setup.winfspInstalled()) {
-    void vault.mount(daemon.rc, settings.vaultRemote, settings.mountPoint).catch(() => undefined)
+  // Files a previous run left waiting in the drive's cache are uploaded only while X: is connected (spec 5.1).
+  if (xdrive.leftover() > 0 || settings.autoMount) {
+    void connectDrive().catch((e: any) => appLog(`X: 자동 연결 실패: ${String(e?.message ?? e)}`))
   }
 }
 

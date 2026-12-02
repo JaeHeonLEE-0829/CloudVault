@@ -345,6 +345,10 @@ export type Settings = {
   lastBackupDir?: string
   /** When the last Google sign-in through this app finished (epoch ms). */
   driveLoggedInAt?: number
+  /** Where the user last left the transfer window. */
+  transferWindow?: { x: number; y: number; width: number; height: number }
+  /** Whether the transfer window opens by itself when a transfer starts; missing = true. */
+  showTransferWindow?: boolean
   sourceRemote: string
   driveRemote: string
   vaultRemote: string
@@ -428,6 +432,12 @@ export type Api = {
   /** `undone` false: it was already being sent, or is not there. */
   'vault:undoDelete': [{ id: string }, { undone: boolean; pending: PendingDelete[] }]
   'vault:pendingDeletes': [void, PendingDelete[]]
+  /** What disconnecting X: now would delay or lose (counted afresh); null when nothing, or when X: is not connected. */
+  'vault:unmountCheck': [void, { warning: string | null }]
+  /** Opens the transfer window, or brings it to the front. */
+  'window:openTransfers': [void, void]
+  /** Whether the transfer window opens by itself when a transfer starts. Without `enabled` it only reads the setting. */
+  'window:autoShow': [{ enabled?: boolean }, { enabled: boolean }]
 }
 
 export type Events = {
@@ -439,6 +449,6 @@ export type Events = {
   'xdrive:update': XDriveState
   /** The pending deletes, and how the delete that was just sent ended. */
   'vault:deletes': { pending: PendingDelete[]; last?: DeleteOutcome }
-  /** Main asks the window to show a screen (tray menu, a clicked notification). */
-  'app:navigate': { screen: 'setup' | 'migration' | 'verify' | 'vault' | 'transfers' }
+  /** Main asks the main window to show a screen (tray menu, a clicked notification). Never sent to the transfer window. */
+  'app:navigate': { screen: 'setup' | 'migration' | 'verify' | 'vault' | 'transfers' | 'mega' }
 }
