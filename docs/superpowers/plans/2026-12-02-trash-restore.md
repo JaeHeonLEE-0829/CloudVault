@@ -353,6 +353,14 @@ export const RESTORE_ERROR = {
 } as const
 /** rclone's reason, made fit for the screen and the log: a known cause gets its sentence; in anything else every run of 20 or more letters, digits, '_' or '-' (a Drive id, an encrypted name) becomes '…'. */
 export function restoreReason(raw: string | undefined): string
+/** An error whose message is one of this feature's own sentences (it may hold a file name, never an id or an encrypted path). */
+export class TrashError extends Error {}
+/**
+ * What a trash channel may throw to the screen and the log: a TrashError as it is; an error whose message is one of the
+ * fixed sentences of TRASH_UNAVAILABLE / TRASH_ERROR / RESTORE_REFUSAL as it is; a ProtectedRemoteError (its message
+ * holds the refused value) as RESTORE_ERROR.badRequest; anything else (rclone's own text) through restoreReason.
+ */
+export function screenError(e: unknown): Error
 export const dirExistsText = (name: string): string => `‘${name}’ 폴더가 이미 보관함에 있습니다. 폴더 안으로 들어가 필요한 파일을 되살려 주세요.`
 export type RestorerDeps = {
   rc: () => RcCaller
@@ -386,7 +394,7 @@ export class TrashRestorer extends EventEmitter {
 3b. **출처 확인** (설계서 4.3 — 어떤 쓰기 호출보다 먼저): ID 는 다음 둘 중 하나일 때만 받는다. 아니면 `RESTORE_ERROR.badRequest`.
    - `deps.log.recent()` 의 `items` 에 같은 `id` 가 같은 `isDir` 로 있거나, `restoring` 의 `id` 가 같고 `isDir` 가 참이다 (이때는 rclone 을 부르지 않는다).
    - `req.parentId` 가 있고, `listTrash(rc, src, req.parentId)` 의 결과에 같은 `id`·같은 `isDir` 인 줄이 있으며, 폴더라면 그 줄의 `live` 가 거짓이다. (`parentId` 의 꼴이 틀려 만드는 함수가 거절해도 `badRequest`.)
-3c. 명령을 만드는 함수가 던지는 `ProtectedRemoteError` 는 어디서든 `RESTORE_ERROR.badRequest` 로 바꿔 던진다 (그 글에는 거절된 값이 들어 있다).
+3c. `restore()` 가 던지는 것은 언제나 `screenError` 를 거친 것이다: 이 파일의 문장들(`RESTORE_ERROR.*`, `dirExistsText`)은 `TrashError` 로 던지고, 명령을 만드는 함수의 `ProtectedRemoteError` 는 `RESTORE_ERROR.badRequest` 가 되며 (그 글에는 거절된 값이 들어 있다), rclone 이 준 글은 `restoreReason` 을 거친다. `deps.source()` 는 되살릴 때마다 새로 부른다 (설정을 기억해 두지 않는다).
 4. **파일** (`isDir` 가 아님):
    a. `liveItem(dest)` 가 있으면 — `rename` 이 아니면 `{ result: 'exists', path: dest, suggested }` 를 돌려준다 (`suggested = restoreName(name, 그 폴더의 지금 이름들)`; 이름들은 `operations/list { fs: '<vaultRemote>:', remote: dir, opt: { noMimeType: true, noModTime: true } }`). `rename` 이면 `name ← suggested`, `dest` 를 다시 만들고 `deps.refusal(dest)` 를 다시 본다.
    b. `protectedRemotes` 를 읽고, 암호화된 경로를 얻고 (`buildEncode` → `result[0]`, 문자열이 아니거나 비면 `RESTORE_ERROR.noReason`), `buildTrashRestoreFile` 로 명령을 만든다.
@@ -492,6 +500,7 @@ it('stops the job when the app quits, and the marker stays', async () => { /* st
 3. `deleteContext()` 에 `restoring: restorer.runningPath()`.
 4. `commitDelete`: 삭제를 보내기 **전에** `liveItem(daemon.rc, settings.vaultRemote, d.path)` 로 ID 와 크기를 읽고 (실패하면 없는 것으로), `usesTrash(daemon.rc, settings.driveRemote)` 를 읽는다 (실패하면 거짓으로). 삭제가 성공한 뒤, 휴지통을 쓰는 설정이면 `deletedLog.add({ id, path: d.path, name: d.name, isDir: d.isDir, size })`. 이 기록의 어떤 실패도 삭제를 실패로 만들지 않는다. 지금의 `refusal` 다시 보기·로그 줄·`forget` 은 그대로.
 5. 채널: `trash:status` → `trashStatus(daemon.rc, settings.vaultRemote)` / `trash:open` → `openTrash(daemon.rc, await trashSource(…), a?.path)` / `trash:list` → `listTrash(daemon.rc, await trashSource(…), a?.dirId)` / `trash:recent` → `deletedLog.recent()` / `trash:restore` → `restorer.restore(a)` / `trash:dropMarker` → `deletedLog.setRestoring(null)` 뒤 `deletedLog.recent()` / `trash:running` → `{ running: restorer.running() }`.
+   - `trash:open`·`trash:list`·`trash:restore` 가 던지는 오류는 모두 `screenError(e)` (Task 3) 를 거쳐 던진다: rclone 의 글과 명령 만드는 함수의 거절 글에는 Drive ID·암호화된 경로·거절된 값이 들어 있고, `handle()` 은 실패 글을 `app.log` 에 적는다 (과제 2 검토 2026-12-02).
 6. 이벤트: `deletedLog.on('update', () => send('trash:recent', deletedLog.recent()))`, `restorer.on('update', (e) => send('trash:running', e))`.
 7. `work()` 에 `restoring: restorer.running() !== null`.
 8. 절전 방지: 되살리기가 도는 동안 `powerSaveBlocker` 를 건다 (전송·X: 것과 같은 방식. 같은 모양의 도우미가 이미 둘 있으므로 작은 공장 함수 하나로 만들어 새 것에 쓰고, 기존 둘을 그것으로 바꾸는 것은 동작이 같을 때만 한다).
