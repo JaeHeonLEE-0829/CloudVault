@@ -3,7 +3,8 @@
 
 /**
  * `transfers`: unfinished batches of the transfer queue. `xdrivePending`: files of X: waiting or uploading.
- * `xdriveCopying`: files Explorer is still copying into X:. `pendingDeletes`: deletes not sent yet.
+ * `xdriveCopying`: files Explorer is still copying into X:. `restoring`: a restore from the Drive trash is running.
+ * `pendingDeletes`: deletes not sent yet.
  */
 export type Work = {
   transfers: number
@@ -12,6 +13,7 @@ export type Work = {
   migrating: boolean
   verifying: boolean
   backingUp: boolean
+  restoring: boolean
   pendingDeletes: number
 }
 
@@ -23,6 +25,7 @@ export function isBusy(w: Work): boolean {
     w.migrating ||
     w.verifying ||
     w.backingUp ||
+    w.restoring ||
     w.pendingDeletes > 0
   )
 }
@@ -42,6 +45,7 @@ export function quitLines(w: Work): string[] {
   if (w.migrating) lines.push('MEGA에서 옮기는 중입니다. 멈추고, 다음에 앱을 켜면 이어서 합니다.')
   if (w.verifying) lines.push('검증하는 중입니다. 멈추며, 다시 시작해야 합니다.')
   if (w.backingUp) lines.push('이 PC에 저장하는 중입니다. 멈추며, 같은 폴더를 다시 고르면 이어서 받습니다.')
+  if (w.restoring) lines.push('되살리는 중입니다. 멈추며, 다시 되살리면 이어서 합니다.')
   if (w.pendingDeletes > 0) lines.push(`삭제 예정 ${w.pendingDeletes}개는 취소됩니다 (지워지지 않습니다).`)
   return lines
 }

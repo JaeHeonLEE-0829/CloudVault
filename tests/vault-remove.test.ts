@@ -50,6 +50,12 @@ describe('refusal', () => {
     expect(refusal('문서', { ...free, xdrive: { mounted: true, queued: ['애니/영상01.mkv'], leftover: 0 } })).toBeNull()
     expect(refusal('문서', { ...free, xdrive: { mounted: false, queued: [], leftover: 2 } })).toBe(DELETE_REFUSAL.leftover)
   })
+  it('will not delete what is being restored, nor a folder above or below it', () => {
+    const ctx = { migrationBusy: false, verifyRunning: false, batches: [], xdrive: { mounted: true, queued: [], leftover: 0 }, restoring: '사진/여행' }
+    expect([refusal('사진/여행', ctx), refusal('사진', ctx), refusal('사진/여행/a.jpg', ctx)]).toEqual([DELETE_REFUSAL.restoring, DELETE_REFUSAL.restoring, DELETE_REFUSAL.restoring])
+    expect(refusal('사진/다른것', ctx)).toBeNull()
+    expect(refusal('사진/여행', { ...ctx, restoring: null })).toBeNull()
+  })
   it('takes an upload into the vault root by its name alone, and every unfinished status', () => {
     for (const status of ['waiting', 'scanning', 'asking', 'running'] as const) {
       const ctx = { ...free, batches: [batch({ direction: 'up', sources: ['D:\\받은 것\\영상\\'], target: '', status })] }

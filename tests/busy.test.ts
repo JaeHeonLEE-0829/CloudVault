@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { isBusy, quitLines, shouldAutoShow, type Work } from '../src/main/busy'
 
-const none: Work = { transfers: 0, xdrivePending: 0, xdriveCopying: 0, migrating: false, verifying: false, backingUp: false, pendingDeletes: 0 }
+const none: Work = { transfers: 0, xdrivePending: 0, xdriveCopying: 0, migrating: false, verifying: false, backingUp: false, restoring: false, pendingDeletes: 0 }
 
 describe('work under way when the app is quit, the PC shuts down or sleeps', () => {
   it('is busy when anything is under way', () => {
@@ -22,7 +22,7 @@ describe('work under way when the app is quit, the PC shuts down or sleeps', () 
   it('says what happens to each thing when the app is quit', () => {
     expect(quitLines(none)).toEqual([])
     expect(
-      quitLines({ transfers: 2, xdrivePending: 3, xdriveCopying: 1, migrating: true, verifying: true, backingUp: true, pendingDeletes: 1 })
+      quitLines({ transfers: 2, xdrivePending: 3, xdriveCopying: 1, migrating: true, verifying: true, backingUp: true, restoring: false, pendingDeletes: 1 })
     ).toEqual([
       '전송 2개가 끝나지 않았습니다. 다음에 앱을 켜면 이어서 합니다.',
       'X: 드라이브에 넣은 파일 3개가 아직 올라가지 않았습니다. 다음에 앱을 켤 때 이어서 올라갑니다.',
@@ -33,6 +33,13 @@ describe('work under way when the app is quit, the PC shuts down or sleeps', () 
       '삭제 예정 1개는 취소됩니다 (지워지지 않습니다).'
     ])
     expect(quitLines({ ...none, xdriveCopying: 2 })).toHaveLength(1)
+  })
+
+  it('counts a restore from the trash as work under way', () => {
+    expect(isBusy({ ...none, restoring: true })).toBe(true)
+    expect(quitLines({ ...none, restoring: true })).toEqual(['되살리는 중입니다. 멈추며, 다시 되살리면 이어서 합니다.'])
+    const all = quitLines({ transfers: 2, xdrivePending: 3, xdriveCopying: 1, migrating: true, verifying: true, backingUp: true, restoring: true, pendingDeletes: 1 })
+    expect(all.slice(-3)).toEqual(['이 PC에 저장하는 중입니다. 멈추며, 같은 폴더를 다시 고르면 이어서 받습니다.', '되살리는 중입니다. 멈추며, 다시 되살리면 이어서 합니다.', '삭제 예정 1개는 취소됩니다 (지워지지 않습니다).'])
   })
 
   it('opens the transfer window by itself once for each burst of activity', () => {

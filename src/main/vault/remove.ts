@@ -12,6 +12,7 @@ export const DELETE_REFUSAL = {
   root: '보관함 맨 위 전체는 지울 수 없습니다.',
   busy: '이전이나 검증이 도는 동안에는 지울 수 없습니다.',
   transfer: '전송 중인 항목과 겹칩니다. 전송이 끝난 뒤에 지워 주세요.',
+  restoring: '되살리는 중인 항목과 겹칩니다. 끝난 뒤에 지워 주세요.',
   xdrive: 'X: 드라이브에서 올리는 중인 파일이 있습니다. 다 올라간 뒤에 지워 주세요.',
   leftover: 'X: 드라이브에 아직 올라가지 않은 파일이 있습니다. X: 를 연결해 다 올린 뒤에 지워 주세요.'
 } as const
@@ -47,6 +48,8 @@ export type DeleteContext = {
   batches: TransferBatch[]
   /** `queued`: vault paths in the drive's upload queue. `leftover`: files a previous run left unsent (known only while not mounted). */
   xdrive: { mounted: boolean; queued: string[]; leftover: number }
+  /** The vault path a restore from the Drive trash is writing to, or null (none runs). */
+  restoring?: string | null
 }
 
 /** Vault paths a batch touches: where an upload puts each picked item (named as on the PC), or what a download reads. */
@@ -70,6 +73,7 @@ export function refusal(path: string, ctx: DeleteContext): string | null {
   if (!isVaultPath(path)) return DELETE_REFUSAL.badPath
   if (ctx.migrationBusy || ctx.verifyRunning) return DELETE_REFUSAL.busy
   if (unfinishedVaultPaths(ctx.batches).some((p) => overlaps(path, p))) return DELETE_REFUSAL.transfer
+  if (ctx.restoring != null && overlaps(path, ctx.restoring)) return DELETE_REFUSAL.restoring
   if (ctx.xdrive.mounted) {
     if (ctx.xdrive.queued.some((p) => overlaps(path, p))) return DELETE_REFUSAL.xdrive
   } else if (ctx.xdrive.leftover > 0) {

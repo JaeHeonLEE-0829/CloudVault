@@ -41,8 +41,20 @@ import {
   type CacheDirs,
   type Scan
 } from './vault/interrupted'
-import { deleteInfo, deleteVaultPath, refusal, type DeleteContext } from './vault/remove'
+import { deleteInfo, deleteVaultPath, refusal, usesTrash, type DeleteContext } from './vault/remove'
 import { PendingDeletes } from './vault/pendingDeletes'
+import { DeletedLog } from './vault/deletedLog'
+import {
+  listTrash,
+  liveItem,
+  openTrash,
+  RESTORE_REFUSAL,
+  restoreRefusal,
+  trashSource,
+  trashStatus,
+  type RestoreContext
+} from './vault/trash'
+import { screenError, TrashRestorer } from './vault/restore'
 import { driveLetter, driveTakenText, unmountWarning, wakeNotice, xdriveNoticeText } from './vault/xdriveNotice'
 import { stageFs } from './stagefs'
 import { isBusy, quitLines, shouldAutoShow, type Work } from './busy'
@@ -85,11 +97,11 @@ let settings: Settings
 let backup: LocalBackup
 let quitting = false
 let blockerId: number | undefined
-/** The transfer queue's own power-save blocker, apart from the migration's. */
-let transferBlockerId: number | undefined
 let xdrive: XDriveWatcher
-/** X:'s own power-save blocker, apart from the migration's and the transfer queue's (spec 5.1). */
-let xdriveBlockerId: number | undefined
+/** What the app deleted from the vault lately, and the folder restore that was cut short (deleted.json). */
+let deletedLog: DeletedLog
+/** Restores one thing at a time out of the Google Drive trash. */
+let restorer: TrashRestorer
 /** X: was connected by the app and has not been disconnected by the user since: it comes back with rclone. */
 let driveWanted = false
 /** The transfer window was closed during the current activity: it does not open by itself again until that ends. */
@@ -287,7 +299,15 @@ function send<K extends keyof Events>(event: K, payload: Events[K]): void {
 }
 
 /** Reads that are not named like one but come as often (several on every window focus); their failures still log. */
-const QUIET_CHANNELS: readonly string[] = ['fs:list', 'window:autoShow', 'vault:pendingDeletes', 'vault:unmountCheck']
+const QUIET_CHANNELS: readonly string[] = [
+  'fs:list',
+  'window:autoShow',
+  'vault:pendingDeletes',
+  'vault:unmountCheck',
+  'trash:status',
+  'trash:recent',
+  'trash:running'
+]
 
 function handle<K extends keyof Api>(channel: K, fn: (arg: Api[K][0]) => Promise<Api[K][1]> | Api[K][1]): void {
   // Polled or trivial reads would drown the log.
@@ -479,6 +499,7 @@ function work(): Work {
     migrating: migrationBusy(),
     verifying: verifier.state.running,
     backingUp: backup.state.running,
+    restoring: restorer.running() !== null,
     // A delete being sent can not be cancelled by quitting: it is not one of those that are dropped.
     pendingDeletes: pendingDeletes.list().filter((d) => !d.sending).length
   }
@@ -503,7 +524,17 @@ const deleteContext = (): DeleteContext => ({
   migrationBusy: migrationBusy(),
   verifyRunning: verifier.state.running,
   batches: transferQueue.state.batches,
-  xdrive: { mounted: xdrive.state.mounted, queued: xdrive.queuedPaths(), leftover: xdrive.leftover() }
+  xdrive: { mounted: xdrive.state.mounted, queued: xdrive.queuedPaths(), leftover: xdrive.leftover() },
+  restoring: restorer.runningPath()
+})
+
+/** What a restore from the Drive trash is checked against (spec 4.3). That another one runs is the restorer's own rule. */
+const restoreContext = (): RestoreContext => ({
+  migrationBusy: migrationBusy(),
+  verifyRunning: verifier.state.running,
+  batches: transferQueue.state.batches,
+  pendingDeletes: pendingDeletes.list(),
+  restoring: false
 })
 
 /** The folder a vault path lies in ('' for the root). */
@@ -515,12 +546,28 @@ function parentOf(p: string): string {
 /** Sends a pending delete when its ten seconds are over. Its error message reaches the screen. */
 async function commitDelete(d: PendingDelete): Promise<void> {
   const protectedRemotes = await protectedNow()
+  // Read before the delete for the list of what the app deleted (spec 4.2): a Drive id stays the same in the trash.
+  // Neither read keeps the delete from being sent: without them the item is listed without an id, or not at all.
+  const [live, trash] = await Promise.all([
+    liveItem(daemon.rc, settings.vaultRemote, d.path).catch(() => null),
+    usesTrash(daemon.rc, settings.driveRemote).catch(() => false)
+  ])
+  // Something of the other kind at this path is not what goes to the trash: its id must never vouch for this item.
+  const id = live?.isDir === d.isDir ? live.id : undefined
+  const size = live?.isDir === d.isDir ? live.size : undefined
   // Checked again: ten seconds have passed, and a transfer may have started on this path meanwhile.
   const why = refusal(d.path, deleteContext())
   if (why) throw new Error(why)
   await deleteVaultPath(daemon.rc, { vaultRemote: settings.vaultRemote, path: d.path, isDir: d.isDir, protectedRemotes })
   // A record that helps bring it back from the Drive trash.
   appLog(`보관함 삭제: ${d.path} (${d.isDir ? '폴더' : '파일'})`)
+  if (trash) {
+    try {
+      deletedLog.add({ id, path: d.path, name: d.name, isDir: d.isDir, size })
+    } catch {
+      /* the delete has happened; only the way to restore it without searching is lost */
+    }
+  }
   await vault.forget(daemon.rc, settings.vaultRemote, parentOf(d.path))
 }
 
@@ -530,6 +577,18 @@ function remoteName(which: 'source' | 'vault'): string {
 
 /** A vault path from the window that isVaultPath turns down. The path itself is left out: handle() logs this. */
 const BAD_VAULT_PATH = '보관함 안의 경로가 올바르지 않습니다.'
+
+/**
+ * A trash channel's work, every failure of it (the config read included) through screenError: rclone's text and the
+ * builders' refusals hold Drive ids, encrypted paths and refused values, and handle() logs what is thrown.
+ */
+async function screened<T>(step: () => Promise<T>): Promise<T> {
+  try {
+    return await step()
+  } catch (e) {
+    throw screenError(e)
+  }
+}
 
 function registerIpc(): void {
   handle('setup:status', async (): Promise<SetupStatus> => {
@@ -736,6 +795,24 @@ function registerIpc(): void {
   // A delete that is already being sent is not undone: the screen must not show it as taken back.
   handle('vault:undoDelete', (a) => ({ undone: pendingDeletes.undo(a?.id), pending: pendingDeletes.list() }))
   handle('vault:pendingDeletes', () => pendingDeletes.list())
+
+  handle('trash:status', () => trashStatus(daemon.rc, settings.vaultRemote))
+  handle('trash:open', (a) =>
+    screened(async () => openTrash(daemon.rc, await trashSource(daemon.rc, settings.vaultRemote), a?.path))
+  )
+  handle('trash:list', (a) =>
+    screened(async () => listTrash(daemon.rc, await trashSource(daemon.rc, settings.vaultRemote), a?.dirId))
+  )
+  handle('trash:recent', () => deletedLog.recent())
+  // The request goes on as it came: the restorer checks it.
+  handle('trash:restore', (a) => screened(() => restorer.restore(a)))
+  handle('trash:dropMarker', () => {
+    // Dropped under a running folder restore, the marker could no longer resume it.
+    if (restorer.running() !== null) throw new Error(RESTORE_REFUSAL.running)
+    deletedLog.setRestoring(null)
+    return deletedLog.recent()
+  })
+  handle('trash:running', () => ({ running: restorer.running() }))
   handle('vault:setAutoMount', async (a) => {
     settings.autoMount = a.enabled
     saveSettings()
@@ -1061,23 +1138,27 @@ function connectFailed(what: string, e: unknown): void {
   toast(() => ({ title: 'X: 드라이브', body: reason }), 'transfer-window')
 }
 
-/** Like the migration's blocker, with its own id: an upload of hours must not stop because the PC went to sleep. */
-function keepAwakeForTransfers(awake: boolean): void {
-  if (awake && transferBlockerId === undefined) transferBlockerId = powerSaveBlocker.start('prevent-app-suspension')
-  if (!awake && transferBlockerId !== undefined) {
-    powerSaveBlocker.stop(transferBlockerId)
-    transferBlockerId = undefined
+/**
+ * A power-save blocker with its own id, apart from the migration's and from each other's: while told `true`, the PC
+ * does not go to sleep by itself. Started once however often it is told so, stopped at the first `false`.
+ */
+function awakeKeeper(): (awake: boolean) => void {
+  let id: number | undefined
+  return (awake) => {
+    if (awake && id === undefined) id = powerSaveBlocker.start('prevent-app-suspension')
+    if (!awake && id !== undefined) {
+      powerSaveBlocker.stop(id)
+      id = undefined
+    }
   }
 }
 
-/** X:'s own blocker: while files are copied in, wait or upload, the PC does not go to sleep by itself (spec 5.1). */
-function keepAwakeForXDrive(awake: boolean): void {
-  if (awake && xdriveBlockerId === undefined) xdriveBlockerId = powerSaveBlocker.start('prevent-app-suspension')
-  if (!awake && xdriveBlockerId !== undefined) {
-    powerSaveBlocker.stop(xdriveBlockerId)
-    xdriveBlockerId = undefined
-  }
-}
+/** The transfer queue's: an upload of hours must not stop because the PC went to sleep. */
+const keepAwakeForTransfers = awakeKeeper()
+/** X:'s: while files are copied in, wait or upload (spec 5.1). */
+const keepAwakeForXDrive = awakeKeeper()
+/** A restore from the Drive trash, while it runs (spec 4.3). */
+const keepAwakeForRestore = awakeKeeper()
 
 /** The quit question that is open (and the shutdown it may lead to), shared by every '종료' meanwhile. */
 let quitQuestion: Promise<void> | undefined
@@ -1153,6 +1234,9 @@ async function shutdown(): Promise<void> {
   } catch {
     /* the count written at the last change stands */
   }
+  // A restore that runs is stopped; a folder's marker stays, so the next restore of it goes on. Its wait for the job's
+  // end is an rc call without a time limit: 2 s at most.
+  await Promise.race([restorer?.stop(), sleep(2000)]).catch(() => undefined)
   // A delete already being sent ends (and is logged) before rclone is stopped; like the transfer queue, 5 s at most.
   await Promise.race([pendingDeletes.idle(), sleep(5000)]).catch(() => undefined)
   await queue?.pause().catch(() => undefined)
@@ -1201,6 +1285,32 @@ async function boot(): Promise<void> {
     }
   })
   pendingDeletes.on('update', (e) => send('vault:deletes', e))
+  // Made here, before any channel is registered or any window opens: no call can come before them.
+  deletedLog = new DeletedLog(path.join(userData(), 'deleted.json'))
+  restorer = new TrashRestorer({
+    rc: () => daemon.rc,
+    source: () => trashSource(daemon.rc, settings.vaultRemote),
+    protectedRemotes: protectedNow,
+    refusal: (p) => restoreRefusal(p, restoreContext()),
+    log: deletedLog,
+    forget: (dir) => vault.forget(daemon.rc, settings.vaultRemote, dir),
+    appLog
+  })
+  deletedLog.on('update', () => {
+    try {
+      send('trash:recent', deletedLog.recent())
+    } catch {
+      /* must not throw: the restorer writes its marker through the record right before a folder copy is sent */
+    }
+  })
+  restorer.on('update', (e: Events['trash:running']) => {
+    try {
+      send('trash:running', e)
+      keepAwakeForRestore(e.running !== null)
+    } catch {
+      /* a listener's failure must not reach the restorer */
+    }
+  })
 
   queue = new MigrationQueue({
     rc: () => daemon.rc,
