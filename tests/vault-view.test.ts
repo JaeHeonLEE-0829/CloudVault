@@ -1,0 +1,178 @@
+import { describe, expect, it } from 'vitest'
+import { formatBytes, formatCount } from '../src/renderer/src/format'
+import {
+  MEGA_NOTE,
+  NO_TRASH_NOTE,
+  TRASH_NOTE,
+  changedFolders,
+  deleteDialog,
+  deleteFailedText,
+  deleteNotes,
+  needsConfirm,
+  shouldReload,
+  undoLine,
+  undoTooLateText,
+  withoutPending
+} from '../src/renderer/src/screens/vaultView'
+import type { PendingDelete, TransferBatch, TransferState, XDriveState } from '../src/shared/types'
+
+const pd = (o: Partial<PendingDelete> = {}): PendingDelete => ({
+  id: '1',
+  path: '애니/옛 폴더',
+  name: '옛 폴더',
+  isDir: true,
+  commitAt: 110_000,
+  ...o
+})
+
+const batch = (o: Partial<TransferBatch> = {}): TransferBatch => ({
+  id: 'b1',
+  direction: 'up',
+  sources: ['C:\\사진\\2024 여행'],
+  target: '',
+  name: '2024 여행',
+  status: 'waiting',
+  plannedFiles: 0,
+  plannedBytes: 0,
+  doneFiles: 0,
+  doneBytes: 0,
+  skipped: 0,
+  failed: 0,
+  failedNames: [],
+  speed: 0,
+  eta: null,
+  createdAt: 1,
+  ...o
+})
+
+const emptyState = (): TransferState => ({ batches: [], paused: false, blocked: {}, limits: {} })
+
+const xstate = (o: Partial<XDriveState> = {}): XDriveState => ({
+  mounted: true,
+  mountPoint: 'X:',
+  waiting: 0,
+  uploading: 0,
+  errored: 0,
+  files: [],
+  more: 0,
+  recent: [],
+  cacheBytes: 0,
+  outOfSpace: false,
+  interrupted: [],
+  copying: [],
+  copyingMore: 0,
+  ...o
+})
+
+describe('deleting', () => {
+  it('confirms a folder always and a file only when there is no trash to fall back on', () => {
+    expect([
+      needsConfirm(true, null),
+      needsConfirm(true, { trash: true }),
+      needsConfirm(false, { trash: true }),
+      needsConfirm(false, { trash: false }),
+      needsConfirm(false, null)
+    ]).toEqual([true, true, false, true, false])
+  })
+
+  it('words the question for a folder, before and after it has been counted', () => {
+    expect(deleteDialog({ name: '옛 폴더', isDir: true, size: 0 }, null, false)).toEqual({
+      title: '‘옛 폴더’ 폴더를 지울까요?',
+      lines: ['이 폴더와 그 안의 모든 것이 지워집니다: 세는 중…', TRASH_NOTE]
+    })
+    expect(
+      deleteDialog({ name: '옛 폴더', isDir: true, size: 0 }, { files: 1234, bytes: 5_000_000, trash: true }, true).lines
+    ).toEqual([
+      `이 폴더와 그 안의 모든 것이 지워집니다: 파일 ${formatCount(1234)}개, 크기 ${formatBytes(5_000_000)}.`,
+      TRASH_NOTE,
+      MEGA_NOTE
+    ])
+  })
+
+  it('words the question for a file that would be gone for good', () => {
+    expect(
+      deleteDialog({ name: '메모.txt', isDir: false, size: 1016 }, { files: 1, bytes: 1016, trash: false }, false)
+    ).toEqual({ title: '‘메모.txt’을 지울까요?', lines: [`크기 ${formatBytes(1016)}.`, NO_TRASH_NOTE] })
+  })
+
+  it('prints where deleted things go under the undo lines', () => {
+    expect(deleteNotes(true, false)).toEqual([TRASH_NOTE])
+    expect(deleteNotes(true, true)).toEqual([TRASH_NOTE, MEGA_NOTE])
+    expect(deleteNotes(false, false)).toEqual([NO_TRASH_NOTE])
+  })
+
+  it('counts down the seconds a delete can still be undone', () => {
+    expect(undoLine(pd(), 100_000)).toBe('‘옛 폴더’ 삭제 예정 — 10초 뒤에 지워집니다.')
+    expect(undoLine(pd(), 106_400)).toBe('‘옛 폴더’ 삭제 예정 — 4초 뒤에 지워집니다.')
+    expect(undoLine(pd(), 200_000)).toBe('‘옛 폴더’ 삭제 예정 — 0초 뒤에 지워집니다.')
+  })
+
+  it('says a delete is under way once it has been sent, and that an undo came too late', () => {
+    expect(undoLine(pd({ sending: true }), 200_000)).toBe('‘옛 폴더’ 지우는 중…')
+    expect(undoTooLateText('옛 폴더')).toBe('‘옛 폴더’ — 이미 지우기 시작해서 되돌릴 수 없습니다.')
+  })
+
+  it('says why a delete did not happen', () => {
+    expect(
+      deleteFailedText({ name: 'a.txt', error: '전송 중인 항목과 겹칩니다. 전송이 끝난 뒤에 지워 주세요.' })
+    ).toBe('‘a.txt’을 지우지 못했습니다: 전송 중인 항목과 겹칩니다. 전송이 끝난 뒤에 지워 주세요.')
+    expect(deleteFailedText({ name: 'a.txt' })).toBe('‘a.txt’을 지우지 못했습니다.')
+  })
+
+  it('hides what is about to be deleted, and what lies inside it', () => {
+    const entries = [{ path: '애니/옛 폴더' }, { path: '애니/옛 폴더/x.txt' }, { path: '애니/옛 폴더2' }, { path: '애니/a.txt' }]
+    expect(withoutPending(entries, [pd()]).map((e) => e.path)).toEqual(['애니/옛 폴더2', '애니/a.txt'])
+    expect(withoutPending(entries, [])).toEqual(entries)
+  })
+})
+
+describe('refreshing the folder on display', () => {
+  it('finds the folders that changed between two states', () => {
+    const b = (o: Partial<TransferBatch>) => batch({ direction: 'up', target: '사진', ...o })
+    const prev = {
+      transfers: {
+        ...emptyState(),
+        batches: [b({ id: '1', status: 'running' }), b({ id: '2', status: 'running', direction: 'down', target: 'D:\\받기' })]
+      },
+      xdrive: xstate({ recent: [] })
+    }
+    const next = {
+      transfers: {
+        ...emptyState(),
+        batches: [b({ id: '1', status: 'done' }), b({ id: '2', status: 'done', direction: 'down', target: 'D:\\받기' })]
+      },
+      xdrive: xstate({
+        recent: [
+          { path: '애니/영상01.mkv', size: 1, at: 2, result: 'uploaded' },
+          { path: 'top.txt', size: 1, at: 2, result: 'uploaded' },
+          { path: '애니/x', size: 1, at: 2, result: 'removed' }
+        ]
+      })
+    }
+    expect(changedFolders(prev, next).sort()).toEqual(['', '사진', '애니'].sort())
+    expect(changedFolders(next, next)).toEqual([])
+  })
+
+  it('does not take what had already finished before the first state arrived for a change', () => {
+    const next = {
+      transfers: { ...emptyState(), batches: [batch({ id: '1', target: '사진', status: 'failed' })] },
+      xdrive: xstate({ recent: [{ path: '애니/영상01.mkv', size: 1, at: 2, result: 'uploaded' }] })
+    }
+    expect(changedFolders({ transfers: null, xdrive: null }, next)).toEqual([])
+  })
+
+  it('reloads the folder on display when it has a reason, but not twice within two seconds', () => {
+    const base = { path: '애니', changed: [] as string[], becameActive: false, focusRegained: false, lastLoadedAt: 0, now: 60_000 }
+    expect(shouldReload(base)).toBe(false)
+    expect(shouldReload({ ...base, becameActive: true })).toBe(true)
+    expect(shouldReload({ ...base, changed: ['애니'] })).toBe(true)
+    expect(shouldReload({ ...base, changed: ['애니/영상'] })).toBe(true)
+    expect(shouldReload({ ...base, changed: ['사진'] })).toBe(false)
+    expect(shouldReload({ ...base, path: '', changed: ['사진'] })).toBe(true)
+    expect(shouldReload({ ...base, path: '사진/여행', changed: ['사진'] })).toBe(true)
+    expect(shouldReload({ ...base, path: '사진첩', changed: ['사진'] })).toBe(false)
+    expect(shouldReload({ ...base, focusRegained: true })).toBe(true)
+    expect(shouldReload({ ...base, focusRegained: true, lastLoadedAt: 45_000 })).toBe(false)
+    expect(shouldReload({ ...base, becameActive: true, lastLoadedAt: 59_000 })).toBe(false)
+  })
+})

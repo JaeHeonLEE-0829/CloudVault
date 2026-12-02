@@ -57,7 +57,7 @@ export default function App() {
   const backup = useLive('backup:update', getBackup)
   // Kept here, not in the transfers screen: the menu note needs it before that screen is first opened.
   const transfers = useLive('transfer:update', getTransfers)
-  // What X: is doing. Kept here too: the vault screen is going to need it beside the transfers screen.
+  // What X: is doing. Kept here too: the vault screen needs it beside the transfers screen.
   const xdrive = useLive('xdrive:update', getXDrive)
 
   const show = useCallback((id: ScreenId) => {
@@ -215,6 +215,8 @@ export default function App() {
               backup={backup}
               setTransfers={transfers.set}
               goTransfers={goTransfers}
+              transfers={transfers.state}
+              xdrive={xdrive.state}
             />
           </div>
         )}

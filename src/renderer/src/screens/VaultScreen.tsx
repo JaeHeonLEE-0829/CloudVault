@@ -1,14 +1,16 @@
-import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
 import type {
   BackupState,
   DirEntry,
   MountState,
+  PendingDelete,
   SetupStatus,
   SubscriptionState,
   TransferState,
-  Usage
+  Usage,
+  XDriveState
 } from '../../../shared/types'
-import { call, pathForFile } from '../api'
+import { call, pathForFile, subscribe } from '../api'
 import { formatBytes, formatCount, formatDateTime, percent } from '../format'
 import { SubscriptionCard } from '../subscription'
 import { errorMessage, useAction } from '../useAction'
@@ -21,6 +23,7 @@ import {
   FileIcon,
   FolderIcon,
   Loading,
+  Modal,
   Notice,
   ProgressBar,
   Screen,
@@ -28,20 +31,37 @@ import {
   Spinner,
   StatusUnavailable,
   VirtualList,
-  cx
+  cx,
+  useNow
 } from '../ui'
+import {
+  MIN_RELOAD_GAP_MS,
+  changedFolders,
+  deleteDialog,
+  deleteFailedText,
+  deleteNotes,
+  needsConfirm,
+  shouldReload,
+  undoLine,
+  undoTooLateText,
+  withoutPending,
+  type DeleteInfo
+} from './vaultView'
 
 type Props = {
   status: SetupStatus | null
   statusError: string | null
   goSetup: () => void
-  /** True while this screen is the one on display. */
+  /** True while this screen is the one on display. Its dialogs exist only then (see Modal). */
   active: boolean
   subscription: Live<SubscriptionState>
   backup: Live<BackupState>
   /** Applies the transfer state an enqueue returns. */
   setTransfers: (s: TransferState) => void
   goTransfers: () => void
+  /** The transfer queue and what X: is doing, owned by the window: a finished upload makes the browser read its folder again. */
+  transfers: TransferState | null
+  xdrive: XDriveState | null
 }
 
 export default function VaultScreen({
@@ -52,7 +72,9 @@ export default function VaultScreen({
   subscription,
   backup,
   setTransfers,
-  goTransfers
+  goTransfers,
+  transfers,
+  xdrive
 }: Props) {
   let body
   if (!status) {
@@ -77,7 +99,14 @@ export default function VaultScreen({
           <UsageCard />
         </div>
         <SubscriptionCard sub={subscription} backup={backup} />
-        <Browser setTransfers={setTransfers} goTransfers={goTransfers} />
+        <Browser
+          setTransfers={setTransfers}
+          goTransfers={goTransfers}
+          active={active}
+          megaConnected={status.hasSource}
+          transfers={transfers}
+          xdrive={xdrive}
+        />
       </>
     )
   }
@@ -95,6 +124,8 @@ export default function VaultScreen({
 
 function MountCard({ winfspInstalled, active }: { winfspInstalled: boolean; active: boolean }) {
   const [mount, setMount] = useState<MountState | null>(null)
+  // What disconnecting now would delay or lose; the question stays open until it is answered.
+  const [warning, setWarning] = useState<string | null>(null)
 
   const load = useAction(async () => setMount(await call('vault:mountState')))
   const loadRun = load.run
@@ -106,7 +137,18 @@ function MountCard({ winfspInstalled, active }: { winfspInstalled: boolean; acti
 
   const toggle = useAction(async () => {
     if (!mount) return
-    setMount(mount.mounted ? await call('vault:unmount') : await call('vault:mount'))
+    if (!mount.mounted) {
+      setMount(await call('vault:mount'))
+      return
+    }
+    // The main process counts afresh what is still waiting to be uploaded or being copied in.
+    const check = await call('vault:unmountCheck')
+    if (check.warning) setWarning(check.warning)
+    else setMount(await call('vault:unmount'))
+  })
+  const unmountAnyway = useAction(async () => {
+    setMount(await call('vault:unmount'))
+    setWarning(null)
   })
   const setAuto = useAction(async (enabled: boolean) => setMount(await call('vault:setAutoMount', { enabled })))
   const open = useAction(() => call('vault:openMount'))
@@ -179,6 +221,28 @@ function MountCard({ winfspInstalled, active }: { winfspInstalled: boolean; acti
           </label>
           <ErrorText>{setAuto.error}</ErrorText>
         </>
+      )}
+
+      {active && warning && (
+        <Modal
+          title="연결 해제"
+          onClose={() => {
+            if (!unmountAnyway.busy) setWarning(null)
+          }}
+        >
+          {warning.split('\n').map((line) => (
+            <p key={line}>{line}</p>
+          ))}
+          <div className="row">
+            <Button variant="danger" busy={unmountAnyway.busy} onClick={() => void unmountAnyway.run()}>
+              그래도 해제
+            </Button>
+            <Button data-autofocus disabled={unmountAnyway.busy} onClick={() => setWarning(null)}>
+              취소
+            </Button>
+          </div>
+          <ErrorText>{unmountAnyway.error}</ErrorText>
+        </Modal>
       )}
     </section>
   )
@@ -265,7 +329,27 @@ const folderLabel = (path: string): string => (path === '' ? '보관함 맨 위'
 
 const hasFiles = (e: DragEvent): boolean => Array.from(e.dataTransfer.types).includes('Files')
 
-function Browser({ setTransfers, goTransfers }: { setTransfers: (s: TransferState) => void; goTransfers: () => void }) {
+/** Why the folder on display may have to be read again, gathered until the next read. */
+type Reasons = { changed: string[]; becameActive: boolean; focusRegained: boolean }
+const NO_REASONS: Reasons = { changed: [], becameActive: false, focusRegained: false }
+
+/** The pending deletes as last received from the main process, and when (epoch ms) they were received. */
+type Pending = { list: PendingDelete[]; at: number }
+
+/** The delete the confirmation dialog asks about; `info` is already known for a file. */
+type Confirming = { entry: DirEntry; info?: DeleteInfo }
+
+type BrowserProps = {
+  setTransfers: (s: TransferState) => void
+  goTransfers: () => void
+  active: boolean
+  /** MEGA is connected: what is deleted here may come back with the next recheck of new files. */
+  megaConnected: boolean
+  transfers: TransferState | null
+  xdrive: XDriveState | null
+}
+
+function Browser({ setTransfers, goTransfers, active, megaConnected, transfers, xdrive }: BrowserProps) {
   const [path, setPath] = useState('')
   const [listing, setListing] = useState<Listing>({ status: 'loading' })
   const [download, setDownload] = useState<DownloadNote | null>(null)
@@ -274,10 +358,34 @@ function Browser({ setTransfers, goTransfers }: { setTransfers: (s: TransferStat
   const request = useRef(0)
   const dragDepth = useRef(0)
 
-  const load = useCallback(async (target: string) => {
+  const [pending, setPending] = useState<Pending>({ list: [], at: 0 })
+  // The file whose delete is being looked at (`vault:deleteInfo`) before it is scheduled.
+  const [preparing, setPreparing] = useState<string | null>(null)
+  const [confirming, setConfirming] = useState<Confirming | null>(null)
+  const [undoing, setUndoing] = useState<ReadonlySet<string>>(() => new Set())
+  // Why a delete or an undo did not happen; cleared when the user next deletes or undoes something.
+  const [deleteErrors, setDeleteErrors] = useState<string[]>([])
+  // Whether deleted things go to the Drive trash, as the last `vault:deleteInfo` said (null: not asked yet).
+  const [trash, setTrash] = useState<boolean | null>(null)
+  const pendingVersion = useRef(0)
+
+  // For the timers and listeners below, which outlive a render.
+  const shown = useRef({ path, active })
+  useEffect(() => {
+    shown.current = { path, active }
+  })
+  const lastLoadedAt = useRef(0)
+  const reasons = useRef<Reasons>(NO_REASONS)
+  const recheck = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  /** `quiet`: a read the screen starts by itself; the list on display stays until the answer replaces it. */
+  const load = useCallback(async (target: string, quiet = false) => {
     // Only the answer to the most recent request may update the list.
     const mine = ++request.current
-    setListing({ status: 'loading' })
+    // A read covers every reason gathered before it.
+    lastLoadedAt.current = Date.now()
+    reasons.current = NO_REASONS
+    if (!quiet) setListing({ status: 'loading' })
     try {
       const list = await call('fs:list', { remote: 'vault', path: target })
       if (mine !== request.current) return
@@ -294,6 +402,146 @@ function Browser({ setTransfers, goTransfers }: { setTransfers: (s: TransferStat
   useEffect(() => {
     void load(path)
   }, [path, load])
+
+  // Reads the folder on display again when the gathered reasons call for it, never sooner than MIN_RELOAD_GAP_MS
+  // after the last read: a reason that comes too soon waits for that time instead of being dropped.
+  const consider = useCallback((): void => {
+    if (recheck.current !== null) return
+    // A hidden screen reads its folder when it is shown again (becameActive).
+    if (!shown.current.active) return
+    const now = Date.now()
+    const wait = lastLoadedAt.current + MIN_RELOAD_GAP_MS - now
+    if (wait > 0) {
+      recheck.current = setTimeout(() => {
+        recheck.current = null
+        consider()
+      }, wait)
+      return
+    }
+    const gathered = reasons.current
+    reasons.current = NO_REASONS
+    const folder = shown.current.path
+    if (shouldReload({ path: folder, ...gathered, lastLoadedAt: lastLoadedAt.current, now })) void load(folder, true)
+  }, [load])
+
+  const want = useCallback(
+    (r: Partial<Reasons>): void => {
+      const was = reasons.current
+      reasons.current = {
+        changed: r.changed ? [...was.changed, ...r.changed] : was.changed,
+        becameActive: was.becameActive || r.becameActive === true,
+        focusRegained: was.focusRegained || r.focusRegained === true
+      }
+      consider()
+    },
+    [consider]
+  )
+
+  useEffect(
+    () => () => {
+      if (recheck.current !== null) clearTimeout(recheck.current)
+      recheck.current = null
+    },
+    []
+  )
+
+  // The screen comes back into view.
+  const wasActive = useRef(active)
+  useEffect(() => {
+    if (active && !wasActive.current) want({ becameActive: true })
+    wasActive.current = active
+  }, [active, want])
+
+  // The window comes back to the front.
+  useEffect(() => {
+    const onFocus = (): void => want({ focusRegained: true })
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
+  }, [want])
+
+  // An upload batch finished, or a file put into X: was uploaded.
+  const seen = useRef({ transfers, xdrive })
+  useEffect(() => {
+    const next = { transfers, xdrive }
+    const changed = changedFolders(seen.current, next)
+    seen.current = next
+    if (changed.length > 0) want({ changed })
+  }, [transfers, xdrive, want])
+
+  const applyPending = useCallback((list: PendingDelete[]): void => {
+    pendingVersion.current++
+    setPending({ list, at: Date.now() })
+  }, [])
+  const addDeleteError = useCallback((text: string): void => setDeleteErrors((errors) => [...errors, text]), [])
+
+  useEffect(() => {
+    const unsubscribe = subscribe('vault:deletes', ({ pending: list, last }) => {
+      applyPending(list)
+      if (!last) return
+      if (last.ok) {
+        // The pending list no longer hides it: take it out of the list on display until the new read replaces it.
+        setListing((l) => (l.status === 'loaded' ? { ...l, entries: withoutPending(l.entries, [last]) } : l))
+        // The deleted path itself: the folder on display changed if it holds it or lies inside it.
+        want({ changed: [last.path] })
+      } else {
+        addDeleteError(deleteFailedText(last))
+      }
+    })
+    // What is already pending; anything received while asking is newer than this answer.
+    const asked = pendingVersion.current
+    call('vault:pendingDeletes').then(
+      (list) => {
+        if (pendingVersion.current === asked) applyPending(list)
+      },
+      (e: unknown) => addDeleteError(errorMessage(e))
+    )
+    return unsubscribe
+  }, [applyPending, addDeleteError, want])
+
+  const entries = useMemo(
+    () => (listing.status === 'loaded' ? withoutPending(listing.entries, pending.list) : []),
+    [listing, pending.list]
+  )
+
+  // A file goes straight to 'pending' unless deleted things would not go to the trash; a folder is always confirmed.
+  const startDelete = async (entry: DirEntry): Promise<void> => {
+    if (preparing !== null) return
+    setDeleteErrors([])
+    if (entry.isDir) {
+      setConfirming({ entry })
+      return
+    }
+    setPreparing(entry.path)
+    try {
+      const info = await call('vault:deleteInfo', { path: entry.path, isDir: false })
+      setTrash(info.trash)
+      if (needsConfirm(false, info)) setConfirming({ entry, info })
+      else applyPending(await call('vault:delete', { path: entry.path, isDir: false, name: entry.name }))
+    } catch (e) {
+      addDeleteError(deleteFailedText({ name: entry.name, error: errorMessage(e) }))
+    } finally {
+      setPreparing(null)
+    }
+  }
+
+  const undo = async (p: PendingDelete): Promise<void> => {
+    setDeleteErrors([])
+    setUndoing((s) => new Set(s).add(p.id))
+    try {
+      const r = await call('vault:undoDelete', { id: p.id })
+      applyPending(r.pending)
+      // Already being sent: it must not look as if it had been taken back.
+      if (!r.undone) addDeleteError(undoTooLateText(p.name))
+    } catch (e) {
+      addDeleteError(errorMessage(e))
+    } finally {
+      setUndoing((s) => {
+        const next = new Set(s)
+        next.delete(p.id)
+        return next
+      })
+    }
+  }
 
   const crumbs = path === '' ? [] : path.split('/').filter(Boolean)
   const downloading = download?.phase === 'busy'
@@ -364,6 +612,7 @@ function Browser({ setTransfers, goTransfers }: { setTransfers: (s: TransferStat
 
   const renderRow = (entry: DirEntry) => {
     const busyHere = downloading && download?.path === entry.path
+    const preparingHere = preparing === entry.path
     return (
       <div className="browser-row">
         {entry.isDir ? (
@@ -383,130 +632,265 @@ function Browser({ setTransfers, goTransfers }: { setTransfers: (s: TransferStat
           <Button small busy={busyHere} disabled={downloading && !busyHere} onClick={() => void startDownload(entry)}>
             내려받기
           </Button>
+          <Button
+            small
+            variant="danger"
+            busy={preparingHere}
+            disabled={preparing !== null && !preparingHere}
+            onClick={() => void startDelete(entry)}
+          >
+            삭제
+          </Button>
         </span>
       </div>
     )
   }
 
+  // The dialog sits outside the drop zone: a file dropped on it must not be uploaded.
   return (
-    <section
-      className={cx('card browser', dragging && 'is-dragging')}
-      data-dropzone
-      onDragEnter={onDragEnter}
-      onDragOver={onDragOver}
-      onDragLeave={onDragLeave}
-      onDrop={(e) => void onDrop(e)}
-    >
-      <div className="card-head">
-        <h2>보관함 둘러보기</h2>
-        <div className="row row-tight">
-          {listing.status === 'loaded' && <span className="muted">{formatCount(listing.entries.length)}개 항목</span>}
-          <Button small busy={listing.status === 'loading'} onClick={() => void load(path)}>
-            새로 고침
-          </Button>
-        </div>
-      </div>
-
-      <nav className="crumbs" aria-label="현재 위치">
-        <button type="button" className="crumb" disabled={path === ''} onClick={() => setPath('')}>
-          보관함
-        </button>
-        {crumbs.map((name, i) => {
-          const target = crumbs.slice(0, i + 1).join('/')
-          const last = i === crumbs.length - 1
-          return (
-            <span key={target} className="crumb-part">
-              <span className="crumb-sep" aria-hidden="true">
-                ›
-              </span>
-              <button type="button" className="crumb" disabled={last} onClick={() => setPath(target)}>
-                {name}
-              </button>
-            </span>
-          )
-        })}
-      </nav>
-
-      <div className="browser-row browser-header" aria-hidden="true">
-        <span>이름</span>
-        <span className="browser-size">크기</span>
-        <span className="browser-date">수정한 날짜</span>
-        <span className="browser-action" />
-      </div>
-
-      <div className="browser-body">
-        {listing.status === 'loading' && <Loading>폴더 내용을 불러오는 중…</Loading>}
-        {listing.status === 'error' && (
-          <div className="state-block">
-            <ErrorText>폴더 내용을 불러오지 못했습니다: {listing.message}</ErrorText>
-            <Button small onClick={() => void load(path)}>
-              다시 시도
+    <>
+      <section
+        className={cx('card browser', dragging && 'is-dragging')}
+        data-dropzone
+        onDragEnter={onDragEnter}
+        onDragOver={onDragOver}
+        onDragLeave={onDragLeave}
+        onDrop={(e) => void onDrop(e)}
+      >
+        <div className="card-head">
+          <h2>보관함 둘러보기</h2>
+          <div className="row row-tight">
+            {listing.status === 'loaded' && <span className="muted">{formatCount(entries.length)}개 항목</span>}
+            <Button small busy={listing.status === 'loading'} onClick={() => void load(path)}>
+              새로 고침
             </Button>
           </div>
-        )}
-        {listing.status === 'loaded' && listing.entries.length === 0 && (
-          <Empty>이 폴더는 비어 있습니다. 파일이나 폴더를 여기로 끌어다 놓으면 올라갑니다.</Empty>
-        )}
-        {listing.status === 'loaded' && listing.entries.length > 0 && (
-          <VirtualList
-            key={path}
-            className="browser-list"
-            items={listing.entries}
-            rowHeight={ROW_HEIGHT}
-            getKey={(entry) => entry.path}
-            renderRow={renderRow}
+        </div>
+
+        <nav className="crumbs" aria-label="현재 위치">
+          <button type="button" className="crumb" disabled={path === ''} onClick={() => setPath('')}>
+            보관함
+          </button>
+          {crumbs.map((name, i) => {
+            const target = crumbs.slice(0, i + 1).join('/')
+            const last = i === crumbs.length - 1
+            return (
+              <span key={target} className="crumb-part">
+                <span className="crumb-sep" aria-hidden="true">
+                  ›
+                </span>
+                <button type="button" className="crumb" disabled={last} onClick={() => setPath(target)}>
+                  {name}
+                </button>
+              </span>
+            )
+          })}
+        </nav>
+
+        <div className="browser-row browser-header" aria-hidden="true">
+          <span>이름</span>
+          <span className="browser-size">크기</span>
+          <span className="browser-date">수정한 날짜</span>
+          <span className="browser-action" />
+        </div>
+
+        <div className="browser-body">
+          {listing.status === 'loading' && <Loading>폴더 내용을 불러오는 중…</Loading>}
+          {listing.status === 'error' && (
+            <div className="state-block">
+              <ErrorText>폴더 내용을 불러오지 못했습니다: {listing.message}</ErrorText>
+              <Button small onClick={() => void load(path)}>
+                다시 시도
+              </Button>
+            </div>
+          )}
+          {listing.status === 'loaded' && entries.length === 0 && (
+            <Empty>이 폴더는 비어 있습니다. 파일이나 폴더를 여기로 끌어다 놓으면 올라갑니다.</Empty>
+          )}
+          {listing.status === 'loaded' && entries.length > 0 && (
+            <VirtualList
+              key={path}
+              className="browser-list"
+              items={entries}
+              rowHeight={ROW_HEIGHT}
+              getKey={(entry) => entry.path}
+              renderRow={renderRow}
+            />
+          )}
+          {dragging && (
+            <div className="drop-overlay">
+              {uploading ? '앞서 놓은 파일의 올리기를 준비하는 중입니다. 잠시 뒤에 다시 놓아 주세요.' : `여기에 놓으면 ‘${folderLabel(path)}’에 올립니다`}
+            </div>
+          )}
+        </div>
+
+        {pending.list.length > 0 && (
+          <PendingDeletes
+            pending={pending}
+            undoing={undoing}
+            notes={deleteNotes(trash !== false, megaConnected)}
+            onUndo={(p) => void undo(p)}
           />
         )}
-        {dragging && (
-          <div className="drop-overlay">
-            {uploading ? '앞서 놓은 파일의 올리기를 준비하는 중입니다. 잠시 뒤에 다시 놓아 주세요.' : `여기에 놓으면 ‘${folderLabel(path)}’에 올립니다`}
-          </div>
-        )}
-      </div>
+        {deleteErrors.map((text, i) => (
+          <ErrorText key={i}>{text}</ErrorText>
+        ))}
 
-      <div className="browser-foot">
-        <p className="drop-hint">
-          파일이나 폴더를 이 상자 안으로 끌어다 놓으면 지금 보고 있는 폴더(<strong>{folderLabel(path)}</strong>)에 암호화되어
-          올라갑니다.
-        </p>
-
-        {upload?.phase === 'busy' && (
-          <p className="msg">
-            <Spinner /> {formatCount(upload.count)}개 항목의 올리기를 준비하는 중…
+        <div className="browser-foot">
+          <p className="drop-hint">
+            파일이나 폴더를 이 상자 안으로 끌어다 놓으면 지금 보고 있는 폴더(<strong>{folderLabel(path)}</strong>)에 암호화되어
+            올라갑니다.
           </p>
-        )}
-        {upload?.phase === 'queued' && (
-          <div className="row">
-            <p className="msg msg-ok">
-              ‘{folderLabel(upload.dest)}’에 올릴 {formatCount(upload.count)}개 항목을 전송 목록에 넣었습니다.
+
+          {upload?.phase === 'busy' && (
+            <p className="msg">
+              <Spinner /> {formatCount(upload.count)}개 항목의 올리기를 준비하는 중…
             </p>
-            <Button small variant="link" onClick={goTransfers}>
-              전송 보기
-            </Button>
-          </div>
-        )}
-        {upload?.phase === 'error' && <ErrorText>올리지 못했습니다: {upload.detail}</ErrorText>}
+          )}
+          {upload?.phase === 'queued' && (
+            <div className="row">
+              <p className="msg msg-ok">
+                ‘{folderLabel(upload.dest)}’에 올릴 {formatCount(upload.count)}개 항목을 전송 목록에 넣었습니다.
+              </p>
+              <Button small variant="link" onClick={goTransfers}>
+                전송 보기
+              </Button>
+            </div>
+          )}
+          {upload?.phase === 'error' && <ErrorText>올리지 못했습니다: {upload.detail}</ErrorText>}
 
-        {download?.phase === 'busy' && (
-          <p className="msg">
-            <Spinner /> ‘{download.name}’ — 폴더를 고르는 창이 뜨면 저장할 폴더를 골라 주세요.
-          </p>
-        )}
-        {download?.phase === 'queued' && (
-          <div className="row">
-            <p className="msg msg-ok">‘{download.name}’ 내려받기를 전송 목록에 넣었습니다.</p>
-            <Button small variant="link" onClick={goTransfers}>
-              전송 보기
-            </Button>
-          </div>
-        )}
-        {download?.phase === 'cancelled' && <p className="msg">폴더를 고르지 않아 내려받기를 시작하지 않았습니다.</p>}
-        {download?.phase === 'error' && (
-          <ErrorText>
-            ‘{download.name}’을(를) 내려받지 못했습니다: {download.detail}
-          </ErrorText>
-        )}
+          {download?.phase === 'busy' && (
+            <p className="msg">
+              <Spinner /> ‘{download.name}’ — 폴더를 고르는 창이 뜨면 저장할 폴더를 골라 주세요.
+            </p>
+          )}
+          {download?.phase === 'queued' && (
+            <div className="row">
+              <p className="msg msg-ok">‘{download.name}’ 내려받기를 전송 목록에 넣었습니다.</p>
+              <Button small variant="link" onClick={goTransfers}>
+                전송 보기
+              </Button>
+            </div>
+          )}
+          {download?.phase === 'cancelled' && <p className="msg">폴더를 고르지 않아 내려받기를 시작하지 않았습니다.</p>}
+          {download?.phase === 'error' && (
+            <ErrorText>
+              ‘{download.name}’을(를) 내려받지 못했습니다: {download.detail}
+            </ErrorText>
+          )}
+        </div>
+      </section>
+
+      {active && confirming && (
+        <DeleteDialog
+          key={confirming.entry.path}
+          entry={confirming.entry}
+          known={confirming.info}
+          megaConnected={megaConnected}
+          onInfo={(info) => setTrash(info.trash)}
+          onScheduled={applyPending}
+          onClose={() => setConfirming(null)}
+        />
+      )}
+    </>
+  )
+}
+
+/** One line per pending delete, counting down, with [되돌리기] until it is sent; then where deleted things go. */
+function PendingDeletes({
+  pending,
+  undoing,
+  notes,
+  onUndo
+}: {
+  pending: Pending
+  undoing: ReadonlySet<string>
+  notes: string[]
+  onUndo: (p: PendingDelete) => void
+}) {
+  // The clock only ticks. Each line is drawn from the list as last received (the main process may move `commitAt`),
+  // and never from a time before that list arrived.
+  const tick = useNow(true, 1000)
+  const now = Math.max(tick, pending.at)
+  return (
+    <div className="pending-deletes">
+      <ul className="pending-list">
+        {pending.list.map((p) => (
+          <li key={p.id} className="pending-row">
+            {p.sending && <Spinner />}
+            <span>{undoLine(p, now)}</span>
+            {!p.sending && (
+              <Button small busy={undoing.has(p.id)} onClick={() => onUndo(p)}>
+                되돌리기
+              </Button>
+            )}
+          </li>
+        ))}
+      </ul>
+      {notes.map((note) => (
+        <p key={note} className="muted small">
+          {note}
+        </p>
+      ))}
+    </div>
+  )
+}
+
+/**
+ * Asks before a folder is deleted, and before a file is when deleted things would not go to the trash. A folder is
+ * counted while the dialog is open; [지우기] waits for that answer, which says where deleted things go. When it can
+ * not be read, nothing is promised and nothing is deleted.
+ */
+function DeleteDialog({
+  entry,
+  known,
+  megaConnected,
+  onInfo,
+  onScheduled,
+  onClose
+}: {
+  entry: DirEntry
+  /** Already read (a file); when absent the dialog asks. */
+  known?: DeleteInfo
+  megaConnected: boolean
+  onInfo: (info: DeleteInfo) => void
+  onScheduled: (pending: PendingDelete[]) => void
+  onClose: () => void
+}) {
+  const [info, setInfo] = useState<DeleteInfo | null>(known ?? null)
+  const ask = useAction(async () => {
+    const answer = await call('vault:deleteInfo', { path: entry.path, isDir: entry.isDir })
+    setInfo(answer)
+    onInfo(answer)
+  })
+  const askRun = ask.run
+  useEffect(() => {
+    if (!known) void askRun()
+  }, [known, askRun])
+
+  const remove = useAction(async () => {
+    onScheduled(await call('vault:delete', { path: entry.path, isDir: entry.isDir, name: entry.name }))
+    onClose()
+  })
+
+  const { title, lines } = deleteDialog(entry, info, megaConnected)
+  return (
+    <Modal
+      title={title}
+      onClose={() => {
+        if (!remove.busy) onClose()
+      }}
+    >
+      {ask.error ? <ErrorText>{ask.error}</ErrorText> : lines.map((line) => <p key={line}>{line}</p>)}
+      <div className="row">
+        <Button variant="danger" busy={remove.busy} disabled={!info} onClick={() => void remove.run()}>
+          지우기
+        </Button>
+        <Button data-autofocus disabled={remove.busy} onClick={onClose}>
+          취소
+        </Button>
       </div>
-    </section>
+      <ErrorText>{remove.error}</ErrorText>
+    </Modal>
   )
 }

@@ -1450,7 +1450,7 @@ input[type='checkbox'] {
 
 .browser-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 92px 132px 88px;
+  grid-template-columns: minmax(0, 1fr) 92px 132px 150px;
   align-items: center;
   gap: 12px;
   height: 100%;
@@ -1513,6 +1513,7 @@ input[type='checkbox'] {
 .browser-action {
   display: flex;
   justify-content: flex-end;
+  gap: 6px;
 }
 
 .browser-body {
@@ -1555,6 +1556,26 @@ input[type='checkbox'] {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.pending-deletes {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pending-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pending-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 28px;
+  font-size: 13px;
 }
 
 .drop-hint {
