@@ -1401,6 +1401,7 @@ async function boot(): Promise<void> {
     check: cryptcheckChecker((p, a) => daemon.rc(p, a), transferTmp),
     // Each batch names its vault folders by strings of its own (spec 2.1).
     folderFs,
+    log: appLog,
     notify: (b) => {
       toast(() => noticeText(b), 'transfer-window')
       // X: shows what was uploaded through the app now, not when its directory cache runs out (spec 5.4). A failed

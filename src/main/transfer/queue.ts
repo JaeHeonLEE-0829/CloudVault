@@ -7,8 +7,9 @@
 // file that conflicts only later is asked about again), 'skip' leaves them, 'keepBoth' sends each under a
 // free name beside the old one. The state lives in transfers.json; after a restart, interrupted batches run
 // again and what they sent before still counts as sent. The user can cancel, retry, reorder and pause; an
-// expired Google sign-in or the daily upload limit makes lanes wait (blocks.ts), and a batch whose job rclone
-// lost (it went away and came back) runs again.
+// expired Google sign-in or the daily upload limit makes lanes wait (blocks.ts), and a batch whose run was cut off
+// because rclone went away (its job is gone, or another rclone process answers after the run's error) runs again by
+// itself; the MAX_LOST_RUNS-th such run in a row fails it.
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { mkdirSync, readdirSync, rmSync, writeFileSync, type Dirent } from 'node:fs'
@@ -41,6 +42,10 @@ export type TransferDeps = {
    * two batches share one (spec 2.1). Without it, or when it fails, the vault remote and the path, as ever.
    */
   folderFs?: () => Promise<(path: string) => string>
+  /** Writes a line to app.log. A failure there is not the transfer's. */
+  log?: (line: string) => void
+  /** How long a run that ended with an error waits before it asks again whether rclone answers (default 2 seconds). */
+  rcloneWaitMs?: number
 }
 
 /** Most names of failed files a batch keeps. */
@@ -57,6 +62,11 @@ const QUOTA_WAIT_MS = 60 * 60 * 1000
 const STOP_WAIT_MS = 5000
 /** A batch whose job may still be sending fails with this, rather than sending again beside it. */
 const STOP_UNCONFIRMED = '보내던 작업이 멈췄는지 확인하지 못했습니다. 잠시 뒤 다시 시도하세요.'
+/** How long a run that ended with an error waits before it asks again whether rclone answers. */
+const RCLONE_WAIT_MS = 2000
+/** A batch fails, rather than running again, when rclone's going away cuts off this many of its runs in a row. */
+const MAX_LOST_RUNS = 3
+const LOST_TOO_OFTEN = 'rclone 이 거듭 다시 시작되어 멈췄습니다.'
 
 /**
  * A job as rclone started it: its number, and the rclone process that numbered it. A restarted rclone numbers
@@ -97,7 +107,10 @@ type Run = {
   blocker?: Blocker
   /** The run ended before its batch did: the batch was cancelled, the queue paused or the lane blocked. */
   cut?: boolean
-  /** A job of the run could no longer be followed: rclone went away, and with it the job. */
+  /**
+   * rclone went away during the run: a job of the run could no longer be followed, or the run ended with an error and
+   * another rclone process answers now.
+   */
   lost?: boolean
   listFiles: string[]
 }
@@ -167,12 +180,18 @@ export class TransferQueue extends EventEmitter {
   /** Lanes waiting for a batch. */
   private idle = new Set<() => void>()
   /**
-   * Waits that end early when their run has to end (halted()): pauses between status reads, and pre-checks.
-   * Each one looks whether it is meant whenever interrupt() is called.
+   * Waits that end early: pauses between status reads and pre-checks when their run has to end (halted()), and the
+   * wait for rclone to answer again when the app quits. Each one looks whether it is meant whenever interrupt() is
+   * called.
    */
   private waits = new Set<() => void>()
   /** Running batches the user cancelled; their runs end at their next look. */
   private cancelling = new Set<string>()
+  /**
+   * How many runs in a row of each batch rclone's going away cut off. A run of the batch that ends any other way (done,
+   * failed, asking, cancelled, cut) clears it. Kept in memory only.
+   */
+  private lostRuns = new Map<string, number>()
   /** Lifts the upload lane's wait for the daily limit at quotaRetryAt. */
   private quotaTimer?: ReturnType<typeof setTimeout>
   /** When the state file was last written. */
@@ -474,6 +493,15 @@ export class TransferQueue extends EventEmitter {
     }
   }
 
+  /** A line for app.log. */
+  private log(line: string): void {
+    try {
+      this.deps.log?.(line)
+    } catch {
+      /* logging never stops a transfer */
+    }
+  }
+
   private async lane(dir: TransferDirection): Promise<void> {
     while (!this.stopping) {
       const batch = this.state.paused || this.state.blocked[dir] ? undefined : nextWaiting(this.state, dir)
@@ -503,6 +531,8 @@ export class TransferQueue extends EventEmitter {
   private runFailed(batch: TransferBatch, e: unknown): void {
     if (this.stopping) return
     if (batch.status === 'scanning' || batch.status === 'running') {
+      // Its run ended otherwise than by rclone going away: after [다시 시작], a loss counts from 1 again.
+      this.lostRuns.delete(batch.id)
       batch.status = 'failed'
       batch.error = errorText(e)
       batch.failed = Math.max(0, batch.plannedFiles - batch.doneFiles - batch.skipped)
@@ -532,7 +562,12 @@ export class TransferQueue extends EventEmitter {
 
   /** Sleep that ends early when the run of `batch` has to end. */
   private nap(ms: number, batch: TransferBatch): Promise<void> {
-    if (this.halted(batch)) return Promise.resolve()
+    return this.sleepUntil(ms, () => this.halted(batch))
+  }
+
+  /** Sleep that ends early once `over` holds: it looks whenever interrupt() is called. */
+  private sleepUntil(ms: number, over: () => boolean): Promise<void> {
+    if (over()) return Promise.resolve()
     return new Promise((resolve) => {
       const wake = (): void => {
         clearTimeout(timer)
@@ -540,7 +575,7 @@ export class TransferQueue extends EventEmitter {
         resolve()
       }
       const look = (): void => {
-        if (this.halted(batch)) wake()
+        if (over()) wake()
       }
       const timer = setTimeout(wake, ms)
       this.waits.add(look)
@@ -574,6 +609,30 @@ export class TransferQueue extends EventEmitter {
     })
   }
 
+  /** The process number of the rclone that answers now, or undefined when none does. */
+  private async rclonePid(): Promise<number | undefined> {
+    try {
+      return (await this.rc<{ pid: number }>('core/pid')).pid
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * The process number of the rclone that answers, asked again every rcloneWaitMs until one does. Undefined once the
+   * app quits (stop()), which ends the wait at once. A pause, a block or a cancel do not end it: they take effect once
+   * rclone answers.
+   */
+  private async answeringPid(): Promise<number | undefined> {
+    while (!this.stopping) {
+      const pid = await this.rclonePid()
+      if (this.stopping) break
+      if (pid !== undefined) return pid
+      await this.sleepUntil(this.deps.rcloneWaitMs ?? RCLONE_WAIT_MS, () => this.stopping)
+    }
+    return undefined
+  }
+
   /**
    * One run of a batch: the pre-check, then sending what it found new. Returns at once when stopping. A run
    * that has to end early (halted()) ends at its next look: the batch is then cancelled, or waits again.
@@ -583,6 +642,8 @@ export class TransferQueue extends EventEmitter {
     batch.startedAt ??= Date.now()
     delete batch.error
     this.changed()
+    // The rclone process this run starts with, or undefined when none answers now.
+    const pid = await this.rclonePid()
     const run: Run = {
       group: `transfer-${batch.id}`,
       baseFiles: 0,
@@ -645,8 +706,33 @@ export class TransferQueue extends EventEmitter {
     }
     if (this.cancelling.has(batch.id)) return this.cancelled(batch, run)
     if (this.stopping) return
+    // Whichever step failed: if a different rclone process answers now than at the start (or none answered then),
+    // rclone went away during the run. No answer is not enough to tell, since the same rclone may still be running the
+    // run's job: until one answers, the run is not over and its lane waits with it.
+    if (run.error && !run.cut && !run.lost) {
+      const now = await this.answeringPid()
+      // The app quits: the batch keeps its status, as on any stop.
+      if (now === undefined) return
+      if (this.cancelling.has(batch.id)) return this.cancelled(batch, run)
+      if (pid === undefined || now !== pid) run.lost = true
+    }
+    if (run.lost) {
+      const lost = (this.lostRuns.get(batch.id) ?? 0) + 1
+      if (lost < MAX_LOST_RUNS) {
+        this.lostRuns.set(batch.id, lost)
+        this.log(`전송 묶음 ‘${batch.name}’: rclone 이 다시 시작되어 이어서 보냅니다 (${lost}번째)`)
+        // The next run sends what this one did not.
+        return this.requeue(batch)
+      }
+      // rclone keeps going away during this batch: it fails rather than running again without end.
+      this.lostRuns.delete(batch.id)
+      run.error = LOST_TOO_OFTEN
+      run.blocker = undefined
+      return this.finish(batch, run)
+    }
+    this.lostRuns.delete(batch.id)
     // The next run sends what this one did not.
-    if (run.cut || run.lost) return this.requeue(batch)
+    if (run.cut) return this.requeue(batch)
     if (run.blocker === 'login' || run.blocker === 'quota') {
       this.block(run.blocker)
       return this.requeue(batch)
@@ -902,8 +988,8 @@ export class TransferQueue extends EventEmitter {
     try {
       result = await this.watch(batch, run, job, overwriting)
     } catch (e) {
-      // Its status can not be read any more. The batch runs again only if rclone shows it no longer has the job;
-      // otherwise it fails with the error.
+      // Its status can not be read any more. The batch runs again if rclone shows it no longer has the job; otherwise
+      // the run ends with the error, and run() tells by the rclone that answers whether rclone went away.
       if ((await this.stopJob(job)) === 'gone') {
         run.lost = true
         return 'stopped'
@@ -1058,6 +1144,7 @@ export class TransferQueue extends EventEmitter {
 
   /** The user cancelled the running batch: it ends here, and what it sent stays sent and counted. */
   private async cancelled(batch: TransferBatch, run: Run): Promise<void> {
+    this.lostRuns.delete(batch.id)
     await this.rc('core/stats-delete', { group: run.group }).catch(() => undefined)
     batch.finishedAt = Date.now()
     this.settle(batch, 'cancelled')
