@@ -264,6 +264,44 @@ function flakyRc(cut: (p: string, params: Record<string, unknown>) => boolean | 
 }
 
 /**
+ * An rc on which rclone is slow to say who it is: job/list and core/pid answer after `ms`. With `times`, only that many
+ * of those calls are slow. `slowCalls` counts the slow ones started.
+ */
+function slowIdentityRc(ms: number, times = Infinity): { rc: RcCaller; slowCalls: () => number } {
+  let slow = 0
+  const rc = (async (p: string, params?: Record<string, unknown>) => {
+    if (IDENTITY_CALLS.includes(p) && slow < times) {
+      slow++
+      await sleep(ms)
+    }
+    return fx.daemon.rc(p, params)
+  }) as RcCaller
+  return { rc, slowCalls: () => slow }
+}
+
+/**
+ * A started queue `name` whose rclone goes away at the first listing of a folder and does not answer (`state.down`) until
+ * the test lets it: the run is then in its wait for rclone. `wentAway()` is the number of calls made when it went away,
+ * -1 before.
+ */
+function startedSlowly(
+  name: string,
+  extra: Partial<TransferDeps> = {}
+): ReturnType<typeof flakyRc> & ReturnType<typeof newQueue> & { logs: string[]; wentAway: () => number } {
+  let wentAway = -1
+  const flaky = flakyRc((p) => {
+    if (wentAway >= 0 || p !== 'operations/list') return false
+    wentAway = flaky.calls.length
+    flaky.state.down = true
+    return true
+  })
+  const logs: string[] = []
+  const queue = newQueue(name, { rc: () => flaky.rc, log: (l) => logs.push(l), ...extra })
+  queue.q.start()
+  return { ...flaky, ...queue, logs, wentAway: () => wentAway }
+}
+
+/**
  * Holds a file open without sharing, as another program can, until the returned function is called. Node can not
  * open a file that way: a PowerShell child process holds it.
  */
@@ -2331,19 +2369,10 @@ describe('transfer queue', () => {
     const next = put(path.join(tmp, 'pc75', 'next.txt'), 'next')
     const { pid } = await fx.daemon.rc<{ pid: number }>('core/pid')
     // rclone goes away at the first listing, and for now nothing answers.
-    let wentAway = -1
-    const { rc, calls, state } = flakyRc((p) => {
-      if (wentAway >= 0 || p !== 'operations/list') return false
-      wentAway = calls.length
-      state.down = true
-      return true
-    })
-    const logs: string[] = []
-    const { q } = newQueue('q75', { rc: () => rc, log: (l) => logs.push(l), rcloneWaitMs: 100 })
-    q.start()
+    const { calls, state, logs, q, wentAway } = startedSlowly('q75', { rcloneWaitMs: 100 })
     const [first] = q.enqueueUpload([folder], 'up75')
     const [second] = q.enqueueUpload([next], 'up75')
-    await until(() => wentAway >= 0, 'rclone to go away')
+    await until(() => wentAway() >= 0, 'rclone to go away')
 
     await sleep(600)
 
@@ -2352,7 +2381,7 @@ describe('transfer queue', () => {
       [first.id, 'scanning'],
       [second.id, 'waiting']
     ])
-    const asked = calls.slice(wentAway)
+    const asked = calls.slice(wentAway())
     expect(asked.length).toBeGreaterThanOrEqual(3)
     expect(asked.filter((c) => !IDENTITY_CALLS.includes(c))).toEqual([])
 
@@ -2370,18 +2399,9 @@ describe('transfer queue', () => {
     const folder = path.join(tmp, 'pc76', 'docs')
     put(path.join(folder, 'a.txt'), 'alpha')
     // From the first listing on rclone does not answer for a while.
-    let wentAway = false
-    const { rc, state } = flakyRc((p) => {
-      if (wentAway || p !== 'operations/list') return false
-      wentAway = true
-      state.down = true
-      return true
-    })
-    const logs: string[] = []
-    const { q, notified } = newQueue('q76', { rc: () => rc, log: (l) => logs.push(l), rcloneWaitMs: 100 })
-    q.start()
+    const { state, logs, q, notified, wentAway } = startedSlowly('q76', { rcloneWaitMs: 100 })
     const [b] = q.enqueueUpload([folder], 'up76')
-    await until(() => wentAway, 'rclone to go away')
+    await until(() => wentAway() >= 0, 'rclone to go away')
     await sleep(600)
     expect(q.state.batches.find((x) => x.id === b.id)!.status).toBe('scanning')
 
@@ -2433,21 +2453,12 @@ describe('transfer queue', () => {
   it('stop() during the wait for rclone returns at once and leaves the batch as it was', async () => {
     const folder = path.join(tmp, 'pc78', 'docs')
     put(path.join(folder, 'a.txt'), 'alpha')
-    // rclone goes away at the first listing and does not come back.
-    let wentAway = -1
-    const { rc, calls, state } = flakyRc((p) => {
-      if (wentAway >= 0 || p !== 'operations/list') return false
-      wentAway = calls.length
-      state.down = true
-      return true
-    })
-    const logs: string[] = []
-    // rclone is asked for every 2 seconds, as in the app: longer than stop() may take.
-    const { q, notified } = newQueue('q78', { rc: () => rc, log: (l) => logs.push(l) })
-    q.start()
+    // rclone goes away at the first listing and does not come back. It is asked for every 2 seconds, as in the app:
+    // longer than stop() may take.
+    const { calls, logs, q, notified, wentAway } = startedSlowly('q78')
     const [b] = q.enqueueUpload([folder], 'up78')
     await until(
-      () => wentAway >= 0 && calls.slice(wentAway).filter((c) => c === 'job/list').length > 2,
+      () => wentAway() >= 0 && calls.slice(wentAway()).filter((c) => c === 'job/list').length > 2,
       'rclone to be asked for three times'
     )
 
@@ -2496,17 +2507,9 @@ describe('transfer queue', () => {
     const folder = path.join(tmp, 'pc80', 'docs')
     put(path.join(folder, 'a.txt'), 'alpha')
     // rclone does not answer for a while from the first listing on.
-    let wentAway = -1
-    const { rc, calls, state } = flakyRc((p) => {
-      if (wentAway >= 0 || p !== 'operations/list') return false
-      wentAway = calls.length
-      state.down = true
-      return true
-    })
-    const { q, notified } = newQueue('q80', { rc: () => rc, rcloneWaitMs: 100 })
-    q.start()
+    const { calls, state, q, notified, wentAway } = startedSlowly('q80', { rcloneWaitMs: 100 })
     const [b] = q.enqueueUpload([folder], 'up80')
-    await until(() => wentAway >= 0, 'rclone to go away')
+    await until(() => wentAway() >= 0, 'rclone to go away')
 
     q.pause()
     q.cancel(b.id)
@@ -2514,7 +2517,7 @@ describe('transfer queue', () => {
 
     // The run still waits, asking at its pace, and its batch shows what it showed.
     expect(q.state.batches.find((x) => x.id === b.id)!.status).toBe('scanning')
-    const asked = calls.slice(wentAway)
+    const asked = calls.slice(wentAway())
     expect(asked.length).toBeGreaterThanOrEqual(3)
     expect(asked.length).toBeLessThanOrEqual(10)
     expect(notified).toEqual([])
@@ -2523,6 +2526,109 @@ describe('transfer queue', () => {
 
     expect((await settled(q, b.id)).status).toBe('cancelled')
     expect(notified.map((x) => x.status)).toEqual(['cancelled'])
+  }, 60000)
+
+  it('cancel during the start wait ends the batch within 300 ms even while rclone is slow to say who it is', async () => {
+    const folder = path.join(tmp, 'pcA82', 'docs')
+    put(path.join(folder, 'a.txt'), 'alpha')
+    const { rc, slowCalls } = slowIdentityRc(1000)
+    const { q, notified } = newQueue('qA82', { rc: () => rc })
+    q.start()
+    const [b] = q.enqueueUpload([folder], 'upA82')
+    await until(() => slowCalls() > 0, 'rclone to be asked who it is')
+
+    const cancelledAt = Date.now()
+    q.cancel(b.id)
+    const end = await settled(q, b.id)
+
+    expect(end.status).toBe('cancelled')
+    expect(Date.now() - cancelledAt).toBeLessThan(300)
+    expect(notified.map((x) => x.status)).toEqual(['cancelled'])
+  }, 60000)
+
+  it('stop() during the start wait returns at once and leaves the batch as it was', async () => {
+    const folder = path.join(tmp, 'pcA83', 'docs')
+    put(path.join(folder, 'a.txt'), 'alpha')
+    const { rc, slowCalls } = slowIdentityRc(1500)
+    const { q, notified } = newQueue('qA83', { rc: () => rc })
+    q.start()
+    const [b] = q.enqueueUpload([folder], 'upA83')
+    await until(() => slowCalls() > 0, 'rclone to be asked who it is')
+
+    const stoppedAt = Date.now()
+    await q.stop()
+
+    expect(Date.now() - stoppedAt).toBeLessThan(300)
+    const saved = JSON.parse(fs.readFileSync(path.join(tmp, 'qA83.json'), 'utf8')) as TransferState
+    expect(saved.batches.map((x) => [x.id, x.status])).toEqual([[b.id, 'scanning']])
+    expect(q.state.batches.map((x) => x.status)).toEqual(['scanning'])
+    expect(notified).toEqual([])
+  }, 60000)
+
+  it('a lane block (login) during the start wait sends the batch back to waiting', async () => {
+    const EXPIRED =
+      'token expired: invalid_grant: maybe token expired? - try refreshing with "rclone config reconnect gdrive:"'
+    await fx.inVault('dlA84/aA84.txt', 'download body')
+    const folder = path.join(tmp, 'pcA84', 'docs')
+    put(path.join(folder, 'a.txt'), 'alpha')
+    const out = path.join(tmp, 'pcA84-out')
+    // The upload's first question about rclone takes long; the download's look at the vault meets the expired sign-in.
+    const slow = slowIdentityRc(4000, 1)
+    let refused = false
+    const rc = ((p: string, params?: Record<string, unknown>) => {
+      if (!refused && p === 'operations/stat' && params?.remote === 'aA84.txt') {
+        refused = true
+        return Promise.reject(new RcError(EXPIRED, 500, p))
+      }
+      return slow.rc(p, params)
+    }) as RcCaller
+    const { q } = newQueue('qA84', { rc: () => rc })
+    q.start()
+    const [up] = q.enqueueUpload([folder], 'upA84')
+    await until(() => slow.slowCalls() > 0, 'rclone to be asked who it is')
+
+    const [down] = q.enqueueDownload([{ path: 'dlA84/aA84.txt', isDir: false }], out)
+    await until(() => q.state.blocked.up === 'needs-login', 'the lanes to be blocked')
+
+    const blockedAt = Date.now()
+    await waitFor(q, up.id, (b) => b.status === 'waiting', 3000)
+    expect(Date.now() - blockedAt).toBeLessThan(300)
+
+    q.loginRestored()
+
+    expect([(await settled(q, up.id)).status, (await settled(q, down.id)).status]).toEqual(['done', 'done'])
+    expect(await vaultEntries('upA84')).toEqual(['docs/', 'docs/a.txt'])
+  }, 60000)
+
+  it('rclone restarting during the content check runs the batch again', async () => {
+    const folder = path.join(tmp, 'pcA85', 'docs')
+    put(path.join(folder, 'same.txt'), 'same content', OLD)
+    put(path.join(folder, 'new.txt'), 'new')
+    await fx.inVault('upA85/docs/same.txt', 'same content', FIXED)
+    // rclone restarts during the first status read of the content check: the job's number now belongs to another
+    // process, and from then on the identity is the other process's.
+    let restarted = false
+    const rc = (async (p: string, params?: Record<string, unknown>) => {
+      const r = await fx.daemon.rc<Record<string, unknown>>(p, params)
+      if (p === 'job/status' && !restarted) {
+        restarted = true
+        return { ...r, executeId: 'another' }
+      }
+      if (p === 'job/list' && restarted) return { ...r, executeId: 'after-restart' }
+      return r
+    }) as RcCaller
+    const logs: string[] = []
+    const check = cryptcheckChecker(rc, path.join(tmp, 'qA85-tmp'), { pollMs: 50 })
+    const { q, notified } = newQueue('qA85', { rc: () => rc, check, log: (l) => logs.push(l), rcloneWaitMs: 100 })
+    q.start()
+
+    const end = await settled(q, q.enqueueUpload([folder], 'upA85')[0].id)
+
+    expect(restarted).toBe(true)
+    expect([end.status, end.error, end.failed]).toEqual(['done', undefined, 0])
+    expect(notified.map((x) => x.status)).toEqual(['done'])
+    expect(logs).toEqual(['전송 묶음 ‘docs’: rclone 이 다시 시작되어 이어서 보냅니다 (1번째)'])
+    expect(await vaultEntries('upA85')).toEqual(['docs/', 'docs/new.txt', 'docs/same.txt'])
   }, 60000)
 
   it('a batch failed by an exception of its run counts rclone restarts from 1 again after [다시 시작]', async () => {

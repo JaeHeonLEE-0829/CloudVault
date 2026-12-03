@@ -420,7 +420,9 @@ export class TransferQueue extends EventEmitter {
    */
   private async answeringRclone(over: () => boolean): Promise<string | undefined> {
     while (!over()) {
-      const identity = await rcloneIdentity(this.rc).catch(() => undefined)
+      // A slow answer does not hold the wait back: when `over` wins, the late answer (or failure) is ignored.
+      const asking = rcloneIdentity(this.rc).catch(() => undefined)
+      const identity = await this.waits.unlessHalted(asking, over)
       if (over()) break
       if (identity !== undefined) return identity
       await this.waits.sleepUntil(this.deps.rcloneWaitMs ?? RCLONE_WAIT_MS, over)

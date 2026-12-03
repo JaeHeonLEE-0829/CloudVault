@@ -203,7 +203,7 @@ function emptyFolders(picked: string, entries: RcItem[]): string[] {
 /**
  * `folderFs` names a vault folder (the upload's receiving folder, the download's sending folders): the app gives each
  * batch strings rclone has not seen before, so that a folder deleted and made again since is found as it is now.
- * `shouldStop` goes to the content check: once it holds, the comparison stops and the scan rejects.
+ * `shouldStop` is looked at before each group and goes to the content check: once it holds, the scan rejects.
  */
 export async function scanBatch(
   rc: RcCaller,
@@ -242,6 +242,8 @@ export async function scanBatch(
   const scanned: { group: ScanGroup; picked: string[]; empty: string[] }[] = []
   const missing: string[] = []
   for (const [srcFs, names] of picks) {
+    // A scan that has to stop starts no further group.
+    if (shouldStop?.()) throw new Error(STOPPED)
     const group: ScanGroup = { srcFs, dstFs, files: [], emptyDirs: [] }
     const s = { group, picked: [] as string[], empty: [] as string[] }
     for (const name of names) {

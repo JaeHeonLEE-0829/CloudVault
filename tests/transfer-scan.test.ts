@@ -553,6 +553,32 @@ describe('pre-transfer scan', () => {
     expect(sorted(r.newFiles)).toEqual(['a.txt', 'b.txt', 'c.txt'])
   }, 60000)
 
+  it('scanBatch stops between groups once shouldStop holds', async () => {
+    const p1 = path.join(tmp, 't11s', 'p1')
+    const p2 = path.join(tmp, 't11s', 'p2')
+    const a = put(path.join(p1, 'dir', 'a.txt'), 'a')
+    const c = put(path.join(p2, 'dir', 'c.txt'), 'c')
+    // Looked at once the first group's folder has been listed.
+    const listed: string[] = []
+    const rc = ((p: string, params?: Record<string, unknown>) => {
+      if (p === 'operations/list') listed.push(String(params?.fs))
+      return daemon.rc(p, params)
+    }) as RcCaller
+
+    const scan = scanBatch(
+      rc,
+      'gcrypt',
+      batch('up', [path.dirname(a), path.dirname(c)], 't11s'),
+      noCheck,
+      undefined,
+      undefined,
+      () => listed.includes(p1)
+    )
+
+    await expect(scan).rejects.toThrow('같은 파일인지 비교를 멈췄습니다.')
+    expect(listed).not.toContain(p2)
+  }, 60000)
+
   it('a batch can name its vault folders by strings of its own: the groups and every look into those folders use them', async () => {
     // As the app does it: one string rclone has not seen before for the batch's vault folders (spec 2.1).
     const named = (p: string): string => `gcrypt,remote="gdrive,description=scan-15:vault":${p}`
