@@ -3,6 +3,7 @@
 import path from 'node:path'
 import { transferringOf } from '../rclone/stats'
 import type { Blocker } from './blocks'
+import { newEta, nextEta, type EtaState } from './eta'
 import type { Routed } from './route'
 import type { ScanResult } from './scan'
 import type { TransferBatch } from '../../shared/types'
@@ -43,6 +44,8 @@ export type Run = {
    */
   lost?: boolean
   listFiles: string[]
+  /** The batch's time left as this run measures it (eta.ts); made at the run's first progress, so every run starts afresh. */
+  eta?: EtaState
 }
 
 /** Most names of failed files a batch keeps. */
@@ -97,15 +100,19 @@ export function beginSend(batch: TransferBatch, scan: ScanResult, run: Run, { se
   if (scan.missing.length) run.error = missingError(scan.missing)
 }
 
-/** rclone's stats of the run's group, as the batch's numbers (the caller announces the change). */
-export function applyProgress(batch: TransferBatch, run: Run, stats: RcStats): void {
+/**
+ * rclone's stats of the run's group, as the batch's numbers (the caller announces the change). `now` is a monotonic
+ * clock in ms. The time left is the batch's own (eta.ts), not rclone's eta, which only knows the item it copies now.
+ */
+export function applyProgress(batch: TransferBatch, run: Run, stats: RcStats, now: number = performance.now()): void {
   batch.doneFiles = run.baseFiles + (stats.transfers ?? 0)
   // rclone counts an upload's encrypted bytes: shown as the same share of the files' own bytes. When
   // everything has gone the share is exactly 1.
   const share = run.countedBytes ? (stats.bytes ?? 0) / run.countedBytes : 0
   batch.doneBytes = Math.min(batch.plannedBytes, run.baseBytes + Math.floor(share * run.sendBytes))
   batch.speed = stats.speed ?? 0
-  batch.eta = stats.eta ?? null
+  run.eta ??= newEta()
+  batch.eta = nextEta(run.eta, now, batch.doneBytes, batch.plannedBytes)
   // rclone names a file by its path below the group's sending folder ('folder/file.bin'); the file's own
   // name is shown.
   const moving = transferringOf(stats)

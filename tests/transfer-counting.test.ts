@@ -75,12 +75,40 @@ describe('counting', () => {
     r.sendBytes = 600
     r.countedBytes = 1200
     applyProgress(b, r, { bytes: 600, transfers: 1, speed: 5, eta: 3, errors: 0, transferring: [{ name: 'd/f.bin', percentage: 50, size: 1, bytes: 1 }] })
-    expect([b.doneFiles, b.doneBytes, b.speed, b.eta]).toEqual([2, 700, 5, 3])
+    // rclone's eta is not shown: the batch's own time left has nothing yet at the first reading.
+    expect([b.doneFiles, b.doneBytes, b.speed, b.eta]).toEqual([2, 700, 5, null])
     expect(b.current).toEqual([{ name: 'f.bin', percent: 50 }])
     applyProgress(b, r, { bytes: 99999, transfers: 1 })
     expect(b.doneBytes).toBe(1000)
     expect(b.current).toEqual([])
     expect(r.transfers).toBe(1)
+  })
+
+  it("applyProgress shows the time left of the whole batch from its own numbers, not rclone's eta", () => {
+    const b = batch({ plannedFiles: 3, plannedBytes: 1000 })
+    const r = run()
+    r.sendBytes = 1000
+    r.countedBytes = 1000
+    applyProgress(b, r, { bytes: 0, transfers: 0, eta: 5 }, 0)
+    expect(b.eta).toBeNull()
+    applyProgress(b, r, { bytes: 300, transfers: 1, eta: 5 }, 30_000)
+    expect(b.eta).toBe(70)
+  })
+
+  it('applyProgress starts the time left afresh for a new run (after a pause)', () => {
+    const b = batch({ plannedFiles: 3, plannedBytes: 1000 })
+    const first = run()
+    first.sendBytes = 1000
+    first.countedBytes = 1000
+    applyProgress(b, first, { bytes: 0 }, 0)
+    applyProgress(b, first, { bytes: 300 }, 30_000)
+    expect(b.eta).toBe(70)
+    const next = run()
+    next.baseBytes = 300
+    next.sendBytes = 700
+    next.countedBytes = 700
+    applyProgress(b, next, { bytes: 100 }, 31_000)
+    expect(b.eta).toBeNull()
   })
 
   it('addFailedName keeps at most 20 names', () => {
