@@ -1,6 +1,10 @@
 // New names for 'keep both': the copy of a conflicting file goes beside it as "name (n).ext". Names are
 // compared by the pairing rule (pairKey), as rclone pairs them when one side is Windows-local.
-import { pairKey } from './scan'
+
+/** One side is always local Windows, so rclone pairs names after NFC normalization, ignoring letter case. */
+export function pairKey(rel: string): string {
+  return rel.normalize('NFC').toLowerCase()
+}
 
 /** 'a/b.txt' -> 'a/b (n).txt'. A name without an extension (a leading dot starts no extension) ends in ' (n)'. */
 export function numbered(rel: string, n: number): string {

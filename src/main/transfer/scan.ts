@@ -9,6 +9,7 @@ import path from 'node:path'
 import { joinFs } from '../rclone/commands'
 import { sleep, type JobStatus, type RcCaller } from '../rclone/client'
 import { statusReader, stopJob, type Job } from '../rclone/job'
+import { pairKey } from './names'
 import type { TransferBatch } from '../../shared/types'
 
 /**
@@ -57,10 +58,7 @@ export type ContentChecker = (
   shouldStop?: () => boolean
 ) => Promise<Set<string>>
 
-/** One side is always local Windows, so rclone pairs names after NFC normalization, ignoring letter case. */
-export function pairKey(rel: string): string {
-  return rel.normalize('NFC').toLowerCase()
-}
+export { pairKey } from './names'
 
 /** An entry of operations/list and operations/stat. */
 type RcItem = { Path: string; Name: string; Size: number; ModTime: string; IsDir: boolean }
