@@ -7,7 +7,8 @@ import { randomBytes } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { joinFs } from '../rclone/commands'
-import { RcError, sleep, type JobStatus, type RcCaller } from '../rclone/client'
+import { sleep, type JobStatus, type RcCaller } from '../rclone/client'
+import { statusReader, stopJob, type Job } from '../rclone/job'
 import type { TransferBatch } from '../../shared/types'
 
 /**
@@ -360,45 +361,7 @@ function lastLine(output: string | undefined): string {
   return line.replace(/^\d{4}\/\d\d\/\d\d \d\d:\d\d:\d\d /, '')
 }
 
-/** A content check's job: its number, and the rclone process that numbered it. */
-type Job = { jobid: number; executeId: string }
-
 const RESTARTED = '같은 파일인지 비교하지 못했습니다: rclone 이 다시 시작되었습니다.'
-
-/**
- * The status of a content check's job. When the rclone that answers does not have the job (it says there is no
- * such job, or the job under that number belongs to another rclone process), rclone was started again. A read
- * that simply fails throws its own error.
- */
-async function jobStatus(rc: RcCaller, job: Job): Promise<JobStatus> {
-  let st: JobStatus
-  try {
-    st = await rc<JobStatus>('job/status', { jobid: job.jobid })
-  } catch (e) {
-    if (e instanceof RcError && /job not found/i.test(e.message)) throw new Error(RESTARTED)
-    throw e
-  }
-  if (st.executeId !== job.executeId) throw new Error(RESTARTED)
-  return st
-}
-
-/**
- * Stops the job and waits a little for it to end, so that it lets go of its files. As the queue's stopJob does,
- * job/stop is sent only once a status read shows the job is this rclone process's and still running: under that
- * number the answering rclone may hold another process's job. A failed read sends nothing; a failed job/stop is
- * ignored.
- */
-async function stopJob(rc: RcCaller, job: Job): Promise<void> {
-  const st = await jobStatus(rc, job).catch(() => undefined)
-  if (!st || st.finished) return
-  await rc('job/stop', { jobid: job.jobid }).catch(() => undefined)
-  const end = Date.now() + STOP_WAIT_MS
-  for (;;) {
-    const now = await jobStatus(rc, job).catch(() => undefined)
-    if (!now || now.finished || Date.now() >= end) return
-    await sleep(100)
-  }
-}
 
 /**
  * Compares content with `rclone cryptcheck`, run by the daemon as a separate process (an async job of
@@ -462,20 +425,28 @@ export function cryptcheckChecker(rc: RcCaller, tmpDir: string, opts: { pollMs?:
         })
         const wanted = new Set(run.map((p) => p.local))
         const seen = new Set<string>()
+        const readStatus = statusReader(rc, job, 1)
         let st: JobStatus
         let result: string | undefined
         for (;;) {
           if (shouldStop?.()) {
-            await stopJob(rc, job)
+            // Waits a little for the job to end, so that it lets go of its files; how it ends does not matter.
+            await stopJob(rc, job, { waitMs: STOP_WAIT_MS, pollMs: 100 })
             throw new Error(STOPPED)
           }
-          st = await jobStatus(rc, job)
-          // Read after the status: once the job has finished, its result is complete.
-          result = existsSync(combined) ? readFileSync(combined, 'utf8') : undefined
-          const before = seen.size
-          for (const line of (result ?? '').split(/\r?\n/)) if (wanted.has(line.slice(2))) seen.add(line.slice(2))
-          if (seen.size !== before) onProgress?.(doneBefore + seen.size)
-          if (st.finished) break
+          // The first failed read throws (maxFailures 1), so 'retry' is not given yet.
+          const read = await readStatus()
+          // rclone was started again: it does not have the job, or numbered it for another process.
+          if (read === 'gone') throw new Error(RESTARTED)
+          if (read !== 'retry') {
+            st = read
+            // Read after the status: once the job has finished, its result is complete.
+            result = existsSync(combined) ? readFileSync(combined, 'utf8') : undefined
+            const before = seen.size
+            for (const line of (result ?? '').split(/\r?\n/)) if (wanted.has(line.slice(2))) seen.add(line.slice(2))
+            if (seen.size !== before) onProgress?.(doneBefore + seen.size)
+            if (st.finished) break
+          }
           // The next read comes after pollMs, but a stop is noticed within STOP_LOOK_MS.
           const next = Date.now() + pollMs
           while (Date.now() < next && !shouldStop?.()) await sleep(Math.min(STOP_LOOK_MS, next - Date.now()))

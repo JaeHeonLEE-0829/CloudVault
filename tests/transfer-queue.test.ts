@@ -234,12 +234,16 @@ function stuckJobRc(picks: (params: Record<string, unknown>) => boolean): { rc: 
   return { rc, starts, stops }
 }
 
+/** The calls that ask which rclone answers (rcloneIdentity). */
+const IDENTITY_CALLS = ['job/list', 'core/pid']
+
 /** A refused connection, as an rclone that has gone away gives it. */
 const refused = (): Error => Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:9'), { code: 'ECONNREFUSED' })
 
 /**
  * An rc on which rclone can go away. While `state.down`, every call is refused. `state.pid`, when set, is what
- * core/pid answers (as another rclone process would); otherwise the daemon answers. A call for which `cut` holds is
+ * the rclone identity (job/list's executeId) and core/pid answer as another rclone process would; otherwise the
+ * daemon answers. A call for which `cut` holds is
  * refused; `cut` may first restart the daemon or change the state. `calls` holds the path of every call, refused or not.
  */
 function flakyRc(cut: (p: string, params: Record<string, unknown>) => boolean | Promise<boolean>): {
@@ -252,6 +256,7 @@ function flakyRc(cut: (p: string, params: Record<string, unknown>) => boolean | 
   const rc = (async (p: string, params: Record<string, unknown> = {}) => {
     calls.push(p)
     if (state.down || (await cut(p, params))) throw refused()
+    if (p === 'job/list' && state.pid !== undefined) return { executeId: `fake-${state.pid}`, jobids: [] }
     if (p === 'core/pid' && state.pid !== undefined) return { pid: state.pid }
     return fx.daemon.rc(p, params)
   }) as RcCaller
@@ -2349,7 +2354,7 @@ describe('transfer queue', () => {
     ])
     const asked = calls.slice(wentAway)
     expect(asked.length).toBeGreaterThanOrEqual(3)
-    expect(asked.filter((c) => c !== 'core/pid')).toEqual([])
+    expect(asked.filter((c) => !IDENTITY_CALLS.includes(c))).toEqual([])
 
     // Another rclone answers.
     state.pid = pid + 4
@@ -2509,7 +2514,8 @@ describe('transfer queue', () => {
 
     // The run still waits, asking at its pace, and its batch shows what it showed.
     expect(q.state.batches.find((x) => x.id === b.id)!.status).toBe('scanning')
-    const asked = calls.slice(wentAway)
+    // One question per round: job/list, and core/pid after it when that is refused too.
+    const asked = calls.slice(wentAway).filter((c) => c === 'job/list')
     expect(asked.length).toBeGreaterThanOrEqual(3)
     expect(asked.length).toBeLessThanOrEqual(10)
     expect(notified).toEqual([])
@@ -2578,10 +2584,10 @@ describe('transfer queue', () => {
 
     await sleep(600)
 
-    // The run waits for its rclone: its batch shows it is being checked, and nothing but core/pid has been asked.
+    // The run waits for its rclone: its batch shows it is being checked, and nothing but the identity has been asked.
     expect(q.state.batches.map((x) => [x.id, x.status])).toEqual([[b.id, 'scanning']])
     expect(calls.length).toBeGreaterThanOrEqual(3)
-    expect(calls.filter((c) => c !== 'core/pid')).toEqual([])
+    expect(calls.filter((c) => !IDENTITY_CALLS.includes(c))).toEqual([])
 
     state.down = false
 
@@ -2595,11 +2601,12 @@ describe('transfer queue', () => {
   it("a job whose stop is never confirmed fails its batch even when the run's first core/pid was refused", async () => {
     const file = put(path.join(tmp, 'pc83', 'photo.jpg'), 'photo')
     const stuck = stuckJobRc((params) => String(params.dstFs).startsWith('gcrypt:'))
-    // rclone does not answer the run's first question for its process number; from then on the same rclone answers.
+    // rclone does not answer the run's first question for its identity (job/list, then core/pid); from then on the
+    // same rclone answers.
     let refusedPid = false
     const rc = ((p: string, params?: Record<string, unknown>) => {
-      if (p === 'core/pid' && !refusedPid) {
-        refusedPid = true
+      if (IDENTITY_CALLS.includes(p) && !refusedPid) {
+        if (p === 'core/pid') refusedPid = true
         return Promise.reject(refused())
       }
       return stuck.rc(p, params)
@@ -2657,7 +2664,7 @@ describe('transfer queue', () => {
     q.pause()
 
     await waitFor(q, b.id, (x) => x.status === 'waiting', 2000)
-    expect(calls.filter((c) => c !== 'core/pid')).toEqual([])
+    expect(calls.filter((c) => !IDENTITY_CALLS.includes(c))).toEqual([])
 
     // rclone answers again, and [계속].
     state.down = false
@@ -2671,12 +2678,12 @@ describe('transfer queue', () => {
   it('a run that has to end by the time rclone answers its first question starts no pre-check', async () => {
     const folder = path.join(tmp, 'pc86', 'docs')
     put(path.join(folder, 'a.txt'), 'alpha')
-    // The run's first core/pid is answered only once the test lets it.
+    // The run's first identity question (job/list) is answered only once the test lets it.
     let answer!: () => void
     const answered = new Promise<void>((resolve) => (answer = resolve))
     let asked = false
     const { rc, calls } = flakyRc(async (p) => {
-      if (p === 'core/pid' && !asked) {
+      if (p === 'job/list' && !asked) {
         asked = true
         await answered
       }
@@ -2691,7 +2698,7 @@ describe('transfer queue', () => {
     answer()
 
     await waitFor(q, b.id, (x) => x.status === 'waiting', 2000)
-    expect(calls.filter((c) => c !== 'core/pid')).toEqual([])
+    expect(calls.filter((c) => !IDENTITY_CALLS.includes(c))).toEqual([])
     q.resume()
     expect((await settled(q, b.id)).status).toBe('done')
   }, 60000)
@@ -2718,7 +2725,7 @@ describe('transfer queue', () => {
     ])
     const from = calls.length
     await sleep(300)
-    expect(calls.slice(from).filter((c) => c !== 'core/pid')).toEqual([])
+    expect(calls.slice(from).filter((c) => !IDENTITY_CALLS.includes(c))).toEqual([])
 
     // The same rclone answers again: the error stands.
     state.down = false

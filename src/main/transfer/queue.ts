@@ -15,7 +15,8 @@ import { EventEmitter } from 'node:events'
 import { mkdirSync, readdirSync, rmSync, writeFileSync, type Dirent } from 'node:fs'
 import path from 'node:path'
 import { buildCopy, buildCopyFile, buildMkdir, type RcCommand } from '../rclone/commands'
-import { RcError, sleep, type JobStatus, type RcCaller } from '../rclone/client'
+import { sleep, type JobStatus, type RcCaller } from '../rclone/client'
+import { MAX_POLL_FAILURES, jobStatus, rcloneIdentity, stopJob, type Job } from '../rclone/job'
 import { transferringOf } from '../rclone/stats'
 import { FULL_MESSAGE, blockerOf, type Blocker } from './blocks'
 import { applyBwLimit } from './bwlimit'
@@ -55,14 +56,10 @@ export type TransferDeps = {
 const MAX_FAILED_NAMES = 20
 /** Most files a running batch shows as being sent now; the others are only counted (currentMore). */
 const MAX_CURRENT = 4
-/** Consecutive failed status reads after which a job is stopped instead of being followed any longer. */
-const MAX_POLL_FAILURES = 5
 /** Progress numbers are saved at most this often; status changes are saved at once. */
 const PROGRESS_SAVE_MS = 5000
 /** As the migration queue: the daily limit is tried again every hour until it has passed. */
 const QUOTA_WAIT_MS = 60 * 60 * 1000
-/** How long stopJob waits for a job to end. */
-const STOP_WAIT_MS = 5000
 /**
  * The error of a run whose job may still be sending: its batch fails with it rather than sending again beside the job,
  * unless a different rclone process answers by then (the job went away with the old one; run()).
@@ -78,12 +75,6 @@ const CHECKS_STOP_WAIT_MS = 3000
 /** A batch fails, rather than running again, when rclone's going away cuts off this many of its runs in a row. */
 const MAX_LOST_RUNS = 3
 const LOST_TOO_OFTEN = 'rclone 이 거듭 다시 시작되어 멈췄습니다.'
-
-/**
- * A job as rclone started it: its number, and the rclone process that numbered it. A restarted rclone numbers
- * its jobs from 1 again, so there the same number can name another job.
- */
-type Job = { jobid: number; executeId?: string }
 
 const DIRECTIONS: TransferDirection[] = ['up', 'down']
 const POLICIES: readonly ConflictPolicy[] = ['replace', 'skip', 'keepBoth']
@@ -632,18 +623,15 @@ export class TransferQueue extends EventEmitter {
   }
 
   /**
-   * The process number of the rclone that answers, asked again every rcloneWaitMs until one does. Undefined as soon as
+   * The identity of the rclone that answers, asked again every rcloneWaitMs until one does. Undefined as soon as
    * `over` holds, which ends the wait at once (interrupt() makes it look): at the start of a run when the run has to
    * end, after a run's error only when the app quits.
    */
-  private async answeringPid(over: () => boolean): Promise<number | undefined> {
+  private async answeringRclone(over: () => boolean): Promise<string | undefined> {
     while (!over()) {
-      const pid = await this.rc<{ pid: number }>('core/pid').then(
-        (r) => r.pid,
-        () => undefined
-      )
+      const identity = await rcloneIdentity(this.rc).catch(() => undefined)
       if (over()) break
-      if (pid !== undefined) return pid
+      if (identity !== undefined) return identity
       await this.sleepUntil(this.deps.rcloneWaitMs ?? RCLONE_WAIT_MS, over)
     }
     return undefined
@@ -669,10 +657,10 @@ export class TransferQueue extends EventEmitter {
     batch.startedAt ??= Date.now()
     delete batch.error
     this.changed()
-    // The run's rclone process. Nothing starts before it is known: only a different process answering after an error
+    // The run's rclone identity. Nothing starts before it is known: only a different process answering after an error
     // shows that rclone went away, rather than that the run's job may still be running. Nothing has been sent yet, so
     // the wait ends as soon as the run has to end (halted()).
-    const pid = await this.answeringPid(() => this.halted(batch))
+    const identity = await this.answeringRclone(() => this.halted(batch))
     // The app quits: the batch keeps its status, as on any stop.
     if (this.stopping) return
     const run: Run = {
@@ -697,7 +685,7 @@ export class TransferQueue extends EventEmitter {
     try {
       // A run that has to end before its pre-check starts is cut without one.
       const check =
-        pid === undefined || this.halted(batch)
+        identity === undefined || this.halted(batch)
           ? undefined
           : this.preCheck(
               batch,
@@ -749,12 +737,12 @@ export class TransferQueue extends EventEmitter {
       batch.eta = null
       notSending(batch)
       this.progressed()
-      const now = await this.answeringPid(() => this.stopping)
+      const now = await this.answeringRclone(() => this.stopping)
       // [취소] pressed during the wait stands, also when the app quits before rclone answers (rclone goes with it).
       if (this.cancelling.has(batch.id)) return this.cancelled(batch, run)
       // The app quits: the batch keeps its status, as on any stop.
       if (now === undefined) return
-      if (now !== pid) run.lost = true
+      if (now !== identity) run.lost = true
     }
     if (run.lost) {
       const lost = (this.lostRuns.get(batch.id) ?? 0) + 1
@@ -1030,14 +1018,14 @@ export class TransferQueue extends EventEmitter {
     } catch (e) {
       // Its status can not be read any more. The batch runs again if rclone shows it no longer has the job; otherwise
       // the run ends with the error, and run() tells by the rclone that answers whether rclone went away.
-      if ((await this.stopJob(job)) === 'gone') {
+      if ((await stopJob(this.rc, job)) === 'gone') {
         run.lost = true
         return 'stopped'
       }
       throw e
     }
     if (result !== 'halted') return result
-    const end = await this.stopJob(job)
+    const end = await stopJob(this.rc, job)
     // A job that may still be sending: the run ends with an error rather than waiting to run again beside it. Its batch
     // fails, unless a different rclone process answers by then (run).
     if (end === 'unknown' && !this.stopping) throw new Error(STOP_UNCONFIRMED)
@@ -1067,7 +1055,7 @@ export class TransferQueue extends EventEmitter {
       let st: JobStatus | 'gone'
       let stats: RcStats
       try {
-        st = await this.jobStatus(job)
+        st = await jobStatus(this.rc, job)
         if (st === 'gone') {
           // rclone went away and came back without the job. Its number may be another job's now: that is neither
           // read nor stopped. The batch runs again, and its next run sends what did not arrive.
@@ -1105,45 +1093,6 @@ export class TransferQueue extends EventEmitter {
         return run.blocker ? 'stopped' : 'failed'
       }
       await this.nap(pollMs, batch)
-    }
-  }
-
-  /**
-   * The job's status, or 'gone' when the rclone that answers does not have it: it says there is no such job, or
-   * the job under that number belongs to another rclone process. A read that simply fails throws: rclone may
-   * still be running the job.
-   */
-  private async jobStatus(job: Job): Promise<JobStatus | 'gone'> {
-    let st: JobStatus
-    try {
-      st = await this.rc<JobStatus>('job/status', { jobid: job.jobid })
-    } catch (e) {
-      if (e instanceof RcError && /job not found/i.test(e.message)) return 'gone'
-      throw e
-    }
-    return job.executeId !== undefined && st.executeId !== job.executeId ? 'gone' : st
-  }
-
-  /**
-   * Stops the job and waits until it has ended. job/stop is sent only once a status read shows the job is this
-   * rclone process's. 'ended': it has finished. 'gone': the rclone that answers does not have it. 'unknown':
-   * its end could not be confirmed (no answer, or it kept running), so it may still be sending.
-   */
-  private async stopJob(job: Job): Promise<'ended' | 'gone' | 'unknown'> {
-    const deadline = Date.now() + STOP_WAIT_MS
-    let stopSent = false
-    for (;;) {
-      const st = await this.jobStatus(job).catch(() => undefined)
-      if (st === 'gone') return 'gone'
-      if (st?.finished) return 'ended'
-      if (st && !stopSent) {
-        stopSent = await this.rc('job/stop', { jobid: job.jobid }).then(
-          () => true,
-          () => false
-        )
-      }
-      if (Date.now() >= deadline) return 'unknown'
-      await sleep(200)
     }
   }
 
