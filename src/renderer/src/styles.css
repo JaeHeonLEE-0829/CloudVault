@@ -1953,3 +1953,36 @@ body:has(> #root > .pw) {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
+
+.browser-name > .browser-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  overflow: hidden;
+}
+
+.browser-name > .browser-icon > .browser-thumb {
+  width: 32px;
+  height: 32px;
+  object-fit: contain;
+}
+
+.browser-preview {
+  position: fixed;
+  z-index: 50;
+  padding: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-small);
+  box-shadow: 0 6px 24px rgba(20, 28, 45, 0.25);
+  pointer-events: none;
+}
+
+.browser-preview img {
+  display: block;
+  max-width: 256px;
+  max-height: 256px;
+}

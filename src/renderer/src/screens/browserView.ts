@@ -1,5 +1,6 @@
 // Texts and small pure helpers of the vault screen's new-folder, rename and move dialogs.
-import type { MoveResult } from '../../../shared/types'
+import type { DirEntry, MoveResult, ThumbItem } from '../../../shared/types'
+import { showsOnX, thumbKind, THUMB_LARGE_CSS } from '../../../shared/vaultNames'
 import { formatCount } from '../format'
 import { ROOT_LABEL } from './pickerView'
 
@@ -31,4 +32,37 @@ export function pickedLine(count: number): string {
 /** spec 9: shown under the list when a move did not take everything. */
 export function partialMoveLine(r: Required<MoveResult>): string {
   return `${formatCount(r.total)}개 중 ${formatCount(r.moved)}개를 옮겼습니다. 옮기지 못한 것: ${r.failed.name} — ${r.failed.error}`
+}
+
+/** How long the mouse stays on a row before its large thumbnail is asked for. */
+export const HOVER_MS = 400
+/** A pause in scrolling before the rows then in view are asked for thumbnails. */
+export const THUMB_WANT_DELAY_MS = 150
+
+export const thumbKey = (e: { path: string; size: number; modTime: string }): string => `${e.path}
+${e.size}
+${e.modTime}`
+
+/** The visible entries to ask a small thumbnail for: files thumbKind knows, that show on X:, not yet answered (by thumbKey). */
+export function thumbWants(visible: readonly DirEntry[], known: ReadonlyMap<string, string | null>): ThumbItem[] {
+  const out: ThumbItem[] = []
+  for (const e of visible) {
+    if (e.isDir || thumbKind(e.name) === null || !showsOnX(e.path) || known.has(thumbKey(e))) continue
+    out.push({ path: e.path, size: e.size, modTime: e.modTime })
+  }
+  return out
+}
+
+/** Where the preview box (`box` px square) goes: 16 px right of and below the cursor, flipped left / up when it would leave the window, never nearer than 8 px to an edge. */
+export function previewPlace(
+  cursor: { x: number; y: number },
+  view: { width: number; height: number },
+  box: number = THUMB_LARGE_CSS + 8
+): { left: number; top: number } {
+  const place = (at: number, size: number): number => {
+    let v = at + 16
+    if (v + box + 8 > size) v = at - 16 - box
+    return Math.max(8, v)
+  }
+  return { left: place(cursor.x, view.width), top: place(cursor.y, view.height) }
 }

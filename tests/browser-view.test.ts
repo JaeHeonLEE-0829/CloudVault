@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { itemsLabel, moveLine, partialMoveLine, pickedLine, stemRange } from '../src/renderer/src/screens/browserView'
+import { itemsLabel, moveLine, partialMoveLine, pickedLine, previewPlace, stemRange, thumbKey, thumbWants } from '../src/renderer/src/screens/browserView'
 
 describe('stemRange', () => {
   it('selects a file name up to its last dot', () => {
@@ -38,5 +38,45 @@ describe('partialMoveLine', () => {
     expect(partialMoveLine({ moved: 2, total: 5, failed: { name: 'c.txt', error: '없음' } })).toBe(
       '5개 중 2개를 옮겼습니다. 옮기지 못한 것: c.txt — 없음'
     )
+  })
+})
+
+describe('thumbWants', () => {
+  const e = (name: string, path = name, isDir = false) => ({ name, path, isDir, size: 5, modTime: '2024-01-01T00:00:00Z' })
+  it('asks only for picture and video files that show on X:, never folders, and not for ones already answered', () => {
+    const done = e('done.png')
+    const visible = [
+      e('a.jpg'),
+      e('b.MP4'),
+      e('c.txt'),
+      e('folder.png', 'folder.png', true),
+      e('a:b.jpg'),
+      e('x/y.png', 'con '),
+      done
+    ]
+    const known = new Map<string, string | null>([[thumbKey(done), null]])
+    expect(thumbWants(visible, known)).toEqual([
+      { path: 'a.jpg', size: 5, modTime: '2024-01-01T00:00:00Z' },
+      { path: 'b.MP4', size: 5, modTime: '2024-01-01T00:00:00Z' }
+    ])
+  })
+  it('asks again when the file changed', () => {
+    const a = e('a.jpg')
+    const known = new Map<string, string | null>([[thumbKey({ ...a, size: 4 }), 'data:x']])
+    expect(thumbWants([a], known)).toHaveLength(1)
+  })
+})
+
+describe('previewPlace', () => {
+  const view = { width: 1000, height: 800 }
+  it('goes 16 px right of and below the cursor when there is room', () => {
+    expect(previewPlace({ x: 100, y: 100 }, view)).toEqual({ left: 116, top: 116 })
+  })
+  it('flips left at the right edge and up at the bottom edge', () => {
+    expect(previewPlace({ x: 900, y: 100 }, view, 100)).toEqual({ left: 784, top: 116 })
+    expect(previewPlace({ x: 100, y: 780 }, view, 100)).toEqual({ left: 116, top: 664 })
+  })
+  it('never comes nearer than 8 px to the left or top', () => {
+    expect(previewPlace({ x: 20, y: 20 }, { width: 200, height: 200 }, 180)).toEqual({ left: 8, top: 8 })
   })
 })

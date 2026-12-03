@@ -1,0 +1,74 @@
+// Small thumbnails for the rows in view, and large ones on request. The main process answers from memory at once
+// or makes them later (`vault:thumbnail`); a null url means "no thumbnail for this file".
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { DirEntry } from '../../../shared/types'
+import { call, subscribe } from '../api'
+import { THUMB_WANT_DELAY_MS, thumbKey, thumbWants } from './browserView'
+
+const scaleNow = (): number => window.devicePixelRatio || 1
+
+export function useThumbnails(o: {
+  folder: string
+  visible: readonly DirEntry[]
+  enabled: boolean
+}): { small: ReadonlyMap<string, string | null>; large: (entry: DirEntry) => Promise<string | null> } {
+  const { folder, visible, enabled } = o
+  const [small, setSmall] = useState<ReadonlyMap<string, string | null>>(() => new Map())
+  const known = useRef<ReadonlyMap<string, string | null>>(small)
+  known.current = small
+  // Bumped whenever the answers on display stop being valid (another folder, or switched off).
+  const epoch = useRef(0)
+
+  const put = useCallback((results: readonly { path: string; size: number; modTime: string; url: string | null }[]) => {
+    if (results.length === 0) return
+    setSmall((prev) => {
+      const next = new Map(prev)
+      for (const r of results) next.set(thumbKey(r), r.url)
+      return next
+    })
+  }, [])
+
+  // A new folder, or switched off: forget the answers and drop what the main process was still waiting to make.
+  useEffect(() => {
+    setSmall((prev) => (prev.size === 0 ? prev : new Map()))
+    if (!enabled) return
+    const mine = ++epoch.current
+    const off = subscribe('vault:thumbnail', (r) => {
+      if (epoch.current === mine && r.folder === folder) put([r])
+    })
+    return () => {
+      off()
+      epoch.current++
+      call('vault:wantThumbnails', { folder, scale: scaleNow(), items: [] }).catch(() => undefined)
+    }
+  }, [folder, enabled, put])
+
+  // The rows in view, after a pause in scrolling.
+  useEffect(() => {
+    if (!enabled || visible.length === 0) return
+    const mine = epoch.current
+    const timer = setTimeout(() => {
+      const items = thumbWants(visible, known.current)
+      if (items.length === 0) return
+      call('vault:wantThumbnails', { folder, scale: scaleNow(), items }).then(
+        (results) => {
+          if (epoch.current === mine) put(results.filter((r) => r.folder === folder))
+        },
+        () => undefined
+      )
+    }, THUMB_WANT_DELAY_MS)
+    return () => clearTimeout(timer)
+  }, [folder, enabled, visible, put])
+
+  const large = useCallback(
+    (entry: DirEntry): Promise<string | null> =>
+      call('vault:largeThumbnail', {
+        folder,
+        scale: scaleNow(),
+        item: { path: entry.path, size: entry.size, modTime: entry.modTime }
+      }).catch(() => null),
+    [folder]
+  )
+
+  return { small, large }
+}

@@ -36,7 +36,8 @@ import {
   useNow
 } from '../ui'
 import { ManyDeleteDialog, NewFolderBox, MoveDialog, RenameDialog } from './BrowserDialogs'
-import { itemsLabel, partialMoveLine, pickedLine } from './browserView'
+import { HOVER_MS, itemsLabel, partialMoveLine, pickedLine, previewPlace, thumbKey } from './browserView'
+import { useThumbnails } from './useThumbnails'
 import { menuFor, keyAction, uploadMenu, type MenuAction } from './browserMenu'
 import {
   NO_SELECTION,
@@ -626,6 +627,61 @@ function Browser({
   )
 
   const order = useMemo(() => entries.map((e) => e.path), [entries])
+
+  // Thumbnails of the rows in view, and the large one shown while the mouse rests on a row.
+  const [range, setRange] = useState<[number, number]>([0, 0])
+  const visibleRows = useMemo(() => entries.slice(range[0], range[1]), [entries, range])
+  const { small, large } = useThumbnails({
+    folder: path,
+    visible: visibleRows,
+    enabled: !hidden && active && xdrive?.mounted === true
+  })
+  const [preview, setPreview] = useState<{ url: string; left: number; top: number } | null>(null)
+  const hover = useRef<{ path: string | null; timer: ReturnType<typeof setTimeout> | null; x: number; y: number }>({
+    path: null,
+    timer: null,
+    x: 0,
+    y: 0
+  })
+  const hidePreview = useCallback(() => {
+    const h = hover.current
+    if (h.timer !== null) clearTimeout(h.timer)
+    h.timer = null
+    h.path = null
+    setPreview((p) => (p === null ? p : null))
+  }, [])
+  const onRange = useCallback(
+    (first: number, last: number) => setRange((r) => (r[0] === first && r[1] === last ? r : [first, last])),
+    []
+  )
+  const startHover = (entry: DirEntry, x: number, y: number): void => {
+    hidePreview()
+    const h = hover.current
+    h.path = entry.path
+    h.x = x
+    h.y = y
+    h.timer = setTimeout(() => {
+      h.timer = null
+      void large(entry).then((url) => {
+        if (url === null || !alive.current || hover.current.path !== entry.path) return
+        const at = previewPlace({ x: hover.current.x, y: hover.current.y }, { width: window.innerWidth, height: window.innerHeight })
+        setPreview({ url, ...at })
+      })
+    }, HOVER_MS)
+  }
+  // Never left showing: another folder, the screen going away, a key, or leaving the page.
+  useEffect(() => {
+    hidePreview()
+  }, [path, hidden, active, range, hidePreview])
+  useEffect(() => {
+    window.addEventListener('keydown', hidePreview)
+    window.addEventListener('blur', hidePreview)
+    return () => {
+      window.removeEventListener('keydown', hidePreview)
+      window.removeEventListener('blur', hidePreview)
+      hidePreview()
+    }
+  }, [hidePreview])
   // Only rows still listed stay picked (a reread, a pending delete).
   useEffect(() => {
     setSelection((s) => keepListed(s, order))
@@ -778,6 +834,7 @@ function Browser({
   const showMenu = async (items: ReturnType<typeof menuFor>, x: number, y: number, over: DirEntry[]): Promise<void> => {
     if (menuOpen.current) return
     menuOpen.current = true
+    hidePreview()
     try {
       const id = await call('vault:menu', { items, x, y })
       if (id !== null && alive.current) act(id, over)
@@ -877,6 +934,7 @@ function Browser({
     const busyHere = downloading && download?.path === entry.path
     const preparingHere = preparing === entry.path
     const isPicked = selection.picked.has(entry.path)
+    const thumb = entry.isDir ? null : (small.get(thumbKey(entry)) ?? null)
     return (
       <div
         className={cx('browser-row', isPicked && 'is-selected')}
@@ -887,9 +945,20 @@ function Browser({
         }
         onDoubleClick={() => void openEntry(entry)}
         onContextMenu={(e) => onRowContext(e, entry)}
+        onMouseEnter={thumb === null ? undefined : (e) => startHover(entry, e.clientX, e.clientY)}
+        onMouseMove={thumb === null ? undefined : (e) => { hover.current.x = e.clientX; hover.current.y = e.clientY }}
+        onMouseLeave={thumb === null ? undefined : hidePreview}
       >
         <span className={cx('browser-name', entry.isDir && 'is-dir')} title={entry.name}>
-          {entry.isDir ? <FolderIcon /> : <FileIcon />}
+          <span className="browser-icon">
+            {thumb !== null ? (
+              <img className="browser-thumb" src={thumb} alt="" draggable={false} />
+            ) : entry.isDir ? (
+              <FolderIcon />
+            ) : (
+              <FileIcon />
+            )}
+          </span>
           <span>{entry.name}</span>
         </span>
         <span className="browser-size">{entry.isDir ? '' : formatBytes(entry.size)}</span>
@@ -1026,6 +1095,7 @@ function Browser({
           onKeyDown={onListKey}
           onClick={onBodyClick}
           onContextMenu={onBodyContext}
+          onScrollCapture={hidePreview}
         >
           {listing.status === 'loading' && <Loading>폴더 내용을 불러오는 중…</Loading>}
           {listing.status === 'error' && (
@@ -1047,6 +1117,7 @@ function Browser({
               rowHeight={ROW_HEIGHT}
               getKey={(entry) => entry.path}
               renderRow={renderRow}
+              onRangeChange={onRange}
             />
           )}
           {dragging && (
@@ -1055,6 +1126,12 @@ function Browser({
             </div>
           )}
         </div>
+
+        {preview !== null && (
+          <div className="browser-preview" style={{ left: preview.left, top: preview.top }}>
+            <img src={preview.url} alt="" draggable={false} />
+          </div>
+        )}
 
         {pending.list.length > 0 && (
           <PendingDeletes

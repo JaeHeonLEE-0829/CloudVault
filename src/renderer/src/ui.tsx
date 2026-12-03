@@ -8,6 +8,7 @@ import {
   type ButtonHTMLAttributes,
   type ReactNode
 } from 'react'
+import { visibleRange } from './listRange'
 
 export function cx(...parts: (string | false | null | undefined)[]): string {
   return parts.filter(Boolean).join(' ')
@@ -205,7 +206,8 @@ export function VirtualList<T>({
   getKey,
   renderRow,
   className,
-  overscan = 10
+  overscan = 10,
+  onRangeChange
 }: {
   items: readonly T[]
   rowHeight: number
@@ -213,6 +215,8 @@ export function VirtualList<T>({
   renderRow: (item: T, index: number) => ReactNode
   className?: string
   overscan?: number
+  /** Called when the rows in view (without overscan) change: [first, last). */
+  onRangeChange?: (first: number, last: number) => void
 }) {
   const ref = useRef<HTMLDivElement>(null)
   const [scrollTop, setScrollTop] = useState(0)
@@ -226,6 +230,17 @@ export function VirtualList<T>({
     observer.observe(el)
     return () => observer.disconnect()
   }, [])
+
+  const rangeCb = useRef(onRangeChange)
+  rangeCb.current = onRangeChange
+  const [seenFirst, seenLast] = visibleRange(scrollTop, viewHeight, rowHeight, items.length)
+  const lastRange = useRef('')
+  useEffect(() => {
+    const key = `${seenFirst}:${seenLast}`
+    if (key === lastRange.current) return
+    lastRange.current = key
+    rangeCb.current?.(seenFirst, seenLast)
+  }, [seenFirst, seenLast])
 
   const first = Math.max(0, Math.floor(scrollTop / rowHeight) - overscan)
   const last = Math.min(items.length, Math.ceil((scrollTop + viewHeight) / rowHeight) + overscan)
