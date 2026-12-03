@@ -12,23 +12,25 @@ export const NAME_EMPTY = '이름을 입력해 주세요.'
 export const NAME_BAD = '이름에 / 나 \\ 는 쓸 수 없고, . 이나 .. 만으로는 만들 수 없습니다.'
 export const NAME_LONG = '이름은 200자를 넘을 수 없습니다.'
 
-/** Trimmed name or throws: checkFolderName's texts for a folder, NAME_* for a file (same rules). */
-export function checkName(name: unknown, isDir: boolean): string {
-  if (isDir) return checkFolderName(name)
+type NameTexts = { empty: string; bad: string; long: string }
+
+/** The one set of rules for a folder's or a file's name; only the texts differ. Returns the trimmed name or throws. */
+function check(name: unknown, t: NameTexts): string {
   const n = typeof name === 'string' ? name.trim() : ''
-  if (!n) throw new Error(NAME_EMPTY)
-  if (/[\\/]/.test(n) || n === '.' || n === '..') throw new Error(NAME_BAD)
-  if ([...n].length > 200) throw new Error(NAME_LONG)
+  if (!n) throw new Error(t.empty)
+  if (/[\\/]/.test(n) || n === '.' || n === '..') throw new Error(t.bad)
+  if ([...n].length > 200) throw new Error(t.long)
   return n
 }
 
 /** Trimmed name, or throws one of the three. */
 export function checkFolderName(name: unknown): string {
-  const n = typeof name === 'string' ? name.trim() : ''
-  if (!n) throw new Error(FOLDER_NAME_EMPTY)
-  if (/[\\/]/.test(n) || n === '.' || n === '..') throw new Error(FOLDER_NAME_BAD)
-  if ([...n].length > 200) throw new Error(FOLDER_NAME_LONG)
-  return n
+  return check(name, { empty: FOLDER_NAME_EMPTY, bad: FOLDER_NAME_BAD, long: FOLDER_NAME_LONG })
+}
+
+/** Trimmed name or throws: the folder texts for a folder, NAME_* for a file (same rules). */
+export function checkName(name: unknown, isDir: boolean): string {
+  return isDir ? checkFolderName(name) : check(name, { empty: NAME_EMPTY, bad: NAME_BAD, long: NAME_LONG })
 }
 
 /**
