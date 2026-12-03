@@ -1,0 +1,252 @@
+// Thumbnail scheduling for the vault screen (pure: no Electron). Which requests go to the hidden worker windows and in
+// what order: the hover (large) one first, then the small ones of the rows in view, at most THUMB_CONCURRENCY at a time
+// (one per worker slot), each given up on after THUMB_GIVE_UP_MS. Made thumbnails are kept in a size-split LRU.
+import { THUMB_LARGE_CSS, THUMB_SMALL_CSS, thumbKind } from '../../shared/vaultNames'
+import type { ThumbItem, ThumbResult } from '../../shared/types'
+
+export const THUMB_CONCURRENCY = 2
+export const THUMB_GIVE_UP_MS = 15_000
+export const THUMB_CACHE = { small: 4000, large: 100 } as const
+
+export type ThumbSize = 'small' | 'large'
+
+/** css (32 / 256) × scale, scale clamped to 1…4 (not finite → 1), rounded. */
+export function thumbPx(size: ThumbSize, scale: number): number {
+  const s = Number.isFinite(scale) ? Math.min(4, Math.max(1, scale)) : 1
+  return Math.round((size === 'small' ? THUMB_SMALL_CSS : THUMB_LARGE_CSS) * s)
+}
+
+export type ThumbMaker = {
+  /** Windows' thumbnail of `xPath` at `px` on worker `slot` (0 or 1): a PNG data URL, or null when it has none. Rejects when the worker died. */
+  make(slot: number, xPath: string, px: number): Promise<string | null>
+  /** `slot` was given up on: its worker is replaced; a late answer from it is never used. */
+  reset(slot: number): void
+}
+
+export type ThumbDeps = {
+  maker: ThumbMaker
+  xPath: (vaultPath: string) => string | null
+  /** X: is this app's mount right now. */
+  usable: () => boolean
+  /** A small one made for the folder on display (not those want() answered itself). */
+  onMade: (r: ThumbResult) => void
+  giveUpMs?: number
+  cache?: { small: number; large: number }
+}
+
+type Request = {
+  key: string
+  size: ThumbSize
+  folder: string
+  item: ThumbItem
+  xPath: string
+  px: number
+  /** Only a large request has waiters: the hover calls waiting for its answer. */
+  waiters: Array<(url: string | null) => void>
+}
+
+type Running = Request & { timer: ReturnType<typeof setTimeout>; over: boolean }
+
+class Lru {
+  private readonly map = new Map<string, string | null>()
+  constructor(private readonly capacity: number) {}
+  has(key: string): boolean {
+    return this.map.has(key)
+  }
+  get(key: string): string | null | undefined {
+    if (!this.map.has(key)) return undefined
+    const v = this.map.get(key) as string | null
+    this.map.delete(key)
+    this.map.set(key, v)
+    return v
+  }
+  set(key: string, value: string | null): void {
+    this.map.delete(key)
+    this.map.set(key, value)
+    while (this.map.size > this.capacity) {
+      const oldest = this.map.keys().next().value as string
+      this.map.delete(oldest)
+    }
+  }
+}
+
+export class ThumbnailService {
+  private readonly giveUpMs: number
+  private readonly caches: Record<ThumbSize, Lru>
+  private readonly running: Array<Running | null> = Array.from({ length: THUMB_CONCURRENCY }, () => null)
+  private waitingSmall: Request[] = []
+  private waitingLarge: Request | null = null
+  private folder: string | null = null
+
+  constructor(private readonly deps: ThumbDeps) {
+    this.giveUpMs = deps.giveUpMs ?? THUMB_GIVE_UP_MS
+    const c = deps.cache ?? THUMB_CACHE
+    this.caches = { small: new Lru(c.small), large: new Lru(c.large) }
+  }
+
+  want(folder: string, scale: number, items: readonly ThumbItem[]): ThumbResult[] {
+    this.enter(folder)
+    if (!this.deps.usable()) {
+      this.dropWaiting()
+      return []
+    }
+    const answered: ThumbResult[] = []
+    const waiting: Request[] = []
+    const seen = new Set<string>()
+    const px = thumbPx('small', scale)
+    for (const item of items) {
+      const xPath = thumbKind(baseName(item.path)) ? this.deps.xPath(item.path) : null
+      if (xPath === null) {
+        answered.push({ ...item, folder, url: null })
+        continue
+      }
+      const key = keyOf(px, item)
+      const cached = this.caches.small.get(key)
+      if (cached !== undefined) {
+        answered.push({ ...item, folder, url: cached })
+        continue
+      }
+      const running = this.running.find((r) => r !== null && r.key === key)
+      if (running) {
+        // Still being made: it belongs to the folder on display now.
+        running.folder = folder
+        continue
+      }
+      if (seen.has(key)) continue
+      seen.add(key)
+      waiting.push({ key, size: 'small', folder, item, xPath, px, waiters: [] })
+    }
+    this.waitingSmall = waiting
+    this.pump()
+    return answered
+  }
+
+  large(folder: string, scale: number, item: ThumbItem): Promise<string | null> {
+    this.enter(folder)
+    if (!this.deps.usable()) {
+      this.dropWaiting()
+      return Promise.resolve(null)
+    }
+    const xPath = thumbKind(baseName(item.path)) ? this.deps.xPath(item.path) : null
+    if (xPath === null) return Promise.resolve(null)
+    const px = thumbPx('large', scale)
+    const key = keyOf(px, item)
+    const cached = this.caches.large.get(key)
+    if (cached !== undefined) return Promise.resolve(cached)
+    return new Promise<string | null>((resolve) => {
+      const running = this.running.find((r) => r !== null && r.key === key)
+      if (running) {
+        running.folder = folder
+        running.waiters.push(resolve)
+        return
+      }
+      if (this.waitingLarge && this.waitingLarge.key === key) {
+        this.waitingLarge.waiters.push(resolve)
+        return
+      }
+      this.settleWaiters(this.waitingLarge, null)
+      this.waitingLarge = { key, size: 'large', folder, item, xPath, px, waiters: [resolve] }
+      this.pump()
+    })
+  }
+
+  dropAll(): void {
+    this.dropWaiting()
+  }
+
+  /** Another folder on display: everything waiting belongs to the old one. */
+  private enter(folder: string): void {
+    if (this.folder !== null && this.folder !== folder) this.dropWaiting()
+    this.folder = folder
+  }
+
+  private dropWaiting(): void {
+    this.waitingSmall = []
+    const large = this.waitingLarge
+    this.waitingLarge = null
+    this.settleWaiters(large, null)
+  }
+
+  private settleWaiters(r: Request | null, url: string | null): void {
+    if (!r) return
+    const waiters = r.waiters.splice(0)
+    for (const w of waiters) w(url)
+  }
+
+  private pump(): void {
+    for (let slot = 0; slot < this.running.length; slot++) {
+      if (this.running[slot] !== null) continue
+      if (!this.deps.usable()) {
+        this.dropWaiting()
+        return
+      }
+      const next = this.waitingLarge ?? this.waitingSmall.shift() ?? null
+      if (next === null) return
+      if (next === this.waitingLarge) this.waitingLarge = null
+      this.start(slot, next)
+    }
+  }
+
+  private start(slot: number, req: Request): void {
+    const job: Running = {
+      ...req,
+      over: false,
+      timer: setTimeout(() => this.giveUp(slot, job), this.giveUpMs)
+    }
+    // A timer must never keep the process alive.
+    ;(job.timer as { unref?: () => void }).unref?.()
+    this.running[slot] = job
+    let made: Promise<string | null>
+    try {
+      made = this.deps.maker.make(slot, job.xPath, job.px)
+    } catch (e) {
+      made = Promise.reject(e)
+    }
+    made.then(
+      (url) => this.finish(slot, job, url, true),
+      () => this.finish(slot, job, null, false)
+    )
+  }
+
+  private giveUp(slot: number, job: Running): void {
+    if (job.over) return
+    job.over = true
+    this.running[slot] = null
+    try {
+      this.deps.maker.reset(slot)
+    } catch {
+      // The worker is replaced by the maker itself; nothing more to do here.
+    }
+    this.settleWaiters(job, null)
+    this.pump()
+  }
+
+  /** `answered`: Windows answered (a URL or "none"); false when the worker died. */
+  private finish(slot: number, job: Running, url: string | null, answered: boolean): void {
+    if (job.over) return // given up on: a late answer is never used
+    job.over = true
+    clearTimeout(job.timer)
+    this.running[slot] = null
+    const usable = this.deps.usable()
+    if (answered && usable) this.caches[job.size].set(job.key, url)
+    const onDisplay = job.folder === this.folder
+    if (job.size === 'large') {
+      this.settleWaiters(job, answered && usable && onDisplay ? url : null)
+    } else if (answered && usable && onDisplay) {
+      try {
+        this.deps.onMade({ ...job.item, folder: job.folder, url })
+      } catch {
+        // A failing listener must not stop the queue.
+      }
+    }
+    this.pump()
+  }
+}
+
+function keyOf(px: number, item: ThumbItem): string {
+  return `${px}|${item.path}|${item.size}|${item.modTime}`
+}
+
+function baseName(path: string): string {
+  return path.slice(path.lastIndexOf('/') + 1)
+}

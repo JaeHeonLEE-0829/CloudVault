@@ -1,0 +1,332 @@
+// The thumbnail scheduler (no Electron): fake maker whose every call can be answered from outside, fake timers.
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  THUMB_CACHE,
+  THUMB_CONCURRENCY,
+  THUMB_GIVE_UP_MS,
+  ThumbnailService,
+  thumbPx,
+  type ThumbDeps,
+  type ThumbMaker
+} from '../src/main/vault/thumbnails'
+import type { ThumbItem, ThumbResult } from '../src/shared/types'
+
+type Call = { slot: number; xPath: string; px: number; resolve: (v: string | null) => void; reject: (e: Error) => void }
+
+function setup(over: Partial<ThumbDeps> = {}) {
+  const calls: Call[] = []
+  const resets: number[] = []
+  const made: ThumbResult[] = []
+  const state = { usable: true }
+  const maker: ThumbMaker = {
+    make: (slot, xPath, px) =>
+      new Promise((resolve, reject) => {
+        calls.push({ slot, xPath, px, resolve, reject })
+      }),
+    reset: (slot) => {
+      resets.push(slot)
+    }
+  }
+  const svc = new ThumbnailService({
+    maker,
+    xPath: (p) => (p.includes(':') ? null : `X:\\${p.replace(/\//g, '\\')}`),
+    usable: () => state.usable,
+    onMade: (r) => made.push(r),
+    ...over
+  })
+  return { svc, calls, resets, made, state }
+}
+
+const item = (path: string, size = 10, modTime = 't1'): ThumbItem => ({ path, size, modTime })
+const flush = async (): Promise<void> => {
+  for (let i = 0; i < 5; i++) await Promise.resolve()
+}
+
+beforeEach(() => {
+  vi.useFakeTimers()
+})
+afterEach(() => {
+  vi.useRealTimers()
+})
+
+describe('thumbPx', () => {
+  it('is css × clamped scale, rounded', () => {
+    expect(thumbPx('small', 1.5)).toBe(48)
+    expect(thumbPx('large', 2)).toBe(512)
+    expect(thumbPx('small', NaN)).toBe(32)
+    expect(thumbPx('large', 10)).toBe(1024)
+    expect(thumbPx('small', 0.2)).toBe(32)
+  })
+  it('has the specified constants', () => {
+    expect(THUMB_CONCURRENCY).toBe(2)
+    expect(THUMB_GIVE_UP_MS).toBe(15_000)
+    expect(THUMB_CACHE).toEqual({ small: 4000, large: 100 })
+  })
+})
+
+describe('ThumbnailService', () => {
+  it('answers what is not a picture or video, or whose X: path is null, with null at once and never makes it', async () => {
+    const { svc, calls } = setup()
+    const r = svc.want('f', 1, [item('f/a.txt'), item('f/b:c.jpg'), item('f/c.exe')])
+    expect(r.map((x) => [x.path, x.url, x.folder])).toEqual([
+      ['f/a.txt', null, 'f'],
+      ['f/b:c.jpg', null, 'f'],
+      ['f/c.exe', null, 'f']
+    ])
+    await expect(svc.large('f', 1, item('f/a.txt'))).resolves.toBeNull()
+    await expect(svc.large('f', 1, item('f/b:c.jpg'))).resolves.toBeNull()
+    await flush()
+    expect(calls).toHaveLength(0)
+  })
+
+  it('makes at most two at a time, in the order asked', async () => {
+    const { svc, calls } = setup()
+    svc.want('f', 1, [1, 2, 3, 4, 5].map((n) => item(`f/${n}.jpg`)))
+    expect(calls.map((c) => c.xPath)).toEqual(['X:\\f\\1.jpg', 'X:\\f\\2.jpg'])
+    expect(calls.map((c) => c.slot)).toEqual([0, 1])
+    calls[1].resolve('data:2')
+    await flush()
+    expect(calls).toHaveLength(3)
+    expect(calls[2].xPath).toBe('X:\\f\\3.jpg')
+    expect(calls[2].slot).toBe(1)
+    calls[0].resolve('data:1')
+    await flush()
+    expect(calls).toHaveLength(4)
+    expect(calls[3].slot).toBe(0)
+    expect(calls.length - 2).toBeLessThanOrEqual(2)
+  })
+
+  it('a hover request is made before the waiting small ones, at 256 × scale', async () => {
+    const { svc, calls } = setup()
+    svc.want('f', 2, [1, 2, 3, 4].map((n) => item(`f/${n}.jpg`)))
+    const big = svc.large('f', 2, item('f/9.mp4'))
+    calls[0].resolve('data:1')
+    await flush()
+    expect(calls[2].xPath).toBe('X:\\f\\9.mp4')
+    expect(calls[2].px).toBe(512)
+    expect(calls[0].px).toBe(64)
+    calls[2].resolve('data:big')
+    await expect(big).resolves.toBe('data:big')
+  })
+
+  it('a newer hover request answers the waiting older one with null', async () => {
+    const { svc, calls } = setup()
+    svc.want('f', 1, [item('f/1.jpg'), item('f/2.jpg')])
+    const a = svc.large('f', 1, item('f/a.jpg'))
+    const b = svc.large('f', 1, item('f/b.jpg'))
+    await expect(a).resolves.toBeNull()
+    calls[0].resolve('x')
+    await flush()
+    expect(calls[2].xPath).toBe('X:\\f\\b.jpg')
+    calls[2].resolve('data:b')
+    await expect(b).resolves.toBe('data:b')
+  })
+
+  it('want() keeps only what it names: a waiting item not named again is never made', async () => {
+    const { svc, calls } = setup()
+    svc.want('f', 1, [1, 2, 3, 4].map((n) => item(`f/${n}.jpg`)))
+    svc.want('f', 1, [item('f/4.jpg'), item('f/5.jpg')])
+    calls[0].resolve('a')
+    calls[1].resolve('b')
+    await flush()
+    expect(calls.slice(2).map((c) => c.xPath)).toEqual(['X:\\f\\4.jpg', 'X:\\f\\5.jpg'])
+  })
+
+  it('does not queue a key that is already running', async () => {
+    const { svc, calls } = setup()
+    svc.want('f', 1, [item('f/1.jpg')])
+    svc.want('f', 1, [item('f/1.jpg')])
+    await flush()
+    expect(calls).toHaveLength(1)
+  })
+
+  it("a want for another folder drops the old folder's waiting requests (the hover one gets null); what was running is remembered but not sent", async () => {
+    const { svc, calls, made } = setup()
+    svc.want('f', 1, [1, 2, 3].map((n) => item(`f/${n}.jpg`)))
+    const hover = svc.large('f', 1, item('f/h.jpg'))
+    svc.want('g', 1, [])
+    await expect(hover).resolves.toBeNull()
+    calls[0].resolve('data:1')
+    calls[1].resolve('data:2')
+    await flush()
+    expect(calls).toHaveLength(2)
+    expect(made).toEqual([])
+    // remembered: answered at once when asked again
+    const r = svc.want('f', 1, [item('f/1.jpg')])
+    expect(r[0].url).toBe('data:1')
+  })
+
+  it('a large request for another folder also drops waiting work', async () => {
+    const { svc, calls } = setup()
+    svc.want('f', 1, [1, 2, 3].map((n) => item(`f/${n}.jpg`)))
+    void svc.large('g', 1, item('g/x.jpg'))
+    calls[0].resolve('a')
+    await flush()
+    expect(calls[2].xPath).toBe('X:\\g\\x.jpg')
+    expect(calls).toHaveLength(3)
+  })
+
+  it('onMade is sent for a small one of the folder on display only', async () => {
+    const { svc, calls, made } = setup()
+    svc.want('f', 1, [item('f/1.jpg'), item('f/2.jpg')])
+    svc.large('f', 1, item('f/3.jpg'))
+    calls[0].resolve('data:1')
+    await flush()
+    expect(made).toEqual([{ path: 'f/1.jpg', size: 10, modTime: 't1', folder: 'f', url: 'data:1' }])
+    calls[1].resolve('data:2')
+    await flush()
+    expect(made).toHaveLength(2)
+    calls[2].resolve('data:3')
+    await flush()
+    expect(made).toHaveLength(2)
+  })
+
+  it('gives up after 15 s: null, the slot reset, the next started; the late answer is ignored', async () => {
+    const { svc, calls, resets, made } = setup()
+    svc.want('f', 1, [item('f/1.jpg'), item('f/2.jpg'), item('f/3.jpg')])
+    const hover = svc.large('f', 1, item('f/h.jpg'))
+    expect(calls).toHaveLength(2)
+    await vi.advanceTimersByTimeAsync(14_999)
+    expect(resets).toEqual([])
+    await vi.advanceTimersByTimeAsync(1)
+    expect(resets.sort()).toEqual([0, 1])
+    // both slots restarted: hover first, then the third small
+    expect(calls).toHaveLength(4)
+    expect(calls[2].xPath).toBe('X:\\f\\h.jpg')
+    calls[0].resolve('late')
+    await flush()
+    expect(made).toEqual([])
+    expect(svc.want('f', 1, [item('f/1.jpg')])).toEqual([])
+    calls[2].resolve('data:h')
+    await expect(hover).resolves.toBe('data:h')
+  })
+
+  it('a given-up hover request answers null', async () => {
+    const { svc, calls } = setup()
+    const p = svc.large('f', 1, item('f/h.jpg'))
+    await vi.advanceTimersByTimeAsync(15_000)
+    await expect(p).resolves.toBeNull()
+    calls[0].resolve('late')
+    await flush()
+    expect(svc.want('f', 1, [item('f/h.jpg')])).toEqual([])
+  })
+
+  it('uses giveUpMs when given', async () => {
+    const { svc, resets } = setup({ giveUpMs: 100 })
+    void svc.large('f', 1, item('f/h.jpg'))
+    await vi.advanceTimersByTimeAsync(100)
+    expect(resets).toEqual([0])
+  })
+
+  it('answers from memory when path, size and modTime match; another modTime or scale makes it again', async () => {
+    const { svc, calls } = setup()
+    svc.want('f', 1, [item('f/1.jpg')])
+    calls[0].resolve('data:1')
+    await flush()
+    expect(svc.want('f', 1, [item('f/1.jpg')])[0].url).toBe('data:1')
+    expect(calls).toHaveLength(1)
+    expect(svc.want('f', 1, [item('f/1.jpg', 10, 't2')])).toEqual([])
+    expect(svc.want('f', 1, [item('f/1.jpg', 11, 't1')])).toEqual([])
+    expect(calls).toHaveLength(3)
+    calls[1].resolve('t2')
+    calls[2].resolve('s11')
+    await flush()
+    svc.want('f', 2, [item('f/1.jpg')])
+    expect(calls).toHaveLength(4)
+    expect(calls[3].px).toBe(64)
+    calls[3].resolve('d64')
+    await flush()
+    // a large one answers from memory at once
+    const big = svc.large('f', 1, item('f/1.jpg'))
+    expect(calls).toHaveLength(5)
+    calls[4].resolve('data:L')
+    await expect(big).resolves.toBe('data:L')
+    await expect(svc.large('f', 1, item('f/1.jpg'))).resolves.toBe('data:L')
+    expect(calls).toHaveLength(5)
+  })
+
+  it('remembers Windows\' "none" but not a give-up, a dead worker or an answer that came while X: was away', async () => {
+    const { svc, calls, state } = setup({ giveUpMs: 100 })
+    svc.want('f', 1, [item('f/none.mp4'), item('f/dead.jpg')])
+    calls[0].resolve(null)
+    calls[1].reject(new Error('worker died'))
+    await flush()
+    expect(svc.want('f', 1, [item('f/none.mp4')])).toEqual([
+      { path: 'f/none.mp4', size: 10, modTime: 't1', folder: 'f', url: null }
+    ])
+    expect(svc.want('f', 1, [item('f/dead.jpg')])).toEqual([])
+    expect(calls).toHaveLength(3)
+    // give-up
+    await vi.advanceTimersByTimeAsync(100)
+    expect(svc.want('f', 1, [item('f/dead.jpg')])).toEqual([])
+    expect(calls).toHaveLength(4)
+    // an answer that comes while X: is away
+    calls[3].resolve(null)
+    await flush()
+    svc.want('f', 1, [item('f/away.jpg')])
+    const c = calls[calls.length - 1]
+    state.usable = false
+    c.resolve('data:away')
+    await flush()
+    state.usable = true
+    expect(svc.want('f', 1, [item('f/away.jpg')])).toEqual([])
+  })
+
+  it('nothing is made while X: is not usable; when it goes away what waits is dropped', async () => {
+    const { svc, calls, state } = setup()
+    state.usable = false
+    expect(svc.want('f', 1, [item('f/1.jpg')])).toEqual([])
+    await expect(svc.large('f', 1, item('f/2.jpg'))).resolves.toBeNull()
+    expect(calls).toHaveLength(0)
+    state.usable = true
+    svc.want('f', 1, [1, 2, 3, 4].map((n) => item(`f/${n}.jpg`)))
+    const hover = svc.large('f', 1, item('f/h.jpg'))
+    expect(calls).toHaveLength(2)
+    state.usable = false
+    calls[0].resolve('a')
+    await flush()
+    await expect(hover).resolves.toBeNull()
+    state.usable = true
+    calls[1].resolve('b')
+    await flush()
+    expect(calls).toHaveLength(2)
+  })
+
+  it('memory keeps the most recently used', async () => {
+    const { svc, calls } = setup({ cache: { small: 2, large: 1 } })
+    for (const n of [1, 2]) {
+      svc.want('f', 1, [item(`f/${n}.jpg`)])
+      calls[calls.length - 1].resolve(`d${n}`)
+      await flush()
+    }
+    expect(svc.want('f', 1, [item('f/1.jpg')])[0].url).toBe('d1') // 1 is now the newest
+    svc.want('f', 1, [item('f/3.jpg')])
+    calls[calls.length - 1].resolve('d3')
+    await flush()
+    expect(svc.want('f', 1, [item('f/1.jpg')])[0].url).toBe('d1')
+    expect(svc.want('f', 1, [item('f/2.jpg')])).toEqual([]) // evicted
+    // large has its own capacity
+    const a = svc.large('f', 1, item('f/a.jpg'))
+    calls[calls.length - 1].resolve('A')
+    await a
+    const b = svc.large('f', 1, item('f/b.jpg'))
+    calls[calls.length - 1].resolve('B')
+    await b
+    const n = calls.length
+    await expect(svc.large('f', 1, item('f/b.jpg'))).resolves.toBe('B')
+    void svc.large('f', 1, item('f/a.jpg'))
+    expect(calls).toHaveLength(n + 1)
+  })
+
+  it('dropAll answers the waiting hover with null and starts nothing new', async () => {
+    const { svc, calls } = setup()
+    svc.want('f', 1, [1, 2, 3].map((n) => item(`f/${n}.jpg`)))
+    const hover = svc.large('f', 1, item('f/h.jpg'))
+    svc.dropAll()
+    await expect(hover).resolves.toBeNull()
+    calls[0].resolve('a')
+    calls[1].resolve('b')
+    await flush()
+    expect(calls).toHaveLength(2)
+  })
+})

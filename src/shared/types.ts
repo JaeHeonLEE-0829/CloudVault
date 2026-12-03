@@ -403,6 +403,11 @@ export type UploadView = {
   startFolder: string
 }
 
+/** One file the vault screen wants a thumbnail of (the key of a made one is its path, size and modTime). */
+export type ThumbItem = { path: string; size: number; modTime: string }
+/** The answer for a ThumbItem in `folder`: a PNG data URL, or null when it has no thumbnail. */
+export type ThumbResult = ThumbItem & { folder: string; url: string | null }
+
 export type Result<T = void> = { ok: true; value: T } | { ok: false; error: string }
 
 /** channel -> [argument, return value]. Every call resolves to Result<return>. */
