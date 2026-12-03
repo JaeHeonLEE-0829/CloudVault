@@ -19,6 +19,7 @@ import type { Live } from '../useLive'
 import {
   Badge,
   Button,
+  Choice,
   Empty,
   ErrorText,
   FileIcon,
@@ -38,8 +39,9 @@ import {
 import { ManyDeleteDialog, NewFolderBox, MoveDialog, RenameDialog } from './BrowserDialogs'
 import { HOVER_MS, itemsLabel, listFocusAction, listScrollTarget, partialMoveLine, pickedLine, previewPlace, thumbCss, thumbKey } from './browserView'
 import { useThumbnails } from './useThumbnails'
-import { useUiPrefs } from '../uiPrefs'
-import { LIST_FONT_PX, PREVIEW_PX } from '../../../shared/uiPrefs'
+import { setUiPrefs, useUiPrefs } from '../uiPrefs'
+import { BrowserGrid, GridTile } from './BrowserGrid'
+import { ICON_SIZE_PX, LIST_FONT_PX, PREVIEW_PX } from '../../../shared/uiPrefs'
 import { menuFor, keyAction, uploadMenu, type MenuAction } from './browserMenu'
 import {
   NO_SELECTION,
@@ -638,10 +640,13 @@ function Browser({
   const visibleRows = useMemo(() => entries.slice(range[0], range[1]), [entries, range])
   const ui = useUiPrefs()
   const previewCss = PREVIEW_PX[ui.preview]
+  const iconView = ui.view === 'icons'
+  const tile = iconView ? ICON_SIZE_PX[ui.iconSize] : undefined
   const { small, large } = useThumbnails({
     folder: path,
     visible: visibleRows,
-    enabled: !hidden && active && xdrive?.mounted === true
+    enabled: !hidden && active && xdrive?.mounted === true,
+    ...(tile === undefined ? {} : { tile })
   })
   const [preview, setPreview] = useState<{ url: string; left: number; top: number } | null>(null)
   const hover = useRef<{ path: string | null; timer: ReturnType<typeof setTimeout> | null; x: number; y: number }>({
@@ -899,7 +904,7 @@ function Browser({
   }
 
   const onBodyClick = (e: MouseEvent): void => {
-    if (!(e.target as Element).closest('.browser-row, button')) setSelection(NO_SELECTION)
+    if (!(e.target as Element).closest('.browser-row, .grid-tile, button')) setSelection(NO_SELECTION)
   }
 
   const onListKey = (e: KeyboardEvent): void => {
@@ -986,6 +991,28 @@ function Browser({
     }
   }
 
+  // What a row and a tile do alike: pick, open, menu and the hover preview.
+  const entryHandlers = (entry: DirEntry, thumb: string | null) => ({
+    onClick: (e: MouseEvent) =>
+      setSelection((s) => clickSelect(s, order, entry.path, { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey })),
+    onDoubleClick: () => void openEntry(entry),
+    onContextMenu: (e: MouseEvent) => onRowContext(e, entry),
+    onMouseEnter: thumb === null ? undefined : (e: MouseEvent) => startHover(entry, e.clientX, e.clientY),
+    onMouseMove:
+      thumb === null
+        ? undefined
+        : (e: MouseEvent) => {
+            hover.current.x = e.clientX
+            hover.current.y = e.clientY
+          },
+    onMouseLeave: thumb === null ? undefined : hidePreview
+  })
+
+  const renderTile = (entry: DirEntry) => {
+    const thumb = entry.isDir ? null : (small.get(thumbKey(entry, thumbCss(tile))) ?? null)
+    return <GridTile entry={entry} thumb={thumb} picked={selection.picked.has(entry.path)} handlers={entryHandlers(entry, thumb)} />
+  }
+
   const renderRow = (entry: DirEntry) => {
     const busyHere = downloading && download?.path === entry.path
     const preparingHere = preparing === entry.path
@@ -996,14 +1023,7 @@ function Browser({
         className={cx('browser-row', isPicked && 'is-selected')}
         role="option"
         aria-selected={isPicked}
-        onClick={(e) =>
-          setSelection((s) => clickSelect(s, order, entry.path, { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey }))
-        }
-        onDoubleClick={() => void openEntry(entry)}
-        onContextMenu={(e) => onRowContext(e, entry)}
-        onMouseEnter={thumb === null ? undefined : (e) => startHover(entry, e.clientX, e.clientY)}
-        onMouseMove={thumb === null ? undefined : (e) => { hover.current.x = e.clientX; hover.current.y = e.clientY }}
-        onMouseLeave={thumb === null ? undefined : hidePreview}
+        {...entryHandlers(entry, thumb)}
       >
         <span className={cx('browser-name', entry.isDir && 'is-dir')} title={entry.name}>
           <span className="browser-icon">
@@ -1079,6 +1099,15 @@ function Browser({
               </Button>
             )}
             {trashStatus?.available === false && <span className="muted small">{trashStatus.reason}</span>}
+            <Choice
+              label="보기 방식"
+              value={ui.view}
+              choices={[
+                { value: 'list', label: '목록' },
+                { value: 'icons', label: '큰 아이콘' }
+              ]}
+              onChange={(view) => void setUiPrefs({ view })}
+            />
           </div>
         </div>
 
@@ -1142,12 +1171,14 @@ function Browser({
           {listing.status === 'loaded' && <span className="muted">{formatCount(entries.length)}개 항목</span>}
         </div>
 
-        <div className="browser-row browser-header" aria-hidden="true">
-          <span>이름</span>
-          <span className="browser-size">크기</span>
-          <span className="browser-date">수정한 날짜</span>
-          <span className="browser-action" />
-        </div>
+        {!iconView && (
+          <div className="browser-row browser-header" aria-hidden="true">
+            <span>이름</span>
+            <span className="browser-size">크기</span>
+            <span className="browser-date">수정한 날짜</span>
+            <span className="browser-action" />
+          </div>
+        )}
 
         <div
           ref={listBox}
@@ -1173,7 +1204,16 @@ function Browser({
           {listing.status === 'loaded' && entries.length === 0 && (
             <Empty>이 폴더는 비어 있습니다. 파일이나 폴더를 여기로 끌어다 놓으면 올라갑니다.</Empty>
           )}
-          {listing.status === 'loaded' && entries.length > 0 && (
+          {listing.status === 'loaded' && entries.length > 0 && iconView && (
+            <BrowserGrid
+              entries={entries}
+              iconPx={ICON_SIZE_PX[ui.iconSize]}
+              resetKey={path}
+              onRange={onRange}
+              renderTile={renderTile}
+            />
+          )}
+          {listing.status === 'loaded' && entries.length > 0 && !iconView && (
             <VirtualList
               key={path}
               className="browser-list"
