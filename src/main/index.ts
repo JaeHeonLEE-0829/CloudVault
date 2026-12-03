@@ -45,6 +45,9 @@ import { preparedNote, prepareUploadPaths } from './upload/uploadPaths'
 import { UploadRequests, type UploadRequest } from './upload/requests'
 import { listFailed, mkdirFailed } from './upload/pickerErrors'
 import { XDriveWatcher } from './vault/xdrive'
+import { ThumbnailService } from './vault/thumbnails'
+import { createThumbWorkers } from './thumbWorkers'
+import { xPathOf } from '../shared/vaultNames'
 import {
   cacheDirs,
   QuarantineError,
@@ -78,6 +81,7 @@ import { pickerPlaceChanged, placePickerWindow, PICKER_WINDOW } from './pickerWi
 import { INBOX_DIR } from '../shared/shellContract'
 import type {
   Api,
+  ThumbItem,
   Events,
   FastSettings,
   MountState,
@@ -145,6 +149,9 @@ let backup: LocalBackup
 let quitting = false
 let blockerId: number | undefined
 let xdrive: XDriveWatcher
+/** Windows thumbnails of the vault screen: made in two hidden worker windows. */
+let thumbWorkers: ReturnType<typeof createThumbWorkers> | undefined
+let thumbs: ThumbnailService | undefined
 /** What the app deleted from the vault lately, and the folder restore that was cut short (deleted.json). */
 let deletedLog: DeletedLog
 /** Restores one thing at a time out of the Google Drive trash. */
@@ -334,12 +341,12 @@ function saveSettings(): void {
 
 /**
  * To the main and the transfer window; 'app:navigate' only to the main window (the transfer window has no screens);
- * 'upload:changed' only to the picker window of that request. A window that is closing is skipped, and nothing throws
+ * 'vault:thumbnail' only to the main window; 'upload:changed' only to the picker window of that request. A window that is closing is skipped, and nothing throws
  * out of here: listeners of the queues call this.
  */
 function send<K extends keyof Events>(event: K, payload: Events[K]): void {
   const targets =
-    event === 'app:navigate'
+    event === 'app:navigate' || event === 'vault:thumbnail'
       ? [win]
       : event === 'upload:changed'
         ? [pickers.get((payload as Events['upload:changed']).id)?.win]
@@ -363,6 +370,8 @@ const QUIET_CHANNELS: readonly string[] = [
   'vault:pendingDeletes',
   'vault:listFolders',
   'vault:menu',
+  'vault:wantThumbnails',
+  'vault:largeThumbnail',
   'vault:unmountCheck',
   'trash:status',
   'trash:recent',
@@ -376,6 +385,22 @@ function enqueueUploadChecked(localPaths: unknown, vaultFolder: unknown): { coun
   if (!isVaultPath(vaultFolder)) throw new Error(BAD_VAULT_PATH)
   transferQueue.enqueueUpload(checkedPaths, vaultFolder)
   return { count: checkedPaths.length, state: transferQueue.state }
+}
+
+/** A thumbnail request item: a vault path below the top, a finite size >= 0, a modTime of at most 64 characters. */
+function thumbItemOk(it: unknown): it is ThumbItem {
+  const t = it as ThumbItem | null | undefined
+  return (
+    !!t &&
+    typeof t.path === 'string' &&
+    t.path !== '' &&
+    isVaultPath(t.path) &&
+    typeof t.size === 'number' &&
+    Number.isFinite(t.size) &&
+    t.size >= 0 &&
+    typeof t.modTime === 'string' &&
+    t.modTime.length <= 64
+  )
 }
 
 function handle<K extends keyof Api>(channel: K, fn: (arg: Api[K][0]) => Promise<Api[K][1]> | Api[K][1]): void {
@@ -1101,6 +1126,8 @@ function registerIpc(): void {
     // Once the drive is gone rclone can no longer be asked for its queue: the watcher keeps for the next start the
     // count of its last look while mounted, so that look is taken now (a file closed a moment ago is counted).
     await lookAtDriveNow()
+    thumbs?.dropAll()
+    thumbWorkers?.closeAll()
     await vault.unmount(daemon.rc, settings.mountPoint)
     driveWanted = false
     // The watcher learns now, not at its next look, that the drive is gone, and shows what was left behind.
@@ -1339,6 +1366,18 @@ function registerIpc(): void {
     if ('refused' in target) throw new Error(target.refused)
     const why = await shell.openPath(target.xPath)
     if (why) throw new Error(openFailed(why))
+  })
+  handle('vault:wantThumbnails', (a) => {
+    if (!thumbs || !isVaultPath(a?.folder) || !Array.isArray(a.items)) return []
+    const items: ThumbItem[] = []
+    for (const it of a.items.slice(0, 200)) {
+      if (thumbItemOk(it)) items.push({ path: it.path, size: it.size, modTime: it.modTime })
+    }
+    return thumbs.want(a.folder, a.scale, items)
+  })
+  handle('vault:largeThumbnail', (a) => {
+    if (!thumbs || !isVaultPath(a?.folder) || !thumbItemOk(a.item)) return null
+    return thumbs.large(a.folder, a.scale, { path: a.item.path, size: a.item.size, modTime: a.item.modTime })
   })
   handle('vault:menu', (a) => {
     const items = a?.items
@@ -1821,6 +1860,8 @@ function applyTransferLimits(retry = true): void {
 }
 
 async function shutdown(): Promise<void> {
+  thumbs?.dropAll()
+  thumbWorkers?.closeAll()
   // The picker windows and their requests are not work under way: they simply go (spec 7).
   try {
     for (const id of [...pickers.keys()]) closePicker(id)
@@ -1890,12 +1931,20 @@ async function boot(): Promise<void> {
   })
   xdrive.on('update', (s) => {
     send('xdrive:update', s)
+    if (!s.mounted) thumbs?.dropAll()
     try {
       keepAwakeForXDrive(xdrive.active())
       autoShowTransfers()
     } catch {
       /* a listener's failure must not reach the watcher, nor the connect that told it about interrupted copies */
     }
+  })
+  thumbWorkers = createThumbWorkers({ preload: path.join(__dirname, '../preload/index.js') })
+  thumbs = new ThumbnailService({
+    maker: thumbWorkers,
+    xPath: (p) => xPathOf(settings.mountPoint, p),
+    usable: () => xdrive.state.mounted,
+    onMade: (r) => send('vault:thumbnail', r)
   })
   pendingDeletes.on('update', (e) => send('vault:deletes', e))
   // Made here, before any channel is registered or any window opens: no call can come before them.

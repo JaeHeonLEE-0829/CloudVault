@@ -529,6 +529,10 @@ export type Api = {
   'vault:pickUpload': [{ kind: 'files' | 'folders'; vaultFolder: string }, { count: number; state: TransferState } | null]
   /** Pops a native menu; resolves with the chosen item's id, or `null` when it closed without a choice. */
   'vault:menu': [{ items: MenuChoice[]; x?: number; y?: number }, string | null]
+  /** The rows in view that may have thumbnails: answers those known now; the rest come as 'vault:thumbnail'. */
+  'vault:wantThumbnails': [{ folder: string; scale: number; items: ThumbItem[] }, ThumbResult[]]
+  /** The hover (large) thumbnail of one item; `null`: none. */
+  'vault:largeThumbnail': [{ folder: string; scale: number; item: ThumbItem }, string | null]
 }
 
 export type Events = {
@@ -546,4 +550,6 @@ export type Events = {
   'app:navigate': { screen: 'setup' | 'migration' | 'verify' | 'vault' | 'transfers' | 'mega' }
   /** The request's state changed (rclone is ready, a sign-in ran out): read upload:get again. Only to its picker window. */
   'upload:changed': { id: string }
+  /** A small thumbnail made for the folder on display. Only to the main window. */
+  'vault:thumbnail': ThumbResult
 }
