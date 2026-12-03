@@ -5,7 +5,7 @@
 // Deletes exist only as buildVaultDeleteFile / buildVaultPurge: one path inside the vault remote, never its root.
 // Restores from the Drive trash exist only as buildTrashRestoreFile / buildTrashRestoreDir: into the vault folder of the wrapped Drive remote,
 // by a destination string rclone has never seen (a per-use `description=<nonce>`): a string it has seen may still lead to a folder
-// that has since gone to the trash (spec 2.1). freshVaultFs names a vault folder the same way.
+// that has since gone to the trash (spec 2.1). freshVaultFs names a vault folder the same way, freshVaultTopFs the top of the vault.
 import path from 'node:path'
 import { isVaultPath } from '../transfer/paths'
 
@@ -309,14 +309,27 @@ export function buildEncode(o: { vaultRemote: string; paths: string[] }): RcComm
   return { path: 'backend/command', params: { command: 'encode', fs: `${vaultRemote}:`, arg } }
 }
 
-/** A folder of the vault as an fs string rclone has not seen before (spec 2.1). '' is the top of the vault, which keeps its plain string. */
-export function freshVaultFs(o: TrashSource & { path: string; nonce: string }): string {
+/**
+ * The top of the vault as an fs string rclone has not seen before (spec 2.1): read-only use, by a picker window that
+ * must not show folders put in the trash or renamed since the app started (spec 5, one string per window).
+ */
+export function freshVaultTopFs(o: TrashSource & { nonce: string }): string {
   const g = trashGuard(o)
   const nonce = nonceOf(o.nonce)
   // The vault folder goes inside the quoted value, where a '"' would end it.
   if (g.vaultFolder.includes('"')) throw new ProtectedRemoteError(`not a vault folder to quote: ${JSON.stringify(g.vaultFolder)}`)
-  if (o.path === '') return `${g.vaultRemote}:`
-  return `${g.vaultRemote},remote="${g.driveRemote},description=${nonce}:${g.vaultFolder}":${innerPath(o.path, 'path')}`
+  return `${g.vaultRemote},remote="${g.driveRemote},description=${nonce}:${g.vaultFolder}":`
+}
+
+/**
+ * A folder of the vault as an fs string rclone has not seen before (spec 2.1): freshVaultTopFs's string with the folder
+ * after it. '' is the top of the vault, which keeps its plain string here (all but the picker windows use this).
+ */
+export function freshVaultFs(o: TrashSource & { path: string; nonce: string }): string {
+  // Checks everything first, so a bad config or nonce is refused for the top as well.
+  const top = freshVaultTopFs(o)
+  if (o.path === '') return `${o.vaultRemote}:`
+  return top + innerPath(o.path, 'path')
 }
 
 /** The destination of a restore: the encrypted path inside the vault folder, by a string rclone has not seen before, copied inside Google. */

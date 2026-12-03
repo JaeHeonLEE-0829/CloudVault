@@ -3098,4 +3098,35 @@ describe('transfer queue', () => {
     expect(copies(from)).toEqual([[path.join(tmp, 'pc-fresh-plain'), 'gcrypt:fresh2']])
     expect(await vaultEntries('fresh2')).toEqual(['d.txt'])
   }, 60000)
+
+  it('queues nothing when its state can not be saved, so that trying again queues the drop once', async () => {
+    const dir = path.join(tmp, 'q-atomic')
+    const { q, notified } = newQueue('q-atomic', { statePath: path.join(dir, 'state.json') })
+    q.start()
+    const [first] = q.enqueueUpload([put(path.join(tmp, 'pc-atomic', 'a.txt'), 'alpha')], 'atomic')
+    expect((await settled(q, first.id)).status).toBe('done')
+    const before = structuredClone(q.state.batches)
+    const second = put(path.join(tmp, 'pc-atomic', 'b.txt'), 'beta')
+
+    // The state's folder turns into a file: the save fails, as with a state file that can not be written.
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.writeFileSync(dir, '')
+    try {
+      expect(() => q.enqueueUpload([second], 'atomic')).toThrow()
+      // Exactly what this call added is taken out again; the batch before it stays.
+      expect(q.state.batches).toEqual(before)
+    } finally {
+      fs.rmSync(dir, { force: true })
+    }
+
+    // Writable again: the next try queues it, once.
+    const again = q.enqueueUpload([second], 'atomic')
+    expect(again).toHaveLength(1)
+    expect((await settled(q, again[0].id)).status).toBe('done')
+    expect(q.state.batches.map((b) => b.id)).toEqual([first.id, again[0].id])
+    expect(notified.map((b) => b.id)).toEqual([first.id, again[0].id])
+    const saved = JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8')) as TransferState
+    expect(saved.batches.map((b) => b.id)).toEqual([first.id, again[0].id])
+    expect(await vaultEntries('atomic')).toEqual(['a.txt', 'b.txt'])
+  }, 60000)
 })

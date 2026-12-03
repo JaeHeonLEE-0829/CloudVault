@@ -18,7 +18,7 @@ import { appendFileSync, mkdirSync, readdirSync, readFileSync, statfsSync, write
 import path from 'node:path'
 import { RcloneDaemon } from './rclone/daemon'
 import { sleep } from './rclone/client'
-import { freshVaultFs, joinFs } from './rclone/commands'
+import { freshVaultFs, freshVaultTopFs, joinFs } from './rclone/commands'
 import { classifyError, isTransient, MigrationQueue, type FastRunner } from './migration/queue'
 import { BIG_FILE_MIN, runFast } from './migration/fast'
 import { MegaCmd } from './megacmd'
@@ -118,7 +118,10 @@ const requests = new UploadRequests()
 /** An '올릴 곳 고르기' window (spec 5) and what the main process keeps for it besides its request. */
 type Picker = {
   win: BrowserWindow
-  /** The fresh vault fs string its folder tree is read through: made at the first use, one per window (spec 5). */
+  /**
+   * The fs string of the top of the vault its folder tree is read through (sub-folders as `remote`): one rclone has not
+   * seen before, made at the first use, one per window (spec 5). See pickerFs.
+   */
   fs?: Promise<string>
   /** How much its request holds: counted in the background from the first ask. */
   size?: { files: number; bytes: number } | 'counting' | null
@@ -677,9 +680,22 @@ function waitingPicker(id: unknown): { req: UploadRequest; picker: Picker } {
   return { req, picker }
 }
 
-/** The picker's fresh vault fs string (folderFs at the top): made at its first use, then kept for the window's life. */
+/**
+ * The picker's own fs string for the top of the vault (spec 5): one rclone has not seen before, so that a folder put in
+ * the trash or renamed since the app started (or a deleted lastUploadFolder) does not show from rclone's caches. Made
+ * at its first use, then kept for the window's life: each new string costs rclone about 57 KB until it quits. When the
+ * vault is not a crypt over a Drive folder, the plain string, as folderFs falls back.
+ */
 function pickerFs(picker: Picker): Promise<string> {
-  picker.fs ??= folderFs().then((fsOf) => fsOf(''))
+  picker.fs ??= (async (): Promise<string> => {
+    try {
+      const src = await trashSource(daemon.rc, settings.vaultRemote)
+      // The one nonce maker of the process, as for the batches and the delete dialogs.
+      return freshVaultTopFs({ ...src, nonce: freshNonce() })
+    } catch {
+      return `${settings.vaultRemote}:`
+    }
+  })()
   return picker.fs
 }
 
@@ -769,12 +785,14 @@ function registerUploadIpc(): void {
     if (!dump[settings.vaultRemote] || !dump[settings.driveRemote]?.token) throw new Error(SETUP_UNFINISHED)
     // Quitting may have begun while the configuration was read: nothing is queued then (spec 7).
     if (quitting) throw new Error(QUITTING)
-    // Taken before it is queued: a second press can not queue it again.
-    const req = typeof a.id === 'string' ? requests.take(a.id) : undefined
+    const req = typeof a.id === 'string' ? requests.get(a.id) : undefined
     if (!req) throw new Error(REQUEST_ENDED)
-    // Only the paths the main process holds are uploaded, never any from the window (spec 4).
+    // Only the paths the main process holds are uploaded, never any from the window (spec 4). Nothing is awaited from
+    // here to the drop, so a second press finds the request gone; an enqueue that throws (a state file that can not be
+    // saved) leaves it, and the window, for another try (spec 5).
+    if (req.paths.length > 0) transferQueue.enqueueUpload(req.paths, a.vaultFolder)
+    requests.drop(req.id)
     if (req.paths.length > 0) {
-      transferQueue.enqueueUpload(req.paths, a.vaultFolder)
       const others = req.paths.length - 1
       appLog(`우클릭 올리기 확인: ${path.win32.basename(req.paths[0])}${others > 0 ? ` 외 ${others}개` : ''}`)
       try {

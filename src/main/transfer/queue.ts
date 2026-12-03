@@ -293,11 +293,20 @@ export class TransferQueue extends EventEmitter {
     clearTimeout(timer)
   }
 
-  /** Batches are formed by formBatches (one per drop, paired names apart); this queues them. */
+  /**
+   * Batches are formed by formBatches (one per drop, paired names apart); this queues them. All or nothing: when the
+   * state can not be saved, exactly these batches are taken out again before the error goes on, and no lane is woken,
+   * so nothing of the call runs and trying again can not queue it twice.
+   */
   private enqueue(direction: TransferDirection, sources: string[], target: string, nameOf: (p: string) => string): TransferBatch[] {
     const batches = formBatches(direction, sources, target, nameOf, Date.now(), randomUUID)
     this.state.batches.push(...batches)
-    this.changed()
+    this.changed(() => {
+      for (const b of batches) {
+        const i = this.state.batches.indexOf(b)
+        if (i >= 0) this.state.batches.splice(i, 1)
+      }
+    })
     this.wakeLanes()
     return batches
   }
@@ -314,9 +323,17 @@ export class TransferQueue extends EventEmitter {
     return this.stopping || this.state.paused || !!this.state.blocked[batch.direction] || this.cancelling.has(batch.id)
   }
 
-  /** A status change: saved at once and shown. A failure here ends the run; the lane survives it. */
-  private changed(): void {
-    saveTransferState(this.deps.statePath, this.state)
+  /**
+   * A status change: saved at once and shown. A failure here ends the run; the lane survives it. `undoUnsaved` runs
+   * when the save fails, before the error goes on (nothing has been shown of the change then).
+   */
+  private changed(undoUnsaved?: () => void): void {
+    try {
+      saveTransferState(this.deps.statePath, this.state)
+    } catch (e) {
+      undoUnsaved?.()
+      throw e
+    }
     this.savedAt = Date.now()
     this.emit('update', this.state)
   }

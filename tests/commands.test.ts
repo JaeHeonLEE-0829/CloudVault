@@ -12,6 +12,7 @@ import {
   buildVaultPurge,
   computeProtected,
   freshVaultFs,
+  freshVaultTopFs,
   ProtectedRemoteError,
   remoteOf,
   trashViewFs
@@ -247,6 +248,26 @@ describe('trash restore commands', () => {
     expect(fresh({ vaultFolder: 'va"ult' })).toThrow(ProtectedRemoteError)
     expect(fresh({ vaultFolder: 'va"ult', path: '' })).toThrow(ProtectedRemoteError)
   })
+  it("names the top of the vault by a string rclone has not seen before (a picker window's own)", () => {
+    expect(freshVaultTopFs({ ...src, nonce: 'cv-1' })).toBe('gcrypt,remote="gdrive,description=cv-1:vault":')
+    // freshVaultFs names a folder by the same string, the folder after it.
+    expect(freshVaultFs({ ...src, path: '사진/여행', nonce: 'cv-1' })).toBe(freshVaultTopFs({ ...src, nonce: 'cv-1' }) + '사진/여행')
+    expect(freshVaultTopFs({ ...src, vaultRemote: 'my crypt', driveRemote: 'g.d+1@x', vaultFolder: 'a/b', nonce: 'x' })).toBe(
+      'my crypt,remote="g.d+1@x,description=x:a/b":'
+    )
+    const top = (o: object) => () => freshVaultTopFs({ ...src, nonce: 'cv-1', ...o })
+    for (const bad of ['a,b', 'a"b', 'a:b', 'a/b', 'a\\b', 'a b', '', 'a'.repeat(41), "a'b", 'a=b', 'a_b', undefined, 7]) {
+      expect(top({ nonce: bad })).toThrow(ProtectedRemoteError)
+    }
+    for (const bad of ['', 'C', 'g,x', 'g"x', 'g:x', 'g/x', 'g\\x', ' gdrive', '-g']) {
+      expect(top({ driveRemote: bad })).toThrow(ProtectedRemoteError)
+      expect(top({ vaultRemote: bad })).toThrow(ProtectedRemoteError)
+    }
+    expect(top({ driveRemote: 'gcrypt' })).toThrow(ProtectedRemoteError) // the two remotes must differ
+    for (const bad of ['', '..', 'a/../b', '/a', 'a\\b']) expect(top({ vaultFolder: bad })).toThrow(ProtectedRemoteError)
+    // The vault folder sits inside the quoted value: a '"' there would end it.
+    expect(top({ vaultFolder: 'va"ult' })).toThrow(ProtectedRemoteError)
+  })
   it('refuses anything that could reach outside the vault folder or break the fs string', () => {
     const file = (o: object) => () => buildTrashRestoreFile({ ...src, fileId: ID, encPath: 'aaa', nonce: 'cv-1', protectedRemotes: ['mega'], ...o })
     const dir = (o: object) => () => buildTrashRestoreDir({ ...src, dirId: ID, encPath: 'aaa', nonce: 'cv-1', protectedRemotes: ['mega'], ...o })
@@ -308,6 +329,7 @@ describe('trash restore commands', () => {
     expect(() => buildTrashRestoreDir({ ...same, dirId: ID, encPath: 'aaa', nonce: 'cv-1', protectedRemotes: [] })).toThrow(ProtectedRemoteError)
     expect(() => trashViewFs({ ...same, dirId: ID, trashed: false })).toThrow(ProtectedRemoteError)
     expect(() => freshVaultFs({ ...same, path: 'a', nonce: 'cv-1' })).toThrow(ProtectedRemoteError)
+    expect(() => freshVaultTopFs({ ...same, nonce: 'cv-1' })).toThrow(ProtectedRemoteError)
     for (const bad of ['C', 'g,x']) {
       expect(() => buildTrashRestoreFile({ ...src, vaultRemote: bad, fileId: ID, encPath: 'aaa', nonce: 'cv-1', protectedRemotes: [] })).toThrow(ProtectedRemoteError)
       expect(() => buildTrashRestoreDir({ ...src, vaultRemote: bad, dirId: ID, encPath: 'aaa', nonce: 'cv-1', protectedRemotes: [] })).toThrow(ProtectedRemoteError)
