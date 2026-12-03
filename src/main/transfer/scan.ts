@@ -423,7 +423,7 @@ export function cryptcheckChecker(rc: RcCaller, tmpDir: string, opts: { pollMs?:
         })
         const wanted = new Set(run.map((p) => p.local))
         const seen = new Set<string>()
-        const readStatus = statusReader(rc, job, 1)
+        const readStatus = statusReader(rc, job)
         let st: JobStatus
         let result: string | undefined
         for (;;) {
@@ -432,7 +432,7 @@ export function cryptcheckChecker(rc: RcCaller, tmpDir: string, opts: { pollMs?:
             await stopJob(rc, job, { waitMs: STOP_WAIT_MS, pollMs: 100 })
             throw new Error(STOPPED)
           }
-          // The first failed read throws (maxFailures 1), so 'retry' is not given yet.
+          // A failed read is 'retry' (read again after the next interval); the 5th in a row throws. 'gone' is never tolerated.
           const read = await readStatus()
           // rclone was started again: it does not have the job, or numbered it for another process.
           if (read === 'gone') throw new Error(RESTARTED)
@@ -446,8 +446,8 @@ export function cryptcheckChecker(rc: RcCaller, tmpDir: string, opts: { pollMs?:
             if (st.finished) break
           }
           // The next read comes after pollMs, but a stop is noticed within STOP_LOOK_MS.
-          const next = Date.now() + pollMs
-          while (Date.now() < next && !shouldStop?.()) await sleep(Math.min(STOP_LOOK_MS, next - Date.now()))
+          const next = performance.now() + pollMs
+          while (performance.now() < next && !shouldStop?.()) await sleep(Math.min(STOP_LOOK_MS, next - performance.now()))
         }
         // cryptcheck also exits with an error when it finds differences; only a missing result means it did not run.
         if (result === undefined) {

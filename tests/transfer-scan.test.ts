@@ -910,4 +910,67 @@ describe('content check', () => {
     expect(commands).toBe(1)
     expect(fs.readdirSync(tmpDir)).toEqual([])
   }, 60000)
+
+  describe('failed status reads', () => {
+    const setupT = async (name: string) => {
+      const dir = path.join(tmp, name)
+      put(path.join(dir, 'x.txt'), 'x marks', OLD)
+      await inVault(`${name}/x.txt`, 'x marks')
+      const tmpDir = path.join(tmp, `${name}-tmp`)
+      fs.mkdirSync(tmpDir)
+      return { dir, tmpDir }
+    }
+    const pair = [{ local: 'x.txt', vault: 'x.txt', size: 7 }]
+    /** An rc whose first `n` job/status reads fail. */
+    const failFirst = (n: number) => {
+      let failed = 0
+      const rc = (async (p: string, params?: Record<string, unknown>) => {
+        if (p === 'job/status' && failed < n) {
+          failed++
+          throw new Error(`status read ${failed} failed`)
+        }
+        return daemon.rc(p, params)
+      }) as RcCaller
+      return rc
+    }
+
+    it('a content check survives 4 failed status reads in a row', async () => {
+      const { dir, tmpDir } = await setupT('t30')
+      const plain = await cryptcheckChecker(daemon.rc, tmpDir, { pollMs: 20 })(dir, 'gcrypt:t30', pair)
+
+      const same = await cryptcheckChecker(failFirst(4), tmpDir, { pollMs: 20 })(dir, 'gcrypt:t30', pair)
+
+      expect(same).toEqual(plain)
+      expect(same).toEqual(new Set(['x.txt']))
+      expect(fs.readdirSync(tmpDir)).toEqual([])
+    }, 60000)
+
+    it('a content check fails on the 5th failed read in a row', async () => {
+      const { dir, tmpDir } = await setupT('t31')
+
+      await expect(
+        cryptcheckChecker(failFirst(5), tmpDir, { pollMs: 20 })(dir, 'gcrypt:t31', pair)
+      ).rejects.toThrow('status read 5 failed')
+      expect(fs.readdirSync(tmpDir)).toEqual([])
+    }, 60000)
+
+    it('a restarted rclone still ends the check at once', async () => {
+      const { dir, tmpDir } = await setupT('t32')
+      let reads = 0
+      const rc = (async (p: string, params?: Record<string, unknown>) => {
+        const r = await daemon.rc(p, params)
+        if (p === 'job/status') {
+          reads++
+          return { ...r, executeId: 'another' }
+        }
+        return r
+      }) as RcCaller
+
+      await expect(cryptcheckChecker(rc, tmpDir, { pollMs: 20 })(dir, 'gcrypt:t32', pair)).rejects.toThrow(
+        '같은 파일인지 비교하지 못했습니다: rclone 이 다시 시작되었습니다.'
+      )
+      expect(reads).toBe(1)
+      expect(fs.readdirSync(tmpDir)).toEqual([])
+    }, 60000)
+  })
 })
