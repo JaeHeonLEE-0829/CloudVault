@@ -3,3 +3,5 @@ out/
 dist/
 *.log
 .tmp-test/
+build/shell-out/
+build/shell-test/
