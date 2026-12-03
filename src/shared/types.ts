@@ -364,6 +364,10 @@ export type Settings = {
   transferWindow?: { x: number; y: number; width: number; height: number }
   /** Whether the transfer window opens by itself when a transfer starts; missing = true. */
   showTransferWindow?: boolean
+  /** The vault folder of the last confirmed right-click upload; read only when isVaultPath allows it. */
+  lastUploadFolder?: string
+  /** Where the user last left an '올릴 곳 고르기' window. */
+  pickerWindow?: { x: number; y: number; width: number; height: number }
   sourceRemote: string
   driveRemote: string
   vaultRemote: string
@@ -372,6 +376,25 @@ export type Settings = {
   autoMount: boolean
   recoveryKitSaved: boolean
   extraProtected: string[]
+}
+
+/**
+ * An Explorer right-click request as its '올릴 곳 고르기' window shows it (spec 5). The paths themselves stay in the
+ * main process: the window reads the request by its id and never sends paths back.
+ */
+export type UploadView = {
+  id: string
+  /** The first 200 names (the last part of each path) of what is to be uploaded. */
+  names: string[]
+  count: number
+  /** What was set aside (items already in the vault, drive roots). */
+  note?: string
+  /** 'starting': rclone is not up yet; the window shows that it is getting ready, and only cancelling works. */
+  phase: 'starting' | 'ready'
+  /** Why nothing can be uploaded now (the first that applies, in this order). Only when ready. */
+  problem?: 'no-vault' | 'no-drive' | 'login-expired'
+  /** Where the folder tree starts: the last confirmed upload's folder when it is a vault path, else '' (the top). */
+  startFolder: string
 }
 
 export type Result<T = void> = { ok: true; value: T } | { ok: false; error: string }
@@ -463,6 +486,20 @@ export type Api = {
   'window:openTransfers': [void, void]
   /** Whether the transfer window opens by itself when a transfer starts. Without `enabled` it only reads the setting. */
   'window:autoShow': [{ enabled?: boolean }, { enabled: boolean }]
+  /** The right-click request of a picker window. Works while the app is still starting. */
+  'upload:get': [{ id: string }, UploadView]
+  /** Drops the request and closes its window. Works while the app is still starting. */
+  'upload:cancel': [{ id: string }, void]
+  /** Queues the request's own paths for upload into `vaultFolder` ('' for the top) and closes its window. */
+  'upload:confirm': [{ id: string; vaultFolder: string }, void]
+  /** The folders (dirs only) directly in a vault folder, through the request's own fresh fs string. */
+  'upload:listFolders': [{ id: string; path: string }, DirEntry[]]
+  /** How much the request holds: counted in the background from the first call. `null`: it could not be counted. */
+  'upload:size': [{ id: string }, { files: number; bytes: number } | 'counting' | null]
+  /** Makes a folder `name` directly in `parent` for a picker window; `existed`: one of that name was there already. */
+  'vault:mkdir': [{ id: string; parent: string; name: string }, { path: string; existed: boolean }]
+  /** Shows the main window on the 연결 설정 screen; the picker window stays open. */
+  'upload:openSetup': [{ id: string }, void]
 }
 
 export type Events = {
@@ -478,4 +515,6 @@ export type Events = {
   'trash:running': { running: TrashRunning | null }
   /** Main asks the main window to show a screen (tray menu, a clicked notification). Never sent to the transfer window. */
   'app:navigate': { screen: 'setup' | 'migration' | 'verify' | 'vault' | 'transfers' | 'mega' }
+  /** The request's state changed (rclone is ready, a sign-in ran out): read upload:get again. Only to its picker window. */
+  'upload:changed': { id: string }
 }

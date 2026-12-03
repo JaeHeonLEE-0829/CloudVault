@@ -46,8 +46,13 @@ export async function usage(rc: RcCaller, driveRemote: string): Promise<Usage> {
 }
 
 export async function list(rc: RcCaller, remote: string, p: string, dirsOnly = false): Promise<DirEntry[]> {
+  return listFs(rc, `${remote}:`, p, dirsOnly)
+}
+
+/** `list` through any fs string, such as a picker window's fresh one (folders first, then by name). */
+export async function listFs(rc: RcCaller, fs: string, p: string, dirsOnly = false): Promise<DirEntry[]> {
   const r = await rc<{ list: any[] }>('operations/list', {
-    fs: `${remote}:`,
+    fs,
     remote: p,
     opt: { dirsOnly, noMimeType: true }
   })

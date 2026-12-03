@@ -13,7 +13,7 @@ import {
   Tray
 } from 'electron'
 import appIcon from '../../build/icon.ico?asset'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, statfsSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { RcloneDaemon } from './rclone/daemon'
@@ -34,6 +34,11 @@ import { applyBwLimit } from './transfer/bwlimit'
 import { loginNotice, needsAwake, newlyNeedsLogin, noticeText } from './transfer/notice'
 import { isVaultPath } from './transfer/paths'
 import { checkLocalPaths, QUITTING } from './transfer/batches'
+import { blockerOf } from './transfer/blocks'
+import { launchRequestOf } from './upload/launchArgs'
+import { clearStaleInbox, LIST_TOO_BIG, LIST_UNREADABLE, readUploadList } from './upload/listFile'
+import { preparedNote, prepareUploadPaths } from './upload/uploadPaths'
+import { UploadRequests, type UploadRequest } from './upload/requests'
 import { XDriveWatcher } from './vault/xdrive'
 import {
   cacheDirs,
@@ -63,7 +68,9 @@ import { RESTORE_ERROR, screenError, TrashError, TrashRestorer } from './vault/r
 import { driveLetter, driveTakenText, unmountWarning, wakeNotice, xdriveNoticeText } from './vault/xdriveNotice'
 import { stageFs } from './stagefs'
 import { isBusy, quitLines, shouldAutoShow, type Work } from './busy'
-import { placeTransferWindow, TRANSFER_WINDOW } from './transferWindow'
+import { placeTransferWindow, TRANSFER_WINDOW, type Bounds } from './transferWindow'
+import { placePickerWindow, PICKER_WINDOW } from './pickerWindow'
+import { INBOX_DIR } from '../shared/shellContract'
 import type {
   Api,
   Events,
@@ -76,6 +83,7 @@ import type {
   SubscriptionState,
   TransferState,
   TransferStatus,
+  UploadView,
   Usage
 } from '../shared/types'
 
@@ -90,9 +98,35 @@ const DEFAULT_SETTINGS: Settings = {
   extraProtected: []
 }
 
+/** The Explorer right-click request this process was started with (spec 4); a running first instance is handed it. */
+const launch = launchRequestOf(undefined, process.argv)
+
 let win: BrowserWindow | undefined
 /** The second, small window that shows only the transfers (spec 5.3). Gone (destroyed) once the user closes it. */
 let transferWin: BrowserWindow | undefined
+/** boot() has finished: rclone runs, every channel is registered and the main window exists. */
+let booted = false
+/** A plain second start came before boot() had finished: the main window is shown once it has. */
+let pendingShow = false
+/** boot() has read the settings and registered the picker's channels: right-click requests are taken from then on. */
+let uploadsOpen = false
+/** List files of right-click requests that came before that; boot() takes them right after. */
+const waitingLists: string[] = []
+/** Right-click requests waiting in their picker windows for the user's choice (spec 4); only in memory. */
+const requests = new UploadRequests()
+
+/** An '올릴 곳 고르기' window (spec 5) and what the main process keeps for it besides its request. */
+type Picker = {
+  win: BrowserWindow
+  /** The fresh vault fs string its folder tree is read through: made at the first use, one per window (spec 5). */
+  fs?: Promise<string>
+  /** How much its request holds: counted in the background from the first ask. */
+  size?: { files: number; bytes: number } | 'counting' | null
+  /** When its folder listing met an expired Google sign-in; a sign-in made after that lifts it. */
+  loginExpiredAt?: number
+}
+/** The open picker windows by request id. An entry goes when its window has closed, and the request with it. */
+const pickers = new Map<string, Picker>()
 let tray: Tray | undefined
 let daemon: RcloneDaemon
 let queue: MigrationQueue
@@ -261,6 +295,8 @@ async function refreshSubscription(): Promise<SubscriptionState> {
 const userData = (): string => app.getPath('userData')
 const settingsPath = (): string => path.join(userData(), 'settings.json')
 const logPath = (): string => path.join(userData(), 'logs', 'rclone.log')
+/** Where the Explorer handler leaves the list files of this profile's right-click requests (spec 4). */
+const inboxDir = (): string => path.join(userData(), INBOX_DIR)
 
 /** App-side log next to rclone's. Never pass arguments here: they can hold passwords. */
 function appLog(line: string): void {
@@ -289,11 +325,17 @@ function saveSettings(): void {
 }
 
 /**
- * To every open window; 'app:navigate' only to the main window (the transfer window has no screens). A window that
- * is closing is skipped, and nothing throws out of here: listeners of the queues call this.
+ * To the main and the transfer window; 'app:navigate' only to the main window (the transfer window has no screens);
+ * 'upload:changed' only to the picker window of that request. A window that is closing is skipped, and nothing throws
+ * out of here: listeners of the queues call this.
  */
 function send<K extends keyof Events>(event: K, payload: Events[K]): void {
-  const targets = event === 'app:navigate' ? [win] : [win, transferWin]
+  const targets =
+    event === 'app:navigate'
+      ? [win]
+      : event === 'upload:changed'
+        ? [pickers.get((payload as Events['upload:changed']).id)?.win]
+        : [win, transferWin]
   for (const w of targets) {
     try {
       if (w && !w.isDestroyed() && !w.webContents.isDestroyed()) w.webContents.send(event, payload)
@@ -306,6 +348,9 @@ function send<K extends keyof Events>(event: K, payload: Events[K]): void {
 /** Reads that are not named like one but come as often (several on every window focus); their failures still log. */
 const QUIET_CHANNELS: readonly string[] = [
   'fs:list',
+  'upload:listFolders',
+  // Asked every second while the picker window counts.
+  'upload:size',
   'window:autoShow',
   'vault:pendingDeletes',
   'vault:unmountCheck',
@@ -611,6 +656,179 @@ async function screened<T>(step: () => Promise<T>): Promise<T> {
   } catch (e) {
     throw screenError(e)
   }
+}
+
+/** A picker channel that needs rclone or the queues, before boot() has finished. */
+const PREPARING = 'CloudVault 가 아직 준비 중입니다. 잠시 뒤 다시 시도하세요.'
+const SETUP_UNFINISHED = '보관함 설정이 끝나지 않았습니다. ‘연결 설정’에서 마친 뒤 다시 눌러 주세요.'
+const REQUEST_ENDED = '이 창의 요청은 이미 끝났습니다.'
+const LOGIN_EXPIRED = 'Google 로그인이 만료되었습니다.'
+const listFailed = (why: string): string => `폴더 목록을 읽지 못했습니다: ${why}`
+/** Added to the start-failure box while right-click requests were waiting: they die with the app (spec 4). */
+const NOT_UPLOADED = '\n우클릭한 항목은 올리지 않았습니다.'
+/** How many names of a request its window is given. */
+const NAMES_SHOWN = 200
+
+/** The request of an open picker window and the window's own part; REQUEST_ENDED when either has gone. */
+function waitingPicker(id: unknown): { req: UploadRequest; picker: Picker } {
+  const req = typeof id === 'string' ? requests.get(id) : undefined
+  const picker = typeof id === 'string' ? pickers.get(id) : undefined
+  if (!req || !picker) throw new Error(REQUEST_ENDED)
+  return { req, picker }
+}
+
+/** The picker's fresh vault fs string (folderFs at the top): made at its first use, then kept for the window's life. */
+function pickerFs(picker: Picker): Promise<string> {
+  picker.fs ??= folderFs().then((fsOf) => fsOf(''))
+  return picker.fs
+}
+
+/**
+ * Why the picker's request can not be uploaded now, the first that applies, from what the setup screen reads
+ * (setup:status): no vault, no Google connection, or a sign-in that has run out, as Google answered or as the window's
+ * folder listing met it after the last sign-in.
+ */
+async function uploadProblem(picker: Picker): Promise<UploadView['problem']> {
+  const dump = await setup.dumpConfig(daemon.rc)
+  if (!dump[settings.vaultRemote]) return 'no-vault'
+  // An entry without a token is a sign-in that never finished.
+  if (!dump[settings.driveRemote]?.token) return 'no-drive'
+  if (picker.loginExpiredAt !== undefined && (settings.driveLoggedInAt ?? 0) > picker.loginExpiredAt) {
+    picker.loginExpiredAt = undefined
+  }
+  if (picker.loginExpiredAt !== undefined) return 'login-expired'
+  const drive = await setup.driveConnection(dump, settings)
+  return drive.driveLoginExpiry?.kind === 'expired' ? 'login-expired' : undefined
+}
+
+/**
+ * How many files and bytes `paths` hold, asked of rclone item by item (a user's file is never looked at with node:fs,
+ * which takes *.asar for a folder): a folder by operations/size, a file by the size operations/stat gives. An item
+ * that has gone counts nothing (the queue's own check fails it). Throws as soon as `still` turns false.
+ */
+async function countUpload(paths: string[], still: () => boolean): Promise<{ files: number; bytes: number }> {
+  let files = 0
+  let bytes = 0
+  for (const p of paths) {
+    if (!still()) throw new Error('stopped')
+    const { item } = await daemon.rc<{ item?: { IsDir?: boolean; Size?: number } | null }>('operations/stat', {
+      fs: path.win32.dirname(p),
+      remote: path.win32.basename(p),
+      opt: { noMimeType: true }
+    })
+    if (!item) continue
+    if (item.IsDir) {
+      const r = await daemon.rc<{ count?: number; bytes?: number }>('operations/size', { fs: p })
+      files += Number(r.count) || 0
+      bytes += Number(r.bytes) || 0
+    } else {
+      files += 1
+      bytes += Math.max(0, Number(item.Size) || 0)
+    }
+  }
+  return { files, bytes }
+}
+
+/**
+ * The picker window's channels (spec 4, 5; vault:mkdir joins them), registered by boot() before rclone starts so that
+ * a start from Explorer shows its window at once. Until boot() has finished, reading the request and cancelling work;
+ * whatever needs rclone, the queues or the main window refuses with PREPARING (the window stays at '준비 중…').
+ */
+function registerUploadIpc(): void {
+  handle('upload:get', async (a): Promise<UploadView> => {
+    const { req, picker } = waitingPicker(a?.id)
+    const view: UploadView = {
+      id: req.id,
+      names: req.paths.slice(0, NAMES_SHOWN).map((p) => path.win32.basename(p)),
+      count: req.paths.length,
+      phase: booted ? 'ready' : 'starting',
+      startFolder: isVaultPath(settings.lastUploadFolder) ? settings.lastUploadFolder : ''
+    }
+    if (req.note !== undefined) view.note = req.note
+    if (booted) {
+      try {
+        const problem = await uploadProblem(picker)
+        if (problem) view.problem = problem
+      } catch (e: any) {
+        // The window still shows the request; its folder listing then shows what is wrong.
+        appLog(`우클릭 창 설정 확인 실패: ${String(e?.message ?? e)}`)
+      }
+    }
+    return view
+  })
+  handle('upload:cancel', (a) => {
+    if (typeof a?.id !== 'string') return
+    requests.drop(a.id)
+    closePicker(a.id)
+  })
+  handle('upload:confirm', async (a) => {
+    if (quitting) throw new Error(QUITTING)
+    if (!booted) throw new Error(PREPARING)
+    if (!isVaultPath(a?.vaultFolder)) throw new Error(BAD_VAULT_PATH)
+    const dump = await setup.dumpConfig(daemon.rc)
+    if (!dump[settings.vaultRemote] || !dump[settings.driveRemote]?.token) throw new Error(SETUP_UNFINISHED)
+    // Quitting may have begun while the configuration was read: nothing is queued then (spec 7).
+    if (quitting) throw new Error(QUITTING)
+    // Taken before it is queued: a second press can not queue it again.
+    const req = typeof a.id === 'string' ? requests.take(a.id) : undefined
+    if (!req) throw new Error(REQUEST_ENDED)
+    // Only the paths the main process holds are uploaded, never any from the window (spec 4).
+    if (req.paths.length > 0) {
+      transferQueue.enqueueUpload(req.paths, a.vaultFolder)
+      const others = req.paths.length - 1
+      appLog(`우클릭 올리기 확인: ${path.win32.basename(req.paths[0])}${others > 0 ? ` 외 ${others}개` : ''}`)
+      try {
+        settings.lastUploadFolder = a.vaultFolder
+        saveSettings()
+      } catch (e: any) {
+        // The upload is queued; only the next window's starting folder is lost.
+        appLog(`마지막으로 올린 폴더 저장 실패: ${String(e?.message ?? e)}`)
+      }
+    }
+    closePicker(req.id)
+  })
+  handle('upload:listFolders', async (a) => {
+    if (!booted) throw new Error(PREPARING)
+    const { req, picker } = waitingPicker(a?.id)
+    if (!isVaultPath(a?.path)) throw new Error(BAD_VAULT_PATH)
+    try {
+      const entries = await vault.listFs(daemon.rc, await pickerFs(picker), a.path, true)
+      picker.loginExpiredAt = undefined
+      return entries
+    } catch (e: any) {
+      const why = String(e?.message ?? e)
+      if (blockerOf('up', why) === 'login') {
+        // The window reads its state again and shows the sign-in problem.
+        picker.loginExpiredAt = Date.now()
+        send('upload:changed', { id: req.id })
+        throw new Error(LOGIN_EXPIRED)
+      }
+      throw new Error(listFailed(why))
+    }
+  })
+  handle('upload:size', (a) => {
+    if (!booted) throw new Error(PREPARING)
+    const { req, picker } = waitingPicker(a?.id)
+    if (picker.size === undefined) {
+      picker.size = 'counting'
+      // Ends between two items once the window has closed (the count goes with it) or the app quits.
+      const still = (): boolean => pickers.get(req.id) === picker && !quitting
+      void countUpload(req.paths, still).then(
+        (size) => {
+          picker.size = size
+        },
+        () => {
+          picker.size = null
+        }
+      )
+    }
+    return picker.size
+  })
+  handle('upload:openSetup', () => {
+    // The main window and its screens come at the end of boot().
+    if (!booted) throw new Error(PREPARING)
+    showScreen('setup')
+  })
 }
 
 function registerIpc(): void {
@@ -981,7 +1199,7 @@ function registerIpc(): void {
   })
 }
 
-/** The same for both windows. */
+/** The same for every window. */
 function webPreferences(): Electron.WebPreferences {
   return {
     preload: path.join(__dirname, '../preload/index.js'),
@@ -1037,8 +1255,51 @@ function createWindow(show: boolean): void {
   else void win.loadFile(path.join(__dirname, '../renderer/index.html'))
 }
 
-/** How long moves and resizes of the transfer window are gathered before its place is saved. */
+/** How long moves and resizes of the transfer and picker windows are gathered before their place is saved. */
 const PLACE_SAVE_MS = 500
+
+/**
+ * Keeps where the user leaves window `w`: moves and resizes are gathered for PLACE_SAVE_MS, then `keep` puts the
+ * place into the settings and they are saved; a move just before the window closes is saved as it closes. A failure
+ * is only logged, under `what`.
+ */
+function keepPlace(w: BrowserWindow, keep: (place: Bounds) => void, what: string): void {
+  let saveTimer: ReturnType<typeof setTimeout> | undefined
+  const savePlace = (): void => {
+    saveTimer = undefined
+    try {
+      // The place it has when it is neither minimized nor maximized.
+      keep(w.getNormalBounds())
+      saveSettings()
+    } catch (e: any) {
+      appLog(`${what} 위치 저장 실패: ${String(e?.message ?? e)}`)
+    }
+  }
+  const placeChanged = (): void => {
+    clearTimeout(saveTimer)
+    saveTimer = setTimeout(savePlace, PLACE_SAVE_MS)
+  }
+  w.on('move', placeChanged)
+  w.on('resize', placeChanged)
+  w.on('close', () => {
+    // A move just before closing is not lost.
+    if (saveTimer !== undefined) {
+      clearTimeout(saveTimer)
+      savePlace()
+    }
+  })
+}
+
+/** Loads the renderer's page into a second kind of window, told apart by `query` (`?window=…`). */
+function loadPage(w: BrowserWindow, query: Record<string, string>): void {
+  if (process.env.ELECTRON_RENDERER_URL) {
+    const url = new URL(process.env.ELECTRON_RENDERER_URL)
+    for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v)
+    void w.loadURL(url.toString())
+  } else {
+    void w.loadFile(path.join(__dirname, '../renderer/index.html'), { query })
+  }
+}
 
 /**
  * Opens the transfer window, or brings it to the front (unless `inactive`: then one that is open is left as it
@@ -1068,30 +1329,13 @@ function openTransferWindow(o?: { inactive?: boolean }): void {
     webPreferences: webPreferences()
   })
   transferWin = w
-  let saveTimer: ReturnType<typeof setTimeout> | undefined
-  const savePlace = (): void => {
-    saveTimer = undefined
-    try {
-      // The place it has when it is neither minimized nor maximized.
-      settings.transferWindow = w.getNormalBounds()
-      saveSettings()
-    } catch (e: any) {
-      appLog(`전송 창 위치 저장 실패: ${String(e?.message ?? e)}`)
-    }
-  }
-  const placeChanged = (): void => {
-    clearTimeout(saveTimer)
-    saveTimer = setTimeout(savePlace, PLACE_SAVE_MS)
-  }
-  w.on('move', placeChanged)
-  w.on('resize', placeChanged)
-  w.on('close', () => {
-    // A move just before closing is not lost.
-    if (saveTimer !== undefined) {
-      clearTimeout(saveTimer)
-      savePlace()
-    }
-  })
+  keepPlace(
+    w,
+    (place) => {
+      settings.transferWindow = place
+    },
+    '전송 창'
+  )
   w.on('closed', () => {
     if (transferWin === w) transferWin = undefined
     try {
@@ -1103,13 +1347,7 @@ function openTransferWindow(o?: { inactive?: boolean }): void {
   })
   delayShutdownWhileBusy(w)
   w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
-  if (process.env.ELECTRON_RENDERER_URL) {
-    const url = new URL(process.env.ELECTRON_RENDERER_URL)
-    url.searchParams.set('window', 'transfers')
-    void w.loadURL(url.toString())
-  } else {
-    void w.loadFile(path.join(__dirname, '../renderer/index.html'), { query: { window: 'transfers' } })
-  }
+  loadPage(w, { window: 'transfers' })
   if (o?.inactive) w.showInactive()
   else w.show()
 }
@@ -1121,6 +1359,99 @@ function showWindow(): void {
     win.focus()
   }
 }
+
+/** How long after it is shown a picker window that did not get the focus starts flashing its taskbar button. */
+const FLASH_CHECK_MS = 100
+
+/**
+ * Opens the '올릴 곳 고르기' window of request `id` (spec 5): one per request, where the user last left one (each
+ * further open one offset a little), and in front at once since the user has just asked for it in Explorer; when
+ * Windows does not let it come forward, its taskbar button flashes. Not work under way: Windows' shutdown question is
+ * not put off for it (spec 7). Closing it drops the request, its fs string and its count.
+ */
+function openPickerWindow(id: string): void {
+  const primary = screen.getPrimaryDisplay()
+  const displays = [primary, ...screen.getAllDisplays().filter((d) => d.id !== primary.id)].map((d) => d.workArea)
+  const w = new BrowserWindow({
+    ...placePickerWindow(settings.pickerWindow, displays, pickers.size),
+    minWidth: PICKER_WINDOW.minWidth,
+    minHeight: PICKER_WINDOW.minHeight,
+    show: false,
+    icon: appIcon,
+    title: 'CloudVault — 올릴 곳 고르기',
+    autoHideMenuBar: true,
+    webPreferences: webPreferences()
+  })
+  pickers.set(id, { win: w })
+  keepPlace(
+    w,
+    (place) => {
+      settings.pickerWindow = place
+    },
+    '올릴 곳 고르기 창'
+  )
+  w.on('closed', () => {
+    // A listing or a count that ends later finds no entry: what it brings is dropped.
+    if (pickers.get(id)?.win === w) pickers.delete(id)
+    requests.drop(id)
+  })
+  w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  loadPage(w, { window: 'picker', id })
+  w.show()
+  w.focus()
+  setTimeout(() => {
+    try {
+      if (!w.isDestroyed() && !w.isFocused()) w.flashFrame(true)
+    } catch {
+      /* only a hint */
+    }
+  }, FLASH_CHECK_MS)
+}
+
+/** Closes the picker window of request `id`, if one is open. */
+function closePicker(id: string): void {
+  const w = pickers.get(id)?.win
+  if (w && !w.isDestroyed()) w.close()
+}
+
+/**
+ * Takes the list file of a right-click request (spec 4): reads it (which removes it), sets aside what can not be
+ * uploaded and opens the request's picker window; when nothing is left and nothing was set aside there is nothing to
+ * show. Runs on the UI thread and does nothing slow there; a list that can not be read is told by a dialog that is not
+ * waited for. Never throws.
+ */
+function receiveUploadList(file: string): void {
+  // Before boot() has read the settings: it takes the list right after.
+  if (!uploadsOpen) {
+    waitingLists.push(file)
+    return
+  }
+  let raw: string[]
+  try {
+    raw = readUploadList(file, inboxDir())
+  } catch (e: any) {
+    const message = e?.message === LIST_TOO_BIG ? LIST_TOO_BIG : LIST_UNREADABLE
+    appLog(`우클릭 목록 읽기 실패: ${message}`)
+    if (!quitting) void dialog.showMessageBox({ type: 'warning', title: 'CloudVault', message })
+    return
+  }
+  appLog(`우클릭 요청 ${raw.length}개 받음`)
+  // While the app quits a request is dropped (spec 7): its list file is gone already.
+  if (quitting) return
+  const prepared = prepareUploadPaths(raw, settings.mountPoint)
+  const note = preparedNote(prepared)
+  if (prepared.paths.length === 0 && note === undefined) return
+  const req = requests.add(prepared.paths, note, Date.now(), randomUUID)
+  try {
+    openPickerWindow(req.id)
+  } catch (e: any) {
+    requests.drop(req.id)
+    appLog(`올릴 곳 고르기 창 열기 실패: ${String(e?.message ?? e)}`)
+  }
+}
+
+/** Whether a failed start loses right-click requests: waiting in a picker window, or not read yet. */
+const requestsLost = (): boolean => requests.ids().length > 0 || waitingLists.length > 0 || (!!launch && !uploadsOpen)
 
 type ScreenId = Events['app:navigate']['screen']
 
@@ -1252,6 +1583,13 @@ function applyTransferLimits(retry = true): void {
 }
 
 async function shutdown(): Promise<void> {
+  // The picker windows and their requests are not work under way: they simply go (spec 7).
+  try {
+    for (const id of [...pickers.keys()]) closePicker(id)
+  } catch {
+    /* they go with the app */
+  }
+  requests.dropAll()
   // Quitting drops the deletes not sent yet: they are never sent (spec 5.5).
   pendingDeletes.cancelAll()
   quitting = true
@@ -1281,6 +1619,14 @@ async function boot(): Promise<void> {
   const bootStartedAt = Date.now()
   settings = loadSettings()
   mkdirSync(path.dirname(logPath()), { recursive: true })
+  // Before rclone is started (that can take a minute): a start from Explorer shows its picker window at once, at
+  // '준비 중…' (spec 4).
+  registerUploadIpc()
+  const stale = clearStaleInbox(inboxDir(), Date.now())
+  if (stale > 0) appLog(`오래된 우클릭 목록 ${stale}개 지움`)
+  uploadsOpen = true
+  if (launch) receiveUploadList(launch.uploadList)
+  for (const file of waitingLists.splice(0)) receiveUploadList(file)
   daemon = new RcloneDaemon({
     logFile: logPath(),
     onExit: () => {
@@ -1462,7 +1808,8 @@ async function boot(): Promise<void> {
     void xdrive.poll()
   })
 
-  createWindow(!process.argv.includes('--hidden'))
+  // Started for a right-click request: only its picker window shows, as with --hidden (spec 4).
+  createWindow(!process.argv.includes('--hidden') && !launch)
 
   // Check the subscription shortly after launch, then every 3 hours while running.
   setTimeout(() => void refreshSubscription(), 5000)
@@ -1488,18 +1835,41 @@ async function boot(): Promise<void> {
   if (xdrive.leftover() > 0 || settings.autoMount) {
     void connectDrive().catch((e: unknown) => connectFailed('X: 자동 연결 실패', e))
   }
+
+  // Every channel works from here on: the picker windows read their state again, and a plain second start that came
+  // meanwhile shows the main window (spec 4).
+  booted = true
+  for (const id of pickers.keys()) send('upload:changed', { id })
+  if (pendingShow) {
+    pendingShow = false
+    showWindow()
+  }
 }
 
-if (!app.requestSingleInstanceLock()) {
+// A start from Explorer hands its request to the instance that runs: additionalData first, its arguments otherwise.
+if (!app.requestSingleInstanceLock(launch ? { uploadList: launch.uploadList } : undefined)) {
   app.quit()
 } else {
-  app.on('second-instance', showWindow)
+  // Returns at once: the starting process waits for this answer, and a UI thread that does not give it can get this
+  // process ended in its place (spec 4). The work comes right after.
+  app.on('second-instance', (_e, argv, _cwd, data) => {
+    setImmediate(() => {
+      try {
+        const request = launchRequestOf(data, argv)
+        if (request) receiveUploadList(request.uploadList)
+        else if (booted) showWindow()
+        else pendingShow = true
+      } catch (e: any) {
+        appLog(`다시 실행 처리 실패: ${String(e?.message ?? e)}`)
+      }
+    })
+  })
   app.on('window-all-closed', () => {
     /* stay alive in the tray */
   })
   app.whenReady().then(() =>
     boot().catch((e) => {
-      dialog.showErrorBox('CloudVault 시작 실패', String(e?.message ?? e))
+      dialog.showErrorBox('CloudVault 시작 실패', String(e?.message ?? e) + (requestsLost() ? NOT_UPLOADED : ''))
       app.exit(1)
     })
   )
