@@ -322,6 +322,7 @@ export type XDriveState = {
  */
 /** A vault item as the window names it: its vault path and whether it is a folder. */
 export type VaultItem = { path: string; isDir: boolean }
+export type MoveResult = { moved: number; total: number; failed?: { name: string; error: string } }
 
 export type PendingDelete = { id: string; path: string; name: string; isDir: boolean; commitAt: number; sending?: boolean }
 

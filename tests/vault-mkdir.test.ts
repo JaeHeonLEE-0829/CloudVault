@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { openVault, type VaultFixture } from './transfer-fixture'
-import { checkFolderName, FOLDER_NAME_BAD, FOLDER_NAME_EMPTY, FOLDER_NAME_LONG, makeVaultFolder } from '../src/main/vault/mkdir'
+import { checkFolderName, FOLDER_NAME_BAD, FOLDER_NAME_EMPTY, FOLDER_NAME_LONG, makeBrowserFolder, makeVaultFolder } from '../src/main/vault/mkdir'
 import { listFs } from '../src/main/vault/mount'
 
 let v: VaultFixture
@@ -51,5 +51,27 @@ describe('checkFolderName', () => {
     expect(() => checkFolderName('..')).toThrow(FOLDER_NAME_BAD)
     expect(() => checkFolderName('a'.repeat(201))).toThrow(FOLDER_NAME_LONG)
     expect(checkFolderName('a'.repeat(200))).toHaveLength(200)
+  })
+})
+
+describe('makeBrowserFolder', () => {
+  const browse = (parent: string, name: string) => makeBrowserFolder({ rc: v.daemon.rc, fs: 'gcrypt:', parent, name, protectedRemotes: [] })
+
+  it('makes a folder in the parent and at the top', async () => {
+    await v.inVault('BrowseP/f.txt', 'x')
+    expect(await browse('BrowseP', 'Made')).toEqual({ path: 'BrowseP/Made' })
+    expect(await names('BrowseP')).toEqual(['Made'])
+    expect(await browse('', 'BrowseTop')).toEqual({ path: 'BrowseTop' })
+    expect(await names('')).toContain('BrowseTop')
+    // A parent that is not there yet counts as empty, as in makeVaultFolder.
+    expect(await browse('BrowseNew', 'Deep')).toEqual({ path: 'BrowseNew/Deep' })
+  })
+
+  it("refuses a same name in another case, a file's or a folder's (같은 이름이 이미 있습니다: Photos)", async () => {
+    await v.inVault('BrowseQ/Photos/p.txt', 'p')
+    await v.inVault('BrowseQ/Notes.txt', 'n')
+    await expect(browse('BrowseQ', 'photos')).rejects.toThrow('같은 이름이 이미 있습니다: Photos')
+    await expect(browse('BrowseQ', 'notes.TXT')).rejects.toThrow('같은 이름이 이미 있습니다: Notes.txt')
+    expect(await listFs(v.daemon.rc, 'gcrypt:', 'BrowseQ').then((l) => l.map((e) => e.name).sort())).toEqual(['Notes.txt', 'Photos'])
   })
 })

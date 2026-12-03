@@ -3,6 +3,7 @@ import type { RcCaller } from '../rclone/client'
 import { buildMkdir } from '../rclone/commands'
 import { pairKey } from '../transfer/names'
 import { listFs } from './mount'
+import { sameNameText, sameNameTaken } from './changeRules'
 
 export const FOLDER_NAME_EMPTY = '폴더 이름을 입력해 주세요.'
 export const FOLDER_NAME_BAD = '폴더 이름에 / 나 \\ 는 쓸 수 없고, . 이나 .. 만으로는 만들 수 없습니다.'
@@ -56,4 +57,27 @@ export async function makeVaultFolder(o: {
   const cmd = buildMkdir({ fs: o.fs, remote, protectedRemotes: o.protectedRemotes })
   await o.rc(cmd.path, cmd.params)
   return { path: remote, existed: false }
+}
+
+/**
+ * The vault screen's [new folder here] (spec 7): lists `parent` on `fs` (files and folders; not found counts as empty);
+ * a name that pairs with a listed one is refused, else the folder is made. `name` must have passed checkFolderName.
+ */
+export async function makeBrowserFolder(o: {
+  rc: RcCaller
+  fs: string
+  parent: string
+  name: string
+  protectedRemotes: string[]
+}): Promise<{ path: string }> {
+  const list = await listFs(o.rc, o.fs, o.parent).catch((e) => {
+    if (/directory not found/i.test(String(e?.message ?? e))) return []
+    throw e
+  })
+  const taken = sameNameTaken(list, o.name)
+  if (taken !== null) throw new Error(sameNameText(taken))
+  const remote = o.parent ? `${o.parent.replace(/\/+$/, '')}/${o.name}` : o.name
+  const cmd = buildMkdir({ fs: o.fs, remote, protectedRemotes: o.protectedRemotes })
+  await o.rc(cmd.path, cmd.params)
+  return { path: remote }
 }
