@@ -1,11 +1,11 @@
-import { useEffect, useId, useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import type { TransferState } from '../../../shared/types'
 import { call } from '../api'
 import { setUiPrefs, useUiPrefs } from '../uiPrefs'
 import { useAction } from '../useAction'
 import type { Live } from '../useLive'
 import { Button, Choice, ErrorText, Screen, cx } from '../ui'
-import { AutoShowCheck } from './TransfersScreen'
+import { AutoShowCheck, LimitField } from './TransfersScreen'
 import {
   DOWNLOAD_CHOICES,
   ICON_SIZE_CHOICES,
@@ -21,7 +21,7 @@ import {
   downloadLine,
   type DownloadMode
 } from './settingsView'
-import { limitText, parseLimit, type LimitInput } from './transferView'
+import { limitText, parseLimit } from './transferView'
 
 type Props = {
   /** Owned by the window (App), like the transfers screen's. */
@@ -166,28 +166,6 @@ function DownloadRow({ downloadDir }: { downloadDir: string | null }) {
 // ---------------------------------------------------------------------------
 // 속도 제한
 // ---------------------------------------------------------------------------
-
-function LimitField({ label, value, input, onChange }: { label: string; value: string; input: LimitInput; onChange: (v: string) => void }) {
-  const hintId = useId()
-  return (
-    <label className="field">
-      <span className="field-label">{label}</span>
-      <input
-        type="text"
-        inputMode="decimal"
-        value={value}
-        placeholder="제한 없음"
-        spellCheck={false}
-        aria-invalid={!input.ok || undefined}
-        aria-describedby={hintId}
-        onChange={(e) => onChange(e.target.value)}
-      />
-      <span id={hintId} className={cx('field-hint', !input.ok && 'field-hint-error')}>
-        {input.ok ? '0.1 ~ 1000 MB/s. 비우면 제한 없음' : input.error}
-      </span>
-    </label>
-  )
-}
 
 function LimitsRow({ transfers }: { transfers: Live<TransferState> }) {
   const { state, set } = transfers

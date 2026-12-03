@@ -534,7 +534,7 @@ function ConflictDialog({
   )
 }
 
-function LimitField({
+export function LimitField({
   label,
   value,
   input,

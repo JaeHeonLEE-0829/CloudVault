@@ -90,7 +90,7 @@ Api: `'ui:get': () => UiPrefs`, `'ui:set': (patch) => UiPrefs`, `'ui:pickDownloa
 
 **Files:** Create `src/renderer/src/screens/SettingsScreen.tsx`, `src/renderer/src/screens/settingsView.ts`, `tests/settings-view.test.ts`. Modify `src/renderer/src/nav.ts`, `src/renderer/src/App.tsx`, `src/renderer/src/ui.tsx` (a small `Choice` button group: `role="radiogroup"`, buttons `aria-pressed`), `src/renderer/src/styles.css`, `src/shared/types.ts` (`app:navigate` union).
 
-**Interfaces — Consumes:** Task 1 `useUiPrefs`, `setUiPrefs`, `ui:pickDownloadDir`, the constants; Task 2 `transfer:setLimits({ …, on })`, `TransferState.limitsOn`; the existing `AutoShowCheck` (TransfersScreen) and `parseLimit` (transferView). **Produces:** screen id `'settings'` (nav label `설정`, last of `MAIN_SCREENS`).
+**Interfaces — Consumes:** Task 1 `useUiPrefs`, `setUiPrefs`, `ui:pickDownloadDir`, the constants; Task 2 `transfer:setLimits({ …, on })`, `TransferState.limitsOn`; the existing `AutoShowCheck` (TransfersScreen) and `parseLimit` (transferView). **Produces:** screen id `'settings'` (nav label `설정`, last of `MAIN_SCREENS`, sidebar hint `화면 · 보관함 · 내려받기 · 전송` — 진행자 Ruling, Task 3 검토 때).
 
 - 화면: 설계서 1절 표 그대로 (묶음 제목 `화면` · `보관함` · `내려받기` · `전송`, 항목·고르는 것·도움말 글 그대로). 고르면 바로 `setUiPrefs`. 받을 곳: `정해 둔 폴더로 바로 받기` 를 누르면 `ui:pickDownloadDir` (null 이면 그대로 `매번 묻기`), 폴더 줄 `아직 고른 폴더가 없습니다` / 경로 + [`폴더 고르기`]; `매번 묻기` 를 누르면 `setUiPrefs({ downloadDir: null })`. 속도 제한: `속도 제한 쓰기` 칸은 바로 적용, 숫자는 [`적용`] 으로 (`parseLimit` 의 오류 글 그대로), 전송 상태가 바뀌면 (`transfer:changed`) 다시 읽음.
 - `settingsView.ts`: 화면의 고르는 것 목록(값 ↔ 글)과 `downloadLine(dir)` 같은 순수 함수.
