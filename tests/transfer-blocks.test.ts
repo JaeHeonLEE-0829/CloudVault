@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest'
-import { blockerOf } from '../src/main/transfer/blocks'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { LaneBlocks, blockerOf } from '../src/main/transfer/blocks'
+import type { TransferState } from '../src/shared/types'
 
 const EXPIRED = 'couldn\'t fetch token: invalid_grant: maybe token expired? - try refreshing with "rclone config reconnect gdrive:"'
 const DAILY_LIMIT = 'googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded'
@@ -40,5 +41,88 @@ describe('blockerOf', () => {
   it('a daily limit met by a download does not stop the upload lane: it is the batch\'s own failure', () => {
     expect(blockerOf('down', DAILY_LIMIT)).toBeUndefined()
     expect(blockerOf('down', 'failed to copy 1 file', DAILY_LIMIT)).toBeUndefined()
+  })
+})
+
+describe('LaneBlocks', () => {
+  const WAIT = 60_000
+  function make(): { state: TransferState; blocks: LaneBlocks; lifted: ReturnType<typeof vi.fn>; interrupted: ReturnType<typeof vi.fn> } {
+    const lifted = vi.fn()
+    const interrupted = vi.fn()
+    const s = { state: { batches: [], paused: false, blocked: {} } as unknown as TransferState } as {
+      state: TransferState
+      blocks: LaneBlocks
+      lifted: ReturnType<typeof vi.fn>
+      interrupted: ReturnType<typeof vi.fn>
+    }
+    s.lifted = lifted
+    s.interrupted = interrupted
+    s.blocks = new LaneBlocks({ state: () => s.state, quotaWaitMs: WAIT, onLifted: lifted, interrupt: interrupted })
+    return s
+  }
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.setSystemTime(1_000_000)
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('quota sets waiting-quota and quotaRetryAt = now + quotaWaitMs, lifts after quotaWaitMs and calls onLifted', () => {
+    const t = make()
+    t.blocks.block('quota')
+    expect(t.state.blocked.up).toBe('waiting-quota')
+    expect(t.state.quotaRetryAt).toBe(1_000_000 + WAIT)
+    expect(t.interrupted).toHaveBeenCalled()
+    vi.advanceTimersByTime(WAIT - 1)
+    expect(t.lifted).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(1)
+    expect(t.lifted).toHaveBeenCalledTimes(1)
+    expect(t.state.blocked.up).toBeUndefined()
+    expect(t.state.quotaRetryAt).toBeUndefined()
+  })
+
+  it('login sets both lanes needs-login and drops quotaRetryAt', () => {
+    const t = make()
+    t.state.quotaRetryAt = 5
+    t.blocks.block('login')
+    expect(t.state.blocked).toEqual({ up: 'needs-login', down: 'needs-login' })
+    expect(t.state.quotaRetryAt).toBeUndefined()
+    vi.advanceTimersByTime(WAIT * 2)
+    expect(t.lifted).not.toHaveBeenCalled()
+  })
+
+  it('quota does not override needs-login', () => {
+    const t = make()
+    t.blocks.block('login')
+    t.blocks.block('quota')
+    expect(t.state.blocked.up).toBe('needs-login')
+    expect(t.state.quotaRetryAt).toBeUndefined()
+  })
+
+  it('arm caps a far-future quotaRetryAt at one wait', () => {
+    const t = make()
+    t.state.blocked.up = 'waiting-quota'
+    t.state.quotaRetryAt = 1_000_000 + WAIT * 10
+    t.blocks.arm()
+    vi.advanceTimersByTime(WAIT)
+    expect(t.lifted).toHaveBeenCalledTimes(1)
+  })
+
+  it('clear stops the lift', () => {
+    const t = make()
+    t.blocks.block('quota')
+    t.blocks.clear()
+    vi.advanceTimersByTime(WAIT * 2)
+    expect(t.lifted).not.toHaveBeenCalled()
+    expect(t.state.blocked.up).toBe('waiting-quota')
+  })
+
+  it('reads the state through the function: a replaced state is the one lifted', () => {
+    const t = make()
+    t.blocks.block('quota')
+    t.state = { batches: [], paused: false, blocked: { up: 'waiting-quota' }, quotaRetryAt: 1 } as unknown as TransferState
+    vi.advanceTimersByTime(WAIT)
+    expect(t.state.blocked.up).toBeUndefined()
   })
 })
