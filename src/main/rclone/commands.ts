@@ -1,7 +1,10 @@
 // Builds every write command the app sends to rclone.
 // Invariant: a protected remote (the MEGA source) is never a write target,
-// and the only bulk transfer verb is sync/copy (never sync/sync or sync/move).
-// The single move that exists (buildStageMove) can only start from the app's own local staging folder.
+// and the only bulk transfer verb is sync/copy (sync/move exists only inside buildVaultMoveDir, never sync/sync).
+// Moves exist only as buildStageMove (from the app's own local staging folder) and buildVaultMoveFile / buildVaultMoveDir
+// (one file or one folder of the vault to another path of it, never the top, both sides named by the one vaultTopFs string,
+// no filter: rclone moves inside Google; the caller vault/move.ts first checks that the name is free and that operations/fsinfo
+// lists Move / DirMove, so rclone does not copy and delete instead).
 // Deletes exist only as buildVaultDeleteFile / buildVaultPurge: one path inside the vault remote, never its root.
 // Restores from the Drive trash exist only as buildTrashRestoreFile / buildTrashRestoreDir: into the vault folder of the wrapped Drive remote,
 // by a destination string rclone has never seen (a per-use `description=<nonce>`): a string it has seen may still lead to a folder
@@ -360,4 +363,70 @@ export function buildTrashRestoreDir(o: TrashSource & { dirId: string; encPath: 
   }
   if (o.group) params._group = o.group
   return { path: 'sync/copy', params }
+}
+
+export type FreshVault = { driveRemote: string; vaultFolder: string; nonce: string }
+
+/** The one top of the vault both sides of a change are named by: freshVaultTopFs's string, or '<vault remote>:' when fresh is null. */
+export function vaultTopFs(vaultRemote: string, fresh: FreshVault | null): string {
+  const name = plainRemote(vaultRemote, 'vault remote')
+  if (fresh === null) return `${name}:`
+  return freshVaultTopFs({ vaultRemote: name, driveRemote: fresh.driveRemote, vaultFolder: fresh.vaultFolder, nonce: fresh.nonce })
+}
+
+export type VaultMove = {
+  vaultRemote: string
+  fresh: FreshVault | null
+  from: string
+  to: string
+  protectedRemotes: string[]
+  group?: string
+}
+
+/**
+ * The guard of both moves: one top for both sides, never protected; two different paths inside it (never the top),
+ * neither the same as, nor inside, the other. Pieces are compared exactly, so 'abc' -> 'ABC' is a rename and 'ab' is not inside 'a'.
+ */
+function vaultMoveGuard(o: VaultMove): { top: string; from: string; to: string } {
+  const top = vaultTopFs(o.vaultRemote, o.fresh)
+  assertWritable(top, o.protectedRemotes)
+  const from = innerPath(o.from, 'source')
+  const to = innerPath(o.to, 'destination')
+  const f = from.split('/')
+  const t = to.split('/')
+  const n = Math.min(f.length, t.length)
+  if (f.slice(0, n).every((piece, i) => piece === t[i])) {
+    throw new ProtectedRemoteError(`a move needs two paths, neither inside the other: ${JSON.stringify(from)} -> ${JSON.stringify(to)}`)
+  }
+  return { top, from, to }
+}
+
+/**
+ * Moves ONE file of the vault to another path of the vault, by rclone inside Google (no download). Both sides are the same
+ * string, so no filter and no other fs can be passed in. The caller (vault/move.ts) has checked first that the destination
+ * has no such name and that the remote supports Move (operations/fsinfo), so rclone does not copy and delete instead.
+ */
+export function buildVaultMoveFile(o: VaultMove): RcCommand {
+  const g = vaultMoveGuard(o)
+  const params: Record<string, unknown> = { srcFs: g.top, srcRemote: g.from, dstFs: g.top, dstRemote: g.to }
+  if (o.group) params._group = o.group
+  return { path: 'operations/movefile', params }
+}
+
+/**
+ * Moves ONE folder of the vault to another path of the vault, as a job. Both sides come from the same top, so the config
+ * name is the same and rclone tries a server-side DirMove first. When the destination exists rclone falls back to moving file by
+ * file, so the caller (vault/move.ts) checks first that the name is free and that the remote supports DirMove. No filter, no config.
+ */
+export function buildVaultMoveDir(o: VaultMove): RcCommand {
+  const g = vaultMoveGuard(o)
+  const params: Record<string, unknown> = {
+    srcFs: g.top + g.from,
+    dstFs: g.top + g.to,
+    createEmptySrcDirs: true,
+    deleteEmptySrcDirs: false,
+    _async: true
+  }
+  if (o.group) params._group = o.group
+  return { path: 'sync/move', params }
 }

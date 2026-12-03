@@ -9,13 +9,16 @@ import {
   buildTrashRestoreDir,
   buildTrashRestoreFile,
   buildVaultDeleteFile,
+  buildVaultMoveDir,
+  buildVaultMoveFile,
   buildVaultPurge,
   computeProtected,
   freshVaultFs,
   freshVaultTopFs,
   ProtectedRemoteError,
   remoteOf,
-  trashViewFs
+  trashViewFs,
+  vaultTopFs
 } from '../src/main/rclone/commands'
 
 describe('remoteOf', () => {
@@ -334,5 +337,66 @@ describe('trash restore commands', () => {
       expect(() => buildTrashRestoreFile({ ...src, vaultRemote: bad, fileId: ID, encPath: 'aaa', nonce: 'cv-1', protectedRemotes: [] })).toThrow(ProtectedRemoteError)
       expect(() => buildTrashRestoreDir({ ...src, vaultRemote: bad, dirId: ID, encPath: 'aaa', nonce: 'cv-1', protectedRemotes: [] })).toThrow(ProtectedRemoteError)
     }
+  })
+})
+
+describe('vault moves', () => {
+  const fresh = { driveRemote: 'gdrive', vaultFolder: 'vault', nonce: 'cv-1' }
+  const freshTop = 'gcrypt,remote="gdrive,description=cv-1:vault":'
+  const base = { vaultRemote: 'gcrypt', fresh: null, protectedRemotes: ['mega'] }
+
+  it("vaultTopFs: null -> plain remote, fresh -> fresh top; refuses 'C', 'g:x' and a bad nonce", () => {
+    expect(vaultTopFs('gcrypt', null)).toBe('gcrypt:')
+    expect(vaultTopFs('gcrypt', fresh)).toBe(freshTop)
+    expect(() => vaultTopFs('C', null)).toThrow(ProtectedRemoteError)
+    expect(() => vaultTopFs('g:x', null)).toThrow(ProtectedRemoteError)
+    expect(() => vaultTopFs('gcrypt', { ...fresh, nonce: 'bad nonce"' })).toThrow(ProtectedRemoteError)
+  })
+
+  it('buildVaultMoveFile: one top for both sides, plain and fresh', () => {
+    expect(buildVaultMoveFile({ ...base, from: 'a/x.txt', to: 'b/x.txt' })).toEqual({
+      path: 'operations/movefile',
+      params: { srcFs: 'gcrypt:', srcRemote: 'a/x.txt', dstFs: 'gcrypt:', dstRemote: 'b/x.txt' }
+    })
+    expect(buildVaultMoveFile({ ...base, fresh, from: 'a', to: 'b', group: 'g1' })).toEqual({
+      path: 'operations/movefile',
+      params: { srcFs: freshTop, srcRemote: 'a', dstFs: freshTop, dstRemote: 'b', _group: 'g1' }
+    })
+  })
+
+  it('buildVaultMoveDir: sync/move between two paths under one top, as a job, never a filter', () => {
+    expect(buildVaultMoveDir({ ...base, from: 'a', to: 'b/c' })).toEqual({
+      path: 'sync/move',
+      params: { srcFs: 'gcrypt:a', dstFs: 'gcrypt:b/c', createEmptySrcDirs: true, deleteEmptySrcDirs: false, _async: true }
+    })
+    expect(buildVaultMoveDir({ ...base, fresh, from: 'a', to: 'b', group: 'g1' })).toEqual({
+      path: 'sync/move',
+      params: { srcFs: freshTop + 'a', dstFs: freshTop + 'b', createEmptySrcDirs: true, deleteEmptySrcDirs: false, _async: true, _group: 'g1' }
+    })
+  })
+
+  it("refuses the root, '..', '\\', from === to, a move into itself ('a' -> 'a/b') or onto its own parent path ('a/b' -> 'a'), a protected vault remote", () => {
+    for (const build of [buildVaultMoveFile, buildVaultMoveDir]) {
+      const bad = (o: object) => () => build({ ...base, from: 'a', to: 'b', ...o })
+      expect(bad({ from: '' })).toThrow(ProtectedRemoteError)
+      expect(bad({ to: '' })).toThrow(ProtectedRemoteError)
+      expect(bad({ to: '../b' })).toThrow(ProtectedRemoteError)
+      expect(bad({ from: 'a/./b' })).toThrow(ProtectedRemoteError)
+      expect(bad({ to: 'b\\c' })).toThrow(ProtectedRemoteError)
+      expect(bad({ to: 'a' })).toThrow(ProtectedRemoteError)
+      expect(bad({ from: 'a', to: 'a/b' })).toThrow(ProtectedRemoteError)
+      expect(bad({ from: 'a/b', to: 'a' })).toThrow(ProtectedRemoteError)
+      expect(bad({ vaultRemote: 'mega', protectedRemotes: ['gcrypt', 'mega'] })).toThrow(ProtectedRemoteError)
+      expect(bad({ protectedRemotes: ['gcrypt'] })).toThrow(ProtectedRemoteError)
+      expect(bad({ vaultRemote: 'C' })).toThrow(ProtectedRemoteError)
+      expect(bad({ fresh, protectedRemotes: ['gcrypt'] })).toThrow(ProtectedRemoteError)
+      // A path that merely starts with the same letters is not inside it.
+      expect(bad({ from: 'a', to: 'ab' })).not.toThrow()
+    }
+  })
+
+  it('allows a case-only rename (abc -> ABC)', () => {
+    expect(buildVaultMoveFile({ ...base, from: 'abc', to: 'ABC' }).params).toMatchObject({ srcRemote: 'abc', dstRemote: 'ABC' })
+    expect(buildVaultMoveDir({ ...base, from: 'x/abc', to: 'x/ABC' }).params).toMatchObject({ srcFs: 'gcrypt:x/abc', dstFs: 'gcrypt:x/ABC' })
   })
 })
