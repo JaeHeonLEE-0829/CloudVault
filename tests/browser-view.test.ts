@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { itemsLabel, moveLine, partialMoveLine, pickedLine, previewPlace, shouldSendWants, stemRange, thumbKey, thumbWants } from '../src/renderer/src/screens/browserView'
+import { itemsLabel, listFocusAction, moveLine, partialMoveLine, pickedLine, previewPlace, shouldSendWants, stemRange, thumbKey, thumbWants } from '../src/renderer/src/screens/browserView'
 
 describe('stemRange', () => {
   it('selects a file name up to its last dot', () => {
@@ -90,5 +90,23 @@ describe('shouldSendWants', () => {
   })
   it('does not repeat an empty want', () => {
     expect(shouldSendWants([], true)).toBe(false)
+  })
+})
+
+describe('listFocusAction', () => {
+  const base = { controlGone: true, focusOnNothing: true, dialogOpen: false, onDisplay: true }
+  it('gives the focus to the list when the focused control went away and nothing has the focus', () => {
+    expect(listFocusAction(base)).toBe('focus')
+  })
+  it('keeps watching while the control is still there', () => {
+    expect(listFocusAction({ ...base, controlGone: false })).toBe('keep')
+    expect(listFocusAction({ ...base, controlGone: false, focusOnNothing: false })).toBe('keep')
+  })
+  it('waits while a dialog is open or the screen is not on display', () => {
+    expect(listFocusAction({ ...base, dialogOpen: true })).toBe('keep')
+    expect(listFocusAction({ ...base, onDisplay: false })).toBe('keep')
+  })
+  it('never takes the focus from a control the user has moved to', () => {
+    expect(listFocusAction({ ...base, focusOnNothing: false })).toBe('forget')
   })
 })

@@ -1934,6 +1934,29 @@ body:has(> #root > .pw) {
   justify-content: flex-end;
 }
 
+/* Above the column header. Its height never depends on its content, so a change of the selection or the count cannot move the list. */
+.browser-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  height: 32px;
+  flex: none;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.browser-status > * {
+  flex: none;
+}
+
+.browser-status-picked {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
 .vrow .browser-row {
   user-select: none;
 }

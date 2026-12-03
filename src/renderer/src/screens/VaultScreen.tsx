@@ -36,7 +36,7 @@ import {
   useNow
 } from '../ui'
 import { ManyDeleteDialog, NewFolderBox, MoveDialog, RenameDialog } from './BrowserDialogs'
-import { HOVER_MS, itemsLabel, partialMoveLine, pickedLine, previewPlace, thumbKey } from './browserView'
+import { HOVER_MS, itemsLabel, listFocusAction, partialMoveLine, pickedLine, previewPlace, thumbKey } from './browserView'
 import { useThumbnails } from './useThumbnails'
 import { menuFor, keyAction, uploadMenu, type MenuAction } from './browserMenu'
 import {
@@ -471,6 +471,10 @@ function Browser({
   const [openError, setOpenError] = useState<string | null>(null)
   const [moveNote, setMoveNote] = useState<string | null>(null)
   const menuOpen = useRef(false)
+  const section = useRef<HTMLElement>(null)
+  const listBox = useRef<HTMLDivElement>(null)
+  // The control of this screen that last had the keyboard focus (never one inside a dialog).
+  const lastFocus = useRef<Element | null>(null)
   const alive = useRef(true)
   useEffect(() => {
     alive.current = true
@@ -682,6 +686,32 @@ function Browser({
       hidePreview()
     }
   }, [hidePreview])
+  useEffect(() => {
+    const onFocusIn = (e: FocusEvent): void => {
+      const t = e.target
+      if (!(t instanceof Element) || t.closest('dialog')) return
+      lastFocus.current = section.current?.contains(t) === true ? t : null
+    }
+    document.addEventListener('focusin', onFocusIn)
+    return () => document.removeEventListener('focusin', onFocusIn)
+  }, [])
+  // When the control that had the focus is taken away by what the user did (the selection buttons after a move or
+  // a delete, a closed new-folder box, a used [되돌리기], a row that left the list), the focus would fall to the page:
+  // give it to the list, so F2 / Delete / Enter / Ctrl+A keep working. Never over a control the user moved to.
+  useEffect(() => {
+    const el = lastFocus.current
+    if (el === null) return
+    const focused = document.activeElement
+    const action = listFocusAction({
+      controlGone: !el.isConnected,
+      focusOnNothing: focused === null || focused === document.body,
+      dialogOpen: document.querySelector('dialog[open]') !== null,
+      onDisplay: !hidden && active
+    })
+    if (action === 'keep') return
+    lastFocus.current = null
+    if (action === 'focus') listBox.current?.focus({ preventScroll: true })
+  })
   // Only rows still listed stay picked (a reread, a pending delete).
   useEffect(() => {
     setSelection((s) => keepListed(s, order))
@@ -989,6 +1019,7 @@ function Browser({
   return (
     <>
       <section
+        ref={section}
         className={cx('card browser', dragging && 'is-dragging')}
         hidden={hidden}
         data-dropzone
@@ -1012,27 +1043,6 @@ function Browser({
             <Button small disabled={creating} onClick={() => setCreating(true)}>
               새 폴더
             </Button>
-            {picked.length > 0 && (
-              <>
-                <span className="muted">{pickedLine(picked.length)}</span>
-                <Button small busy={downloading && download?.path === ''} disabled={downloading} onClick={() => void startDownload(picked)}>
-                  내려받기
-                </Button>
-                <Button small onClick={() => act('move', picked)}>
-                  옮기기
-                </Button>
-                <Button
-                  small
-                  variant="danger"
-                  busy={picked.length > 1 && preparing === MANY_DELETE}
-                  disabled={preparing !== null}
-                  onClick={() => act('delete', picked)}
-                >
-                  삭제
-                </Button>
-              </>
-            )}
-            {listing.status === 'loaded' && <span className="muted">{formatCount(entries.length)}개 항목</span>}
             <Button small busy={listing.status === 'loading'} onClick={() => void load(path)}>
               새로 고침
             </Button>
@@ -1079,6 +1089,32 @@ function Browser({
           />
         )}
 
+        <div className="browser-status">
+          <div className="browser-status-picked">
+            {picked.length > 0 && (
+              <>
+                <span className="muted">{pickedLine(picked.length)}</span>
+                <Button small busy={downloading && download?.path === ''} disabled={downloading} onClick={() => void startDownload(picked)}>
+                  내려받기
+                </Button>
+                <Button small onClick={() => act('move', picked)}>
+                  옮기기
+                </Button>
+                <Button
+                  small
+                  variant="danger"
+                  busy={picked.length > 1 && preparing === MANY_DELETE}
+                  disabled={preparing !== null}
+                  onClick={() => act('delete', picked)}
+                >
+                  삭제
+                </Button>
+              </>
+            )}
+          </div>
+          {listing.status === 'loaded' && <span className="muted">{formatCount(entries.length)}개 항목</span>}
+        </div>
+
         <div className="browser-row browser-header" aria-hidden="true">
           <span>이름</span>
           <span className="browser-size">크기</span>
@@ -1087,6 +1123,7 @@ function Browser({
         </div>
 
         <div
+          ref={listBox}
           className="browser-body"
           tabIndex={0}
           role="listbox"

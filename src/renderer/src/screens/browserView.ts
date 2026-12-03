@@ -71,3 +71,19 @@ export function previewPlace(
   }
   return { left: place(cursor.x, view.width), top: place(cursor.y, view.height) }
 }
+
+/**
+ * What to do about the control that last had the keyboard focus in the list screen, checked after every render:
+ * 'keep' (it is still there, or a dialog / a hidden screen makes this the wrong moment: look again next render),
+ * 'focus' (it went away and the focus is on nothing: give it to the list) or 'forget' (it went away but the user
+ * has put the focus somewhere else meanwhile: leave it).
+ */
+export function listFocusAction(p: {
+  controlGone: boolean
+  focusOnNothing: boolean
+  dialogOpen: boolean
+  onDisplay: boolean
+}): 'keep' | 'focus' | 'forget' {
+  if (!p.controlGone || p.dialogOpen || !p.onDisplay) return 'keep'
+  return p.focusOnNothing ? 'focus' : 'forget'
+}
