@@ -88,7 +88,8 @@ export function listFocusAction(p: {
   onDisplay: boolean
 }): 'keep' | 'focus' | 'forget' {
   if (!p.onDisplay) return 'keep'
-  if (!p.controlGone && !p.controlDisabled && p.controlFocused) return 'keep'
+  // A button that has just been disabled keeps the focus until the browser moves it, later: not lost yet.
+  if (p.controlFocused) return 'keep'
   if (p.dialogOpen()) return 'keep'
   return p.focusOnNothing ? 'focus' : 'forget'
 }

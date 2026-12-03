@@ -103,6 +103,8 @@ describe('listFocusAction', () => {
     expect(listFocusAction({ ...base, controlGone: false })).toBe('focus')
   })
   it('keeps watching while the control still has the focus', () => {
+    // The render in which a click disables the focused button: the browser has not moved the focus yet.
+    expect(listFocusAction({ ...base, controlDisabled: true, controlFocused: true, focusOnNothing: false })).toBe('keep')
     expect(listFocusAction({ ...base, controlGone: false, controlFocused: true })).toBe('keep')
     expect(listFocusAction({ ...base, controlGone: false, controlFocused: true, focusOnNothing: false })).toBe('keep')
   })
