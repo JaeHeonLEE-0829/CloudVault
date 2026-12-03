@@ -123,7 +123,9 @@ export default function PickerWindow() {
   const pathOf = (row: PickRow): string | null => (row.kind === 'root' ? '' : row.kind === 'dir' ? row.entry.path : null)
   const selectedIndex = rows.findIndex((r) => pathOf(r) === selected)
 
-  // Keep the chosen row in view (rows outside it are not drawn) and give it the focus.
+  // Keep the chosen row in view (rows outside it are not drawn) and give it the focus. Runs when the choice changes
+  // (and once when the rows first appear), not when rows above it open or close and shift its index.
+  const hasRows = rows.length > 0
   useEffect(() => {
     const box = treeRef.current?.querySelector<HTMLElement>('.vlist')
     if (!box || selectedIndex < 0) return
@@ -132,7 +134,8 @@ export default function PickerWindow() {
     else if (top + ROW_HEIGHT > box.scrollTop + box.clientHeight) box.scrollTop = top + ROW_HEIGHT - box.clientHeight
     const frame = requestAnimationFrame(() => treeRef.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.focus())
     return () => cancelAnimationFrame(frame)
-  }, [selectedIndex, rows.length > 0])
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- selectedIndex is read on purpose only when the choice changes
+  }, [selected, hasRows])
 
   const onTreeKey = (e: KeyboardEvent): void => {
     const step = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0
@@ -174,12 +177,13 @@ export default function PickerWindow() {
   useEffect(() => {
     const onKey = (e: globalThis.KeyboardEvent): void => {
       if (e.key !== 'Escape' || e.defaultPrevented) return
+      if (confirm.busy) return
       if (creating) setCreating(false)
       else void cancel.run()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [creating, cancel])
+  }, [creating, cancel, confirm.busy])
 
   const renderRow = (row: PickRow) => {
     const indent = { paddingLeft: 8 + row.depth * 20 }
@@ -248,7 +252,7 @@ export default function PickerWindow() {
     )
   }
 
-  if (!view) {
+  if (!view || view.phase === 'starting') {
     return (
       <div className="pw">
         <h1 className="pw-title">{PICKER_TITLE}</h1>
@@ -277,8 +281,6 @@ export default function PickerWindow() {
         )}
         {view.note && <p className="muted small">{view.note}</p>}
       </div>
-
-      {view.phase === 'starting' && <Loading>{STARTING}</Loading>}
 
       {view.phase === 'ready' && view.problem && (
         <Notice
@@ -359,7 +361,7 @@ export default function PickerWindow() {
         </>
       )}
 
-      <ErrorText>{confirm.error ?? cancel.error ?? openSetup.error ?? retry.error}</ErrorText>
+      <ErrorText>{viewError ?? confirm.error ?? cancel.error ?? openSetup.error ?? retry.error}</ErrorText>
       <div className="pw-foot">
         <Button variant="primary" busy={confirm.busy} disabled={!usable} onClick={() => void confirm.run()}>
           여기에 올리기
