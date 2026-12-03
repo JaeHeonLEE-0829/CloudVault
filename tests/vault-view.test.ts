@@ -4,7 +4,9 @@ import {
   MEGA_NOTE,
   NO_TRASH_NOTE,
   TRASH_NOTE,
+  addedPending,
   changedFolders,
+  isTextTarget,
   deleteDialog,
   deleteFailedText,
   deletedToastText,
@@ -141,6 +143,27 @@ describe('deleting', () => {
     expect(undoCountdown(9)).toBe('9초 안에 되돌릴 수 있습니다')
     expect(undoneText(3, 3)).toBe('되돌렸습니다.')
     expect(undoneText(3, 1)).toBe('3개 중 1개를 되돌렸습니다. 나머지는 이미 지워졌습니다.')
+  })
+
+  it('finds what a delete call added, against the list from before the call', () => {
+    const a = pd({ id: 'a' })
+    const b = pd({ id: 'b' })
+    const c = pd({ id: 'c' })
+    expect(addedPending(['a'], [a, b, c])).toEqual([b, c])
+    expect(addedPending([], [a])).toEqual([a])
+    expect(addedPending(['a', 'b'], [a, b])).toEqual([])
+    // An event that already carried the new ids does not change the answer: only the snapshot from before counts.
+    expect(addedPending(new Set(['a']), [a, b])).toEqual([b])
+  })
+
+  it('knows a text box from the rest', () => {
+    const el = (tagName: string, isContentEditable = false) => ({ tagName, isContentEditable })
+    for (const t of ['INPUT', 'TEXTAREA', 'SELECT']) expect(isTextTarget(el(t))).toBe(true)
+    expect(isTextTarget(el('div', true))).toBe(true)
+    expect(isTextTarget({ tagName: 'SPAN', isContentEditable: false, parentElement: el('div', true) })).toBe(true)
+    expect(isTextTarget(el('DIV'))).toBe(false)
+    expect(isTextTarget(el('BUTTON'))).toBe(false)
+    expect(isTextTarget(null)).toBe(false)
   })
 
   it('says why a delete did not happen', () => {

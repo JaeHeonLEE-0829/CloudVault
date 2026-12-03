@@ -56,7 +56,9 @@ import {
 } from './selection'
 import {
   MIN_RELOAD_GAP_MS,
+  addedPending,
   changedFolders,
+  isTextTarget,
   deleteDialog,
   deleteFailedText,
   deleteNotes,
@@ -419,10 +421,6 @@ type Pending = { list: PendingDelete[]; at: number }
 /** The latest delete the user asked for (the ids that one call added), and the answer to its undo while that shows. */
 type LastDelete = { ids: string[]; names: string[]; result: string | null }
 
-/** Ctrl+Z must not take over the undo of a text box. */
-const isTextTarget = (t: EventTarget | null): boolean =>
-  t instanceof Element && t.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])') !== null
-
 /** How long the result of an undo stays on the toast. */
 const UNDO_RESULT_MS = 2000
 
@@ -478,6 +476,8 @@ function Browser({
   const [trash, setTrash] = useState<boolean | null>(null)
   const pendingVersion = useRef(0)
   const knownPending = useRef<PendingDelete[]>([])
+  // The pending ids when the user last started a delete (a click, or the menu / key), before any call was made.
+  const idsBeforeDelete = useRef<ReadonlySet<string>>(new Set())
   const [lastDelete, setLastDelete] = useState<LastDelete | null>(null)
   const [undoingLast, setUndoingLast] = useState(false)
 
@@ -624,8 +624,9 @@ function Browser({
   // A delete this screen scheduled: what the call added to the list is the latest action (the toast and Ctrl+Z).
   const scheduled = useCallback(
     (list: PendingDelete[]): void => {
-      const before = new Set(knownPending.current.map((p) => p.id))
-      const added = list.filter((p) => !before.has(p.id))
+      // Against the ids from when the user started the delete, not from when the answer came: the 50 ms update with
+      // the new ids may have arrived first.
+      const added = addedPending(idsBeforeDelete.current, list)
       applyPending(list)
       if (added.length > 0) setLastDelete({ ids: added.map((p) => p.id), names: added.map((p) => p.name), result: null })
     },
@@ -761,6 +762,7 @@ function Browser({
   // A file goes straight to 'pending' unless deleted things would not go to the trash; a folder is always confirmed.
   const startDelete = async (entry: DirEntry): Promise<void> => {
     if (preparing !== null) return
+    idsBeforeDelete.current = new Set(knownPending.current.map((p) => p.id))
     setDeleteErrors([])
     if (entry.isDir) {
       setConfirming({ entry })
@@ -837,7 +839,7 @@ function Browser({
   useEffect(() => {
     const onKey = (e: globalThis.KeyboardEvent): void => {
       if (!e.ctrlKey || e.shiftKey || e.altKey || e.metaKey || e.key.toLowerCase() !== 'z') return
-      if (!toastShown.current || document.querySelector('dialog[open]') !== null || isTextTarget(e.target)) return
+      if (!toastShown.current || document.querySelector('dialog[open]') !== null || isTextTarget(e.target instanceof Element ? e.target : null)) return
       e.preventDefault()
       void undoLastRef.current()
     }
@@ -881,6 +883,7 @@ function Browser({
 
   const startManyDelete = async (items: DirEntry[]): Promise<void> => {
     if (preparing !== null) return
+    idsBeforeDelete.current = new Set(knownPending.current.map((p) => p.id))
     setDeleteErrors([])
     setPreparing(MANY_DELETE)
     try {

@@ -85,6 +85,24 @@ export function undoTooLateText(name: string): string {
   return `‘${name}’ — 이미 지우기 시작해서 되돌릴 수 없습니다.`
 }
 
+/** What a delete call added: the entries of the list it answered with that were not in the list from before the call. */
+export function addedPending(before: Iterable<string>, list: readonly PendingDelete[]): PendingDelete[] {
+  const known = new Set(before)
+  return list.filter((p) => !known.has(p.id))
+}
+
+/** The part of an element this needs (a DOM Element has it). */
+export type TextTargetLike = { tagName: string; isContentEditable?: boolean; parentElement?: TextTargetLike | null }
+
+/** Whether a key press lands in a text box (or editable content), where Ctrl+Z belongs to the box. */
+export function isTextTarget(t: TextTargetLike | null): boolean {
+  for (let e = t; e; e = e.parentElement ?? null) {
+    const tag = e.tagName.toUpperCase()
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.isContentEditable === true) return true
+  }
+  return false
+}
+
 /** The undo toast: what was deleted. */
 export function deletedToastText(names: string[]): string {
   return names.length === 1 ? `‘${names[0]}’을(를) 지웠습니다.` : `${formatCount(names.length)}개 항목을 지웠습니다.`
