@@ -30,20 +30,26 @@ describe('thumbnail worker loop', () => {
       calls.push([p, s])
       return img(false)
     })
-    r.job({ id: 7, path: 'X:\a.png', px: 64 })
+    r.job({ id: 7, path: 'X:\\a.png', px: 64 })
     await r.settle()
-    expect(calls).toEqual([['X:\a.png', { width: 64, height: 64 }]])
+    expect(calls).toEqual([['X:\\a.png', { width: 64, height: 64 }]])
     expect(r.sent).toEqual([{ channel: THUMB_MADE, done: { id: 7, url: 'data:image/png;base64,AAA' } }])
   })
 
   it('answers null when Windows has none (it rejects) or the image is empty', async () => {
+    const threw: string[] = []
     const r = rig(async (p) => {
-      if (p.endsWith('bad.png')) throw new Error('no thumbnail')
+      if (p.endsWith('\\bad.png')) {
+        threw.push(p)
+        throw new Error('no thumbnail')
+      }
       return img(true)
     })
-    r.job({ id: 1, path: 'X:\bad.png', px: 32 })
-    r.job({ id: 2, path: 'X:\empty.png', px: 32 })
+    r.job({ id: 1, path: 'X:\\bad.png', px: 32 })
+    r.job({ id: 2, path: 'X:\\empty.png', px: 32 })
     await r.settle()
+    // The rejection branch really ran (an empty image would not have thrown).
+    expect(threw).toEqual(['X:\\bad.png'])
     expect(r.sent.map((s) => s.done)).toEqual([
       { id: 1, url: null },
       { id: 2, url: null }
