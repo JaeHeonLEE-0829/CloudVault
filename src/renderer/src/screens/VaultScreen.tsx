@@ -750,7 +750,7 @@ function Browser({
   // Never left showing: another folder, the screen going away, a key, or leaving the page.
   useEffect(() => {
     hidePreview()
-  }, [path, hidden, active, range, hidePreview])
+  }, [path, hidden, active, range, ui.view, hidePreview])
   useEffect(() => {
     window.addEventListener('keydown', hidePreview)
     window.addEventListener('blur', hidePreview)

@@ -33,6 +33,7 @@ function isInside(inner: string, outer: string): boolean {
 
 /** `paths.some((p) => isInside(inner, p))` through the index: `inner` is, or lies inside, one of the indexed paths. */
 function insideAny(index: PendingIndex, inner: string): boolean {
+  // An indexed root contains everything (as isInside did: the root lies above every path).
   if (index.hasRoot) return true
   let prefix = ''
   for (const s of pairKey(inner).split('/').filter((x) => x !== '')) {

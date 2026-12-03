@@ -353,6 +353,27 @@ describe('ThumbnailService', () => {
       expect(calls).toHaveLength(2)
     })
 
+    it('a job that started before an X: blip and gives up after X: is back is not remembered', async () => {
+      const { svc, calls } = setup({ giveUpMs: 100 })
+      svc.want('f', 1, [item('f/blip.jpg')])
+      expect(calls).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(50)
+      svc.dropAll() // the unmount; X: is usable again by the time the job gives up
+      await vi.advanceTimersByTimeAsync(50)
+      expect(svc.want('f', 1, [item('f/blip.jpg')])).toEqual([])
+      expect(calls).toHaveLength(2)
+    })
+
+    it('a give-up while X: is not usable is not remembered', async () => {
+      const { svc, calls, state } = setup({ giveUpMs: 100 })
+      svc.want('f', 1, [item('f/away.jpg')])
+      state.usable = false
+      await vi.advanceTimersByTimeAsync(100)
+      state.usable = true
+      expect(svc.want('f', 1, [item('f/away.jpg')])).toEqual([])
+      expect(calls).toHaveLength(2)
+    })
+
     it('a dead worker is not remembered', async () => {
       const { svc, calls } = setup()
       svc.want('f', 1, [item('f/d.jpg')])

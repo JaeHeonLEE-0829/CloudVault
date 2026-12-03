@@ -56,7 +56,7 @@ type Request = {
   waiters: Array<(url: string | null) => void>
 }
 
-type Running = Request & { timer: ReturnType<typeof setTimeout>; over: boolean }
+type Running = Request & { timer: ReturnType<typeof setTimeout>; over: boolean; generation: number }
 
 class Lru {
   private readonly map = new Map<string, string | null>()
@@ -93,6 +93,8 @@ export class ThumbnailService {
    * again. A changed file has another key. A dead worker, X: gone or another mount are never remembered. Insertion order = age.
    */
   private readonly gaveUp = new Set<string>()
+  /** Bumped by dropAll (the mount went away): a job of an older generation never gets remembered. */
+  private generation = 0
 
   constructor(private readonly deps: ThumbDeps) {
     this.giveUpMs = deps.giveUpMs ?? THUMB_GIVE_UP_MS
@@ -178,6 +180,7 @@ export class ThumbnailService {
   dropAll(): void {
     this.dropWaiting()
     this.gaveUp.clear()
+    this.generation++
   }
 
   /** Another folder on display: everything waiting belongs to the old one. */
@@ -217,6 +220,7 @@ export class ThumbnailService {
     const job: Running = {
       ...req,
       over: false,
+      generation: this.generation,
       timer: setTimeout(() => this.giveUp(slot, job), this.giveUpMs)
     }
     // A timer must never keep the process alive.
@@ -239,7 +243,7 @@ export class ThumbnailService {
     job.over = true
     this.running[slot] = null
     // Only while X: is this app's mount: a give-up caused by X: going away says nothing about the file.
-    if (this.deps.usable()) {
+    if (job.generation === this.generation && this.deps.usable()) {
       this.gaveUp.delete(job.key)
       this.gaveUp.add(job.key)
       while (this.gaveUp.size > THUMB_GIVE_UP_MEMORY) this.gaveUp.delete(this.gaveUp.values().next().value as string)
