@@ -687,8 +687,18 @@ function Browser({
     ...(tile === undefined ? {} : { tile })
   })
   const [preview, setPreview] = useState<{ url: string; left: number; top: number } | null>(null)
-  const hover = useRef<{ path: string | null; timer: ReturnType<typeof setTimeout> | null; x: number; y: number }>({
+  // `entry` is the item under the mouse even before it has a thumbnail; `armed` is true once its hover time was started.
+  const hover = useRef<{
+    path: string | null
+    entry: DirEntry | null
+    armed: boolean
+    timer: ReturnType<typeof setTimeout> | null
+    x: number
+    y: number
+  }>({
     path: null,
+    entry: null,
+    armed: false,
     timer: null,
     x: 0,
     y: 0
@@ -698,19 +708,27 @@ function Browser({
     if (h.timer !== null) clearTimeout(h.timer)
     h.timer = null
     h.path = null
+    h.entry = null
+    h.armed = false
     setPreview((p) => (p === null ? p : null))
   }, [])
   const onRange = useCallback(
     (first: number, last: number) => setRange((r) => (r[0] === first && r[1] === last ? r : [first, last])),
     []
   )
-  const startHover = (entry: DirEntry, x: number, y: number): void => {
+  const startHover = (entry: DirEntry, x: number, y: number, hasThumb: boolean): void => {
     hidePreview()
     const h = hover.current
     h.path = entry.path
+    h.entry = entry
     h.x = x
     h.y = y
-    if (previewCss === 0) return // preview off: no timer, no large request
+    if (previewCss === 0 || !hasThumb) return // preview off, or no thumbnail yet: no timer, no large request
+    armPreview(entry)
+  }
+  const armPreview = (entry: DirEntry): void => {
+    const h = hover.current
+    h.armed = true
     h.timer = setTimeout(() => {
       h.timer = null
       void large(entry, previewCss).then((url) => {
@@ -720,6 +738,15 @@ function Browser({
       })
     }, HOVER_MS)
   }
+  // A thumbnail that arrives for the item the mouse already rests on starts its hover time then.
+  useEffect(() => {
+    const h = hover.current
+    const e = h.entry
+    if (e === null || h.armed || previewCss === 0 || e.isDir) return
+    if ((small.get(thumbKey(e, thumbCss(tile))) ?? null) === null) return
+    armPreview(e)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [small])
   // Never left showing: another folder, the screen going away, a key, or leaving the page.
   useEffect(() => {
     hidePreview()
@@ -917,7 +944,12 @@ function Browser({
     setPicking(true)
     try {
       const r = await call('vault:pickUpload', { kind, vaultFolder: dest })
-      if (!alive.current || r === null) return
+      if (!alive.current) return
+      if (r === null) {
+        // The picker was closed: the note of an earlier upload goes (one that is still running stays).
+        setUpload((u) => (u?.phase === 'busy' ? u : null))
+        return
+      }
       setTransfers(r.state)
       setUpload({ phase: 'queued', count: r.count, dest })
     } catch (e) {
@@ -1125,15 +1157,15 @@ function Browser({
     },
     onDoubleClick: () => void openEntry(entry),
     onContextMenu: (e: MouseEvent) => onRowContext(e, entry),
-    onMouseEnter: thumb === null ? undefined : (e: MouseEvent) => startHover(entry, e.clientX, e.clientY),
-    onMouseMove:
-      thumb === null
-        ? undefined
-        : (e: MouseEvent) => {
-            hover.current.x = e.clientX
-            hover.current.y = e.clientY
-          },
-    onMouseLeave: thumb === null ? undefined : hidePreview
+    // Folders never have a thumbnail, so they take no part; a file is remembered under the mouse even before its thumbnail.
+    onMouseEnter: entry.isDir ? undefined : (e: MouseEvent) => startHover(entry, e.clientX, e.clientY, thumb !== null),
+    onMouseMove: entry.isDir
+      ? undefined
+      : (e: MouseEvent) => {
+          hover.current.x = e.clientX
+          hover.current.y = e.clientY
+        },
+    onMouseLeave: entry.isDir ? undefined : hidePreview
   })
 
   const renderTile = (entry: DirEntry) => {
@@ -1281,7 +1313,7 @@ function Browser({
             {picked.length > 0 && (
               <>
                 <span className="muted">{pickedLine(picked.length)}</span>
-                <Button small busy={downloading && download?.path === ''} disabled={downloading} onClick={() => void startDownload(picked)}>
+                <Button small busy={downloading && (download?.path === '' || (picked.length === 1 && download?.path === picked[0].path))} disabled={downloading} onClick={() => void startDownload(picked)}>
                   내려받기
                 </Button>
                 <Button small onClick={() => act('move', picked)}>

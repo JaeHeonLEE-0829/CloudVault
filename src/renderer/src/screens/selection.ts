@@ -62,7 +62,7 @@ export type CurrentItem = { readonly path: string; readonly index: number }
  * What an arrow / Home / End / page key does: the new selection, the new current item and the index moved to; null when
  * the key moves nothing. It starts from the current item (else the anchor, else nothing: the first item). When that item
  * has left `order` (deleted, moved) it starts from where it stood: Down / Right land on the item now at that index,
- * Up / Left on the one before it. Plain: that item alone. Shift: the range from the anchor, like a Shift+click on it.
+ * Up / Left on the one before it (when the place is past the end, both land on the new last item). Plain: that item alone. Shift: the range from the anchor, like a Shift+click on it.
  */
 export function nextSelection(p: {
   key: string
@@ -83,7 +83,7 @@ export function nextSelection(p: {
     const sideways = key === 'ArrowLeft' || key === 'ArrowRight'
     if (sideways && columns <= 1) return null
     if (key === 'ArrowDown' || key === 'ArrowRight') to = at
-    else if (key === 'ArrowUp' || key === 'ArrowLeft') to = Math.max(0, at - 1)
+    else if (key === 'ArrowUp' || key === 'ArrowLeft') to = p.current.index > count - 1 ? at : Math.max(0, at - 1)
     else to = arrowTarget({ key, index: at, count, columns, pageItems: p.pageItems })
   } else {
     to = arrowTarget({ key, index: listedAt >= 0 ? listedAt : null, count, columns, pageItems: p.pageItems })

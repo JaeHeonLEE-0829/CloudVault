@@ -140,11 +140,11 @@ describe('nextSelection (where the arrow keys start)', () => {
     expect(nextSelection(key('ArrowDown', { ...gone, shiftKey: true }))?.sel.picked).toEqual(new Set(['r8']))
   })
 
-  it('after deleting the last item, Down stays on the new last and Up goes one before', () => {
+  it('after deleting the last item, both Up and Down land on the new last', () => {
     const left = rows.slice(0, 29)
     const gone = { sel: NO_SELECTION, current: cur(29), order: left }
     expect(nextSelection(key('ArrowDown', gone))?.current).toEqual({ path: 'r28', index: 28 })
-    expect(nextSelection(key('ArrowUp', gone))?.current).toEqual({ path: 'r27', index: 27 })
+    expect(nextSelection(key('ArrowUp', gone))?.current).toEqual({ path: 'r28', index: 28 })
   })
 
   it('Ctrl+A keeps the current item, so Down goes from it', () => {

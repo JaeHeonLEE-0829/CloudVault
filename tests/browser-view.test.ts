@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { THUMB_MAP_MAX, arrowTarget, capThumbs, itemsLabel, listFocusAction, listScrollTarget, moveLine, partialMoveLine, pickedLine, previewPlace, scrollToShow, shouldSendWants, thumbCss, takesThumb, stemRange, thumbKey, thumbWants } from '../src/renderer/src/screens/browserView'
+import { THUMB_MAP_MAX, arrowTarget, capThumbs, itemsLabel, listFocusAction, listScrollTarget, moveLine, partialMoveLine, pickedLine, previewPlace, scrollToShow, shouldSendWants, thumbCss, takesThumb, stemRange, thumbKey, thumbWants, withRo } from '../src/renderer/src/screens/browserView'
 
 describe('stemRange', () => {
   it('selects a file name up to its last dot', () => {
@@ -15,8 +15,26 @@ describe('stemRange', () => {
 
 describe('moveLine', () => {
   it('says where and how many', () => {
-    expect(moveLine('', 3)).toBe('‘보관함 맨 위’로 3개를 옮깁니다.')
+    expect(moveLine('', 3)).toBe('‘보관함’으로 3개를 옮깁니다.')
     expect(moveLine('사진/2024', 1200)).toBe('‘사진/2024’로 1,200개를 옮깁니다.')
+  })
+})
+
+describe('withRo', () => {
+  it('picks the particle from the last character', () => {
+    expect(withRo('받는 곳')).toBe('‘받는 곳’으로')
+    expect(withRo('문서')).toBe('‘문서’로')
+    expect(withRo('물')).toBe('‘물’로')
+    expect(withRo('하위 40')).toBe('‘하위 40’으로')
+    expect(withRo('하위 41')).toBe('‘하위 41’로')
+    expect(withRo('Photos')).toBe('‘Photos’(으)로')
+    expect(withRo('')).toBe('‘보관함’으로')
+  })
+  it('handles final ㄹ, no final, and every last digit', () => {
+    expect(withRo('달')).toBe('‘달’로')
+    expect(withRo('집')).toBe('‘집’으로')
+    const byDigit = ['으로', '로', '로', '으로', '로', '로', '으로', '로', '로', '로']
+    byDigit.forEach((p, d) => expect(withRo(`a${d}`)).toBe(`‘a${d}’${p}`))
   })
 })
 
