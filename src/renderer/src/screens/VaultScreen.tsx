@@ -41,6 +41,7 @@ import { HOVER_MS, itemsLabel, listFocusAction, listScrollTarget, partialMoveLin
 import { useThumbnails } from './useThumbnails'
 import { setUiPrefs, useUiPrefs } from '../uiPrefs'
 import { BrowserGrid, GridTile } from './BrowserGrid'
+import { tileBox } from './gridLayout'
 import { ICON_SIZE_PX, LIST_FONT_PX, PREVIEW_PX } from '../../../shared/uiPrefs'
 import { menuFor, keyAction, uploadMenu, type MenuAction } from './browserMenu'
 import {
