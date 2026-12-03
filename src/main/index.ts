@@ -28,6 +28,7 @@ import * as vault from './vault/mount'
 import originalFs from 'original-fs'
 import { checkFolderName, makeBrowserFolder, makeVaultFolder } from './vault/mkdir'
 import { manyDeleteProblems, notDeletedText, placeRefusal, vaultItemsOf, type ChangeContext } from './vault/changeRules'
+import { openFailed, openTarget } from './vault/open'
 import { moveVaultItems, renameVaultItem, type MoveDeps } from './vault/move'
 import { evaluate, LocalBackup, nextMorning, recordQuota, warningText, daysUntil } from './subscription'
 import { TransferQueue } from './transfer/queue'
@@ -361,11 +362,21 @@ const QUIET_CHANNELS: readonly string[] = [
   'window:autoShow',
   'vault:pendingDeletes',
   'vault:listFolders',
+  'vault:menu',
   'vault:unmountCheck',
   'trash:status',
   'trash:recent',
   'trash:running'
 ]
+
+/** The body of a drag-and-drop or picked upload: refused while quitting or for bad paths (the queue turns the drive top down). */
+function enqueueUploadChecked(localPaths: unknown, vaultFolder: unknown): { count: number; state: TransferState } {
+  if (quitting) throw new Error(QUITTING)
+  const checkedPaths = checkLocalPaths(localPaths)
+  if (!isVaultPath(vaultFolder)) throw new Error(BAD_VAULT_PATH)
+  transferQueue.enqueueUpload(checkedPaths, vaultFolder)
+  return { count: checkedPaths.length, state: transferQueue.state }
+}
 
 function handle<K extends keyof Api>(channel: K, fn: (arg: Api[K][0]) => Promise<Api[K][1]> | Api[K][1]): void {
   // Polled or trivial reads would drown the log.
@@ -1307,12 +1318,55 @@ function registerIpc(): void {
   handle('backup:stop', () => backup.stop())
 
   handle('transfer:get', () => transferQueue.state)
-  handle('transfer:enqueueUpload', (a) => {
+  handle('transfer:enqueueUpload', (a) => enqueueUploadChecked(a?.localPaths, a?.vaultFolder).state)
+  handle('vault:pickUpload', async (a) => {
     if (quitting) throw new Error(QUITTING)
-    const checkedPaths = checkLocalPaths(a?.localPaths)
     if (!isVaultPath(a?.vaultFolder)) throw new Error(BAD_VAULT_PATH)
-    transferQueue.enqueueUpload(checkedPaths, a.vaultFolder)
-    return transferQueue.state
+    if (a.kind !== 'files' && a.kind !== 'folders') throw new Error(BAD_VAULT_PATH)
+    if (!win) return null
+    const files = a.kind === 'files'
+    const r = await dialog.showOpenDialog(win, {
+      title: files ? '올릴 파일 고르기' : '올릴 폴더 고르기',
+      properties: files ? ['openFile', 'multiSelections'] : ['openDirectory', 'multiSelections']
+    })
+    if (r.canceled || r.filePaths.length === 0) return null
+    return enqueueUploadChecked(r.filePaths, a.vaultFolder)
+  })
+  handle('vault:open', async (a) => {
+    if (!isVaultPath(a?.path) || a.path === '') throw new Error(BAD_VAULT_PATH)
+    const mounted = await vault.isMounted(daemon.rc, settings.mountPoint).catch(() => false)
+    const target = openTarget({ path: a.path, mounted, mountPoint: settings.mountPoint })
+    if ('refused' in target) throw new Error(target.refused)
+    const why = await shell.openPath(target.xPath)
+    if (why) throw new Error(openFailed(why))
+  })
+  handle('vault:menu', (a) => {
+    const items = a?.items
+    const ok =
+      Array.isArray(items) &&
+      items.length >= 1 &&
+      items.length <= 12 &&
+      items.every(
+        (i) =>
+          typeof i?.id === 'string' && i.id.length <= 40 && typeof i?.label === 'string' && i.label.length <= 60 && typeof i?.enabled === 'boolean'
+      )
+    if (!ok || !win) return Promise.resolve(null)
+    return new Promise<string | null>((resolve) => {
+      let settled = false
+      // Only the first answer counts: on some platforms a click arrives after the close callback.
+      const done = (id: string | null): void => {
+        if (settled) return
+        settled = true
+        resolve(id)
+      }
+      const menu = Menu.buildFromTemplate(items.map((i) => ({ label: i.label, enabled: i.enabled, click: () => done(i.id) })))
+      const pos: { x?: number; y?: number } = {}
+      if (Number.isFinite(a.x) && Number.isFinite(a.y)) {
+        pos.x = Math.round(a.x as number)
+        pos.y = Math.round(a.y as number)
+      }
+      menu.popup({ window: win, ...pos, callback: () => setTimeout(() => done(null), 50) })
+    })
   })
   handle('transfer:enqueueDownload', async (a) => {
     if (!Array.isArray(a?.items) || !a.items.every((i) => isVaultPath(i?.path))) throw new Error(BAD_VAULT_PATH)

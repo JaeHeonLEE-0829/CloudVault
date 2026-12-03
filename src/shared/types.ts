@@ -255,6 +255,8 @@ export type TransferBatch = {
 export type LaneBlock = 'needs-login' | 'waiting-quota'
 
 /** Content of transfers.json. Speed limits live here only (not in settings.json). */
+export type MenuChoice = { id: string; label: string; enabled: boolean }
+
 export type TransferState = {
   batches: TransferBatch[]
   paused: boolean
@@ -516,6 +518,12 @@ export type Api = {
   'vault:mkdir': [{ id: string; parent: string; name: string }, { path: string; existed: boolean }]
   /** Shows the main window on the 연결 설정 screen; the picker window stays open. */
   'upload:openSetup': [{ id: string }, void]
+  /** Opens a vault file with its Windows default app, through X:. Throws the refusal text. */
+  'vault:open': [{ path: string }, void]
+  /** Shows the file or folder picker and queues what was chosen; `null`: the picker was closed. */
+  'vault:pickUpload': [{ kind: 'files' | 'folders'; vaultFolder: string }, { count: number; state: TransferState } | null]
+  /** Pops a native menu; resolves with the chosen item's id, or `null` when it closed without a choice. */
+  'vault:menu': [{ items: MenuChoice[]; x?: number; y?: number }, string | null]
 }
 
 export type Events = {
