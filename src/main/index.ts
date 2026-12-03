@@ -28,6 +28,8 @@ import * as vault from './vault/mount'
 import { evaluate, LocalBackup, nextMorning, recordQuota, warningText, daysUntil } from './subscription'
 import { TransferQueue } from './transfer/queue'
 import { cryptcheckChecker } from './transfer/scan'
+import { stopLeftoverChecks } from './transfer/leftoverChecks'
+import { clearOwnTempFiles } from './transfer/tempfiles'
 import { applyBwLimit } from './transfer/bwlimit'
 import { loginNotice, needsAwake, newlyNeedsLogin, noticeText } from './transfer/notice'
 import { isVaultPath } from './transfer/paths'
@@ -1465,6 +1467,8 @@ async function boot(): Promise<void> {
   setInterval(() => void refreshSubscription(), 3 * 60 * 60 * 1000)
 
   if (queue.shouldAutoResume) queue.start()
+  // A check a crash left running keeps reading the disk: end this profile's ones, then clear their files.
+  void stopLeftoverChecks(transferTmp, { log: appLog }).then(() => clearOwnTempFiles(transferTmp))
   try {
     transferQueue.start()
   } catch (e: any) {
