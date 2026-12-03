@@ -1,0 +1,55 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { openVault, type VaultFixture } from './transfer-fixture'
+import { checkFolderName, FOLDER_NAME_BAD, FOLDER_NAME_EMPTY, FOLDER_NAME_LONG, makeVaultFolder } from '../src/main/vault/mkdir'
+import { listFs } from '../src/main/vault/mount'
+
+let v: VaultFixture
+beforeAll(async () => {
+  v = await openVault('cloudvault-mkdir-')
+}, 60_000)
+afterAll(async () => {
+  await v?.close()
+})
+
+const make = (parent: string, name: string) =>
+  makeVaultFolder({ rc: v.daemon.rc, fs: 'gcrypt:', parent, name, protectedRemotes: [] })
+const names = async (p: string): Promise<string[]> => (await listFs(v.daemon.rc, 'gcrypt:', p, true)).map((e) => e.name)
+
+describe('makeVaultFolder', () => {
+  it('makes a new folder under the parent and lists it after', async () => {
+    await make('', 'Parent')
+    const r = await make('Parent', 'Child')
+    expect(r).toEqual({ path: 'Parent/Child', existed: false })
+    expect(await names('Parent')).toEqual(['Child'])
+  })
+
+  it('returns the existing folder for the same name in another case or NFD spelling, making none', async () => {
+    await make('', 'Photos')
+    await make('', '한글')
+    const before = (await names('')).length
+    expect(await make('', 'photos')).toEqual({ path: 'Photos', existed: true })
+    expect(await make('', '한글'.normalize('NFD'))).toEqual({ path: '한글', existed: true })
+    expect((await names('')).length).toBe(before)
+  })
+
+  it("makes a folder at the top ('' parent)", async () => {
+    const r = await make('', 'TopLevel')
+    expect(r).toEqual({ path: 'TopLevel', existed: false })
+    expect(await names('')).toContain('TopLevel')
+  })
+})
+
+describe('checkFolderName', () => {
+  it("trims and refuses '', '  ', 'a/b', 'a\\b', '.', '..', 201 chars", () => {
+    expect(checkFolderName('  새 폴더 ')).toBe('새 폴더')
+    expect(() => checkFolderName('')).toThrow(FOLDER_NAME_EMPTY)
+    expect(() => checkFolderName('  ')).toThrow(FOLDER_NAME_EMPTY)
+    expect(() => checkFolderName(5)).toThrow(FOLDER_NAME_EMPTY)
+    expect(() => checkFolderName('a/b')).toThrow(FOLDER_NAME_BAD)
+    expect(() => checkFolderName('a\\b')).toThrow(FOLDER_NAME_BAD)
+    expect(() => checkFolderName('.')).toThrow(FOLDER_NAME_BAD)
+    expect(() => checkFolderName('..')).toThrow(FOLDER_NAME_BAD)
+    expect(() => checkFolderName('a'.repeat(201))).toThrow(FOLDER_NAME_LONG)
+    expect(checkFolderName('a'.repeat(200))).toHaveLength(200)
+  })
+})

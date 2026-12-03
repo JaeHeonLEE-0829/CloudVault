@@ -310,8 +310,9 @@ export function buildEncode(o: { vaultRemote: string; paths: string[] }): RcComm
 }
 
 /**
- * The top of the vault as an fs string rclone has not seen before (spec 2.1): read-only use, by a picker window that
- * must not show folders put in the trash or renamed since the app started (spec 5, one string per window).
+ * The top of the vault as an fs string rclone has not seen before (spec 2.1), for a picker window that must not show
+ * folders put in the trash or renamed since the app started (spec 5, one string per window). The picker lists through it
+ * and makes folders with it (the write guard in buildMkdir still parses it as the vault remote).
  */
 export function freshVaultTopFs(o: TrashSource & { nonce: string }): string {
   const g = trashGuard(o)

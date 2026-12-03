@@ -25,6 +25,7 @@ import { MegaCmd } from './megacmd'
 import { Verifier } from './verify/report'
 import * as setup from './setup'
 import * as vault from './vault/mount'
+import { checkFolderName, makeVaultFolder } from './vault/mkdir'
 import { evaluate, LocalBackup, nextMorning, recordQuota, warningText, daysUntil } from './subscription'
 import { TransferQueue } from './transfer/queue'
 import { cryptcheckChecker } from './transfer/scan'
@@ -687,16 +688,24 @@ function waitingPicker(id: unknown): { req: UploadRequest; picker: Picker } {
  * vault is not a crypt over a Drive folder, the plain string, as folderFs falls back.
  */
 function pickerFs(picker: Picker): Promise<string> {
-  picker.fs ??= (async (): Promise<string> => {
+  if (picker.fs) return picker.fs
+  const fresh = async (): Promise<{ fs: string; fresh: boolean }> => {
     try {
       const src = await trashSource(daemon.rc, settings.vaultRemote)
       // The one nonce maker of the process, as for the batches and the delete dialogs.
-      return freshVaultTopFs({ ...src, nonce: freshNonce() })
+      return { fs: freshVaultTopFs({ ...src, nonce: freshNonce() }), fresh: true }
     } catch {
-      return `${settings.vaultRemote}:`
+      return { fs: `${settings.vaultRemote}:`, fresh: false }
     }
-  })()
-  return picker.fs
+  }
+  const made: Promise<string> = fresh().then((r) => {
+    // Only a fresh string is kept: the plain one (rclone restarting, setup unfinished) is not cached, the next call tries again.
+    if (!r.fresh && picker.fs === made) picker.fs = undefined
+    return r.fs
+  })
+  // Set at once, so that concurrent calls share one string.
+  picker.fs = made
+  return made
 }
 
 /**
@@ -823,6 +832,28 @@ function registerUploadIpc(): void {
       }
       throw new Error(listFailed(why))
     }
+  })
+  handle('vault:mkdir', async (a) => {
+    if (quitting) throw new Error(QUITTING)
+    if (!booted) throw new Error(PREPARING)
+    const { picker } = waitingPicker(a?.id)
+    if (!isVaultPath(a?.parent)) throw new Error(BAD_VAULT_PATH)
+    const name = checkFolderName(a?.name)
+    let r: { path: string; existed: boolean }
+    try {
+      r = await makeVaultFolder({
+        rc: daemon.rc,
+        fs: await pickerFs(picker),
+        parent: a.parent,
+        name,
+        protectedRemotes: await protectedNow()
+      })
+    } catch (e: any) {
+      throw new Error(`폴더를 만들지 못했습니다: ${String(e?.message ?? e)}`)
+    }
+    // X: shows the new folder at once.
+    if (!r.existed) await vault.forget(daemon.rc, settings.vaultRemote, a.parent).catch(() => undefined)
+    return r
   })
   handle('upload:size', (a) => {
     if (!booted) throw new Error(PREPARING)
