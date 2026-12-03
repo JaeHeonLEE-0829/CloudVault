@@ -1,6 +1,6 @@
 import type { MigrationState, SetupStatus } from '../../shared/types'
 
-export type ScreenId = 'vault' | 'transfers' | 'setup' | 'mega' | 'migration' | 'verify'
+export type ScreenId = 'vault' | 'transfers' | 'setup' | 'mega' | 'migration' | 'verify' | 'settings'
 type Entry = { id: ScreenId; label: string; hint: string }
 export type Tone = 'ok' | 'warn' | 'info' | 'neutral'
 
@@ -8,7 +8,8 @@ export type Tone = 'ok' | 'warn' | 'info' | 'neutral'
 export const MAIN_SCREENS: Entry[] = [
   { id: 'vault', label: '보관함', hint: '암호화 보관함 사용' },
   { id: 'transfers', label: '전송', hint: '올리기 · 내려받기 목록' },
-  { id: 'setup', label: '연결 설정', hint: 'Google 로그인 · 보관함 · 복구 키트' }
+  { id: 'setup', label: '연결 설정', hint: 'Google 로그인 · 보관함 · 복구 키트' },
+  { id: 'settings', label: '설정', hint: '화면 · 보관함 · 내려받기 · 전송' }
 ]
 
 /** The MEGA migration screens, folded into one group. */

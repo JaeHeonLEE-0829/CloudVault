@@ -11,6 +11,7 @@ import MigrationScreen from './screens/MigrationScreen'
 import VerifyScreen from './screens/VerifyScreen'
 import VaultScreen from './screens/VaultScreen'
 import TransfersScreen from './screens/TransfersScreen'
+import SettingsScreen from './screens/SettingsScreen'
 import { navNote as transfersNote } from './screens/transferView'
 import {
   MAIN_SCREENS,
@@ -266,6 +267,11 @@ export default function App() {
         {visited.has('transfers') && (
           <div className="pane" hidden={screen !== 'transfers'}>
             <TransfersScreen live={transfers} xdrive={xdrive} active={screen === 'transfers'} />
+          </div>
+        )}
+        {visited.has('settings') && (
+          <div className="pane" hidden={screen !== 'settings'}>
+            <SettingsScreen transfers={transfers} active={screen === 'settings'} />
           </div>
         )}
       </main>

@@ -37,7 +37,7 @@ const status = (o: Partial<SetupStatus> = {}): SetupStatus => ({
 
 describe('side menu grouping', () => {
   it('keeps the everyday screens and the migration screens in two lists', () => {
-    expect(MAIN_SCREENS.map((s) => s.id)).toEqual(['vault', 'transfers', 'setup'])
+    expect(MAIN_SCREENS.map((s) => s.id)).toEqual(['vault', 'transfers', 'setup', 'settings'])
     expect(MIGRATION_SCREENS.map((s) => [s.id, s.label])).toEqual([
       ['mega', 'MEGA 로그인'],
       ['migration', '옮기기 (이전)'],

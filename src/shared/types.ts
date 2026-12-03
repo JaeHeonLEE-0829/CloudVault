@@ -559,7 +559,7 @@ export type Events = {
   'trash:recent': TrashRecent
   'trash:running': { running: TrashRunning | null }
   /** Main asks the main window to show a screen (tray menu, a clicked notification). Never sent to the transfer window. */
-  'app:navigate': { screen: 'setup' | 'migration' | 'verify' | 'vault' | 'transfers' | 'mega' }
+  'app:navigate': { screen: 'setup' | 'migration' | 'verify' | 'vault' | 'transfers' | 'mega' | 'settings' }
   /** The request's state changed (rclone is ready, a sign-in ran out): read upload:get again. Only to its picker window. */
   'upload:changed': { id: string }
   /** A small thumbnail made for the folder on display. Only to the main window. */

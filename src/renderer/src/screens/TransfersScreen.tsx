@@ -340,7 +340,7 @@ function XDriveFileRow({ file: f }: { file: XDriveFile }) {
 // ---------------------------------------------------------------------------
 
 /** The setting is shown in both windows; each reads it again when it comes into view or gets the focus. */
-function AutoShowCheck({ active }: { active: boolean }) {
+export function AutoShowCheck({ active }: { active: boolean }) {
   const [enabled, setEnabled] = useState<boolean | null>(null)
   const load = useAction(async () => setEnabled((await call('window:autoShow', {})).enabled))
   const change = useAction(async (next: boolean) =>

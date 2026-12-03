@@ -96,6 +96,40 @@ export function Button({ variant = 'default', small, busy, disabled, className, 
   )
 }
 
+/** A group of buttons of which one is chosen (shown by colour and aria-pressed). */
+export function Choice<T extends string | number>({
+  label,
+  value,
+  choices,
+  disabled,
+  onChange
+}: {
+  label: string
+  value: T
+  choices: readonly { value: T; label: string }[]
+  disabled?: boolean
+  onChange: (v: T) => void
+}) {
+  return (
+    <div className="choice" role="radiogroup" aria-label={label}>
+      {choices.map((c) => (
+        <button
+          key={c.value}
+          type="button"
+          className={cx('choice-btn', c.value === value && 'is-on')}
+          aria-pressed={c.value === value}
+          disabled={disabled}
+          onClick={() => {
+            if (c.value !== value) onChange(c.value)
+          }}
+        >
+          {c.label}
+        </button>
+      ))}
+    </div>
+  )
+}
+
 export function ProgressBar({
   value,
   tone = 'info',
