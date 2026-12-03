@@ -51,7 +51,7 @@ import { preparedNote, prepareUploadPaths } from './upload/uploadPaths'
 import { UploadRequests, type UploadRequest } from './upload/requests'
 import { listFailed, mkdirFailed } from './upload/pickerErrors'
 import { XDriveWatcher } from './vault/xdrive'
-import { ThumbnailService } from './vault/thumbnails'
+import { ThumbnailService, previewCssOk, tileCssOk } from './vault/thumbnails'
 import { createThumbWorkers } from './thumbWorkers'
 import { xPathOf } from '../shared/vaultNames'
 import {
@@ -1427,11 +1427,14 @@ function registerIpc(): void {
     for (const it of a.items.slice(0, 200)) {
       if (thumbItemOk(it)) items.push({ path: it.path, size: it.size, modTime: it.modTime })
     }
-    return thumbs.want(a.folder, a.scale, items)
+    // A tile size outside the allowed set is refused like a bad item.
+    if (a.tile !== undefined && !tileCssOk(a.tile)) return []
+    return thumbs.want(a.folder, a.scale, items, a.tile)
   })
   handle('vault:largeThumbnail', (a) => {
     if (!thumbs || !isVaultPath(a?.folder) || !thumbItemOk(a.item)) return null
-    return thumbs.large(a.folder, a.scale, { path: a.item.path, size: a.item.size, modTime: a.item.modTime })
+    if (a.css !== undefined && !previewCssOk(a.css)) return null
+    return thumbs.large(a.folder, a.scale, { path: a.item.path, size: a.item.size, modTime: a.item.modTime }, a.css)
   })
   handle('vault:menu', (a) => {
     const items = a?.items

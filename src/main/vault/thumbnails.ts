@@ -1,19 +1,26 @@
 // Thumbnail scheduling for the vault screen (pure: no Electron). Which requests go to the hidden worker windows and in
 // what order: the hover (large) one first, then the small ones of the rows in view, at most THUMB_CONCURRENCY at a time
 // (one per worker slot), each given up on after THUMB_GIVE_UP_MS. Made thumbnails are kept in a size-split LRU.
+import { ICON_SIZE_PX } from '../../shared/uiPrefs'
 import { THUMB_LARGE_CSS, THUMB_SMALL_CSS, thumbKind } from '../../shared/vaultNames'
 import type { ThumbItem, ThumbResult } from '../../shared/types'
 
 export const THUMB_CONCURRENCY = 2
 export const THUMB_GIVE_UP_MS = 15_000
-export const THUMB_CACHE = { small: 4000, large: 100 } as const
+export const THUMB_CACHE = { small: 4000, large: 100, tile: 600 } as const
 
-export type ThumbSize = 'small' | 'large'
+/** The css sizes a tile (large-icon view) and a hover preview may be asked for. */
+export const TILE_CSS: readonly number[] = Object.values(ICON_SIZE_PX)
+export const PREVIEW_CSS: readonly number[] = [256, 384]
+export const tileCssOk = (v: unknown): v is number => typeof v === 'number' && TILE_CSS.includes(v)
+export const previewCssOk = (v: unknown): v is number => typeof v === 'number' && PREVIEW_CSS.includes(v)
 
-/** css (32 / 256) × scale, scale clamped to 1…4 (not finite → 1), rounded. */
-export function thumbPx(size: ThumbSize, scale: number): number {
+export type ThumbSize = 'small' | 'large' | 'tile'
+
+/** css × scale, scale clamped to 1…4 (not finite → 1), rounded. css is 32 (small) / 256 (large) unless given (a tile, or a bigger preview). */
+export function thumbPx(size: ThumbSize, scale: number, css?: number): number {
   const s = Number.isFinite(scale) ? Math.min(4, Math.max(1, scale)) : 1
-  return Math.round((size === 'small' ? THUMB_SMALL_CSS : THUMB_LARGE_CSS) * s)
+  return Math.round((css ?? (size === 'large' ? THUMB_LARGE_CSS : THUMB_SMALL_CSS)) * s)
 }
 
 export type ThumbMaker = {
@@ -31,7 +38,7 @@ export type ThumbDeps = {
   /** A small one made for the folder on display (not those want() answered itself). */
   onMade: (r: ThumbResult) => void
   giveUpMs?: number
-  cache?: { small: number; large: number }
+  cache?: { small: number; large: number; tile?: number }
 }
 
 type Request = {
@@ -41,6 +48,8 @@ type Request = {
   item: ThumbItem
   xPath: string
   px: number
+  /** The css size asked for (px before the scale). */
+  css: number
   /** Only a large request has waiters: the hover calls waiting for its answer. */
   waiters: Array<(url: string | null) => void>
 }
@@ -81,10 +90,11 @@ export class ThumbnailService {
   constructor(private readonly deps: ThumbDeps) {
     this.giveUpMs = deps.giveUpMs ?? THUMB_GIVE_UP_MS
     const c = deps.cache ?? THUMB_CACHE
-    this.caches = { small: new Lru(c.small), large: new Lru(c.large) }
+    this.caches = { small: new Lru(c.small), large: new Lru(c.large), tile: new Lru(c.tile ?? THUMB_CACHE.tile) }
   }
 
-  want(folder: string, scale: number, items: readonly ThumbItem[]): ThumbResult[] {
+  /** `tile`: the css size of a large-icon tile (validated by the caller); without it the 32 px list thumbnails. */
+  want(folder: string, scale: number, items: readonly ThumbItem[], tile?: number): ThumbResult[] {
     this.enter(folder)
     if (!this.deps.usable()) {
       this.dropWaiting()
@@ -93,17 +103,19 @@ export class ThumbnailService {
     const answered: ThumbResult[] = []
     const waiting: Request[] = []
     const seen = new Set<string>()
-    const px = thumbPx('small', scale)
+    const size: ThumbSize = tile === undefined ? 'small' : 'tile'
+    const css = tile ?? THUMB_SMALL_CSS
+    const px = thumbPx(size, scale, tile)
     for (const item of items) {
       const xPath = thumbKind(baseName(item.path)) ? this.deps.xPath(item.path) : null
       if (xPath === null) {
-        answered.push({ ...item, folder, url: null })
+        answered.push({ ...item, folder, url: null, css })
         continue
       }
       const key = keyOf(px, item)
-      const cached = this.caches.small.get(key)
+      const cached = this.caches[size].get(key)
       if (cached !== undefined) {
-        answered.push({ ...item, folder, url: cached })
+        answered.push({ ...item, folder, url: cached, css })
         continue
       }
       const running = this.running.find((r) => r !== null && r.key === key)
@@ -114,14 +126,15 @@ export class ThumbnailService {
       }
       if (seen.has(key)) continue
       seen.add(key)
-      waiting.push({ key, size: 'small', folder, item, xPath, px, waiters: [] })
+      waiting.push({ key, size, folder, item, xPath, px, css, waiters: [] })
     }
     this.waitingSmall = waiting
     this.pump()
     return answered
   }
 
-  large(folder: string, scale: number, item: ThumbItem): Promise<string | null> {
+  /** `css`: the preview's css size (256 by default). */
+  large(folder: string, scale: number, item: ThumbItem, css: number = THUMB_LARGE_CSS): Promise<string | null> {
     this.enter(folder)
     if (!this.deps.usable()) {
       this.dropWaiting()
@@ -129,7 +142,7 @@ export class ThumbnailService {
     }
     const xPath = thumbKind(baseName(item.path)) ? this.deps.xPath(item.path) : null
     if (xPath === null) return Promise.resolve(null)
-    const px = thumbPx('large', scale)
+    const px = thumbPx('large', scale, css)
     const key = keyOf(px, item)
     const cached = this.caches.large.get(key)
     if (cached !== undefined) return Promise.resolve(cached)
@@ -145,7 +158,7 @@ export class ThumbnailService {
         return
       }
       this.settleWaiters(this.waitingLarge, null)
-      this.waitingLarge = { key, size: 'large', folder, item, xPath, px, waiters: [resolve] }
+      this.waitingLarge = { key, size: 'large', folder, item, xPath, px, css, waiters: [resolve] }
       this.pump()
     })
   }
@@ -234,7 +247,7 @@ export class ThumbnailService {
       this.settleWaiters(job, answered && usable && onDisplay ? url : null)
     } else if (answered && usable && onDisplay) {
       try {
-        this.deps.onMade({ ...job.item, folder: job.folder, url })
+        this.deps.onMade({ ...job.item, folder: job.folder, url, css: job.css })
       } catch {
         // A failing listener must not stop the queue.
       }

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { itemsLabel, listFocusAction, listScrollTarget, moveLine, partialMoveLine, pickedLine, previewPlace, shouldSendWants, stemRange, thumbKey, thumbWants } from '../src/renderer/src/screens/browserView'
+import { itemsLabel, listFocusAction, listScrollTarget, moveLine, partialMoveLine, pickedLine, previewPlace, shouldSendWants, thumbCss, takesThumb, stemRange, thumbKey, thumbWants } from '../src/renderer/src/screens/browserView'
 
 describe('stemRange', () => {
   it('selects a file name up to its last dot', () => {
@@ -67,6 +67,33 @@ describe('thumbWants', () => {
   })
 })
 
+describe('thumbKey', () => {
+  it('differs with the file size, the modified time and the path', () => {
+    const a = { path: 'a.jpg', size: 1, modTime: 't' }
+    expect(thumbKey(a)).not.toBe(thumbKey({ ...a, size: 2 }))
+    expect(thumbKey(a)).not.toBe(thumbKey({ ...a, modTime: 'u' }))
+    expect(thumbKey(a)).not.toBe(thumbKey({ ...a, path: 'b.jpg' }))
+  })
+})
+
+describe('thumb sizes', () => {
+  const r = { path: 'a.jpg', size: 1, modTime: 't', folder: 'f', url: 'data:x' }
+  it('asks for 32 css px in the list and the tile size in the icon view', () => {
+    expect(thumbCss(undefined)).toBe(32)
+    expect(thumbCss(128)).toBe(128)
+  })
+  it('takes a result only when it was made for the size asked for now', () => {
+    expect(takesThumb({ ...r, css: 96 }, 128)).toBe(false)
+    expect(takesThumb({ ...r, css: 128 }, 128)).toBe(true)
+    expect(takesThumb({ ...r, css: 32 }, 128)).toBe(false)
+    expect(takesThumb({ ...r, css: 128 }, undefined)).toBe(false)
+  })
+  it('keys by the size too, so a tile and a list thumbnail never meet', () => {
+    expect(thumbKey(r, 96)).not.toBe(thumbKey(r, 128))
+    expect(thumbKey(r)).toBe(thumbKey(r, 32))
+  })
+})
+
 describe('previewPlace', () => {
   const view = { width: 1000, height: 800 }
   it('goes 16 px right of and below the cursor when there is room', () => {
@@ -75,6 +102,10 @@ describe('previewPlace', () => {
   it('flips left at the right edge and up at the bottom edge', () => {
     expect(previewPlace({ x: 900, y: 100 }, view, 100)).toEqual({ left: 784, top: 116 })
     expect(previewPlace({ x: 100, y: 780 }, view, 100)).toEqual({ left: 116, top: 664 })
+  })
+  it('flips with a 384 box (392 with its frame)', () => {
+    expect(previewPlace({ x: 700, y: 500 }, view, 392)).toEqual({ left: 292, top: 92 })
+    expect(previewPlace({ x: 500, y: 100 }, view, 392)).toEqual({ left: 516, top: 116 })
   })
   it('never comes nearer than 8 px to the left or top', () => {
     expect(previewPlace({ x: 20, y: 20 }, { width: 200, height: 200 }, 180)).toEqual({ left: 8, top: 8 })

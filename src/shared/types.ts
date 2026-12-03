@@ -413,7 +413,8 @@ export type UploadView = {
 /** One file the vault screen wants a thumbnail of (the key of a made one is its path, size and modTime). */
 export type ThumbItem = { path: string; size: number; modTime: string }
 /** The answer for a ThumbItem in `folder`: a PNG data URL, or null when it has no thumbnail. */
-export type ThumbResult = ThumbItem & { folder: string; url: string | null }
+/** `css`: the css size the thumbnail was made for (32 in the list, the tile size in the icon view). */
+export type ThumbResult = ThumbItem & { folder: string; url: string | null; css: number }
 
 export type Result<T = void> = { ok: true; value: T } | { ok: false; error: string }
 
@@ -537,9 +538,9 @@ export type Api = {
   /** Pops a native menu; resolves with the chosen item's id, or `null` when it closed without a choice. */
   'vault:menu': [{ items: MenuChoice[]; x?: number; y?: number }, string | null]
   /** The rows in view that may have thumbnails: answers those known now; the rest come as 'vault:thumbnail'. */
-  'vault:wantThumbnails': [{ folder: string; scale: number; items: ThumbItem[] }, ThumbResult[]]
+  'vault:wantThumbnails': [{ folder: string; scale: number; items: ThumbItem[]; tile?: number }, ThumbResult[]]
   /** The hover (large) thumbnail of one item; `null`: none. */
-  'vault:largeThumbnail': [{ folder: string; scale: number; item: ThumbItem }, string | null]
+  'vault:largeThumbnail': [{ folder: string; scale: number; item: ThumbItem; css?: number }, string | null]
   'ui:get': [void, UiPrefs]
   /** Validated and merged in main; resolves to the complete prefs. */
   'ui:set': [Partial<UiPrefs>, UiPrefs]

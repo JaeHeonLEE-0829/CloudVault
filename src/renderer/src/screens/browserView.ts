@@ -1,6 +1,6 @@
 // Texts and small pure helpers of the vault screen's new-folder, rename and move dialogs.
-import type { DirEntry, MoveResult, ThumbItem } from '../../../shared/types'
-import { showsOnX, thumbKind, THUMB_LARGE_CSS } from '../../../shared/vaultNames'
+import type { DirEntry, MoveResult, ThumbItem, ThumbResult } from '../../../shared/types'
+import { showsOnX, thumbKind, THUMB_LARGE_CSS, THUMB_SMALL_CSS } from '../../../shared/vaultNames'
 import { formatCount } from '../format'
 import { ROOT_LABEL } from './pickerView'
 
@@ -39,15 +39,27 @@ export const HOVER_MS = 400
 /** A pause in scrolling before the rows then in view are asked for thumbnails. */
 export const THUMB_WANT_DELAY_MS = 150
 
-export const thumbKey = (e: { path: string; size: number; modTime: string }): string => `${e.path}
+/** The css size thumbnails are asked for: the tile size in the icon view, else the list's 32. */
+export const thumbCss = (tile: number | undefined): number => tile ?? THUMB_SMALL_CSS
+
+/** Whether a result was made for the size asked for now (a late one made for the old size is not shown). */
+export const takesThumb = (r: Pick<ThumbResult, 'css'>, tile: number | undefined): boolean => r.css === thumbCss(tile)
+
+/** The renderer map's key: the file's path, size and modTime, and the css size the thumbnail is made for. */
+export const thumbKey = (e: { path: string; size: number; modTime: string }, css: number = THUMB_SMALL_CSS): string => `${e.path}
 ${e.size}
-${e.modTime}`
+${e.modTime}
+${css}`
 
 /** The visible entries to ask a small thumbnail for: files thumbKind knows, that show on X:, not yet answered (by thumbKey). */
-export function thumbWants(visible: readonly DirEntry[], known: ReadonlyMap<string, string | null>): ThumbItem[] {
+export function thumbWants(
+  visible: readonly DirEntry[],
+  known: ReadonlyMap<string, string | null>,
+  css: number = THUMB_SMALL_CSS
+): ThumbItem[] {
   const out: ThumbItem[] = []
   for (const e of visible) {
-    if (e.isDir || thumbKind(e.name) === null || !showsOnX(e.path) || known.has(thumbKey(e))) continue
+    if (e.isDir || thumbKind(e.name) === null || !showsOnX(e.path) || known.has(thumbKey(e, css))) continue
     out.push({ path: e.path, size: e.size, modTime: e.modTime })
   }
   return out
@@ -58,7 +70,7 @@ export function shouldSendWants(items: readonly ThumbItem[], lastSentEmpty: bool
   return items.length > 0 || !lastSentEmpty
 }
 
-/** Where the preview box (`box` px square) goes: 16 px right of and below the cursor, flipped left / up when it would leave the window, never nearer than 8 px to an edge. */
+/** Where the preview box (`box` px square, the picture plus its frame) goes: 16 px right of and below the cursor, flipped left / up when it would leave the window, never nearer than 8 px to an edge. */
 export function previewPlace(
   cursor: { x: number; y: number },
   view: { width: number; height: number },

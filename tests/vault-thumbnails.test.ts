@@ -5,7 +5,9 @@ import {
   THUMB_CONCURRENCY,
   THUMB_GIVE_UP_MS,
   ThumbnailService,
+  previewCssOk,
   thumbPx,
+  tileCssOk,
   type ThumbDeps,
   type ThumbMaker
 } from '../src/main/vault/thumbnails'
@@ -56,11 +58,14 @@ describe('thumbPx', () => {
     expect(thumbPx('small', NaN)).toBe(32)
     expect(thumbPx('large', 10)).toBe(1024)
     expect(thumbPx('small', 0.2)).toBe(32)
+    expect(thumbPx('tile', 1, 128)).toBe(128)
+    expect(thumbPx('tile', 2, 128)).toBe(256)
+    expect(thumbPx('large', 1, 384)).toBe(384)
   })
   it('has the specified constants', () => {
     expect(THUMB_CONCURRENCY).toBe(2)
     expect(THUMB_GIVE_UP_MS).toBe(15_000)
-    expect(THUMB_CACHE).toEqual({ small: 4000, large: 100 })
+    expect(THUMB_CACHE).toEqual({ small: 4000, large: 100, tile: 600 })
   })
 })
 
@@ -172,7 +177,7 @@ describe('ThumbnailService', () => {
     svc.large('f', 1, item('f/3.jpg'))
     calls[0].resolve('data:1')
     await flush()
-    expect(made).toEqual([{ path: 'f/1.jpg', size: 10, modTime: 't1', folder: 'f', url: 'data:1' }])
+    expect(made).toEqual([{ path: 'f/1.jpg', size: 10, modTime: 't1', folder: 'f', url: 'data:1', css: 32 }])
     calls[1].resolve('data:2')
     await flush()
     expect(made).toHaveLength(2)
@@ -252,7 +257,7 @@ describe('ThumbnailService', () => {
     calls[1].reject(new Error('worker died'))
     await flush()
     expect(svc.want('f', 1, [item('f/none.mp4')])).toEqual([
-      { path: 'f/none.mp4', size: 10, modTime: 't1', folder: 'f', url: null }
+      { path: 'f/none.mp4', size: 10, modTime: 't1', folder: 'f', url: null, css: 32 }
     ])
     expect(svc.want('f', 1, [item('f/dead.jpg')])).toEqual([])
     expect(calls).toHaveLength(3)
@@ -328,5 +333,57 @@ describe('ThumbnailService', () => {
     calls[1].resolve('b')
     await flush()
     expect(calls).toHaveLength(2)
+  })
+})
+
+describe('tile and preview sizes', () => {
+  it('makes tile thumbnails at the tile size times the scale', () => {
+    const { svc, calls } = setup()
+    svc.want('f', 1, [item('f/a.jpg')], 128)
+    expect(calls[0].px).toBe(128)
+    svc.want('f', 2, [item('f/b.jpg')], 128)
+    expect(calls[1].px).toBe(256)
+  })
+
+  it('keeps tiles in their own memory (600), apart from the small ones', async () => {
+    const { svc, calls } = setup({ cache: { small: 4, large: 1, tile: 2 } })
+    for (const n of [1, 2, 3]) {
+      svc.want('f', 1, [item(`f/${n}.jpg`)], 96)
+      calls[calls.length - 1].resolve(`t${n}`)
+      await flush()
+    }
+    expect(svc.want('f', 1, [item('f/3.jpg')], 96)[0].url).toBe('t3')
+    expect(svc.want('f', 1, [item('f/1.jpg')], 96)).toEqual([]) // the oldest tile fell out
+    // a tile is not an answer for the list's 32 px thumbnail, nor the other way round
+    expect(svc.want('f', 1, [item('f/3.jpg')])).toEqual([])
+    calls[calls.length - 1].resolve('s3')
+    await flush()
+    expect(svc.want('f', 1, [item('f/3.jpg')])[0].url).toBe('s3')
+    expect(svc.want('f', 1, [item('f/3.jpg')], 96)[0].url).toBe('t3')
+  })
+
+  it('says which css size each result was made for (made later, from memory, or "none")', async () => {
+    const { svc, calls, made } = setup()
+    svc.want('f', 2, [item('f/1.jpg')], 96)
+    calls[0].resolve('t')
+    await flush()
+    expect(made.map((r) => r.css)).toEqual([96])
+    expect(svc.want('f', 2, [item('f/1.jpg'), item('f/n.txt')], 96).map((r) => r.css)).toEqual([96, 96])
+    expect(svc.want('f', 2, [item('f/n.txt')]).map((r) => r.css)).toEqual([32])
+  })
+
+  it('makes a 384 preview at 384 px (256 by default)', () => {
+    const { svc, calls } = setup()
+    void svc.large('f', 1, item('f/a.jpg'), 384)
+    expect(calls[0].px).toBe(384)
+    void svc.large('f', 1, item('f/b.jpg'))
+    expect(calls[1].px).toBe(256)
+  })
+
+  it('accepts only the allowed tile and preview sizes', () => {
+    for (const ok of [96, 128, 192]) expect(tileCssOk(ok)).toBe(true)
+    for (const bad of [100, 0, 32, '128', undefined, NaN]) expect(tileCssOk(bad)).toBe(false)
+    for (const ok of [256, 384]) expect(previewCssOk(ok)).toBe(true)
+    for (const bad of [128, 512, '256', undefined]) expect(previewCssOk(bad)).toBe(false)
   })
 })

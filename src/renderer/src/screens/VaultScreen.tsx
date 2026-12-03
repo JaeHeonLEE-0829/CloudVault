@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react'
 import type {
   BackupState,
   DirEntry,
@@ -36,8 +36,10 @@ import {
   useNow
 } from '../ui'
 import { ManyDeleteDialog, NewFolderBox, MoveDialog, RenameDialog } from './BrowserDialogs'
-import { HOVER_MS, itemsLabel, listFocusAction, listScrollTarget, partialMoveLine, pickedLine, previewPlace, thumbKey } from './browserView'
+import { HOVER_MS, itemsLabel, listFocusAction, listScrollTarget, partialMoveLine, pickedLine, previewPlace, thumbCss, thumbKey } from './browserView'
 import { useThumbnails } from './useThumbnails'
+import { useUiPrefs } from '../uiPrefs'
+import { LIST_FONT_PX, PREVIEW_PX } from '../../../shared/uiPrefs'
 import { menuFor, keyAction, uploadMenu, type MenuAction } from './browserMenu'
 import {
   NO_SELECTION,
@@ -634,6 +636,8 @@ function Browser({
   // Thumbnails of the rows in view, and the large one shown while the mouse rests on a row.
   const [range, setRange] = useState<[number, number]>([0, 0])
   const visibleRows = useMemo(() => entries.slice(range[0], range[1]), [entries, range])
+  const ui = useUiPrefs()
+  const previewCss = PREVIEW_PX[ui.preview]
   const { small, large } = useThumbnails({
     folder: path,
     visible: visibleRows,
@@ -663,11 +667,12 @@ function Browser({
     h.path = entry.path
     h.x = x
     h.y = y
+    if (previewCss === 0) return // preview off: no timer, no large request
     h.timer = setTimeout(() => {
       h.timer = null
-      void large(entry).then((url) => {
+      void large(entry, previewCss).then((url) => {
         if (url === null || !alive.current || hover.current.path !== entry.path) return
-        const at = previewPlace({ x: hover.current.x, y: hover.current.y }, { width: window.innerWidth, height: window.innerHeight })
+        const at = previewPlace({ x: hover.current.x, y: hover.current.y }, { width: window.innerWidth, height: window.innerHeight }, previewCss + 8)
         setPreview({ url, ...at })
       })
     }, HOVER_MS)
@@ -985,7 +990,7 @@ function Browser({
     const busyHere = downloading && download?.path === entry.path
     const preparingHere = preparing === entry.path
     const isPicked = selection.picked.has(entry.path)
-    const thumb = entry.isDir ? null : (small.get(thumbKey(entry)) ?? null)
+    const thumb = entry.isDir ? null : (small.get(thumbKey(entry, thumbCss(undefined))) ?? null)
     return (
       <div
         className={cx('browser-row', isPicked && 'is-selected')}
@@ -1042,6 +1047,7 @@ function Browser({
       <section
         ref={section}
         className={cx('card browser', dragging && 'is-dragging')}
+        style={{ '--list-font': `${LIST_FONT_PX[ui.listFont]}px` } as CSSProperties}
         hidden={hidden}
         data-dropzone
         onDragEnter={onDragEnter}
@@ -1187,7 +1193,7 @@ function Browser({
 
         {preview !== null && (
           <div className="browser-preview" style={{ left: preview.left, top: preview.top }}>
-            <img src={preview.url} alt="" draggable={false} />
+            <img src={preview.url} alt="" draggable={false} style={{ maxWidth: previewCss, maxHeight: previewCss }} />
           </div>
         )}
 

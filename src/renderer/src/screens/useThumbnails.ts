@@ -1,9 +1,9 @@
 // Small thumbnails for the rows in view, and large ones on request. The main process answers from memory at once
 // or makes them later (`vault:thumbnail`); a null url means "no thumbnail for this file".
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { DirEntry } from '../../../shared/types'
+import type { DirEntry, ThumbResult } from '../../../shared/types'
 import { call, subscribe } from '../api'
-import { THUMB_WANT_DELAY_MS, shouldSendWants, thumbKey, thumbWants } from './browserView'
+import { THUMB_WANT_DELAY_MS, shouldSendWants, takesThumb, thumbCss, thumbKey, thumbWants } from './browserView'
 
 const scaleNow = (): number => window.devicePixelRatio || 1
 
@@ -11,26 +11,33 @@ export function useThumbnails(o: {
   folder: string
   visible: readonly DirEntry[]
   enabled: boolean
-}): { small: ReadonlyMap<string, string | null>; large: (entry: DirEntry) => Promise<string | null> } {
-  const { folder, visible, enabled } = o
+  /** The css size of a large-icon tile; without it the 32 px list thumbnails. A change forgets what is known. */
+  tile?: number
+}): { small: ReadonlyMap<string, string | null>; large: (entry: DirEntry, css?: number) => Promise<string | null> } {
+  const { folder, visible, enabled, tile } = o
   const [small, setSmall] = useState<ReadonlyMap<string, string | null>>(() => new Map())
   const known = useRef<ReadonlyMap<string, string | null>>(small)
   known.current = small
-  // Bumped whenever the answers on display stop being valid (another folder, or switched off).
+  // Bumped whenever the answers on display stop being valid (another folder, another tile size, or switched off).
   const epoch = useRef(0)
   // Whether the main process's list of waiting requests is empty as far as we know (true after a reset).
   const mainEmpty = useRef(true)
 
-  const put = useCallback((results: readonly { path: string; size: number; modTime: string; url: string | null }[]) => {
-    if (results.length === 0) return
+  // The tile size asked for now: a result made for another size is never taken.
+  const tileNow = useRef(tile)
+  tileNow.current = tile
+
+  const put = useCallback((results: readonly ThumbResult[]) => {
+    const taken = results.filter((r) => takesThumb(r, tileNow.current))
+    if (taken.length === 0) return
     setSmall((prev) => {
       const next = new Map(prev)
-      for (const r of results) next.set(thumbKey(r), r.url)
+      for (const r of taken) next.set(thumbKey(r, r.css), r.url)
       return next
     })
   }, [])
 
-  // A new folder, or switched off: forget the answers and drop what the main process was still waiting to make.
+  // A new folder, a new tile size, or switched off: forget the answers and drop what the main process was still waiting to make.
   useEffect(() => {
     setSmall((prev) => (prev.size === 0 ? prev : new Map()))
     if (!enabled) return
@@ -44,18 +51,18 @@ export function useThumbnails(o: {
       epoch.current++
       call('vault:wantThumbnails', { folder, scale: scaleNow(), items: [] }).catch(() => undefined)
     }
-  }, [folder, enabled, put])
+  }, [folder, enabled, tile, put])
 
   // The rows in view, after a pause in scrolling.
   useEffect(() => {
     if (!enabled) return
     const mine = epoch.current
     const timer = setTimeout(() => {
-      const items = thumbWants(visible, known.current)
+      const items = thumbWants(visible, known.current, thumbCss(tile))
       // Always replace what the main process still waits for with the rows in view now, "none" included.
       if (!shouldSendWants(items, mainEmpty.current)) return
       mainEmpty.current = items.length === 0
-      call('vault:wantThumbnails', { folder, scale: scaleNow(), items }).then(
+      call('vault:wantThumbnails', { folder, scale: scaleNow(), items, ...(tile === undefined ? {} : { tile }) }).then(
         (results) => {
           if (epoch.current === mine) put(results.filter((r) => r.folder === folder))
         },
@@ -63,14 +70,15 @@ export function useThumbnails(o: {
       )
     }, THUMB_WANT_DELAY_MS)
     return () => clearTimeout(timer)
-  }, [folder, enabled, visible, put])
+  }, [folder, enabled, tile, visible, put])
 
   const large = useCallback(
-    (entry: DirEntry): Promise<string | null> =>
+    (entry: DirEntry, css?: number): Promise<string | null> =>
       call('vault:largeThumbnail', {
         folder,
         scale: scaleNow(),
-        item: { path: entry.path, size: entry.size, modTime: entry.modTime }
+        item: { path: entry.path, size: entry.size, modTime: entry.modTime },
+        ...(css === undefined ? {} : { css })
       }).catch(() => null),
     [folder]
   )
