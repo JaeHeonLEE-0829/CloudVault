@@ -37,6 +37,7 @@
   WriteRegStr HKCU "${CV_CLSID_KEY}\InprocServer32" "CodeBase" "$R9"
 !macroend
 
+!ifndef BUILD_UNINSTALLER
 ; Replaces every backslash of the string on the stack with a slash.
 Function CvSlashes
   Exch $R0
@@ -78,6 +79,13 @@ Function CvPruneOldVersions
   FindClose $R0
   ClearErrors
 FunctionEnd
+
+!endif
+
+; Per-user installs only: the inbox contract ($APPDATAcloudvaultinbox) needs the user profile, not ProgramData.
+!macro customInstallMode
+  StrCpy $isForceCurrentInstall "1"
+!macroend
 
 !macro customInstall
   ; 1. The handler DLL, in a folder named after its version.
