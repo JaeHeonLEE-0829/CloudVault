@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type {
   DirEntry,
   FastSettings,
@@ -12,7 +12,8 @@ import type {
 } from '../../../shared/types'
 import { call } from '../api'
 import { formatBytes, formatCount, formatCountdown, formatDateTime, formatEta, formatSpeed, percent } from '../format'
-import { errorMessage, useAction } from '../useAction'
+import { flattenTree, useFolderTree, type TreeRow } from '../folderTree'
+import { useAction } from '../useAction'
 import {
   Badge,
   Button,
@@ -582,18 +583,11 @@ function ItemList({ items, currentId }: { items: MigrationItem[]; currentId?: st
 // Folder picker
 // ---------------------------------------------------------------------------
 
-type NodeState =
-  | { status: 'loading' }
-  | { status: 'error'; message: string }
-  | { status: 'loaded'; entries: DirEntry[] }
-
-type TreeRow =
-  | { kind: 'dir'; key: string; entry: DirEntry; depth: number; inherited: boolean }
-  | { kind: 'loading'; key: string; depth: number }
-  | { kind: 'empty'; key: string; depth: number }
-  | { kind: 'error'; key: string; depth: number; path: string; message: string }
+/** A shared tree row plus whether a folder above it is ticked (so this one is included along with it). */
+type PickerRow = TreeRow & { inherited: boolean }
 
 const collator = new Intl.Collator('ko', { numeric: true, sensitivity: 'base' })
+const listSource = (path: string): Promise<DirEntry[]> => call('fs:list', { remote: 'source', path, dirsOnly: true })
 const TREE_ROW_HEIGHT = 30
 
 /** One comparable key per queue entry, used to tell whether the ticked folders differ from the applied list. */
@@ -609,29 +603,12 @@ function FolderPicker({
   onApplied: (s: MigrationState) => void
 }) {
   // Listing of each opened folder, keyed by its path ('' is the top of the MEGA account).
-  const [nodes, setNodes] = useState<ReadonlyMap<string, NodeState>>(() => new Map())
-  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set())
+  const { nodes, expanded, load, toggle: toggleExpand } = useFolderTree(listSource)
   // The ticked folders start out as whatever list is already applied.
   const [checked, setChecked] = useState<ReadonlySet<string>>(
     () => new Set(items.filter((i) => !i.rootFilesOnly && i.src !== '').map((i) => i.src))
   )
   const [rootFiles, setRootFiles] = useState(() => items.some((i) => i.rootFilesOnly && i.src === ''))
-  const inFlight = useRef(new Set<string>())
-
-  const load = useCallback(async (path: string) => {
-    if (inFlight.current.has(path)) return
-    inFlight.current.add(path)
-    setNodes((m) => new Map(m).set(path, { status: 'loading' }))
-    try {
-      const list = await call('fs:list', { remote: 'source', path, dirsOnly: true })
-      const entries = list.filter((e) => e.isDir).sort((a, b) => collator.compare(a.name, b.name))
-      setNodes((m) => new Map(m).set(path, { status: 'loaded', entries }))
-    } catch (e) {
-      setNodes((m) => new Map(m).set(path, { status: 'error', message: errorMessage(e) }))
-    } finally {
-      inFlight.current.delete(path)
-    }
-  }, [])
 
   useEffect(() => {
     void load('')
@@ -642,24 +619,17 @@ function FolderPicker({
 
   // Flatten the opened part of the tree into rows; only the rows in view are rendered.
   const rows = useMemo(() => {
-    const out: TreeRow[] = []
-    const walk = (path: string, depth: number, inherited: boolean): void => {
-      const node = nodes.get(path)
-      if (!node || node.status === 'loading') {
-        out.push({ kind: 'loading', key: `loading:${path}`, depth })
-      } else if (node.status === 'error') {
-        out.push({ kind: 'error', key: `error:${path}`, depth, path, message: node.message })
-      } else if (node.entries.length === 0) {
-        out.push({ kind: 'empty', key: `empty:${path}`, depth })
-      } else {
-        for (const entry of node.entries) {
-          out.push({ kind: 'dir', key: `dir:${entry.path}`, entry, depth, inherited })
-          if (expanded.has(entry.path)) walk(entry.path, depth + 1, inherited || checked.has(entry.path))
-        }
+    if (!topFolders || topFolders.length === 0) return []
+    return flattenTree(nodes, expanded, '').map((row): PickerRow => {
+      if (row.kind !== 'dir') return { ...row, inherited: false }
+      // Included along with a ticked folder anywhere above it.
+      const path = row.entry.path
+      let inherited = false
+      for (let cut = path.lastIndexOf('/'); cut > 0 && !inherited; cut = path.lastIndexOf('/', cut - 1)) {
+        inherited = checked.has(path.slice(0, cut))
       }
-    }
-    if (topFolders && topFolders.length > 0) walk('', 0, false)
-    return out
+      return { ...row, inherited }
+    })
   }, [nodes, expanded, checked, topFolders])
 
   // Folders that are not ticked themselves but contain a ticked folder somewhere below.
@@ -683,20 +653,6 @@ function FolderPicker({
     for (const path of checked) if (!applied.has(selectionKey(path, false))) return true
     return false
   }, [items, checked, rootFiles])
-
-  const toggleExpand = (path: string): void => {
-    const opening = !expanded.has(path)
-    setExpanded((prev) => {
-      const next = new Set(prev)
-      if (opening) next.add(path)
-      else next.delete(path)
-      return next
-    })
-    if (opening) {
-      const node = nodes.get(path)
-      if (!node || node.status === 'error') void load(path)
-    }
-  }
 
   const toggleCheck = (path: string, on: boolean): void => {
     setChecked((prev) => {
@@ -732,7 +688,7 @@ function FolderPicker({
     onApplied(await call('migration:setItems', { items: list }))
   })
 
-  const renderRow = (row: TreeRow) => {
+  const renderRow = (row: PickerRow) => {
     const indent = { paddingLeft: 8 + row.depth * 20 }
     // Notes line up with the folder names, past the arrow button.
     const noteIndent = { paddingLeft: indent.paddingLeft + 26 }

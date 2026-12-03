@@ -1,0 +1,74 @@
+import { describe, expect, it } from 'vitest'
+import type { DirEntry } from '../src/shared/types'
+import { flattenTree, type NodeState } from '../src/renderer/src/folderTree'
+
+const dir = (path: string): DirEntry => ({
+  name: path.split('/').pop() ?? path,
+  path,
+  isDir: true,
+  size: -1,
+  modTime: ''
+})
+
+const loaded = (...paths: string[]): NodeState => ({ status: 'loaded', entries: paths.map(dir) })
+
+describe('flattenTree', () => {
+  it('flattens the open part with depths', () => {
+    const nodes = new Map<string, NodeState>([
+      ['', loaded('a', 'b')],
+      ['a', loaded('a/x', 'a/y')]
+    ])
+    const rows = flattenTree(nodes, new Set(['a']), '')
+    expect(rows.map((r) => [r.kind, r.key, r.depth])).toEqual([
+      ['dir', 'dir:a', 0],
+      ['dir', 'dir:a/x', 1],
+      ['dir', 'dir:a/y', 1],
+      ['dir', 'dir:b', 0]
+    ])
+  })
+
+  it('closed folders show no children', () => {
+    const nodes = new Map<string, NodeState>([
+      ['', loaded('a')],
+      ['a', loaded('a/x')]
+    ])
+    expect(flattenTree(nodes, new Set(), '').map((r) => r.key)).toEqual(['dir:a'])
+  })
+
+  it('a loading node shows one loading row', () => {
+    const nodes = new Map<string, NodeState>([
+      ['', loaded('a')],
+      ['a', { status: 'loading' }]
+    ])
+    const rows = flattenTree(nodes, new Set(['a']), '')
+    expect(rows.map((r) => [r.kind, r.depth])).toEqual([
+      ['dir', 0],
+      ['loading', 1]
+    ])
+  })
+
+  it('an unread opened node counts as loading', () => {
+    expect(flattenTree(new Map(), new Set(), '').map((r) => r.kind)).toEqual(['loading'])
+  })
+
+  it('an empty loaded node shows one empty row', () => {
+    const nodes = new Map<string, NodeState>([
+      ['', loaded('a')],
+      ['a', loaded()]
+    ])
+    const rows = flattenTree(nodes, new Set(['a']), '')
+    expect(rows.map((r) => [r.kind, r.depth])).toEqual([
+      ['dir', 0],
+      ['empty', 1]
+    ])
+  })
+
+  it('an error node shows one error row with its path', () => {
+    const nodes = new Map<string, NodeState>([
+      ['', loaded('a')],
+      ['a', { status: 'error', message: '실패' }]
+    ])
+    const rows = flattenTree(nodes, new Set(['a']), '')
+    expect(rows[1]).toEqual({ kind: 'error', key: 'error:a', depth: 1, path: 'a', message: '실패' })
+  })
+})

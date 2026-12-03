@@ -6,13 +6,16 @@ import '@vitejs/plugin-react/preamble'
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import App from './App'
+import PickerWindow from './PickerWindow'
 import TransfersWindow from './TransfersWindow'
 import './styles.css'
 
 const root = document.getElementById('root')
 if (!root) throw new Error('#root element is missing from index.html')
 
-// The main process opens the transfer window with the same page and `?window=transfers`.
-const transferWindow = new URLSearchParams(location.search).get('window') === 'transfers'
+// The main process opens the transfer window and the upload picker with the same page and `?window=transfers` / `?window=picker`.
+const windowKind = new URLSearchParams(location.search).get('window')
 
-createRoot(root).render(<StrictMode>{transferWindow ? <TransfersWindow /> : <App />}</StrictMode>)
+createRoot(root).render(
+  <StrictMode>{windowKind === 'transfers' ? <TransfersWindow /> : windowKind === 'picker' ? <PickerWindow /> : <App />}</StrictMode>
+)
