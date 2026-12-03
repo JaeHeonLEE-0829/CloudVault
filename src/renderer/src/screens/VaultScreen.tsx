@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react'
 import type {
   BackupState,
   DirEntry,
@@ -35,6 +35,19 @@ import {
   cx,
   useNow
 } from '../ui'
+import { ManyDeleteDialog, NewFolderBox, MoveDialog, RenameDialog } from './BrowserDialogs'
+import { itemsLabel, partialMoveLine, pickedLine } from './browserView'
+import { menuFor, keyAction, uploadMenu, type MenuAction } from './browserMenu'
+import {
+  NO_SELECTION,
+  clickSelect,
+  contextSelect,
+  keepListed,
+  pickOnly,
+  pickedInOrder,
+  selectAll,
+  type Selection
+} from './selection'
 import {
   MIN_RELOAD_GAP_MS,
   changedFolders,
@@ -380,6 +393,8 @@ type UploadNote = { phase: 'busy' | 'queued' | 'error'; count: number; dest: str
 
 const collator = new Intl.Collator('ko', { numeric: true, sensitivity: 'base' })
 const ROW_HEIGHT = 38
+/** `preparing` while several items are checked for deletion (no single path). */
+const MANY_DELETE = '\0many'
 
 const folderLabel = (path: string): string => (path === '' ? '보관함 맨 위' : path)
 
@@ -444,6 +459,25 @@ function Browser({
   const [trash, setTrash] = useState<boolean | null>(null)
   const pendingVersion = useRef(0)
 
+  // The picked rows, and what the toolbar, menu and keys opened.
+  const [selection, setSelection] = useState<Selection>(NO_SELECTION)
+  const [creating, setCreating] = useState(false)
+  const [renaming, setRenaming] = useState<DirEntry | null>(null)
+  const [moving, setMoving] = useState<DirEntry[] | null>(null)
+  const [manyDelete, setManyDelete] = useState<{ items: DirEntry[]; trash: boolean } | null>(null)
+  const [picking, setPicking] = useState(false)
+  // Why a file did not open, and what a partial move left behind; both go with the next open, move or folder change.
+  const [openError, setOpenError] = useState<string | null>(null)
+  const [moveNote, setMoveNote] = useState<string | null>(null)
+  const menuOpen = useRef(false)
+  const alive = useRef(true)
+  useEffect(() => {
+    alive.current = true
+    return () => {
+      alive.current = false
+    }
+  }, [])
+
   // For the timers and listeners below, which outlive a render.
   const shown = useRef({ path, active })
   useEffect(() => {
@@ -480,6 +514,16 @@ function Browser({
   useEffect(() => {
     void load(path)
   }, [path, load])
+
+  // A new folder starts with nothing picked and nothing half-done.
+  useEffect(() => {
+    setSelection(NO_SELECTION)
+    setCreating(false)
+    setRenaming(null)
+    setMoving(null)
+    setOpenError(null)
+    setMoveNote(null)
+  }, [path])
 
   // Reads the folder on display again when the gathered reasons call for it, never sooner than MIN_RELOAD_GAP_MS
   // after the last read: a reason that comes too soon waits for that time instead of being dropped.
@@ -581,6 +625,13 @@ function Browser({
     [listing, pending.list]
   )
 
+  const order = useMemo(() => entries.map((e) => e.path), [entries])
+  // Only rows still listed stay picked (a reread, a pending delete).
+  useEffect(() => {
+    setSelection((s) => keepListed(s, order))
+  }, [order, selection])
+  const picked = useMemo(() => pickedInOrder(selection, entries), [selection, entries])
+
   // A file goes straight to 'pending' unless deleted things would not go to the trash; a folder is always confirmed.
   const startDelete = async (entry: DirEntry): Promise<void> => {
     if (preparing !== null) return
@@ -625,18 +676,152 @@ function Browser({
   const downloading = download?.phase === 'busy'
   const uploading = upload?.phase === 'busy'
 
-  const startDownload = async (entry: DirEntry): Promise<void> => {
-    if (downloading) return
-    const base = { name: entry.name, path: entry.path }
+  const startDownload = async (items: DirEntry[]): Promise<void> => {
+    if (downloading || items.length === 0) return
+    // The row's busy mark is for one item only.
+    const base = { name: itemsLabel(items.map((i) => i.name)), path: items.length === 1 ? items[0].path : '' }
     setDownload({ ...base, phase: 'busy' })
     try {
       // Main asks for the folder to download into; null when the user closes that dialog.
-      const next = await call('transfer:enqueueDownload', { items: [{ path: entry.path, isDir: entry.isDir }] })
+      const next = await call('transfer:enqueueDownload', { items: items.map((i) => ({ path: i.path, isDir: i.isDir })) })
+      if (!alive.current) return
       if (next) setTransfers(next)
       setDownload({ ...base, phase: next ? 'queued' : 'cancelled' })
     } catch (e) {
-      setDownload({ ...base, phase: 'error', detail: errorMessage(e) })
+      if (alive.current) setDownload({ ...base, phase: 'error', detail: errorMessage(e) })
     }
+  }
+
+  const openEntry = async (entry: DirEntry): Promise<void> => {
+    setOpenError(null)
+    setMoveNote(null)
+    if (entry.isDir) {
+      setPath(entry.path)
+      return
+    }
+    try {
+      await call('vault:open', { path: entry.path })
+    } catch (e) {
+      if (alive.current) setOpenError(errorMessage(e))
+    }
+  }
+
+  const startManyDelete = async (items: DirEntry[]): Promise<void> => {
+    if (preparing !== null) return
+    setDeleteErrors([])
+    setPreparing(MANY_DELETE)
+    try {
+      const r = await call('vault:deleteCheck', { items: items.map((i) => ({ path: i.path, isDir: i.isDir })) })
+      if (!alive.current) return
+      setTrash(r.trash)
+      setManyDelete({ items, trash: r.trash })
+    } catch (e) {
+      if (alive.current) addDeleteError(errorMessage(e))
+    } finally {
+      if (alive.current) setPreparing(null)
+    }
+  }
+
+  const pickUpload = async (kind: 'files' | 'folders'): Promise<void> => {
+    if (uploading || picking) return
+    const dest = path
+    setPicking(true)
+    try {
+      const r = await call('vault:pickUpload', { kind, vaultFolder: dest })
+      if (!alive.current || r === null) return
+      setTransfers(r.state)
+      setUpload({ phase: 'queued', count: r.count, dest })
+    } catch (e) {
+      if (alive.current) setUpload({ phase: 'error', count: 0, dest, detail: errorMessage(e) })
+    } finally {
+      if (alive.current) setPicking(false)
+    }
+  }
+
+  const act = (id: string, items: DirEntry[]): void => {
+    const one = items[0]
+    switch (id as MenuAction) {
+      case 'open':
+        if (items.length === 1) void openEntry(one)
+        break
+      case 'download':
+        void startDownload(items)
+        break
+      case 'rename':
+        if (items.length === 1) {
+          setMoveNote(null)
+          setRenaming(one)
+        }
+        break
+      case 'move':
+        if (items.length > 0) {
+          setMoveNote(null)
+          setMoving(items)
+        }
+        break
+      case 'delete':
+        if (items.length === 1) void startDelete(one)
+        else if (items.length > 1) void startManyDelete(items)
+        break
+      case 'newFolder':
+        setCreating(true)
+        break
+      case 'uploadFiles':
+        void pickUpload('files')
+        break
+      case 'uploadFolders':
+        void pickUpload('folders')
+        break
+    }
+  }
+
+  const showMenu = async (items: ReturnType<typeof menuFor>, x: number, y: number, over: DirEntry[]): Promise<void> => {
+    if (menuOpen.current) return
+    menuOpen.current = true
+    try {
+      const id = await call('vault:menu', { items, x, y })
+      if (id !== null && alive.current) act(id, over)
+    } catch (e) {
+      if (alive.current) setOpenError(errorMessage(e))
+    } finally {
+      menuOpen.current = false
+    }
+  }
+
+  const onRowContext = (e: MouseEvent, entry: DirEntry): void => {
+    e.preventDefault()
+    e.stopPropagation()
+    const sel = contextSelect(selection, entry.path)
+    setSelection(sel)
+    const over = pickedInOrder(sel, entries)
+    void showMenu(menuFor(over), Math.round(e.clientX), Math.round(e.clientY), over)
+  }
+
+  const onBodyContext = (e: MouseEvent): void => {
+    e.preventDefault()
+    if (listing.status !== 'loaded') return
+    setSelection(NO_SELECTION)
+    void showMenu(menuFor(null), Math.round(e.clientX), Math.round(e.clientY), [])
+  }
+
+  const onBodyClick = (e: MouseEvent): void => {
+    if (!(e.target as Element).closest('.browser-row, button')) setSelection(NO_SELECTION)
+  }
+
+  const onListKey = (e: KeyboardEvent): void => {
+    // Keys of a button inside the list (a row's [삭제]) are its own.
+    if (e.target !== e.currentTarget) return
+    const action = keyAction(e, picked.length)
+    if (action === null) return
+    e.preventDefault()
+    if (action === 'selectAll') setSelection((s) => selectAll(s, order))
+    else if (action === 'clear') setSelection(NO_SELECTION)
+    else act(action, picked)
+  }
+
+  const openUploadMenu = (button: HTMLElement): void => {
+    const box = button.getBoundingClientRect()
+    void showMenu(uploadMenu(), Math.round(box.left), Math.round(box.bottom), [])
   }
 
   const onDragEnter = (e: DragEvent): void => {
@@ -691,23 +876,30 @@ function Browser({
   const renderRow = (entry: DirEntry) => {
     const busyHere = downloading && download?.path === entry.path
     const preparingHere = preparing === entry.path
+    const isPicked = selection.picked.has(entry.path)
     return (
-      <div className="browser-row">
-        {entry.isDir ? (
-          <button type="button" className="browser-name is-dir" title={entry.name} onClick={() => setPath(entry.path)}>
-            <FolderIcon />
-            <span>{entry.name}</span>
-          </button>
-        ) : (
-          <span className="browser-name" title={entry.name}>
-            <FileIcon />
-            <span>{entry.name}</span>
-          </span>
-        )}
+      <div
+        className={cx('browser-row', isPicked && 'is-selected')}
+        role="option"
+        aria-selected={isPicked}
+        onClick={(e) =>
+          setSelection((s) => clickSelect(s, order, entry.path, { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey }))
+        }
+        onDoubleClick={() => void openEntry(entry)}
+        onContextMenu={(e) => onRowContext(e, entry)}
+      >
+        <span className={cx('browser-name', entry.isDir && 'is-dir')} title={entry.name}>
+          {entry.isDir ? <FolderIcon /> : <FileIcon />}
+          <span>{entry.name}</span>
+        </span>
         <span className="browser-size">{entry.isDir ? '' : formatBytes(entry.size)}</span>
         <span className="browser-date">{formatDateTime(entry.modTime)}</span>
-        <span className="browser-action">
-          <Button small busy={busyHere} disabled={downloading && !busyHere} onClick={() => void startDownload(entry)}>
+        <span
+          className="browser-action"
+          onClick={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+        >
+          <Button small busy={busyHere} disabled={downloading && !busyHere} onClick={() => void startDownload([entry])}>
             내려받기
           </Button>
           <Button
@@ -738,7 +930,39 @@ function Browser({
       >
         <div className="card-head">
           <h2>보관함 둘러보기</h2>
-          <div className="row row-tight">
+          <div className="row browser-tools">
+            <Button
+              small
+              busy={picking}
+              disabled={uploading}
+              aria-haspopup="menu"
+              onClick={(e) => openUploadMenu(e.currentTarget)}
+            >
+              올리기 ▾
+            </Button>
+            <Button small disabled={creating} onClick={() => setCreating(true)}>
+              새 폴더
+            </Button>
+            {picked.length > 0 && (
+              <>
+                <span className="muted">{pickedLine(picked.length)}</span>
+                <Button small busy={downloading && download?.path === ''} disabled={downloading} onClick={() => void startDownload(picked)}>
+                  내려받기
+                </Button>
+                <Button small onClick={() => act('move', picked)}>
+                  옮기기
+                </Button>
+                <Button
+                  small
+                  variant="danger"
+                  busy={picked.length > 1 && preparing === MANY_DELETE}
+                  disabled={preparing !== null}
+                  onClick={() => act('delete', picked)}
+                >
+                  삭제
+                </Button>
+              </>
+            )}
             {listing.status === 'loaded' && <span className="muted">{formatCount(entries.length)}개 항목</span>}
             <Button small busy={listing.status === 'loading'} onClick={() => void load(path)}>
               새로 고침
@@ -772,6 +996,20 @@ function Browser({
           })}
         </nav>
 
+        {creating && (
+          <NewFolderBox
+            parent={path}
+            onClose={() => setCreating(false)}
+            onMade={(made) => {
+              setCreating(false)
+              const folder = path
+              void load(folder, true).then(() => {
+                if (alive.current && shown.current.path === folder) setSelection(pickOnly(made))
+              })
+            }}
+          />
+        )}
+
         <div className="browser-row browser-header" aria-hidden="true">
           <span>이름</span>
           <span className="browser-size">크기</span>
@@ -779,7 +1017,16 @@ function Browser({
           <span className="browser-action" />
         </div>
 
-        <div className="browser-body">
+        <div
+          className="browser-body"
+          tabIndex={0}
+          role="listbox"
+          aria-label="보관함 목록"
+          aria-multiselectable="true"
+          onKeyDown={onListKey}
+          onClick={onBodyClick}
+          onContextMenu={onBodyContext}
+        >
           {listing.status === 'loading' && <Loading>폴더 내용을 불러오는 중…</Loading>}
           {listing.status === 'error' && (
             <div className="state-block">
@@ -820,6 +1067,8 @@ function Browser({
         {deleteErrors.map((text, i) => (
           <ErrorText key={i}>{text}</ErrorText>
         ))}
+        {openError !== null && <ErrorText>{openError}</ErrorText>}
+        {moveNote !== null && <ErrorText>{moveNote}</ErrorText>}
 
         <div className="browser-foot">
           <p className="drop-hint">
@@ -866,6 +1115,43 @@ function Browser({
         </div>
       </section>
 
+      {active && renaming && (
+        <RenameDialog
+          key={renaming.path}
+          entry={renaming}
+          onClose={() => setRenaming(null)}
+          onRenamed={(made) => {
+            setRenaming(null)
+            const folder = path
+            void load(folder, true).then(() => {
+              if (alive.current && shown.current.path === folder) setSelection(pickOnly(made))
+            })
+          }}
+        />
+      )}
+      {active && moving && (
+        <MoveDialog
+          items={moving}
+          onClose={() => setMoving(null)}
+          onMoved={(r) => {
+            setMoving(null)
+            void load(path, true).then(() => {
+              if (!alive.current) return
+              setSelection(NO_SELECTION)
+              if (r.failed) setMoveNote(partialMoveLine({ moved: r.moved, total: r.total, failed: r.failed }))
+            })
+          }}
+        />
+      )}
+      {active && manyDelete && (
+        <ManyDeleteDialog
+          items={manyDelete.items}
+          trash={manyDelete.trash}
+          megaConnected={megaConnected}
+          onScheduled={applyPending}
+          onClose={() => setManyDelete(null)}
+        />
+      )}
       {active && confirming && (
         <DeleteDialog
           key={confirming.entry.path}
