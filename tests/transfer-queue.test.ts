@@ -2936,6 +2936,21 @@ describe('transfer queue', () => {
     expect(q.state.limitsOn).toBe(true)
   })
 
+  it('setLimits: null clears that direction, the other keeps its number, and { on } alone keeps both', async () => {
+    const { q } = newQueue('q63d')
+
+    await q.setLimits({ uploadMBps: 3, downloadMBps: 4 })
+    expect(q.state.limits).toEqual({ uploadMBps: 3, downloadMBps: 4 })
+
+    await q.setLimits({ uploadMBps: null, downloadMBps: 4 })
+    expect(q.state.limits).toEqual({ downloadMBps: 4 })
+
+    await q.setLimits({ uploadMBps: 3, downloadMBps: 4 })
+    await q.setLimits({ on: false })
+    expect(q.state.limits).toEqual({ uploadMBps: 3, downloadMBps: 4 })
+    expect(q.state.limitsOn).toBe(false)
+  })
+
   it('a state without limitsOn counts as on', async () => {
     const { q } = newQueue('q63c')
     await q.setLimits({ uploadMBps: 2 })

@@ -51,6 +51,24 @@ ${e.size}
 ${e.modTime}
 ${css}`
 
+/** How many thumbnails the renderer keeps for one folder visit. */
+export const THUMB_MAP_MAX = 600
+
+/**
+ * The thumbnail map cut to `max` entries: the oldest (insertion order) go first, never one whose key is in `keep` (the
+ * rows in view), so it may stay above `max` while more than that are in view. Returns `map` itself when it fits.
+ */
+export function capThumbs<V>(map: ReadonlyMap<string, V>, keep: ReadonlySet<string>, max: number = THUMB_MAP_MAX): ReadonlyMap<string, V> {
+  let excess = map.size - max
+  if (excess <= 0) return map
+  const out = new Map<string, V>()
+  for (const [k, v] of map) {
+    if (excess > 0 && !keep.has(k)) excess--
+    else out.set(k, v)
+  }
+  return out
+}
+
 /** The visible entries to ask a small thumbnail for: files thumbKind knows, that show on X:, not yet answered (by thumbKey). */
 export function thumbWants(
   visible: readonly DirEntry[],

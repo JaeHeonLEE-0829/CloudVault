@@ -1,4 +1,6 @@
 // Multi-selection model for the vault list. Rows are vault paths; `order` is the rows on display.
+import { arrowTarget } from './browserView'
+
 export type Selection = { readonly picked: ReadonlySet<string>; readonly anchor: string | null }
 
 export const NO_SELECTION: Selection = { picked: new Set<string>(), anchor: null }
@@ -51,6 +53,44 @@ export function keepListed(sel: Selection, order: readonly string[]): Selection 
   const anchor = sel.anchor !== null && listed.has(sel.anchor) ? sel.anchor : null
   if (picked.length === sel.picked.size && anchor === sel.anchor) return sel
   return { picked: new Set(picked), anchor }
+}
+
+/** The item the user last acted on (a click or an arrow move) and where it stood in the list, for the arrow keys. */
+export type CurrentItem = { readonly path: string; readonly index: number }
+
+/**
+ * What an arrow / Home / End / page key does: the new selection, the new current item and the index moved to; null when
+ * the key moves nothing. It starts from the current item (else the anchor, else nothing: the first item). When that item
+ * has left `order` (deleted, moved) it starts from where it stood: Down / Right land on the item now at that index,
+ * Up / Left on the one before it. Plain: that item alone. Shift: the range from the anchor, like a Shift+click on it.
+ */
+export function nextSelection(p: {
+  key: string
+  shiftKey: boolean
+  sel: Selection
+  current: CurrentItem | null
+  order: readonly string[]
+  columns: number
+  pageItems: number
+}): { sel: Selection; current: CurrentItem; to: number } | null {
+  const { key, order, columns } = p
+  const count = order.length
+  const startPath = p.current?.path ?? p.sel.anchor
+  const listedAt = startPath === null ? -1 : order.indexOf(startPath)
+  let to: number | null
+  if (listedAt < 0 && p.current !== null && count > 0) {
+    const at = Math.min(count - 1, Math.max(0, p.current.index))
+    const sideways = key === 'ArrowLeft' || key === 'ArrowRight'
+    if (sideways && columns <= 1) return null
+    if (key === 'ArrowDown' || key === 'ArrowRight') to = at
+    else if (key === 'ArrowUp' || key === 'ArrowLeft') to = Math.max(0, at - 1)
+    else to = arrowTarget({ key, index: at, count, columns, pageItems: p.pageItems })
+  } else {
+    to = arrowTarget({ key, index: listedAt >= 0 ? listedAt : null, count, columns, pageItems: p.pageItems })
+  }
+  if (to === null) return null
+  const path = order[to]
+  return { sel: clickSelect(p.sel, order, path, { ctrl: false, shift: p.shiftKey }), current: { path, index: to }, to }
 }
 
 export function pickedInOrder<T extends { path: string }>(sel: Selection, entries: readonly T[]): T[] {

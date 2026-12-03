@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { DirEntry, ThumbResult } from '../../../shared/types'
 import { call, subscribe } from '../api'
-import { THUMB_WANT_DELAY_MS, shouldSendWants, takesThumb, thumbCss, thumbKey, thumbWants } from './browserView'
+import { THUMB_MAP_MAX, THUMB_WANT_DELAY_MS, capThumbs, shouldSendWants, takesThumb, thumbCss, thumbKey, thumbWants } from './browserView'
 
 const scaleNow = (): number => window.devicePixelRatio || 1
 
@@ -27,13 +27,19 @@ export function useThumbnails(o: {
   const tileNow = useRef(tile)
   tileNow.current = tile
 
+  // The rows in view now: their thumbnails are never the ones dropped to stay within THUMB_MAP_MAX.
+  const visibleNow = useRef(visible)
+  visibleNow.current = visible
+
   const put = useCallback((results: readonly ThumbResult[]) => {
     const taken = results.filter((r) => takesThumb(r, tileNow.current))
     if (taken.length === 0) return
     setSmall((prev) => {
       const next = new Map(prev)
       for (const r of taken) next.set(thumbKey(r, r.css), r.url)
-      return next
+      if (next.size <= THUMB_MAP_MAX) return next
+      const css = thumbCss(tileNow.current)
+      return capThumbs(next, new Set(visibleNow.current.map((e) => thumbKey(e, css))), THUMB_MAP_MAX)
     })
   }, [])
 

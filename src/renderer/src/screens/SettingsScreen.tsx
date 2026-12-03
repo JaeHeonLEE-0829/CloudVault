@@ -185,10 +185,8 @@ function LimitsRow({ transfers }: { transfers: Live<TransferState> }) {
   const downInput = parseLimit(down)
   const valid = upInput.ok && downInput.ok
 
-  // The switch applies at once and keeps the numbers that are applied now; a blank direction is sent as undefined.
-  const toggle = useAction(async (next: boolean) =>
-    set(await call('transfer:setLimits', { uploadMBps: upMBps, downloadMBps: downMBps, on: next }))
-  )
+  // The switch applies at once and sends only { on }: the queue keeps the numbers it has; they change with [적용].
+  const toggle = useAction(async (next: boolean) => set(await call('transfer:setLimits', { on: next })))
   const apply = useAction(async () => {
     if (!upInput.ok || !downInput.ok) return
     set(await call('transfer:setLimits', { uploadMBps: upInput.value, downloadMBps: downInput.value, on }))

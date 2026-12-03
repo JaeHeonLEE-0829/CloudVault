@@ -13,7 +13,7 @@ export type UiPrefs = {
   view: ViewMode
   iconSize: IconSize
   preview: PreviewSize
-  /** How long a move/rename/delete can be undone, one of UNDO_CHOICES. */
+  /** How long a delete can be undone (deletes only), one of UNDO_CHOICES. */
   undoSeconds: number
   /** Where downloads go without asking; set only by the folder dialog in main. */
   downloadDir: string | null

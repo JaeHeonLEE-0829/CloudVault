@@ -1460,8 +1460,7 @@ function registerIpc(): void {
       const pos: { x?: number; y?: number } = {}
       if (Number.isFinite(a.x) && Number.isFinite(a.y)) {
         // clientX/clientY are CSS px; the native menu wants window DIPs, which differ by the zoom factor.
-        const zoom = win && !win.isDestroyed() ? win.webContents.getZoomFactor() * 100 : 100
-        Object.assign(pos, menuPoint(a.x as number, a.y as number, zoom))
+        Object.assign(pos, menuPoint(a.x as number, a.y as number, uiPrefs().zoom))
       }
       menu.popup({ window: win, ...pos, callback: () => setTimeout(() => done(null), 50) })
     })
@@ -1557,7 +1556,9 @@ function webPreferences(): Electron.WebPreferences {
     preload: path.join(__dirname, '../preload/index.js'),
     contextIsolation: true,
     nodeIntegration: false,
-    sandbox: false
+    sandbox: false,
+    // The zoom from the first paint (zoomWindow re-applies it after every load and on a change).
+    zoomFactor: uiPrefs().zoom / 100
   }
 }
 

@@ -18,6 +18,8 @@ import {
   shouldReload,
   undoLine,
   undoTooLateText,
+  undoableIds,
+  withoutId,
   withoutPending
 } from '../src/renderer/src/screens/vaultView'
 import type { PendingDelete, TransferBatch, TransferState, XDriveState } from '../src/shared/types'
@@ -143,6 +145,27 @@ describe('deleting', () => {
     expect(undoCountdown(9)).toBe('9초 안에 되돌릴 수 있습니다')
     expect(undoneText(3, 3)).toBe('되돌렸습니다.')
     expect(undoneText(3, 1)).toBe('3개 중 1개를 되돌렸습니다. 나머지는 이미 지워졌습니다.')
+  })
+
+  it('says nothing could be taken back when none could', () => {
+    expect(undoneText(3, 0)).toBe('이미 지워져 되돌리지 못했습니다.')
+    expect(undoneText(1, 0)).toBe('이미 지워져 되돌리지 못했습니다.')
+    expect(undoneText(2, 1)).toBe('2개 중 1개를 되돌렸습니다. 나머지는 이미 지워졌습니다.')
+  })
+
+  it('drops one id from the latest delete when its own line took it back', () => {
+    const last = { ids: ['a', 'b', 'c'], names: ['A', 'B', 'C'], result: null }
+    expect(withoutId(last, 'b')).toEqual({ ids: ['a', 'c'], names: ['A', 'C'], result: null })
+    expect(withoutId(last, 'z')).toBe(last)
+    expect(withoutId(null, 'a')).toBeNull()
+  })
+
+  it('lists the undoable ids: waiting, not being sent, in the latest delete, no result yet', () => {
+    const last = { ids: ['a', 'b', 'c'], names: ['A', 'B', 'C'], result: null }
+    const list = [pd({ id: 'a' }), pd({ id: 'b', sending: true }), pd({ id: 'x' }), pd({ id: 'c' })]
+    expect(undoableIds(list, last)).toEqual(['a', 'c'])
+    expect(undoableIds(list, { ...last, result: '되돌렸습니다.' })).toEqual([])
+    expect(undoableIds(list, null)).toEqual([])
   })
 
   it('finds what a delete call added, against the list from before the call', () => {

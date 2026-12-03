@@ -259,10 +259,10 @@ export class TransferQueue extends EventEmitter {
   /**
    * Speed limits in MB/s, one per direction. They are kept in the state (the app applies them whenever it
    * starts rclone) and applied to rclone now, which slows the transfers already running too. A value that is
-   * not a positive number means no limit. The numbers are replaced only when the call names one of them (even as
+   * not a positive number (null for a blank field, or undefined) means no limit. The numbers are replaced only when the call names one of them (even as
    * undefined); `on: false` keeps them but applies none, and `{ on: true }` alone applies the kept ones again.
    */
-  async setLimits(l: { uploadMBps?: number; downloadMBps?: number; on?: boolean }): Promise<void> {
+  async setLimits(l: { uploadMBps?: number | null; downloadMBps?: number | null; on?: boolean }): Promise<void> {
     const limiting = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0
     if ('uploadMBps' in l || 'downloadMBps' in l) {
       const limits: TransferState['limits'] = {}

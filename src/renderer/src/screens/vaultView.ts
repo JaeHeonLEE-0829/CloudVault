@@ -91,6 +91,24 @@ export function addedPending(before: Iterable<string>, list: readonly PendingDel
   return list.filter((p) => !known.has(p.id))
 }
 
+/** The latest delete as the screen keeps it: the ids and names it covers, and the toast text once an undo has answered. */
+export type LatestDelete = { ids: string[]; names: string[]; result: string | null }
+
+/** The latest delete without one id (an item its own line took back), so a later undo counts only what was pending. */
+export function withoutId<T extends LatestDelete>(last: T | null, id: string): T | null {
+  if (last === null) return null
+  const at = last.ids.indexOf(id)
+  if (at < 0) return last
+  return { ...last, ids: last.ids.filter((_, i) => i !== at), names: last.names.filter((_, i) => i !== at) }
+}
+
+/** What of the latest delete can still be taken back: waiting, not being sent. One pass, with a Set of its ids. */
+export function undoableIds(list: readonly PendingDelete[], last: LatestDelete | null): string[] {
+  if (last === null || last.result !== null) return []
+  const covered = new Set(last.ids)
+  return list.filter((p) => !p.sending && covered.has(p.id)).map((p) => p.id)
+}
+
 /** The part of an element this needs (a DOM Element has it). */
 export type TextTargetLike = { tagName: string; isContentEditable?: boolean; parentElement?: TextTargetLike | null }
 
@@ -114,6 +132,7 @@ export function undoCountdown(seconds: number): string {
 
 /** The toast after an undo: how much of the action could be taken back. */
 export function undoneText(total: number, undone: number): string {
+  if (undone <= 0) return '이미 지워져 되돌리지 못했습니다.'
   return undone >= total ? '되돌렸습니다.' : `${formatCount(total)}개 중 ${formatCount(undone)}개를 되돌렸습니다. 나머지는 이미 지워졌습니다.`
 }
 

@@ -112,7 +112,7 @@ export class ThumbnailService {
         answered.push({ ...item, folder, url: null, css })
         continue
       }
-      const key = keyOf(px, item)
+      const key = keyOf(size, px, item)
       const cached = this.caches[size].get(key)
       if (cached !== undefined) {
         answered.push({ ...item, folder, url: cached, css })
@@ -143,7 +143,7 @@ export class ThumbnailService {
     const xPath = thumbKind(baseName(item.path)) ? this.deps.xPath(item.path) : null
     if (xPath === null) return Promise.resolve(null)
     const px = thumbPx('large', scale, css)
-    const key = keyOf(px, item)
+    const key = keyOf('large', px, item)
     const cached = this.caches.large.get(key)
     if (cached !== undefined) return Promise.resolve(cached)
     return new Promise<string | null>((resolve) => {
@@ -256,8 +256,9 @@ export class ThumbnailService {
   }
 }
 
-function keyOf(px: number, item: ThumbItem): string {
-  return `${px}|${item.path}|${item.size}|${item.modTime}`
+/** Job key: the size class too, so a tile and a preview of the same pixel size never share a running job. */
+function keyOf(size: ThumbSize, px: number, item: ThumbItem): string {
+  return `${size}|${px}|${item.path}|${item.size}|${item.modTime}`
 }
 
 function baseName(path: string): string {

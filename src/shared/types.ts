@@ -478,7 +478,7 @@ export type Api = {
   'transfer:pause': [void, TransferState]
   'transfer:resume': [void, TransferState]
   /** MB/s per direction; a missing, zero or negative value means no limit. */
-  'transfer:setLimits': [{ uploadMBps?: number; downloadMBps?: number; on?: boolean }, TransferState]
+  'transfer:setLimits': [{ uploadMBps?: number | null; downloadMBps?: number | null; on?: boolean }, TransferState]
   'xdrive:get': [void, XDriveState]
   /** Empties the list of interrupted copies (and removes the files the app set aside for them). */
   'xdrive:clearInterrupted': [void, XDriveState]

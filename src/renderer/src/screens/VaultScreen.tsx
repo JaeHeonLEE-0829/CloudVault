@@ -37,7 +37,7 @@ import {
   useNow
 } from '../ui'
 import { ManyDeleteDialog, NewFolderBox, MoveDialog, RenameDialog } from './BrowserDialogs'
-import { HOVER_MS, arrowTarget, itemsLabel, listFocusAction, listScrollTarget, partialMoveLine, pickedLine, previewPlace, scrollToShow, thumbCss, thumbKey } from './browserView'
+import { HOVER_MS, itemsLabel, listFocusAction, listScrollTarget, partialMoveLine, pickedLine, previewPlace, scrollToShow, thumbCss, thumbKey } from './browserView'
 import { useThumbnails } from './useThumbnails'
 import { setUiPrefs, useUiPrefs } from '../uiPrefs'
 import { BrowserGrid, GridTile } from './BrowserGrid'
@@ -49,9 +49,11 @@ import {
   clickSelect,
   contextSelect,
   keepListed,
+  nextSelection,
   pickOnly,
   pickedInOrder,
   selectAll,
+  type CurrentItem,
   type Selection
 } from './selection'
 import {
@@ -67,7 +69,9 @@ import {
   shouldReload,
   undoLine,
   undoTooLateText,
+  undoableIds,
   undoneText,
+  withoutId,
   withoutPending,
   type DeleteInfo
 } from './vaultView'
@@ -103,6 +107,7 @@ export default function VaultScreen({
   transfers,
   xdrive
 }: Props) {
+  const { listFont } = useUiPrefs()
   // The folder the browser shows; the trash view starts there and sends it back to a folder of its own.
   const [path, setPath] = useState('')
   const [trashOpen, setTrashOpen] = useState(false)
@@ -193,7 +198,8 @@ export default function VaultScreen({
 
   return (
     <Screen title="보관함" lead="Google Drive에 있는 암호화 보관함을 열어 보고, 파일을 올리거나 내려받습니다.">
-      {body}
+      {/* The list font for both lists (the vault's and the trash's); the wrapper takes no box of its own. */}
+      <div style={{ display: 'contents', '--list-font': `${LIST_FONT_PX[listFont]}px` } as CSSProperties}>{body}</div>
     </Screen>
   )
 }
@@ -544,6 +550,7 @@ function Browser({
   // A new folder starts with nothing picked and nothing half-done.
   useEffect(() => {
     setSelection(NO_SELECTION)
+    current.current = null
     setCreating(false)
     setRenaming(null)
     setMoving(null)
@@ -668,6 +675,8 @@ function Browser({
   const [range, setRange] = useState<[number, number]>([0, 0])
   const visibleRows = useMemo(() => entries.slice(range[0], range[1]), [entries, range])
   const ui = useUiPrefs()
+  // A failed save of the view shows its error instead of being lost.
+  const saveView = useAction(async (view: 'list' | 'icons') => setUiPrefs({ view }))
   const previewCss = PREVIEW_PX[ui.preview]
   const iconView = ui.view === 'icons'
   const tile = iconView ? ICON_SIZE_PX[ui.iconSize] : undefined
@@ -756,6 +765,9 @@ function Browser({
   // Only rows still listed stay picked (a reread, a pending delete).
   useEffect(() => {
     setSelection((s) => keepListed(s, order))
+    // The current item's place follows the list while it is listed; once it is gone the last place stays.
+    const at = current.current === null ? -1 : order.indexOf(current.current.path)
+    if (current.current !== null && at >= 0) current.current = { path: current.current.path, index: at }
   }, [order, selection])
   const picked = useMemo(() => pickedInOrder(selection, entries), [selection, entries])
 
@@ -789,6 +801,8 @@ function Browser({
       applyPending(r.pending)
       // Already being sent: it must not look as if it had been taken back.
       if (!r.undone) addDeleteError(undoTooLateText(p.name))
+      // Taken back from its own line: the latest delete no longer covers it.
+      else if (alive.current) setLastDelete((l) => withoutId(l, p.id))
     } catch (e) {
       addDeleteError(errorMessage(e))
     } finally {
@@ -801,9 +815,8 @@ function Browser({
   }
 
   // What of the latest delete can still be taken back: waiting, not being sent.
-  const undoableIds = (list: readonly PendingDelete[], last: LastDelete | null): string[] =>
-    last === null || last.result !== null ? [] : list.filter((p) => !p.sending && last.ids.includes(p.id)).map((p) => p.id)
   const undoable = undoableIds(pending.list, lastDelete)
+  const undoableSet = new Set(undoable)
 
   // Takes back the whole latest delete (the toast button and Ctrl+Z).
   const undoLast = async (): Promise<void> => {
@@ -969,6 +982,7 @@ function Browser({
     e.preventDefault()
     e.stopPropagation()
     const sel = contextSelect(selection, entry.path)
+    setCurrent(entry.path)
     setSelection(sel)
     const over = pickedInOrder(sel, entries)
     void showMenu(menuFor(over), Math.round(e.clientX), Math.round(e.clientY), over)
@@ -985,33 +999,35 @@ function Browser({
     if (!(e.target as Element).closest('.browser-row, .grid-tile, button')) setSelection(NO_SELECTION)
   }
 
-  // The tiles to a row of the grid (1 in the list), and the item the arrow keys last moved to (valid while the
-  // selection is the one that move made: a click or anything else starts from the anchor again).
+  // The tiles to a row of the grid (1 in the list); the item last clicked or moved to with an arrow, which the arrow
+  // keys go on from (with the place it stood, for when it is gone).
   const columnsRef = useRef(1)
   const onColumns = useCallback((n: number) => {
     columnsRef.current = n
   }, [])
-  const lead = useRef<{ sel: Selection; path: string } | null>(null)
+  const current = useRef<CurrentItem | null>(null)
+  const setCurrent = (path: string): void => {
+    current.current = { path, index: order.indexOf(path) }
+  }
 
   const moveSelection = (e: KeyboardEvent, scroller: HTMLElement): boolean => {
     if (e.ctrlKey || e.altKey || e.metaKey) return false
     const columns = iconView ? columnsRef.current : 1
     const rowHeight = iconView ? tileBox(ICON_SIZE_PX[ui.iconSize]).height : ROW_HEIGHT
-    const from = lead.current !== null && lead.current.sel === selection ? lead.current.path : selection.anchor
-    const index = from === null ? -1 : order.indexOf(from)
-    const to = arrowTarget({
+    const moved = nextSelection({
       key: e.key,
-      index: index >= 0 ? index : null,
-      count: order.length,
+      shiftKey: e.shiftKey,
+      sel: selection,
+      current: current.current,
+      order,
       columns,
       pageItems: Math.max(1, Math.floor(scroller.clientHeight / rowHeight)) * columns
     })
-    if (to === null) return false
+    if (moved === null) return false
     e.preventDefault()
-    const path = order[to]
-    const next = clickSelect(selection, order, path, { ctrl: false, shift: e.shiftKey })
-    lead.current = { sel: next, path }
-    setSelection(next)
+    const to = moved.to
+    current.current = moved.current
+    setSelection(moved.sel)
     scroller.scrollTop = scrollToShow(scroller.scrollTop, scroller.clientHeight, Math.floor(to / columns) * rowHeight, rowHeight)
     return true
   }
@@ -1103,8 +1119,10 @@ function Browser({
 
   // What a row and a tile do alike: pick, open, menu and the hover preview.
   const entryHandlers = (entry: DirEntry, thumb: string | null) => ({
-    onClick: (e: MouseEvent) =>
-      setSelection((s) => clickSelect(s, order, entry.path, { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey })),
+    onClick: (e: MouseEvent) => {
+      setCurrent(entry.path)
+      setSelection((s) => clickSelect(s, order, entry.path, { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey }))
+    },
     onDoubleClick: () => void openEntry(entry),
     onContextMenu: (e: MouseEvent) => onRowContext(e, entry),
     onMouseEnter: thumb === null ? undefined : (e: MouseEvent) => startHover(entry, e.clientX, e.clientY),
@@ -1177,7 +1195,6 @@ function Browser({
       <section
         ref={section}
         className={cx('card browser', dragging && 'is-dragging')}
-        style={{ '--list-font': `${LIST_FONT_PX[ui.listFont]}px` } as CSSProperties}
         hidden={hidden}
         data-dropzone
         onDragEnter={onDragEnter}
@@ -1216,10 +1233,11 @@ function Browser({
                 { value: 'list', label: '목록' },
                 { value: 'icons', label: '큰 아이콘' }
               ]}
-              onChange={(view) => void setUiPrefs({ view })}
+              onChange={(view) => void saveView.run(view)}
             />
           </div>
         </div>
+        <ErrorText>{saveView.error}</ErrorText>
 
         <nav className="crumbs" aria-label="현재 위치">
           <button type="button" className="crumb" disabled={path === ''} onClick={() => setPath('')}>
@@ -1249,7 +1267,10 @@ function Browser({
               setCreating(false)
               const folder = path
               void load(folder, true).then(() => {
-                if (alive.current && shown.current.path === folder) setSelection(pickOnly(made))
+                if (alive.current && shown.current.path === folder) {
+                  current.current = { path: made, index: 0 }
+                  setSelection(pickOnly(made))
+                }
               })
             }}
           />
@@ -1351,7 +1372,7 @@ function Browser({
         {active && lastDelete !== null && (lastDelete.result !== null || undoable.length > 0) && (
           <UndoToast
             text={deletedToastText(lastDelete.names)}
-            commitAt={Math.max(0, ...pending.list.filter((p) => undoable.includes(p.id)).map((p) => p.commitAt))}
+            commitAt={Math.max(0, ...pending.list.filter((p) => undoableSet.has(p.id)).map((p) => p.commitAt))}
             receivedAt={pending.at}
             result={lastDelete.result}
             busy={undoingLast}
@@ -1427,7 +1448,10 @@ function Browser({
             setRenaming(null)
             const folder = path
             void load(folder, true).then(() => {
-              if (alive.current && shown.current.path === folder) setSelection(pickOnly(made))
+              if (alive.current && shown.current.path === folder) {
+                current.current = { path: made, index: 0 }
+                setSelection(pickOnly(made))
+              }
             })
           }}
         />

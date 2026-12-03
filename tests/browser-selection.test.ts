@@ -6,6 +6,7 @@ import {
   keepListed,
   pickOnly,
   pickedInOrder,
+  nextSelection,
   selectAll
 } from '../src/renderer/src/screens/selection'
 
@@ -88,5 +89,79 @@ describe('selection', () => {
     s = clickSelect(s, order, 'b', ctrl)
     const entries = order.map((path) => ({ path }))
     expect(pickedInOrder(s, entries).map((e) => e.path)).toEqual(['b', 'd'])
+  })
+})
+
+describe('nextSelection (where the arrow keys start)', () => {
+  const rows = Array.from({ length: 30 }, (_, i) => `r${i}`)
+  const key = (k: string, extra: Partial<Parameters<typeof nextSelection>[0]> = {}) => ({
+    key: k,
+    shiftKey: false,
+    sel: NO_SELECTION,
+    current: null as { path: string; index: number } | null,
+    order: rows,
+    columns: 1,
+    pageItems: 10,
+    ...extra
+  })
+  const cur = (i: number) => ({ path: rows[i], index: i })
+
+  it('a fresh folder starts at the first item, End at the last', () => {
+    expect(nextSelection(key('ArrowDown'))?.current).toEqual(cur(0))
+    expect(nextSelection(key('ArrowUp'))?.current).toEqual(cur(0))
+    expect(nextSelection(key('End'))?.current).toEqual(cur(29))
+  })
+
+  it('after Shift+click 5 to 20, Down picks 21 alone and Shift+Down picks 5 to 21', () => {
+    const range = clickSelect(pickOnly(rows[5]), rows, rows[20], shift)
+    const down = nextSelection(key('ArrowDown', { sel: range, current: cur(20) }))!
+    expect([...down.sel.picked]).toEqual([rows[21]])
+    expect(down.sel.anchor).toBe(rows[21])
+    expect(down.current).toEqual(cur(21))
+    const wide = nextSelection(key('ArrowDown', { sel: range, current: cur(20), shiftKey: true }))!
+    expect([...wide.sel.picked]).toEqual(rows.slice(5, 22))
+    expect(wide.sel.anchor).toBe(rows[5])
+    expect(wide.current).toEqual(cur(21))
+  })
+
+  it('goes on from the item an arrow moved to', () => {
+    const a = nextSelection(key('ArrowDown'))!
+    const b = nextSelection(key('ArrowDown', { sel: a.sel, current: a.current }))!
+    expect(b.current).toEqual(cur(1))
+    const c = nextSelection(key('ArrowDown', { sel: b.sel, current: b.current, shiftKey: true }))!
+    expect([...c.sel.picked]).toEqual([rows[1], rows[2]])
+  })
+
+  it('after a delete, Down lands on the item now at that place and Up on the one before it', () => {
+    const left = rows.filter((r) => r !== 'r7')
+    const gone = { sel: pickOnly('r7'), current: cur(7), order: left }
+    expect(nextSelection(key('ArrowDown', gone))?.current).toEqual({ path: 'r8', index: 7 })
+    expect(nextSelection(key('ArrowUp', gone))?.current).toEqual({ path: 'r6', index: 6 })
+    expect(nextSelection(key('ArrowDown', { ...gone, shiftKey: true }))?.sel.picked).toEqual(new Set(['r8']))
+  })
+
+  it('after deleting the last item, Down stays on the new last and Up goes one before', () => {
+    const left = rows.slice(0, 29)
+    const gone = { sel: NO_SELECTION, current: cur(29), order: left }
+    expect(nextSelection(key('ArrowDown', gone))?.current).toEqual({ path: 'r28', index: 28 })
+    expect(nextSelection(key('ArrowUp', gone))?.current).toEqual({ path: 'r27', index: 27 })
+  })
+
+  it('Ctrl+A keeps the current item, so Down goes from it', () => {
+    const all = selectAll(pickOnly('r3'), rows)
+    const down = nextSelection(key('ArrowDown', { sel: all, current: cur(10) }))!
+    expect([...down.sel.picked]).toEqual([rows[11]])
+  })
+
+  it('with no current item it starts from the anchor when that is listed', () => {
+    expect(nextSelection(key('ArrowDown', { sel: pickOnly('r4') }))?.current).toEqual(cur(5))
+  })
+
+  it('moves a row at a time in the grid, and ignores Left and Right in the list', () => {
+    expect(nextSelection(key('ArrowDown', { current: cur(2), columns: 4 }))?.current).toEqual(cur(6))
+    expect(nextSelection(key('ArrowRight', { current: cur(2), columns: 4 }))?.current).toEqual(cur(3))
+    expect(nextSelection(key('ArrowRight', { current: cur(2) }))).toBeNull()
+    expect(nextSelection(key('a', { current: cur(2) }))).toBeNull()
+    expect(nextSelection(key('ArrowDown', { order: [] }))).toBeNull()
   })
 })

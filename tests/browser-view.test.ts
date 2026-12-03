@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { arrowTarget, itemsLabel, listFocusAction, listScrollTarget, moveLine, partialMoveLine, pickedLine, previewPlace, scrollToShow, shouldSendWants, thumbCss, takesThumb, stemRange, thumbKey, thumbWants } from '../src/renderer/src/screens/browserView'
+import { THUMB_MAP_MAX, arrowTarget, capThumbs, itemsLabel, listFocusAction, listScrollTarget, moveLine, partialMoveLine, pickedLine, previewPlace, scrollToShow, shouldSendWants, thumbCss, takesThumb, stemRange, thumbKey, thumbWants } from '../src/renderer/src/screens/browserView'
 
 describe('stemRange', () => {
   it('selects a file name up to its last dot', () => {
@@ -228,5 +228,30 @@ describe('scrollToShow', () => {
     expect(scrollToShow(100, 380, 38, 38)).toBe(38)
     expect(scrollToShow(100, 380, 456, 38)).toBe(114)
     expect(scrollToShow(100, 380, 442, 38)).toBe(100)
+  })
+})
+
+describe('capThumbs', () => {
+  const mapOf = (n: number): Map<string, string | null> => new Map(Array.from({ length: n }, (_, i) => [`k${i}`, `u${i}`]))
+
+  it('keeps 600 entries by default', () => {
+    expect(THUMB_MAP_MAX).toBe(600)
+  })
+
+  it('returns the same map while it fits', () => {
+    const m = mapOf(5)
+    expect(capThumbs(m, new Set(), 5)).toBe(m)
+  })
+
+  it('drops the oldest entries first', () => {
+    const out = capThumbs(mapOf(6), new Set(), 4)
+    expect([...out.keys()]).toEqual(['k2', 'k3', 'k4', 'k5'])
+  })
+
+  it('never drops an entry of the visible range, even when that leaves more than the limit', () => {
+    const out = capThumbs(mapOf(6), new Set(['k0', 'k1']), 3)
+    expect([...out.keys()]).toEqual(['k0', 'k1', 'k5'])
+    const all = capThumbs(mapOf(4), new Set(['k0', 'k1', 'k2', 'k3']), 2)
+    expect(all.size).toBe(4)
   })
 })

@@ -330,8 +330,9 @@ describe('queueButtons', () => {
 
 describe('parseLimit', () => {
   it('reads an empty field as no limit', () => {
-    expect(parseLimit('')).toEqual({ ok: true, value: undefined })
-    expect(parseLimit('  ')).toEqual({ ok: true, value: undefined })
+    // null (not undefined) is what travels to the queue: an explicit "no limit for this direction".
+    expect(parseLimit('')).toEqual({ ok: true, value: null })
+    expect(parseLimit('  ')).toEqual({ ok: true, value: null })
   })
 
   it('reads MB/s within the allowed range', () => {

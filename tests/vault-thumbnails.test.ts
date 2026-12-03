@@ -362,6 +362,19 @@ describe('tile and preview sizes', () => {
     expect(svc.want('f', 1, [item('f/3.jpg')], 96)[0].url).toBe('t3')
   })
 
+  it('a tile and a preview of the same pixel size never share a job or a cached answer', async () => {
+    const { svc, calls } = setup()
+    svc.want('f', 1, [item('f/a.jpg')], 192)
+    const big = svc.large('f', 1, item('f/a.jpg'), 192)
+    await flush()
+    // two jobs: the tile one running is not the preview's answer
+    expect(calls).toHaveLength(2)
+    calls[0].resolve('tile-url')
+    calls[1].resolve('large-url')
+    await expect(big).resolves.toBe('large-url')
+    expect(svc.want('f', 1, [item('f/a.jpg')], 192)[0].url).toBe('tile-url')
+  })
+
   it('says which css size each result was made for (made later, from memory, or "none")', async () => {
     const { svc, calls, made } = setup()
     svc.want('f', 2, [item('f/1.jpg')], 96)

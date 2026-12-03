@@ -213,7 +213,7 @@ export function queueButtons(s: TransferState): { pause: boolean; resume: boolea
   }
 }
 
-export type LimitInput = { ok: true; value: number | undefined } | { ok: false; error: string }
+export type LimitInput = { ok: true; value: number | null } | { ok: false; error: string }
 
 const MIN_MBPS = 0.1
 const MAX_MBPS = 1000
@@ -221,7 +221,7 @@ const MAX_MBPS = 1000
 /** A speed-limit field: empty means no limit; anything else has to be a plain number of MB/s in range. */
 export function parseLimit(text: string): LimitInput {
   const t = text.trim()
-  if (t === '') return { ok: true, value: undefined }
+  if (t === '') return { ok: true, value: null }
   if (!/^(\d+(\.\d*)?|\.\d+)$/.test(t)) {
     return { ok: false, error: '숫자로 적어 주세요. 제한하지 않으려면 칸을 비워 두세요.' }
   }
