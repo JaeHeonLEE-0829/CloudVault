@@ -29,7 +29,8 @@ import originalFs from 'original-fs'
 import { checkFolderName, makeBrowserFolder, makeVaultFolder } from './vault/mkdir'
 import { manyDeleteProblems, notDeletedText, placeRefusal, vaultItemsOf, type ChangeContext } from './vault/changeRules'
 import { openFailed, openTarget } from './vault/open'
-import { moveVaultItems, renameVaultItem, type MoveDeps } from './vault/move'
+import { moveFailed, moveVaultItems, renameFailed, renameVaultItem, type MoveDeps } from './vault/move'
+import { limiter } from './vault/limiter'
 import { evaluate, LocalBackup, nextMorning, recordQuota, warningText, daysUntil } from './subscription'
 import { TransferQueue } from './transfer/queue'
 import { cryptcheckChecker } from './transfer/scan'
@@ -163,7 +164,10 @@ let closedThisBurst = false
 /** Whether there was work under way when the PC went to sleep. */
 let busyAtSuspend = false
 /** Deletes from the vault wait ten seconds before they are sent (spec 5.5); quitting drops those not yet sent. */
-const pendingDeletes = new PendingDeletes({ commit: (d) => commitDelete(d) })
+// At most DELETE_SENDS_AT_ONCE are sent at the same time; the others wait their turn (they still count as being sent).
+const DELETE_SENDS_AT_ONCE = 4
+const deleteSlot = limiter(DELETE_SENDS_AT_ONCE)
+const pendingDeletes = new PendingDeletes({ commit: (d) => deleteSlot(() => commitDelete(d)) })
 let lastUsage: Usage | undefined
 let lastNotifiedDay = ''
 const megacmd = new MegaCmd()
@@ -643,7 +647,8 @@ async function freshVault(): Promise<FreshVault | null> {
 
 /** What rename and move share; `drive` only while X: is this app's mount (Ruling 13). */
 async function moveDeps(): Promise<MoveDeps> {
-  const mounted = await vault.isMounted(daemon.rc, settings.mountPoint)
+  // A failing mount check means "not this app's mount" (as in vault:open).
+  const mounted = await vault.isMounted(daemon.rc, settings.mountPoint).catch(() => false)
   return {
     rc: daemon.rc,
     vaultRemote: settings.vaultRemote,
@@ -1171,7 +1176,6 @@ function registerIpc(): void {
     pendingDeletes.add({ path: a.path, name: a.name, isDir: a.isDir === true })
     return pendingDeletes.list()
   })
-  // A delete that is already being sent is not undone: the screen must not show it as taken back.
   handle('vault:newFolder', async (a) => {
     if (quitting) throw new Error(QUITTING)
     if (!isVaultPath(a?.parent)) throw new Error(BAD_VAULT_PATH)
@@ -1199,8 +1203,11 @@ function registerIpc(): void {
   handle('vault:rename', async (a) => {
     if (quitting) throw new Error(QUITTING)
     if (!isVaultPath(a?.path) || a.path === '' || typeof a?.newName !== 'string') throw new Error(BAD_VAULT_PATH)
+    const deps = await moveDeps().catch((e) => {
+      throw new Error(renameFailed(String(e?.message ?? e)))
+    })
     const r = await renameVaultItem({
-      ...(await moveDeps()),
+      ...deps,
       path: a.path,
       isDir: a.isDir === true,
       newName: a.newName,
@@ -1213,7 +1220,10 @@ function registerIpc(): void {
     if (quitting) throw new Error(QUITTING)
     const items = vaultItemsOf(a?.items)
     if (!isVaultPath(a?.target)) throw new Error(BAD_VAULT_PATH)
-    const r = await moveVaultItems({ ...(await moveDeps()), paths: items.map((i) => i.path), target: a.target, ctx: changeContext() })
+    const deps = await moveDeps().catch((e) => {
+      throw new Error(moveFailed(String(e?.message ?? e)))
+    })
+    const r = await moveVaultItems({ ...deps, paths: items.map((i) => i.path), target: a.target, ctx: changeContext() })
     appLog(`보관함 옮김: ${r.moved}개 → ${a.target === '' ? '(맨 위)' : a.target}${r.moved < r.total ? `, ${r.total - r.moved}개에서 멈춤` : ''}`)
     return r
   })
@@ -1242,10 +1252,11 @@ function registerIpc(): void {
     // Checked again: the window may have been open a while.
     const problems = manyDeleteProblems(items, changeContext())
     if (problems.length > 0) throw new Error(notDeletedText(problems))
-    for (const i of items) pendingDeletes.add({ path: i.path, name: lastPiece(i.path), isDir: i.isDir })
+    pendingDeletes.addMany(items.map((i) => ({ path: i.path, name: lastPiece(i.path), isDir: i.isDir })))
     appLog(`보관함 여러 개 삭제 예정: ${items.length}개`)
     return pendingDeletes.list()
   })
+  // A delete that is already being sent is not undone: the screen must not show it as taken back.
   handle('vault:undoDelete', (a) => ({ undone: pendingDeletes.undo(a?.id), pending: pendingDeletes.list() }))
   handle('vault:pendingDeletes', () => pendingDeletes.list())
 

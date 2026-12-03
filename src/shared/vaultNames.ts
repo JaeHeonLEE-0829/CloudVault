@@ -6,7 +6,8 @@ export const THUMB_LARGE_CSS = 256
 
 export const EXECUTABLE_EXTENSIONS: readonly string[] = [
   'exe', 'msi', 'msp', 'bat', 'cmd', 'com', 'scr', 'pif', 'ps1', 'psm1', 'vbs', 'vbe', 'js', 'jse', 'wsf', 'wsh',
-  'hta', 'cpl', 'lnk', 'url', 'reg', 'jar', 'appref-ms'
+  'hta', 'cpl', 'lnk', 'url', 'reg', 'jar', 'appref-ms', 'msix', 'msixbundle', 'appx', 'appxbundle', 'appinstaller', 'application',
+  'chm', 'msc', 'diagcab'
 ]
 export const IMAGE_EXTENSIONS: readonly string[] = ['jpg', 'jpeg', 'jfif', 'png', 'gif', 'bmp', 'webp', 'tif', 'tiff', 'heic']
 export const VIDEO_EXTENSIONS: readonly string[] = ['mp4', 'm4v', 'mkv', 'avi', 'mov', 'wmv', 'webm']

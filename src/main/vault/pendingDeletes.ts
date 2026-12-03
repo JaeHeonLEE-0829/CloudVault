@@ -1,7 +1,8 @@
 // Deletes the user asked for wait DELETE_DELAY_MS before they are sent, so they can be taken back: taking one back
 // only cancels something that has not been sent yet. Once sent, a delete stays in the list, marked `sending`, until
 // its outcome, so the screen never offers to take back what can no longer be taken back. The list lives in memory
-// only; quitting drops what has not been sent.
+// only; quitting drops what has not been sent. Changes that happen close together reach the listeners as ONE update
+// (see COALESCE_MS), so a big batch does not make the main process and the windows work in proportion to its square.
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { overlaps } from './remove'
@@ -9,6 +10,8 @@ import type { DeleteOutcome, PendingDelete } from '../../shared/types'
 
 export const DELETE_DELAY_MS = 10_000
 export const ALREADY_PENDING = '이미 삭제 예정인 항목입니다.'
+/** Changes of the list that happen within this time of the first one go out as one update. */
+export const COALESCE_MS = 50
 
 export type PendingDeletesDeps = {
   /** Sends the delete. Its error message (a refusal at the moment of sending, or rclone's reason) reaches the screen. */
@@ -25,7 +28,12 @@ function messageOf(e: unknown): string {
   return typeof m === 'string' && m !== '' ? m : String(e)
 }
 
-/** Emits 'update' with { pending: PendingDelete[]; last?: DeleteOutcome } whenever the list changes or a sent delete ends. */
+/**
+ * Emits 'update' with { pending: PendingDelete[]; outcomes?: DeleteOutcome[] } after the list changed or a sent delete
+ * ended: COALESCE_MS after the first change, as one event whose list is built when it goes out (the latest state) and
+ * whose outcomes are every one that ended since the previous event, in order. The answers of add(), addMany(), undo()
+ * and list() are not delayed.
+ */
 export class PendingDeletes extends EventEmitter {
   private entries = new Map<string, Entry>()
   private delayMs: number
@@ -34,6 +42,9 @@ export class PendingDeletes extends EventEmitter {
   private held = false
   /** Sends that have not ended yet. */
   private inFlight = new Set<Promise<void>>()
+  /** Outcomes not told yet, and the timer of the event that will tell them. */
+  private outcomes: DeleteOutcome[] = []
+  private flushTimer: ReturnType<typeof setTimeout> | undefined
 
   constructor(private deps: PendingDeletesDeps) {
     super()
@@ -43,15 +54,38 @@ export class PendingDeletes extends EventEmitter {
 
   /** Schedules the delete. Throws when the path overlaps one that is already pending. */
   add(o: { path: string; name: string; isDir: boolean }): PendingDelete {
-    if ([...this.entries.values()].some((e) => overlaps(e.d.path, o.path))) throw new Error(ALREADY_PENDING)
-    const d: PendingDelete = { id: randomUUID(), path: o.path, name: o.name, isDir: o.isDir, commitAt: this.now() + this.delayMs }
-    const entry: Entry = { d, sending: false }
-    // Asked for while held (not expected: the quit question is open): it waits for the release like the others.
-    if (this.held) entry.remaining = this.delayMs
-    else entry.timer = this.schedule(d.id, this.delayMs)
-    this.entries.set(d.id, entry)
+    return this.addMany([o])[0]
+  }
+
+  /**
+   * Schedules all the deletes at once (one commitAt, one update). Throws, and adds nothing, when any path overlaps one
+   * that is already pending, or when one item lies inside another of the batch. Paths that are not exactly equal are
+   * kept apart even when they differ only in letter case; an exact duplicate counts once.
+   */
+  addMany(items: { path: string; name: string; isDir: boolean }[]): PendingDelete[] {
+    const batch = new Map<string, { path: string; name: string; isDir: boolean }>()
+    for (const o of items) if (!batch.has(o.path)) batch.set(o.path, o)
+    for (const path of batch.keys()) {
+      // Inside another item of the batch: some folder above it (exact spelling) is in the batch too.
+      for (let i = path.indexOf('/'); i !== -1; i = path.indexOf('/', i + 1)) if (batch.has(path.slice(0, i))) throw new Error(ALREADY_PENDING)
+    }
+    if (this.entries.size > 0) {
+      const pending = [...this.entries.values()]
+      for (const path of batch.keys()) if (pending.some((e) => overlaps(e.d.path, path))) throw new Error(ALREADY_PENDING)
+    }
+    const commitAt = this.now() + this.delayMs
+    const added: PendingDelete[] = []
+    for (const o of batch.values()) {
+      const d: PendingDelete = { id: randomUUID(), path: o.path, name: o.name, isDir: o.isDir, commitAt }
+      const entry: Entry = { d, sending: false }
+      // Asked for while held (not expected: the quit question is open): it waits for the release like the others.
+      if (this.held) entry.remaining = this.delayMs
+      else entry.timer = this.schedule(d.id, this.delayMs)
+      this.entries.set(d.id, entry)
+      added.push({ ...d })
+    }
     this.update()
-    return { ...d }
+    return added
   }
 
   /**
@@ -132,16 +166,23 @@ export class PendingDeletes extends EventEmitter {
     e.sending = true
     this.update()
     const { path, name } = e.d
-    let last: DeleteOutcome
+    let outcome: DeleteOutcome
     try {
       // As add() returned it, without `sending`.
       await this.deps.commit({ ...e.d })
-      last = { path, name, ok: true }
+      outcome = { path, name, ok: true }
     } catch (err) {
-      last = { path, name, ok: false, error: messageOf(err) }
+      outcome = { path, name, ok: false, error: messageOf(err) }
     }
     this.entries.delete(id)
-    this.update(last)
+    this.update(outcome)
+  }
+
+  /** Asks for an event; the one that goes out COALESCE_MS later carries this outcome and everything that happens meanwhile. */
+  private update(outcome?: DeleteOutcome): void {
+    if (outcome) this.outcomes.push(outcome)
+    if (this.flushTimer !== undefined) return
+    this.flushTimer = setTimeout(() => this.flush(), COALESCE_MS)
   }
 
   /**
@@ -149,8 +190,11 @@ export class PendingDeletes extends EventEmitter {
    * cancelAll() look failed after the list has changed, keep the other listeners from hearing, or leave an
    * unhandled rejection behind in send().
    */
-  private update(last?: DeleteOutcome): void {
-    const payload = last ? { pending: this.list(), last } : { pending: this.list() }
+  private flush(): void {
+    this.flushTimer = undefined
+    const outcomes = this.outcomes
+    this.outcomes = []
+    const payload = outcomes.length > 0 ? { pending: this.list(), outcomes } : { pending: this.list() }
     for (const listener of this.rawListeners('update')) {
       try {
         Reflect.apply(listener, this, [payload])

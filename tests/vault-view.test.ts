@@ -144,6 +144,13 @@ describe('deleting', () => {
     expect(withoutPending(entries, [pd()]).map((e) => e.path)).toEqual(['애니/옛 폴더2', '애니/a.txt'])
     expect(withoutPending(entries, [])).toEqual(entries)
   })
+  it('treats a pending file as itself only, and many pending paths in one pass', () => {
+    const entries = [{ path: 'a/f' }, { path: 'a/f/x' }, { path: 'a/g' }]
+    expect(withoutPending(entries, [pd({ path: 'a/f', isDir: false })]).map((e) => e.path)).toEqual(['a/f/x', 'a/g'])
+    const many = Array.from({ length: 2000 }, (_, i) => ({ path: `d/p${i}.jpg` }))
+    expect(withoutPending(many, many.map((m) => pd({ path: m.path, isDir: false })))).toEqual([])
+    expect(withoutPending([{ path: 'a' }], [pd({ path: '', isDir: true })])).toEqual([])
+  })
 })
 
 describe('refreshing the folder on display', () => {

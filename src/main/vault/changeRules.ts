@@ -95,7 +95,12 @@ export function moveProblems(o: {
   ctx: ChangeContext
 }): Problem[] {
   const problems: Problem[] = []
-  const taken: { name: string }[] = [...o.targetEntries]
+  // Pair key -> the first name that has it, each key computed once (a big move must not be quadratic).
+  const taken = new Map<string, string>()
+  for (const e of o.targetEntries) {
+    const key = pairKey(e.name)
+    if (!taken.has(key)) taken.set(key, e.name)
+  }
   const targetPieces = o.target.split('/')
   for (const item of o.items) {
     const name = lastName(item.path)
@@ -118,12 +123,13 @@ export function moveProblems(o: {
         continue
       }
     }
-    const clash = sameNameTaken(taken, name)
-    if (clash !== null) {
+    const key = pairKey(name)
+    const clash = taken.get(key)
+    if (clash !== undefined) {
       refuse(MOVE_TEXT.sameName(clash))
       continue
     }
-    taken.push({ name })
+    taken.set(key, name)
   }
   return problems
 }

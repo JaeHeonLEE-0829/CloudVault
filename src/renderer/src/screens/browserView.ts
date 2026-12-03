@@ -74,16 +74,72 @@ export function previewPlace(
 
 /**
  * What to do about the control that last had the keyboard focus in the list screen, checked after every render:
- * 'keep' (it is still there, or a dialog / a hidden screen makes this the wrong moment: look again next render),
- * 'focus' (it went away and the focus is on nothing: give it to the list) or 'forget' (it went away but the user
- * has put the focus somewhere else meanwhile: leave it).
+ * 'keep' (it still has the focus, or a hidden screen / an open dialog makes this the wrong moment: look again next
+ * render), 'focus' (it is gone, disabled or no longer focused, and the focus is on nothing: give it to the list) or
+ * 'forget' (it lost the focus but the user has put it somewhere else meanwhile: leave it).
+ * `dialogOpen` is asked last: it is a document query, and most renders end before it.
  */
 export function listFocusAction(p: {
   controlGone: boolean
+  controlDisabled: boolean
+  controlFocused: boolean
   focusOnNothing: boolean
-  dialogOpen: boolean
+  dialogOpen: () => boolean
   onDisplay: boolean
 }): 'keep' | 'focus' | 'forget' {
-  if (!p.controlGone || p.dialogOpen || !p.onDisplay) return 'keep'
+  if (!p.onDisplay) return 'keep'
+  if (!p.controlGone && !p.controlDisabled && p.controlFocused) return 'keep'
+  if (p.dialogOpen()) return 'keep'
   return p.focusOnNothing ? 'focus' : 'forget'
+}
+
+/** One row of the list, in px (the row height the list is drawn with). */
+export const LIST_ROW_PX = 38
+
+/**
+ * Where a key scrolls the focused list box to (scrollTop), or null when the key is not a scrolling key. Arrows go one
+ * row, PageUp / PageDown / Space / Shift+Space the visible height minus one row, Home / End to the ends; clamped to the
+ * content. Ctrl, Alt and Meta make a key someone else's; Shift counts only with Space.
+ */
+export function listScrollTarget(k: {
+  key: string
+  shiftKey?: boolean
+  ctrlKey?: boolean
+  altKey?: boolean
+  metaKey?: boolean
+  scrollTop: number
+  viewHeight: number
+  contentHeight: number
+}): number | null {
+  if (k.ctrlKey || k.altKey || k.metaKey) return null
+  if (k.shiftKey && k.key !== ' ') return null
+  const max = Math.max(0, k.contentHeight - k.viewHeight)
+  const page = Math.max(LIST_ROW_PX, k.viewHeight - LIST_ROW_PX)
+  let to: number
+  switch (k.key) {
+    case 'ArrowUp':
+      to = k.scrollTop - LIST_ROW_PX
+      break
+    case 'ArrowDown':
+      to = k.scrollTop + LIST_ROW_PX
+      break
+    case 'PageUp':
+      to = k.scrollTop - page
+      break
+    case 'PageDown':
+      to = k.scrollTop + page
+      break
+    case ' ':
+      to = k.shiftKey ? k.scrollTop - page : k.scrollTop + page
+      break
+    case 'Home':
+      to = 0
+      break
+    case 'End':
+      to = max
+      break
+    default:
+      return null
+  }
+  return Math.min(max, Math.max(0, to))
 }

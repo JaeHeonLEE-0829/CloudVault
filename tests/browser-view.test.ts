@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import { itemsLabel, listFocusAction, moveLine, partialMoveLine, pickedLine, previewPlace, shouldSendWants, stemRange, thumbKey, thumbWants } from '../src/renderer/src/screens/browserView'
+import { describe, expect, it, vi } from 'vitest'
+import { itemsLabel, listFocusAction, listScrollTarget, moveLine, partialMoveLine, pickedLine, previewPlace, shouldSendWants, stemRange, thumbKey, thumbWants } from '../src/renderer/src/screens/browserView'
 
 describe('stemRange', () => {
   it('selects a file name up to its last dot', () => {
@@ -94,19 +94,61 @@ describe('shouldSendWants', () => {
 })
 
 describe('listFocusAction', () => {
-  const base = { controlGone: true, focusOnNothing: true, dialogOpen: false, onDisplay: true }
+  const base = { controlGone: true, controlDisabled: false, controlFocused: false, focusOnNothing: true, dialogOpen: () => false, onDisplay: true }
   it('gives the focus to the list when the focused control went away and nothing has the focus', () => {
     expect(listFocusAction(base)).toBe('focus')
   })
-  it('keeps watching while the control is still there', () => {
-    expect(listFocusAction({ ...base, controlGone: false })).toBe('keep')
-    expect(listFocusAction({ ...base, controlGone: false, focusOnNothing: false })).toBe('keep')
+  it('does the same for a control that is still there but disabled or no longer focused (a busy button, a cancelled dialog)', () => {
+    expect(listFocusAction({ ...base, controlGone: false, controlDisabled: true })).toBe('focus')
+    expect(listFocusAction({ ...base, controlGone: false })).toBe('focus')
   })
-  it('waits while a dialog is open or the screen is not on display', () => {
-    expect(listFocusAction({ ...base, dialogOpen: true })).toBe('keep')
-    expect(listFocusAction({ ...base, onDisplay: false })).toBe('keep')
+  it('keeps watching while the control still has the focus', () => {
+    expect(listFocusAction({ ...base, controlGone: false, controlFocused: true })).toBe('keep')
+    expect(listFocusAction({ ...base, controlGone: false, controlFocused: true, focusOnNothing: false })).toBe('keep')
+  })
+  it('waits while a dialog is open or the screen is not on display, asking about the dialog last', () => {
+    expect(listFocusAction({ ...base, dialogOpen: () => true })).toBe('keep')
+    const asked = vi.fn(() => false)
+    expect(listFocusAction({ ...base, onDisplay: false, dialogOpen: asked })).toBe('keep')
+    expect(listFocusAction({ ...base, controlGone: false, controlFocused: true, dialogOpen: asked })).toBe('keep')
+    expect(asked).not.toHaveBeenCalled()
   })
   it('never takes the focus from a control the user has moved to', () => {
     expect(listFocusAction({ ...base, focusOnNothing: false })).toBe('forget')
+    expect(listFocusAction({ ...base, controlGone: false, focusOnNothing: false })).toBe('forget')
+  })
+})
+
+describe('listScrollTarget', () => {
+  const at = (key: string, scrollTop: number, o: Record<string, unknown> = {}) =>
+    listScrollTarget({ key, scrollTop, viewHeight: 380, contentHeight: 3800, ...o })
+  it('moves one row for the arrows and a page (the view minus one row) for the page keys and Space', () => {
+    expect(at('ArrowDown', 100)).toBe(138)
+    expect(at('ArrowUp', 100)).toBe(62)
+    expect(at('PageDown', 100)).toBe(442)
+    expect(at('PageUp', 500)).toBe(158)
+    expect(at(' ', 100)).toBe(442)
+    expect(at(' ', 500, { shiftKey: true })).toBe(158)
+  })
+  it('goes to the ends for Home and End', () => {
+    expect(at('Home', 900)).toBe(0)
+    expect(at('End', 900)).toBe(3420)
+  })
+  it('stays inside the content at both ends', () => {
+    expect(at('ArrowUp', 10)).toBe(0)
+    expect(at('PageUp', 100)).toBe(0)
+    expect(at('ArrowDown', 3400)).toBe(3420)
+    expect(at('PageDown', 3300)).toBe(3420)
+  })
+  it('does nothing to scroll in an empty or short list', () => {
+    expect(at('End', 0, { contentHeight: 0 })).toBe(0)
+    expect(at('PageDown', 0, { contentHeight: 120 })).toBe(0)
+    expect(at('ArrowDown', 0, { contentHeight: 380 })).toBe(0)
+  })
+  it('leaves other keys, and keys with Ctrl / Alt / Meta (Shift only with Space), alone', () => {
+    for (const key of ['Enter', 'F2', 'Delete', 'a', 'Escape']) expect(at(key, 100)).toBeNull()
+    for (const m of ['ctrlKey', 'altKey', 'metaKey']) expect(at('PageDown', 100, { [m]: true })).toBeNull()
+    expect(at('ArrowDown', 100, { shiftKey: true })).toBeNull()
+    expect(at('Home', 100, { shiftKey: true })).toBeNull()
   })
 })

@@ -36,7 +36,7 @@ import {
   useNow
 } from '../ui'
 import { ManyDeleteDialog, NewFolderBox, MoveDialog, RenameDialog } from './BrowserDialogs'
-import { HOVER_MS, itemsLabel, listFocusAction, partialMoveLine, pickedLine, previewPlace, thumbKey } from './browserView'
+import { HOVER_MS, itemsLabel, listFocusAction, listScrollTarget, partialMoveLine, pickedLine, previewPlace, thumbKey } from './browserView'
 import { useThumbnails } from './useThumbnails'
 import { menuFor, keyAction, uploadMenu, type MenuAction } from './browserMenu'
 import {
@@ -602,17 +602,16 @@ function Browser({
   const addDeleteError = useCallback((text: string): void => setDeleteErrors((errors) => [...errors, text]), [])
 
   useEffect(() => {
-    const unsubscribe = subscribe('vault:deletes', ({ pending: list, last }) => {
+    const unsubscribe = subscribe('vault:deletes', ({ pending: list, outcomes }) => {
       applyPending(list)
-      if (!last) return
-      if (last.ok) {
-        // The pending list no longer hides it: take it out of the list on display until the new read replaces it.
-        setListing((l) => (l.status === 'loaded' ? { ...l, entries: withoutPending(l.entries, [last]) } : l))
-        // The deleted path itself: the folder on display changed if it holds it or lies inside it.
-        want({ changed: [last.path] })
-      } else {
-        addDeleteError(deleteFailedText(last))
-      }
+      if (!outcomes || outcomes.length === 0) return
+      const done = outcomes.filter((o) => o.ok)
+      for (const o of outcomes) if (!o.ok) addDeleteError(deleteFailedText(o))
+      if (done.length === 0) return
+      // The pending list no longer hides them: take them out of the list on display until the new read replaces it.
+      setListing((l) => (l.status === 'loaded' ? { ...l, entries: withoutPending(l.entries, done.map((o) => ({ path: o.path, isDir: false }))) } : l))
+      // The deleted paths themselves: the folder on display changed if it holds one or lies inside it.
+      want({ changed: done.map((o) => o.path) })
     })
     // What is already pending; anything received while asking is newer than this answer.
     const asked = pendingVersion.current
@@ -696,17 +695,20 @@ function Browser({
     return () => document.removeEventListener('focusin', onFocusIn)
   }, [])
   // When the control that had the focus is taken away by what the user did (the selection buttons after a move or
-  // a delete, a closed new-folder box, a used [되돌리기], a row that left the list), the focus would fall to the page:
-  // give it to the list, so F2 / Delete / Enter / Ctrl+A keep working. Never over a control the user moved to.
+  // a delete, a closed new-folder box, a used [되돌리기], a row that left the list) or is disabled while it has the
+  // focus (a busy [삭제] / [내려받기]), the focus would fall to the page: give it to the list, so F2 / Delete / Enter /
+  // Ctrl+A keep working. Never over a control the user moved to, never while a dialog is open.
   useEffect(() => {
     const el = lastFocus.current
-    if (el === null) return
+    if (el === null || hidden || !active) return
     const focused = document.activeElement
     const action = listFocusAction({
       controlGone: !el.isConnected,
+      controlDisabled: el.matches(':disabled'),
+      controlFocused: el === focused,
       focusOnNothing: focused === null || focused === document.body,
-      dialogOpen: document.querySelector('dialog[open]') !== null,
-      onDisplay: !hidden && active
+      dialogOpen: () => document.querySelector('dialog[open]') !== null,
+      onDisplay: true
     })
     if (action === 'keep') return
     lastFocus.current = null
@@ -898,6 +900,25 @@ function Browser({
   const onListKey = (e: KeyboardEvent): void => {
     // Keys of a button inside the list (a row's [삭제]) are its own.
     if (e.target !== e.currentTarget) return
+    // The scroller is the list inside this box, which is what has the focus after a click: the keys scroll it.
+    const scroller = e.currentTarget.querySelector<HTMLElement>('.vlist')
+    if (scroller !== null) {
+      const to = listScrollTarget({
+        key: e.key,
+        shiftKey: e.shiftKey,
+        ctrlKey: e.ctrlKey,
+        altKey: e.altKey,
+        metaKey: e.metaKey,
+        scrollTop: scroller.scrollTop,
+        viewHeight: scroller.clientHeight,
+        contentHeight: scroller.scrollHeight
+      })
+      if (to !== null) {
+        e.preventDefault()
+        scroller.scrollTop = to
+        return
+      }
+    }
     const action = keyAction(e, picked.length)
     if (action === null) return
     e.preventDefault()

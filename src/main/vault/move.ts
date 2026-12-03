@@ -3,6 +3,7 @@
 // A folder goes by sync/move (server-side DirMove); when X: is this app's mount and both paths show on it as they are
 // (Ruling 13), by a rename through X: instead, so the mount's own Fs flushes the old path's folder id itself.
 import { waitJob, type RcCaller } from '../rclone/client'
+import { pairKey } from '../transfer/names'
 import { buildVaultMoveDir, buildVaultMoveFile, vaultTopFs, type FreshVault } from '../rclone/commands'
 import { listFailed, withoutIds } from '../upload/pickerErrors'
 import { xPathOf } from '../../shared/vaultNames'
@@ -21,7 +22,8 @@ export type MoveDeps = {
   drive?: { letter: string; rename: (from: string, to: string) => Promise<void> }
 }
 
-const renameFailed = (why: string): string => `이름을 바꾸지 못했습니다: ${withoutIds(why)}`
+export const renameFailed = (why: string): string => `이름을 바꾸지 못했습니다: ${withoutIds(why)}`
+export const moveFailed = (why: string): string => `옮기지 못했습니다: ${withoutIds(why)}`
 const JOB_POLL_MS = 200
 /** When rclone fails a move without saying why. */
 const NO_REASON = 'rclone 이 사유를 알려 주지 않았습니다'
@@ -38,6 +40,22 @@ export async function movesInside(rc: RcCaller, top: string): Promise<boolean> {
   })
   return r?.Features?.Move === true && r?.Features?.DirMove === true
 }
+
+/**
+ * The vault's top string, after checking that it moves inside Google. What the builder or rclone throw gets `frame`
+ * (no bare rclone or OS text for the user); the refusal that moving is not possible here is a sentence of its own.
+ */
+async function checkedTop(o: MoveDeps, frame: (why: string) => string): Promise<string> {
+  try {
+    const top = vaultTopFs(o.vaultRemote, o.fresh)
+    if (!(await movesInside(o.rc, top))) throw new RefusalError(MOVE_TEXT.noServerMove)
+    return top
+  } catch (e) {
+    if (e instanceof RefusalError) throw new Error(e.message)
+    throw new Error(frame(messageOf(e)))
+  }
+}
+class RefusalError extends Error {}
 
 /** One folder of `top` as a list (not found is an error here; the caller decides what it means). */
 async function listOf(rc: RcCaller, top: string, dir: string): Promise<{ name: string; isDir: boolean }[]> {
@@ -57,7 +75,9 @@ async function moveOne(o: MoveDeps, from: string, to: string, isDir: boolean): P
     await o.rc(cmd.path, cmd.params)
     return
   }
-  if (o.drive) {
+  // A rename that only changes letter case or Unicode form is no job for X: (its case-insensitive lookup finds the
+  // source itself as the target): it always goes by sync/move.
+  if (o.drive && pairKey(from) !== pairKey(to)) {
     const xFrom = xPathOf(o.drive.letter, from)
     const xTo = xPathOf(o.drive.letter, to)
     if (xFrom !== null && xTo !== null) {
@@ -91,8 +111,7 @@ export async function renameVaultItem(o: MoveDeps & { path: string; isDir: boole
   const name = checkName(o.newName, o.isDir)
   const oldName = lastName(o.path)
   if (name === oldName) return { path: o.path }
-  const top = vaultTopFs(o.vaultRemote, o.fresh)
-  if (!(await movesInside(o.rc, top))) throw new Error(MOVE_TEXT.noServerMove)
+  const top = await checkedTop(o, renameFailed)
   const parent = parentOf(o.path)
   let entries: { name: string; isDir: boolean }[]
   try {
@@ -120,8 +139,7 @@ export async function renameVaultItem(o: MoveDeps & { path: string; isDir: boole
 export async function moveVaultItems(o: MoveDeps & { paths: string[]; target: string; ctx: ChangeContext }): Promise<MoveResult> {
   const refused = moveTargetRefusal(o.paths, o.target, o.ctx)
   if (refused !== null) throw new Error(refused)
-  const top = vaultTopFs(o.vaultRemote, o.fresh)
-  if (!(await movesInside(o.rc, top))) throw new Error(MOVE_TEXT.noServerMove)
+  const top = await checkedTop(o, moveFailed)
   const from = parentOf(o.paths[0])
   const fromList = await listOf(o.rc, top, from).catch((e) => {
     if (/directory not found/i.test(messageOf(e))) return []

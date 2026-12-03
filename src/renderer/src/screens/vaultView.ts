@@ -91,11 +91,26 @@ export function deleteFailedText(o: { name: string; error?: string }): string {
 
 /**
  * The entries to show: those no pending delete covers (the path itself or a folder above it). Paths are compared
- * as they are (same case, same normalization): they come from the same listing.
+ * as they are (same case, same normalization): they come from the same listing. Linear: the exact paths are a Set,
+ * and an entry is looked up under each folder above it only among the pending folders (`isDir: false` is a file).
  */
-export function withoutPending<T extends { path: string }>(entries: T[], pending: readonly Pick<PendingDelete, 'path'>[]): T[] {
+export function withoutPending<T extends { path: string }>(entries: T[], pending: readonly (Pick<PendingDelete, 'path'> & { isDir?: boolean })[]): T[] {
   if (pending.length === 0) return entries
-  return entries.filter((e) => !pending.some((p) => isAtOrUnder(e.path, p.path)))
+  const exact = new Set<string>()
+  const folders = new Set<string>()
+  for (const p of pending) {
+    // The top of the vault covers everything.
+    if (p.path === '') return []
+    exact.add(p.path)
+    if (p.isDir !== false) folders.add(p.path)
+  }
+  const covered = (path: string): boolean => {
+    if (exact.has(path)) return true
+    if (folders.size === 0) return false
+    for (let i = path.indexOf('/'); i !== -1; i = path.indexOf('/', i + 1)) if (folders.has(path.slice(0, i))) return true
+    return false
+  }
+  return entries.filter((e) => !covered(e.path))
 }
 
 type Seen = { transfers: TransferState | null; xdrive: XDriveState | null }

@@ -32,6 +32,13 @@ describe('vault names', () => {
     expect(isExecutableName('a.exe.txt')).toBe(false)
   })
 
+  it('knows the packaged-app and console types too', () => {
+    for (const n of ['Setup.MSIX', 'a.appinstaller', 'help.chm', 'a.msixbundle', 'a.appx', 'a.appxbundle', 'a.application', 'a.msc', 'a.diagcab']) {
+      expect(isExecutableName(n)).toBe(true)
+    }
+    expect(isExecutableName('a.docx')).toBe(false)
+  })
+
   it('tells pictures from videos', () => {
     for (const e of IMAGE_EXTENSIONS) {
       expect(thumbKind(`a.${e}`)).toBe('image')

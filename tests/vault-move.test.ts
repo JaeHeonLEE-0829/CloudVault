@@ -292,6 +292,22 @@ describe('with drive set (Ruling 13)', () => {
     await expect(renameVaultItem({ ...d, path: 'd3/F', isDir: true, newName: 'F2', ctx })).rejects.toThrow('이름을 바꾸지 못했습니다: EPERM: busy')
   })
 
+  it('a folder rename that only changes letter case or Unicode form never calls drive.rename: sync/move + fscache/clear', async () => {
+    await v.inVault('d4/Photos/a.txt', 'a')
+    await v.inVault('d4/Café/b.txt', 'b')
+    const before = fileIds()
+    const { rc, calls } = recorder()
+    const { drive, renames } = driveFor()
+    const d = deps(rc, { drive })
+    expect(await renameVaultItem({ ...d, path: 'd4/Photos', isDir: true, newName: 'photos', ctx })).toEqual({ path: 'd4/photos' })
+    expect(await renameVaultItem({ ...d, path: 'd4/Café', isDir: true, newName: 'Café', ctx })).toEqual({ path: 'd4/Café' })
+    expect(renames).toEqual([])
+    expect(count(calls, 'sync/move')).toBe(2)
+    expect(count(calls, 'fscache/clear')).toBe(2)
+    expect((await names(rc, d, 'd4')).map((x) => x.normalize('NFC'))).toEqual(['Café', 'photos'])
+    expect(fileIds()).toEqual(before)
+  })
+
   it('with drive set but a name X: shows differently (a:b), the folder goes by sync/move + fscache/clear', async () => {
     await v.inVault('d2/F/a.txt', 'a')
     const before = fileIds()
@@ -308,6 +324,22 @@ describe('with drive set (Ruling 13)', () => {
 })
 
 describe('reasons that reach the user', () => {
+  it('an operations/fsinfo failure is framed: 이름을 바꾸지 못했습니다 for a rename, 옮기지 못했습니다 for a move; a refusal is not', async () => {
+    await v.inVault('w3/a.txt', 'a')
+    await v.inVault('w3/t/k.txt', 'k')
+    const { rc } = recorder((p) => (p === 'operations/fsinfo' ? Promise.reject(new Error('could not fetch token: invalid_grant')) : undefined))
+    const d = deps(rc)
+    await expect(renameVaultItem({ ...d, path: 'w3/a.txt', isDir: false, newName: 'b.txt', ctx })).rejects.toThrow('이름을 바꾸지 못했습니다: could not fetch token: invalid_grant')
+    await expect(moveVaultItems({ ...d, paths: ['w3/a.txt'], target: 'w3/t', ctx })).rejects.toThrow('옮기지 못했습니다: could not fetch token: invalid_grant')
+    // A refusal is a sentence of its own.
+    const plain = recorder()
+    const e = await moveVaultItems({ ...deps(plain.rc), paths: ['w3/a.txt'], target: 'w3', ctx }).catch((x) => x as Error)
+    expect((e as Error).message).toBe(MOVE_TEXT.samePlace)
+    const lacking = recorder((p) => (p === 'operations/fsinfo' ? Promise.resolve({ Features: { Move: true, DirMove: false } }) : undefined))
+    const f = await renameVaultItem({ ...deps(lacking.rc), path: 'w3/a.txt', isDir: false, newName: 'b.txt', ctx }).catch((x) => x as Error)
+    expect((f as Error).message).toBe(MOVE_TEXT.noServerMove)
+  })
+
   it('a rejected operations/fsinfo goes through withoutIds', async () => {
     await v.inVault('w1/a.txt', 'a')
     await v.inVault('w1/t/k.txt', 'k')

@@ -254,9 +254,9 @@ export type TransferBatch = {
 
 export type LaneBlock = 'needs-login' | 'waiting-quota'
 
-/** Content of transfers.json. Speed limits live here only (not in settings.json). */
 export type MenuChoice = { id: string; label: string; enabled: boolean }
 
+/** Content of transfers.json. Speed limits live here only (not in settings.json). */
 export type TransferState = {
   batches: TransferBatch[]
   paused: boolean
@@ -318,14 +318,14 @@ export type XDriveState = {
   copyingMore: number
 }
 
-/**
- * A delete from the vault that was asked for and is not sent before `commitAt` (epoch ms); it can be taken back until then.
- * `sending`: the delete has been sent and can no longer be taken back (true from the moment its ten seconds are over until its outcome).
- */
 /** A vault item as the window names it: its vault path and whether it is a folder. */
 export type VaultItem = { path: string; isDir: boolean }
 export type MoveResult = { moved: number; total: number; failed?: { name: string; error: string } }
 
+/**
+ * A delete from the vault that was asked for and is not sent before `commitAt` (epoch ms); it can be taken back until then.
+ * `sending`: the delete has been sent and can no longer be taken back (true from the moment its ten seconds are over until its outcome).
+ */
 export type PendingDelete = { id: string; path: string; name: string; isDir: boolean; commitAt: number; sending?: boolean }
 
 /** How a pending delete ended once it was sent. `error`: why it was refused or failed. */
@@ -481,7 +481,6 @@ export type Api = {
   'vault:deleteInfo': [{ path: string; isDir: boolean; count?: boolean }, { files?: number; bytes?: number; trash: boolean }]
   /** Schedules the delete; returns what is pending. */
   'vault:delete': [{ path: string; isDir: boolean; name: string }, PendingDelete[]]
-  /** `undone` false: it was already being sent, or is not there. */
   /** Makes a folder `name` directly in `parent` of the vault screen; its new path. */
   'vault:newFolder': [{ parent: string; name: string }, { path: string }]
   /** Renames one item in place; its new path. */
@@ -494,6 +493,7 @@ export type Api = {
   'vault:deleteCheck': [{ items: VaultItem[] }, { trash: boolean }]
   /** Schedules the delete of every item (all or none); returns what is pending. */
   'vault:deleteMany': [{ items: VaultItem[] }, PendingDelete[]]
+  /** `undone` false: it was already being sent, or is not there. */
   'vault:undoDelete': [{ id: string }, { undone: boolean; pending: PendingDelete[] }]
   'vault:pendingDeletes': [void, PendingDelete[]]
   /** What disconnecting X: now would delay or lose (counted afresh); null when nothing, or when X: is not connected. */
@@ -542,8 +542,8 @@ export type Events = {
   'backup:update': BackupState
   'transfer:update': TransferState
   'xdrive:update': XDriveState
-  /** The pending deletes, and how the delete that was just sent ended. */
-  'vault:deletes': { pending: PendingDelete[]; last?: DeleteOutcome }
+  /** The pending deletes, and how each delete that ended since the previous event ended (in order). */
+  'vault:deletes': { pending: PendingDelete[]; outcomes?: DeleteOutcome[] }
   'trash:recent': TrashRecent
   'trash:running': { running: TrashRunning | null }
   /** Main asks the main window to show a screen (tray menu, a clicked notification). Never sent to the transfer window. */
