@@ -3,13 +3,13 @@
 // size matches but whose time does not, runs `rclone cryptcheck`, which reads only the vault file's header.
 // That comparison is an rclone job followed file by file: files of 16 MiB and more are compared one at a
 // time after the smaller ones, and the job is stopped when its batch has to stop.
-import { randomBytes } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { joinFs } from '../rclone/commands'
 import { sleep, type JobStatus, type RcCaller } from '../rclone/client'
 import { statusReader, stopJob, type Job } from '../rclone/job'
 import { pairKey } from './names'
+import { cryptcheckBase } from './tempfiles'
 import type { TransferBatch } from '../../shared/types'
 
 /**
@@ -385,7 +385,7 @@ export function cryptcheckChecker(rc: RcCaller, tmpDir: string, opts: { pollMs?:
     const same = new Set<string>()
     if (!pairs.length) return same
     mkdirSync(tmpDir, { recursive: true })
-    const base = path.join(tmpDir, `cryptcheck-${randomBytes(6).toString('hex')}`)
+    const base = cryptcheckBase(tmpDir)
     const config = `${base}.conf`
     const filesFrom = `${base}-files.txt`
     const combined = `${base}-result.txt`

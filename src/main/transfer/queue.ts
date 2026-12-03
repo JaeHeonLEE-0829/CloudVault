@@ -12,18 +12,18 @@
 // itself; the MAX_LOST_RUNS-th such run in a row fails it.
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { mkdirSync, readdirSync, rmSync, writeFileSync, type Dirent } from 'node:fs'
+import { rmSync } from 'node:fs'
 import path from 'node:path'
-import { buildCopy, buildCopyFile, buildMkdir, type RcCommand } from '../rclone/commands'
-import { sleep, type JobStatus, type RcCaller } from '../rclone/client'
-import { MAX_POLL_FAILURES, jobStatus, rcloneIdentity, stopJob, type Job } from '../rclone/job'
-import { transferringOf } from '../rclone/stats'
+import type { RcCaller } from '../rclone/client'
+import { rcloneIdentity } from '../rclone/job'
 import { FULL_MESSAGE, LaneBlocks, blockerOf, type Blocker } from './blocks'
 import { applyBwLimit } from './bwlimit'
-import { addFailedName, applyProgress, beginSend, failedCount, notSending, plan, type RcStats, type Run } from './counting'
+import { failedCount, notSending, plan, type Run } from './counting'
 import { pairKey } from './names'
 import { route, statItem, type Routed } from './route'
 import { scanBatch, type ContentChecker, type ScanResult } from './scan'
+import { sendRouted } from './send'
+import { clearOwnTempFiles } from './tempfiles'
 import { Waits } from './waits'
 import { clearFinished, loadTransferState, moveToFront, nextWaiting, resetInterrupted, saveTransferState } from './state'
 import type { ConflictPolicy, TransferBatch, TransferDirection, TransferState } from '../../shared/types'
@@ -60,11 +60,6 @@ const PROGRESS_SAVE_MS = 5000
 /** As the migration queue: the daily limit is tried again every hour until it has passed. */
 const QUOTA_WAIT_MS = 60 * 60 * 1000
 /**
- * The error of a run whose job may still be sending: its batch fails with it rather than sending again beside the job,
- * unless a different rclone process answers by then (the job went away with the old one; run()).
- */
-const STOP_UNCONFIRMED = '보내던 작업이 멈췄는지 확인하지 못했습니다. 잠시 뒤 다시 시도하세요.'
-/**
  * How long a run that waits for rclone (at its start, and after it ended with an error) waits before it asks again
  * whether rclone answers.
  */
@@ -84,27 +79,6 @@ const errorText = (e: unknown): string => String((e as Error)?.message ?? e)
 function vaultName(p: string): string {
   const clean = p.replace(/^\/+|\/+$/g, '')
   return clean.slice(clean.lastIndexOf('/') + 1)
-}
-
-/** Names of the temporary files this module (file lists) and cryptcheckChecker create. */
-const OWN_TEMP_FILE = /^(transfer-[0-9a-f-]+-\d+\.txt|cryptcheck-[0-9a-f]+(\.conf|-files\.txt|-result\.txt))$/
-
-/** Removes the temporary files a crash left behind. Nothing else in the folder is touched. */
-function clearOwnTempFiles(dir: string): void {
-  let entries: Dirent[]
-  try {
-    entries = readdirSync(dir, { withFileTypes: true })
-  } catch {
-    return
-  }
-  for (const e of entries) {
-    if (!e.isFile() || !OWN_TEMP_FILE.test(e.name)) continue
-    try {
-      rmSync(path.join(dir, e.name), { force: true })
-    } catch {
-      /* still in use: it does no harm, and the next start tries again */
-    }
-  }
 }
 
 export class TransferQueue extends EventEmitter {
@@ -635,178 +609,18 @@ export class TransferQueue extends EventEmitter {
     return scanBatch(this.rc, this.deps.vaultRemote, batch, this.deps.check, onChecking, folderFs, shouldStop)
   }
 
-  private async send(batch: TransferBatch, scan: ScanResult, run: Run, routed: Routed): Promise<void> {
-    const { sends } = routed
-    beginSend(batch, scan, run, routed)
-    if (!sends.length && !scan.groups.some((g) => g.emptyDirs.length)) return
-
-    batch.status = 'running'
-    // Saved before anything is sent, with the names 'keepBoth' chose.
-    this.changed()
-    const protectedRemotes = await this.deps.protectedRemotes()
-    // A run stopped earlier on this daemon left its counts and failures in the group.
-    await this.rc('core/stats-delete', { group: run.group })
-    // New files first, and they never overwrite: a file that turned up on the receiving side since the
-    // pre-check (which can be hours old by the time the copy reaches it) is left alone and counts as not
-    // sent. Then the files the user chose to replace.
-    for (const overwrite of [false, true]) {
-      for (const g of scan.groups) {
-        const mine = sends.filter((s) => s.g === g && s.overwrite === overwrite)
-        // A list copy writes every file under its sending-side name.
-        const listed = mine.filter((s) => s.to === undefined)
-        if (listed.length) {
-          // Named as OWN_TEMP_FILE expects, so start() can remove it after a crash.
-          const list = path.join(this.deps.tmpDir, `${run.group}-${run.listFiles.length}.txt`)
-          mkdirSync(this.deps.tmpDir, { recursive: true })
-          run.listFiles.push(list)
-          writeFileSync(list, listed.map((s) => s.f.rel).join('\n'), 'utf8')
-          const cmd = buildCopy({
-            srcFs: g.srcFs,
-            dstFs: g.dstFs,
-            filesFromRaw: list,
-            group: run.group,
-            ignoreExisting: !overwrite,
-            protectedRemotes
-          })
-          if ((await this.follow(batch, run, cmd, overwrite)) === 'stopped') return
-        }
-        for (const { f, to } of mine) {
-          if (to === undefined) continue
-          const cmd = buildCopyFile({
-            srcFs: g.srcFs,
-            srcRemote: f.rel,
-            dstFs: g.dstFs,
-            dstRemote: to,
-            group: run.group,
-            ignoreExisting: !overwrite,
-            protectedRemotes
-          })
-          const before = run.transfers
-          const result = await this.follow(batch, run, cmd, overwrite)
-          if (result === 'stopped') return
-          // A file that can not be read fails, and one that is already there (or unchanged) is skipped, both
-          // without an entry in core/transferred.
-          if (result === 'failed' || run.transfers === before) addFailedName(run, f.rel)
-        }
-      }
-    }
-    for (const g of scan.groups) {
-      for (const dir of g.emptyDirs) {
-        if (this.halted(batch)) {
-          run.cut = true
-          return
-        }
-        const cmd = buildMkdir({ fs: g.dstFs, remote: dir, protectedRemotes })
-        await this.rc(cmd.path, cmd.params)
-      }
-    }
-  }
-
-  /**
-   * Starts one job and follows it until it ends, as the migration's copyJob does: a few failed status reads
-   * are tolerated, the batch's numbers come from the group's stats, and a job that succeeded with new errors
-   * in its stats has failed. Whatever ends the following early, the job is stopped first: it never runs on
-   * unwatched. 'stopped': the run sends nothing more (it has to end, met an error that blocks, or rclone lost
-   * the job; see run).
-   */
-  private async follow(
-    batch: TransferBatch,
-    run: Run,
-    cmd: RcCommand,
-    overwriting = false
-  ): Promise<'ok' | 'failed' | 'stopped'> {
-    if (this.halted(batch)) {
-      run.cut = true
-      return 'stopped'
-    }
-    const job = await this.rc<Job>(cmd.path, cmd.params)
-    let result: 'ok' | 'failed' | 'stopped' | 'halted'
-    try {
-      result = await this.watch(batch, run, job, overwriting)
-    } catch (e) {
-      // Its status can not be read any more. The batch runs again if rclone shows it no longer has the job; otherwise
-      // the run ends with the error, and run() tells by the rclone that answers whether rclone went away.
-      if ((await stopJob(this.rc, job)) === 'gone') {
-        run.lost = true
-        return 'stopped'
-      }
-      throw e
-    }
-    if (result !== 'halted') return result
-    const end = await stopJob(this.rc, job)
-    // A job that may still be sending: the run ends with an error rather than waiting to run again beside it. Its batch
-    // fails, unless a different rclone process answers by then (run).
-    if (end === 'unknown' && !this.stopping) throw new Error(STOP_UNCONFIRMED)
-    // A cancelled batch keeps the numbers of what it sent: they are read once more now the job has stopped.
-    if (end === 'ended' && !this.stopping) {
-      const stats = await this.rc<RcStats>('core/stats', { group: run.group }).catch(() => undefined)
-      if (stats) this.progress(batch, run, stats)
-    }
-    run.cut = true
-    return 'stopped'
-  }
-
-  /** 'halted': the run has to end (halted()); follow() stops the job. */
-  private async watch(
-    batch: TransferBatch,
-    run: Run,
-    job: Job,
-    overwriting: boolean
-  ): Promise<'ok' | 'failed' | 'stopped' | 'halted'> {
-    const pollMs = this.deps.pollMs ?? 1000
-    const errorsBefore = run.errors
-    let failures = 0
-    for (;;) {
-      if (this.halted(batch)) return 'halted'
-      // The stats decide what was sent, so a round whose stats can not be read is read again: after the job
-      // has ended, a missed read would show files that did arrive as not sent.
-      let st: JobStatus | 'gone'
-      let stats: RcStats
-      try {
-        st = await jobStatus(this.rc, job)
-        if (st === 'gone') {
-          // rclone went away and came back without the job. Its number may be another job's now: that is neither
-          // read nor stopped. The batch runs again, and its next run sends what did not arrive.
-          run.lost = true
-          return 'stopped'
-        }
-        stats = await this.rc<RcStats>('core/stats', { group: run.group })
-        failures = 0
-      } catch (e) {
-        if (++failures < MAX_POLL_FAILURES) {
-          await this.nap(pollMs, batch)
-          continue
-        }
-        throw e
-      }
-      this.progress(batch, run, stats)
-      // rclone keeps only the latest finished transfers of a group: read them on every round. A new file that
-      // rclone only checked was already there and was skipped. A copy that overwrites checks each file before
-      // it replaces it, so there only errors count (its checks of the new files were read when those ran).
-      const done = await this.rc<{ transferred?: { name: string; error?: string; checked?: boolean }[] }>(
-        'core/transferred',
-        { group: run.group }
-      ).catch(() => undefined)
-      for (const t of done?.transferred ?? []) if (t.error || (t.checked && !overwriting)) addFailedName(run, t.name)
-      if (st.finished) {
-        const error = !st.success
-          ? st.error || stats.lastError
-          : run.errors > errorsBefore
-            ? (stats.lastError ?? `오류 ${run.errors - errorsBefore}개`)
-            : undefined
-        if (!error) return 'ok'
-        run.error = String(error)
-        // Every further job would meet an error that blocks too.
-        run.blocker = blockerOf(batch.direction, st.error, stats.lastError)
-        return run.blocker ? 'stopped' : 'failed'
-      }
-      await this.nap(pollMs, batch)
-    }
-  }
-
-  private progress(batch: TransferBatch, run: Run, stats: RcStats): void {
-    applyProgress(batch, run, stats)
-    this.progressed()
+  private send(batch: TransferBatch, scan: ScanResult, run: Run, routed: Routed): Promise<void> {
+    return sendRouted(batch, scan, run, routed, {
+      rc: this.rc,
+      tmpDir: this.deps.tmpDir,
+      pollMs: this.deps.pollMs ?? 1000,
+      protectedRemotes: () => this.deps.protectedRemotes(),
+      halted: () => this.halted(batch),
+      stopping: () => this.stopping,
+      nap: (ms) => this.nap(ms, batch),
+      changed: () => this.changed(),
+      progressed: () => this.progressed()
+    })
   }
 
   /** Ends a run: whatever had to be sent and was not counts as failed. */
