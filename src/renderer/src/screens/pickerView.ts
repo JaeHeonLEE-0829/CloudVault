@@ -1,5 +1,6 @@
-// What the upload picker window says (its fixed sentences and text builders). Pure functions, so they can be tested
-// without a window; PickerWindow.tsx draws them.
+// What the upload picker window says (its fixed sentences and text builders) and when it lets the user upload. Pure
+// functions, so they can be tested without a window; PickerWindow.tsx draws them.
+import type { UploadView } from '../../../shared/types'
 import { formatBytes } from '../format'
 
 export const PICKER_TITLE = '올릴 곳 고르기'
@@ -42,4 +43,31 @@ export function ancestorsOf(folder: string): string[] {
   const out = ['']
   for (let i = 1; i < parts.length; i++) out.push(parts.slice(0, i).join('/'))
   return out
+}
+
+/**
+ * Whether the window lists folders, counts the size and offers [여기에 올리기]: the app is ready, nothing keeps the
+ * upload from working, and something is left to upload (when nothing is, the window only says why: spec 4).
+ */
+export function usableView(view: Pick<UploadView, 'phase' | 'problem' | 'count'> | null): boolean {
+  return view !== null && view.phase === 'ready' && !view.problem && view.count > 0
+}
+
+/**
+ * Whether [여기에 올리기] can be pressed: the window is usable and the folder it names is settled — the walk down to
+ * the folder used last time has ended (each level is a Drive listing; until then the target line names the top), or
+ * the user has chosen a folder.
+ */
+export function mayConfirm(o: { usable: boolean; startSettled: boolean; userPicked: boolean }): boolean {
+  return o.usable && (o.startSettled || o.userPicked)
+}
+
+/**
+ * What the end of the walk down to the folder used last time does: choose it when it was `found` ('select'), else say
+ * that it was not ('missing'); nothing ('none') once the user has chosen a folder meanwhile (a row, the keyboard or
+ * a new folder).
+ */
+export function startWalkEnd(found: boolean, userPicked: boolean): 'select' | 'missing' | 'none' {
+  if (userPicked) return 'none'
+  return found ? 'select' : 'missing'
 }

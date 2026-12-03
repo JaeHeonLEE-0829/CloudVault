@@ -51,17 +51,4 @@ export class Waits {
       look()
     })
   }
-
-  /** Resolves once `over` holds; it is looked at on interrupt() (and at once when it already holds). */
-  until(over: () => boolean): Promise<void> {
-    if (over()) return Promise.resolve()
-    return new Promise((resolve) => {
-      const look = (): void => {
-        if (!over()) return
-        this.looks.delete(look)
-        resolve()
-      }
-      this.looks.add(look)
-    })
-  }
 }

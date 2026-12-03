@@ -3,8 +3,11 @@ import { formatBytes } from '../src/renderer/src/format'
 import {
   ancestorsOf,
   itemsLine,
+  mayConfirm,
   problemText,
-  targetLine
+  startWalkEnd,
+  targetLine,
+  usableView
 } from '../src/renderer/src/screens/pickerView'
 
 describe('itemsLine', () => {
@@ -39,6 +42,42 @@ describe('ancestorsOf', () => {
     expect(ancestorsOf('a/b/c')).toEqual(['', 'a', 'a/b'])
     expect(ancestorsOf('a')).toEqual([''])
     expect(ancestorsOf('')).toEqual([])
+  })
+})
+
+describe('usableView', () => {
+  it('lists folders, counts and offers [여기에 올리기] only when ready, without a problem and with something to upload', () => {
+    const ready = { phase: 'ready', count: 3 } as const
+    expect(usableView(ready)).toBe(true)
+    expect(usableView(null)).toBe(false)
+    expect(usableView({ ...ready, phase: 'starting' })).toBe(false)
+    expect(usableView({ ...ready, problem: 'no-drive' })).toBe(false)
+    // Nothing left (all of it was on X:): the window only says why, with no tree and no count (spec 4, B7-3).
+    expect(usableView({ ...ready, count: 0 })).toBe(false)
+  })
+})
+
+describe('mayConfirm', () => {
+  it('waits for the walk down to the last folder: until it ends the target line still names the top', () => {
+    expect(mayConfirm({ usable: true, startSettled: false, userPicked: false })).toBe(false)
+    expect(mayConfirm({ usable: true, startSettled: true, userPicked: false })).toBe(true)
+  })
+
+  it("does not wait once the user has chosen a folder, and never when the request can't be used", () => {
+    expect(mayConfirm({ usable: true, startSettled: false, userPicked: true })).toBe(true)
+    expect(mayConfirm({ usable: false, startSettled: true, userPicked: true })).toBe(false)
+  })
+})
+
+describe('startWalkEnd', () => {
+  it('chooses the last folder when it was found, else says it was not', () => {
+    expect(startWalkEnd(true, false)).toBe('select')
+    expect(startWalkEnd(false, false)).toBe('missing')
+  })
+
+  it('leaves alone a folder the user chose while the walk was opening the last one', () => {
+    expect(startWalkEnd(true, true)).toBe('none')
+    expect(startWalkEnd(false, true)).toBe('none')
   })
 })
 

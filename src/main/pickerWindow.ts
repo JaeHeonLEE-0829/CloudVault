@@ -1,5 +1,6 @@
 // Where an '올릴 곳 고르기' window (spec 5) opens: by the transfer window's rule (where the user left one, as long as
-// that place is still on a display), and a little lower and further right for every one that is already open.
+// that place is still on a display), and a little lower and further right for every one that is already open. Only
+// the places the user gives one are kept.
 import { placeSavedWindow, type Bounds } from './transferWindow'
 
 export const PICKER_WINDOW = { width: 520, height: 600, minWidth: 400, minHeight: 420 } as const
@@ -36,4 +37,13 @@ export function placePickerWindow(
   if (!from) return place
   const moved = { x: from.x + step, y: from.y + step, width, height }
   return displays.some((d) => within(moved, d)) ? moved : place
+}
+
+/**
+ * Whether a picker window's place `now` is one to keep: only when it differs from `last`, the place the window opened
+ * at and then the last place kept from it. Windows moves and resizes a window while it shows it; kept, the place of a
+ * picker opened offset beside another would become the kept place, and each further one would creep on by the offset.
+ */
+export function pickerPlaceChanged(last: Bounds, now: Bounds): boolean {
+  return now.x !== last.x || now.y !== last.y || now.width !== last.width || now.height !== last.height
 }

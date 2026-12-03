@@ -1,3 +1,6 @@
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { leftoverCheckPids, listRcloneProcesses, parseProcessList, stopLeftoverChecks } from '../src/main/transfer/leftoverChecks'
 
@@ -98,6 +101,28 @@ describe('stopLeftoverChecks', () => {
     expect(await stopLeftoverChecks(TMP, { bootStartedAt: BOOT, list: async () => procs, kill, log })).toBe(1)
     expect(kill).toHaveBeenCalledTimes(2)
     expect(log).toHaveBeenCalledWith('남아 있던 내용 비교 1개를 끝냈습니다')
+  })
+  it('leaves the temp folder alone: a batch resumed at start may already be using files there (B7-1)', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'cloudvault-leftover-'))
+    try {
+      // The killed leftover's files, and those of a check and a send that a resumed batch has just begun: the queue's
+      // own sweep at its start is the only one, and a file the leftover still held goes at the next start.
+      const names = [
+        'cryptcheck-aa11.conf',
+        'cryptcheck-aa11-result.txt',
+        'cryptcheck-cc33.conf',
+        'cryptcheck-cc33-files.txt',
+        'transfer-0f1e-1.txt'
+      ]
+      for (const n of names) writeFileSync(path.join(dir, n), 'x')
+      const leftover = { pid: 10, commandLine: `rclone.exe cryptcheck --config ${dir}\\cryptcheck-aa11.conf`, createdMs: 5 }
+      const kill = vi.fn()
+      expect(await stopLeftoverChecks(dir, { bootStartedAt: BOOT, list: async () => [leftover], kill })).toBe(1)
+      expect(kill).toHaveBeenCalledWith(10)
+      expect(readdirSync(dir).sort()).toEqual([...names].sort())
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 

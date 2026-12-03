@@ -62,18 +62,3 @@ describe('Waits.unlessHalted', () => {
     await expect(waits.unlessHalted(Promise.reject(new Error('boom')), () => false)).rejects.toThrow('boom')
   })
 })
-
-describe('Waits.until', () => {
-  it('resolves on the interrupt after over turns true', async () => {
-    const waits = new Waits()
-    let over = false
-    let done = false
-    const p = waits.until(() => over).then(() => (done = true))
-    over = true
-    await Promise.resolve()
-    expect(done).toBe(false)
-    waits.interrupt()
-    await p
-    expect(done).toBe(true)
-  })
-})

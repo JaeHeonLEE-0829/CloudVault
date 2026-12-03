@@ -30,7 +30,6 @@ import { evaluate, LocalBackup, nextMorning, recordQuota, warningText, daysUntil
 import { TransferQueue } from './transfer/queue'
 import { cryptcheckChecker } from './transfer/scan'
 import { stopLeftoverChecks } from './transfer/leftoverChecks'
-import { clearOwnTempFiles } from './transfer/tempfiles'
 import { applyBwLimit } from './transfer/bwlimit'
 import { loginNotice, needsAwake, newlyNeedsLogin, noticeText } from './transfer/notice'
 import { isVaultPath } from './transfer/paths'
@@ -40,6 +39,7 @@ import { launchRequestOf } from './upload/launchArgs'
 import { clearStaleInbox, LIST_TOO_BIG, LIST_UNREADABLE, readUploadList } from './upload/listFile'
 import { preparedNote, prepareUploadPaths } from './upload/uploadPaths'
 import { UploadRequests, type UploadRequest } from './upload/requests'
+import { listFailed, mkdirFailed } from './upload/pickerErrors'
 import { XDriveWatcher } from './vault/xdrive'
 import {
   cacheDirs,
@@ -70,7 +70,7 @@ import { driveLetter, driveTakenText, unmountWarning, wakeNotice, xdriveNoticeTe
 import { stageFs } from './stagefs'
 import { isBusy, quitLines, shouldAutoShow, type Work } from './busy'
 import { placeTransferWindow, TRANSFER_WINDOW, type Bounds } from './transferWindow'
-import { placePickerWindow, PICKER_WINDOW } from './pickerWindow'
+import { pickerPlaceChanged, placePickerWindow, PICKER_WINDOW } from './pickerWindow'
 import { INBOX_DIR } from '../shared/shellContract'
 import type {
   Api,
@@ -666,8 +666,9 @@ async function screened<T>(step: () => Promise<T>): Promise<T> {
 const PREPARING = 'CloudVault 가 아직 준비 중입니다. 잠시 뒤 다시 시도하세요.'
 const SETUP_UNFINISHED = '보관함 설정이 끝나지 않았습니다. ‘연결 설정’에서 마친 뒤 다시 눌러 주세요.'
 const REQUEST_ENDED = '이 창의 요청은 이미 끝났습니다.'
+/** upload:confirm of a request with nothing left to upload: its window offers no [여기에 올리기] (spec 4). */
+const NOTHING_TO_UPLOAD = '올릴 항목이 없습니다.'
 const LOGIN_EXPIRED = 'Google 로그인이 만료되었습니다.'
-const listFailed = (why: string): string => `폴더 목록을 읽지 못했습니다: ${why}`
 /** Added to the start-failure box while right-click requests were waiting: they die with the app (spec 4). */
 const NOT_UPLOADED = '\n우클릭한 항목은 올리지 않았습니다.'
 /** How many names of a request its window is given. */
@@ -796,21 +797,21 @@ function registerUploadIpc(): void {
     if (quitting) throw new Error(QUITTING)
     const req = typeof a.id === 'string' ? requests.get(a.id) : undefined
     if (!req) throw new Error(REQUEST_ENDED)
+    // Refused with a reason, not closed without a word.
+    if (req.paths.length === 0) throw new Error(NOTHING_TO_UPLOAD)
     // Only the paths the main process holds are uploaded, never any from the window (spec 4). Nothing is awaited from
     // here to the drop, so a second press finds the request gone; an enqueue that throws (a state file that can not be
     // saved) leaves it, and the window, for another try (spec 5).
-    if (req.paths.length > 0) transferQueue.enqueueUpload(req.paths, a.vaultFolder)
+    transferQueue.enqueueUpload(req.paths, a.vaultFolder)
     requests.drop(req.id)
-    if (req.paths.length > 0) {
-      const others = req.paths.length - 1
-      appLog(`우클릭 올리기 확인: ${path.win32.basename(req.paths[0])}${others > 0 ? ` 외 ${others}개` : ''}`)
-      try {
-        settings.lastUploadFolder = a.vaultFolder
-        saveSettings()
-      } catch (e: any) {
-        // The upload is queued; only the next window's starting folder is lost.
-        appLog(`마지막으로 올린 폴더 저장 실패: ${String(e?.message ?? e)}`)
-      }
+    const others = req.paths.length - 1
+    appLog(`우클릭 올리기 확인: ${path.win32.basename(req.paths[0])}${others > 0 ? ` 외 ${others}개` : ''}`)
+    try {
+      settings.lastUploadFolder = a.vaultFolder
+      saveSettings()
+    } catch (e: any) {
+      // The upload is queued; only the next window's starting folder is lost.
+      appLog(`마지막으로 올린 폴더 저장 실패: ${String(e?.message ?? e)}`)
     }
     closePicker(req.id)
   })
@@ -823,6 +824,7 @@ function registerUploadIpc(): void {
       picker.loginExpiredAt = undefined
       return entries
     } catch (e: any) {
+      // Read raw for the sign-in; thrown (and so logged) without the ids it may hold.
       const why = String(e?.message ?? e)
       if (blockerOf('up', why) === 'login') {
         // The window reads its state again and shows the sign-in problem.
@@ -849,7 +851,7 @@ function registerUploadIpc(): void {
         protectedRemotes: await protectedNow()
       })
     } catch (e: any) {
-      throw new Error(`폴더를 만들지 못했습니다: ${String(e?.message ?? e)}`)
+      throw new Error(mkdirFailed(String(e?.message ?? e)))
     }
     // X: shows the new folder at once.
     if (!r.existed) await vault.forget(daemon.rc, settings.vaultRemote, a.parent).catch(() => undefined)
@@ -1309,16 +1311,23 @@ const PLACE_SAVE_MS = 500
 
 /**
  * Keeps where the user leaves window `w`: moves and resizes are gathered for PLACE_SAVE_MS, then `keep` puts the
- * place into the settings and they are saved; a move just before the window closes is saved as it closes. A failure
- * is only logged, under `what`.
+ * place into the settings and they are saved; a move just before the window closes is saved as it closes. With
+ * `userPlace`, only a place it accepts is kept. A failure is only logged, under `what`.
  */
-function keepPlace(w: BrowserWindow, keep: (place: Bounds) => void, what: string): void {
+function keepPlace(
+  w: BrowserWindow,
+  keep: (place: Bounds) => void,
+  what: string,
+  userPlace?: (place: Bounds) => boolean
+): void {
   let saveTimer: ReturnType<typeof setTimeout> | undefined
   const savePlace = (): void => {
     saveTimer = undefined
     try {
       // The place it has when it is neither minimized nor maximized.
-      keep(w.getNormalBounds())
+      const place = w.getNormalBounds()
+      if (userPlace && !userPlace(place)) return
+      keep(place)
       saveSettings()
     } catch (e: any) {
       appLog(`${what} 위치 저장 실패: ${String(e?.message ?? e)}`)
@@ -1432,12 +1441,21 @@ function openPickerWindow(id: string): void {
     webPreferences: webPreferences()
   })
   pickers.set(id, { win: w })
+  // Windows moves and resizes a window while it shows it: only a place other than where this one opened (or the last
+  // one kept from it) is the user's. Kept, the place of a picker opened offset beside another would become the kept
+  // place, and the next ones would creep on.
+  let last: Bounds = w.getNormalBounds()
   keepPlace(
     w,
     (place) => {
       settings.pickerWindow = place
     },
-    '올릴 곳 고르기 창'
+    '올릴 곳 고르기 창',
+    (place) => {
+      if (!pickerPlaceChanged(last, place)) return false
+      last = place
+      return true
+    }
   )
   w.on('closed', () => {
     // A listing or a count that ends later finds no entry: what it brings is dropped.
@@ -1865,8 +1883,11 @@ async function boot(): Promise<void> {
   setInterval(() => void refreshSubscription(), 3 * 60 * 60 * 1000)
 
   if (queue.shouldAutoResume) queue.start()
-  // A check a crash left running keeps reading the disk: end this profile's ones, then clear their files.
-  void stopLeftoverChecks(transferTmp, { bootStartedAt, log: appLog }).then(() => clearOwnTempFiles(transferTmp))
+  // A check a crash left running keeps reading the disk: end this profile's ones. Their files are not swept after
+  // that: transferQueue.start() sweeps the folder and starts the lanes at once, and a later sweep could delete the
+  // files of a check or a send that a resumed batch has just begun. A file a killed check still held goes at the next
+  // start.
+  void stopLeftoverChecks(transferTmp, { bootStartedAt, log: appLog })
   try {
     transferQueue.start()
   } catch (e: any) {

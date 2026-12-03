@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { PICKER_WINDOW, placePickerWindow } from '../src/main/pickerWindow'
+import { PICKER_WINDOW, pickerPlaceChanged, placePickerWindow } from '../src/main/pickerWindow'
 
 const screenA = { x: 0, y: 0, width: 1920, height: 1040 }
 const screenB = { x: 1920, y: 0, width: 1920, height: 1040 }
@@ -54,5 +54,25 @@ describe("where an '올릴 곳 고르기' window opens", () => {
     expect(placePickerWindow({ x: 10, y: 10, width: 50, height: 50 }, [screenA], 0)).toEqual({ x: 10, y: 10, width: 400, height: 420 })
     expect(placePickerWindow({ x: 10, y: 10, width: 50, height: 50 }, [screenA], 2)).toEqual({ x: 58, y: 58, width: 400, height: 420 })
     expect(placePickerWindow({ x: 100, y: -500, width: 50, height: 50 }, [screenA], 0)).toEqual({ width: 400, height: 420 })
+  })
+})
+
+describe("which places of an '올릴 곳 고르기' window are kept", () => {
+  it('not the place it opened at, so a picker opened beside another does not move the kept place (B7-2)', () => {
+    // Nothing kept, one picker open: the next opens 24 px from the middle. Windows reports that place while it shows
+    // the window; keeping it made every picker opened beside another creep the kept place on by 24 px.
+    const opened = { x: 724, y: 244, width: 520, height: 600 }
+    expect(placePickerWindow(undefined, [screenA], 1)).toEqual(opened)
+    expect(pickerPlaceChanged(opened, { ...opened })).toBe(false)
+  })
+
+  it('a place the user moved or resized it to', () => {
+    const opened = { x: 724, y: 244, width: 520, height: 600 }
+    expect(pickerPlaceChanged(opened, { ...opened, x: 725 })).toBe(true)
+    expect(pickerPlaceChanged(opened, { ...opened, y: 10 })).toBe(true)
+    expect(pickerPlaceChanged(opened, { ...opened, width: 640 })).toBe(true)
+    expect(pickerPlaceChanged(opened, { ...opened, height: 420 })).toBe(true)
+    // Moved away and kept, then back where it opened: compared with the place kept last, a change again.
+    expect(pickerPlaceChanged({ ...opened, x: 900 }, opened)).toBe(true)
   })
 })

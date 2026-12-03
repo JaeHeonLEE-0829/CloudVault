@@ -8,13 +8,16 @@ import {
   ancestorsOf,
   FOLDER_EXISTS,
   itemsLine,
+  mayConfirm,
   NO_SUBFOLDERS,
   PICKER_TITLE,
   problemText,
   ROOT_LABEL,
   START_FOLDER_MISSING,
   STARTING,
+  startWalkEnd,
   targetLine,
+  usableView,
   type UploadSize
 } from './screens/pickerView'
 
@@ -35,6 +38,17 @@ export default function PickerWindow() {
   const [newName, setNewName] = useState('')
   const treeRef = useRef<HTMLDivElement>(null)
   const started = useRef(false)
+  // The walk down to the folder used last time has ended, whichever way.
+  const [startSettled, setStartSettled] = useState(false)
+  // The user has chosen a folder (a row, the keyboard or a new folder): the walk leaves that choice alone. A ref for
+  // the walk, which reads it after its awaits; a state for drawing [여기에 올리기].
+  const userPicked = useRef(false)
+  const [picked, setPicked] = useState(false)
+  const pick = (path: string): void => {
+    userPicked.current = true
+    setPicked(true)
+    setSelected(path)
+  }
 
   const listFolders = useCallback((path: string): Promise<DirEntry[]> => call('upload:listFolders', { id, path }), [id])
   const tree = useFolderTree(listFolders)
@@ -61,32 +75,38 @@ export default function PickerWindow() {
     })
   }, [id, refresh])
 
-  const usable = view?.phase === 'ready' && !view.problem
+  const usable = usableView(view)
   const startFolder = view?.startFolder ?? ''
 
-  // Once the request is usable: open the tree, going down to the folder used last time (without uploading).
+  // Once the request is usable: open the tree, going down to the folder used last time (without uploading). Each level
+  // is a Drive listing: a folder the user chooses meanwhile stays chosen.
   useEffect(() => {
     if (!usable || started.current) return
     started.current = true
     void (async () => {
-      let found = true
-      for (const folder of ancestorsOf(startFolder)) {
-        if (!(await tree.expandTo(folder))) {
-          found = false
-          break
+      try {
+        let found = true
+        for (const folder of ancestorsOf(startFolder)) {
+          if (!(await tree.expandTo(folder))) {
+            found = false
+            break
+          }
         }
+        if (startFolder === '') {
+          await tree.expandTo('')
+          return
+        }
+        if (found) {
+          const parent = startFolder.slice(0, Math.max(0, startFolder.lastIndexOf('/')))
+          const parentNode = tree.peek(parent)
+          found = parentNode?.status === 'loaded' && parentNode.entries.some((e) => e.path === startFolder)
+        }
+        const end = startWalkEnd(found, userPicked.current)
+        if (end === 'select') setSelected(startFolder)
+        else if (end === 'missing') setNote(START_FOLDER_MISSING)
+      } finally {
+        setStartSettled(true)
       }
-      if (startFolder === '') {
-        await tree.expandTo('')
-        return
-      }
-      if (found) {
-        const parent = startFolder.slice(0, Math.max(0, startFolder.lastIndexOf('/')))
-        const parentNode = tree.peek(parent)
-        found = parentNode?.status === 'loaded' && parentNode.entries.some((e) => e.path === startFolder)
-      }
-      if (found) setSelected(startFolder)
-      else setNote(START_FOLDER_MISSING)
     })()
   }, [usable, startFolder, tree])
 
@@ -144,7 +164,7 @@ export default function PickerWindow() {
       for (let i = selectedIndex + step; i >= 0 && i < rows.length; i += step) {
         const path = pathOf(rows[i])
         if (path !== null) {
-          setSelected(path)
+          pick(path)
           break
         }
       }
@@ -165,9 +185,11 @@ export default function PickerWindow() {
   })
   const mkdir = useAction(async () => {
     const res = await call('vault:mkdir', { id, parent: selected, name: newName })
+    // The user's choice from here on, also for a walk that ends while the parent is read again.
+    userPicked.current = true
     await tree.load(selected)
     await tree.expandTo(selected)
-    setSelected(res.path)
+    pick(res.path)
     setNote(res.existed ? FOLDER_EXISTS : null)
     setCreating(false)
     setNewName('')
@@ -226,7 +248,7 @@ export default function PickerWindow() {
         aria-selected={active}
         aria-expanded={open}
         tabIndex={active ? 0 : -1}
-        onClick={() => setSelected(path)}
+        onClick={() => pick(path)}
       >
         {row.kind === 'root' ? (
           <span className="tree-toggle" aria-hidden="true" />
@@ -248,6 +270,22 @@ export default function PickerWindow() {
           <FolderIcon />
           <span className="tree-name">{name}</span>
         </span>
+      </div>
+    )
+  }
+
+  // Nothing is left to upload (all of it was on X:, or whole drives): only why, and [닫기] (spec 4). Needs no rclone,
+  // so it shows while the app is still starting too.
+  if (view?.count === 0) {
+    return (
+      <div className="pw">
+        <h1 className="pw-title">{PICKER_TITLE}</h1>
+        {view.note && <p className="pw-line">{view.note}</p>}
+        <div className="pw-foot">
+          <Button variant="primary" onClick={() => void cancel.run()}>
+            닫기
+          </Button>
+        </div>
       </div>
     )
   }
@@ -363,7 +401,12 @@ export default function PickerWindow() {
 
       <ErrorText>{viewError ?? confirm.error ?? cancel.error ?? openSetup.error ?? retry.error}</ErrorText>
       <div className="pw-foot">
-        <Button variant="primary" busy={confirm.busy} disabled={!usable} onClick={() => void confirm.run()}>
+        <Button
+          variant="primary"
+          busy={confirm.busy}
+          disabled={!mayConfirm({ usable, startSettled, userPicked: picked })}
+          onClick={() => void confirm.run()}
+        >
           여기에 올리기
         </Button>
         <Button disabled={confirm.busy} onClick={() => void cancel.run()}>
