@@ -1,11 +1,21 @@
 import { describe, expect, it } from 'vitest'
-import { gridColumns, gridRows, itemRange, tileBox } from '../src/renderer/src/screens/gridLayout'
+import { GRID_PAD_X, gridColumns, gridRows, itemRange, tileBox } from '../src/renderer/src/screens/gridLayout'
 
 describe('gridLayout', () => {
   it('fits as many whole tiles as the width holds, at least one', () => {
     expect(gridColumns(1000, 152)).toBe(6)
     expect(gridColumns(100, 152)).toBe(1)
     expect(gridColumns(0, 152)).toBe(1)
+  })
+
+  it('leaves room for the row padding so a row never outgrows the scroller', () => {
+    const inner = (columns: number): number => columns * 152
+    for (const width of [inner(6), inner(6) + 11, inner(6) + 12, inner(6) + 20, 1000]) {
+      const columns = gridColumns(width, 152)
+      expect(inner(columns) + 2 * GRID_PAD_X <= width || columns === 1).toBe(true)
+    }
+    expect(gridColumns(inner(6) + 11, 152)).toBe(5)
+    expect(gridColumns(inner(6) + 12, 152)).toBe(6)
   })
 
   it('cuts the items into rows of the column count', () => {

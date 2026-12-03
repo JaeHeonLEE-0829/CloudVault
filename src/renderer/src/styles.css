@@ -2080,7 +2080,7 @@ body:has(> #root > .pw) {
   display: grid;
   justify-content: start;
   height: 100%;
-  padding: 0 6px;
+  padding: 0 var(--grid-pad);
 }
 
 .grid-cell {

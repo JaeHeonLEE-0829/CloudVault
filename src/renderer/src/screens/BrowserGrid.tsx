@@ -4,7 +4,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperti
 import type { DirEntry } from '../../../shared/types'
 import { formatBytes, formatDateTime } from '../format'
 import { FileIcon, FolderIcon, VirtualList, cx } from '../ui'
-import { gridColumns, gridRows, itemRange, tileBox } from './gridLayout'
+import { GRID_PAD_X, gridColumns, gridRows, itemRange, tileBox } from './gridLayout'
 
 export type TileHandlers = {
   onClick: MouseEventHandler<HTMLDivElement>
@@ -85,7 +85,7 @@ export function BrowserGrid({
   }, [rowRange, columns, entries.length, onRange])
 
   return (
-    <div ref={wrap} className="browser-grid" style={{ '--tile-w': `${box.width}px`, '--tile-icon': `${iconPx}px` } as CSSProperties}>
+    <div ref={wrap} className="browser-grid" style={{ '--tile-w': `${box.width}px`, '--tile-icon': `${iconPx}px`, '--grid-pad': `${GRID_PAD_X}px` } as CSSProperties}>
       <VirtualList
         key={resetKey}
         className="browser-list"

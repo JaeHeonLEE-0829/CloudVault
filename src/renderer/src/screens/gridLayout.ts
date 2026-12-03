@@ -10,9 +10,12 @@ export function tileBox(iconPx: number): { width: number; height: number } {
   return { width: iconPx + TILE_PAD_X * 2, height: iconPx + TILE_PAD_Y * 2 + NAME_BLOCK }
 }
 
-/** How many whole tiles fit in `width`; never fewer than one. */
+/** The padding on each side of a row of tiles (the css takes it from here, so it cannot drift from the count). */
+export const GRID_PAD_X = 6
+
+/** How many whole tiles fit in `width` less the row padding; never fewer than one. */
 export function gridColumns(width: number, tileWidth: number): number {
-  return Math.max(1, Math.floor(width / tileWidth))
+  return Math.max(1, Math.floor((width - 2 * GRID_PAD_X) / tileWidth))
 }
 
 /** The items cut into rows of `columns`; the last row may be shorter. */
