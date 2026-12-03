@@ -8,6 +8,20 @@ export const FOLDER_NAME_EMPTY = '폴더 이름을 입력해 주세요.'
 export const FOLDER_NAME_BAD = '폴더 이름에 / 나 \\ 는 쓸 수 없고, . 이나 .. 만으로는 만들 수 없습니다.'
 export const FOLDER_NAME_LONG = '폴더 이름은 200자를 넘을 수 없습니다.'
 
+export const NAME_EMPTY = '이름을 입력해 주세요.'
+export const NAME_BAD = '이름에 / 나 \\ 는 쓸 수 없고, . 이나 .. 만으로는 만들 수 없습니다.'
+export const NAME_LONG = '이름은 200자를 넘을 수 없습니다.'
+
+/** Trimmed name or throws: checkFolderName's texts for a folder, NAME_* for a file (same rules). */
+export function checkName(name: unknown, isDir: boolean): string {
+  if (isDir) return checkFolderName(name)
+  const n = typeof name === 'string' ? name.trim() : ''
+  if (!n) throw new Error(NAME_EMPTY)
+  if (/[\\/]/.test(n) || n === '.' || n === '..') throw new Error(NAME_BAD)
+  if ([...n].length > 200) throw new Error(NAME_LONG)
+  return n
+}
+
 /** Trimmed name, or throws one of the three. */
 export function checkFolderName(name: unknown): string {
   const n = typeof name === 'string' ? name.trim() : ''

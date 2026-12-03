@@ -320,6 +320,9 @@ export type XDriveState = {
  * A delete from the vault that was asked for and is not sent before `commitAt` (epoch ms); it can be taken back until then.
  * `sending`: the delete has been sent and can no longer be taken back (true from the moment its ten seconds are over until its outcome).
  */
+/** A vault item as the window names it: its vault path and whether it is a folder. */
+export type VaultItem = { path: string; isDir: boolean }
+
 export type PendingDelete = { id: string; path: string; name: string; isDir: boolean; commitAt: number; sending?: boolean }
 
 /** How a pending delete ended once it was sent. `error`: why it was refused or failed. */

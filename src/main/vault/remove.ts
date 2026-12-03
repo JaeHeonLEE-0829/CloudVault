@@ -67,19 +67,27 @@ export function unfinishedVaultPaths(batches: TransferBatch[]): string[] {
   return batches.filter((b) => UNFINISHED.includes(b.status)).flatMap(vaultPathsOf)
 }
 
-/** Why `path` may not be deleted now, or null. Checked in the order of DELETE_REFUSAL. */
-export function refusal(path: string, ctx: DeleteContext): string | null {
-  if (path === '') return DELETE_REFUSAL.root
-  if (!isVaultPath(path)) return DELETE_REFUSAL.badPath
-  if (ctx.migrationBusy || ctx.verifyRunning) return DELETE_REFUSAL.busy
-  if (unfinishedVaultPaths(ctx.batches).some((p) => overlaps(path, p))) return DELETE_REFUSAL.transfer
-  if (ctx.restoring != null && overlaps(path, ctx.restoring)) return DELETE_REFUSAL.restoring
+export type RefusalReason = keyof typeof DELETE_REFUSAL
+
+/** Which reason (a key of DELETE_REFUSAL) forbids `path` now, or null. Checked in the order of DELETE_REFUSAL. */
+export function refusalReason(path: string, ctx: DeleteContext): RefusalReason | null {
+  if (path === '') return 'root'
+  if (!isVaultPath(path)) return 'badPath'
+  if (ctx.migrationBusy || ctx.verifyRunning) return 'busy'
+  if (unfinishedVaultPaths(ctx.batches).some((p) => overlaps(path, p))) return 'transfer'
+  if (ctx.restoring != null && overlaps(path, ctx.restoring)) return 'restoring'
   if (ctx.xdrive.mounted) {
-    if (ctx.xdrive.queued.some((p) => overlaps(path, p))) return DELETE_REFUSAL.xdrive
+    if (ctx.xdrive.queued.some((p) => overlaps(path, p))) return 'xdrive'
   } else if (ctx.xdrive.leftover > 0) {
-    return DELETE_REFUSAL.leftover
+    return 'leftover'
   }
   return null
+}
+
+/** Why `path` may not be deleted now, or null. */
+export function refusal(path: string, ctx: DeleteContext): string | null {
+  const reason = refusalReason(path, ctx)
+  return reason === null ? null : DELETE_REFUSAL[reason]
 }
 
 /** `p`'s answer, or undefined when it fails or has not come within `ms`. Leaves no timer and no unhandled rejection. */

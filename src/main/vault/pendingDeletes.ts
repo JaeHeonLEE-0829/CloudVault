@@ -8,7 +8,7 @@ import { overlaps } from './remove'
 import type { DeleteOutcome, PendingDelete } from '../../shared/types'
 
 export const DELETE_DELAY_MS = 10_000
-const ALREADY_PENDING = '이미 삭제 예정인 항목입니다.'
+export const ALREADY_PENDING = '이미 삭제 예정인 항목입니다.'
 
 export type PendingDeletesDeps = {
   /** Sends the delete. Its error message (a refusal at the moment of sending, or rclone's reason) reaches the screen. */
