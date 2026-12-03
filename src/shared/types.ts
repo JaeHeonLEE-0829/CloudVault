@@ -503,6 +503,7 @@ export type Api = {
   'vault:deleteMany': [{ items: VaultItem[] }, PendingDelete[]]
   /** `undone` false: it was already being sent, or is not there. */
   'vault:undoDelete': [{ id: string }, { undone: boolean; pending: PendingDelete[] }]
+  'vault:undoDeletes': [{ ids: string[] }, { undone: string[]; pending: PendingDelete[] }]
   'vault:pendingDeletes': [void, PendingDelete[]]
   /** What disconnecting X: now would delay or lose (counted afresh); null when nothing, or when X: is not connected. */
   'vault:unmountCheck': [void, { warning: string | null }]

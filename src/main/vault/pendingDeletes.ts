@@ -143,6 +143,20 @@ export class PendingDeletes extends EventEmitter {
     return true
   }
 
+  /** Takes back every listed delete that has not been sent yet, with ONE update. Returns the ids undone, in order; unknown or sending ids are skipped. */
+  undoMany(ids: readonly string[]): string[] {
+    const undone: string[] = []
+    for (const id of ids) {
+      const e = this.entries.get(id)
+      if (!e || e.sending) continue
+      clearTimeout(e.timer)
+      this.entries.delete(id)
+      undone.push(id)
+    }
+    if (undone.length > 0) this.update()
+    return undone
+  }
+
   /** Every delete that waits or is being sent (the latter with `sending: true`). */
   list(): PendingDelete[] {
     return [...this.entries.values()].map((e) => (e.sending ? { ...e.d, sending: true } : { ...e.d }))

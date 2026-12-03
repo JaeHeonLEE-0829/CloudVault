@@ -300,6 +300,29 @@ describe('addMany', () => {
   })
 })
 
+describe('undoMany', () => {
+  it('takes back what is still waiting, skips what is being sent and unknown ids, with ONE update', async () => {
+    const { p, events } = make(vi.fn(() => new Promise<void>(() => {})))
+    const a = p.add({ path: 'a', name: 'a', isDir: false }, 1_000)
+    const [b, c] = p.addMany([{ path: 'b', name: 'b', isDir: false }, { path: 'c', name: 'c', isDir: false }])
+    await vi.advanceTimersByTimeAsync(1_000)
+    await settle()
+    const told = events.length
+    expect(p.list().find((d) => d.id === a.id)?.sending).toBe(true)
+    expect(p.undoMany([a.id, 'nope', b.id, c.id])).toEqual([b.id, c.id])
+    expect(p.list().map((d) => d.id)).toEqual([a.id])
+    await settle()
+    expect(events).toHaveLength(told + 1)
+    expect(events.at(-1)!.pending.map((d) => d.id)).toEqual([a.id])
+  })
+  it('sends no update when nothing could be taken back', async () => {
+    const { p, events } = make()
+    expect(p.undoMany(['x'])).toEqual([])
+    await settle()
+    expect(events).toHaveLength(0)
+  })
+})
+
 describe('coalesced updates', () => {
   it('tells N deletes that end in one tick with ONE event: the latest list and every outcome, in order', async () => {
     const { p, events } = make(vi.fn(async (d: PendingDelete) => { if (d.name === 'b') throw new Error('nope') }))

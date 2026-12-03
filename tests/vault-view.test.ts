@@ -7,6 +7,9 @@ import {
   changedFolders,
   deleteDialog,
   deleteFailedText,
+  deletedToastText,
+  undoCountdown,
+  undoneText,
   deleteNotes,
   manyDeleteDialog,
   needsConfirm,
@@ -130,6 +133,14 @@ describe('deleting', () => {
   it('says a delete is under way once it has been sent, and that an undo came too late', () => {
     expect(undoLine(pd({ sending: true }), 200_000)).toBe('‘옛 폴더’ 지우는 중…')
     expect(undoTooLateText('옛 폴더')).toBe('‘옛 폴더’ — 이미 지우기 시작해서 되돌릴 수 없습니다.')
+  })
+
+  it('words the undo toast', () => {
+    expect(deletedToastText(['a.jpg'])).toBe('‘a.jpg’을(를) 지웠습니다.')
+    expect(deletedToastText(['a', 'b', 'c'])).toBe('3개 항목을 지웠습니다.')
+    expect(undoCountdown(9)).toBe('9초 안에 되돌릴 수 있습니다')
+    expect(undoneText(3, 3)).toBe('되돌렸습니다.')
+    expect(undoneText(3, 1)).toBe('3개 중 1개를 되돌렸습니다. 나머지는 이미 지워졌습니다.')
   })
 
   it('says why a delete did not happen', () => {

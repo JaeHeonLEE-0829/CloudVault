@@ -1301,6 +1301,7 @@ function registerIpc(): void {
   })
   // A delete that is already being sent is not undone: the screen must not show it as taken back.
   handle('vault:undoDelete', (a) => ({ undone: pendingDeletes.undo(a?.id), pending: pendingDeletes.list() }))
+  handle('vault:undoDeletes', (a) => ({ undone: pendingDeletes.undoMany(Array.isArray(a?.ids) ? a.ids : []), pending: pendingDeletes.list() }))
   handle('vault:pendingDeletes', () => pendingDeletes.list())
 
   handle('trash:status', () => trashStatus(daemon.rc, settings.vaultRemote))

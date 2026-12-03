@@ -60,13 +60,16 @@ import {
   deleteDialog,
   deleteFailedText,
   deleteNotes,
+  deletedToastText,
   needsConfirm,
   shouldReload,
   undoLine,
   undoTooLateText,
+  undoneText,
   withoutPending,
   type DeleteInfo
 } from './vaultView'
+import UndoToast from './UndoToast'
 import TrashBrowser, { useTrashRestores } from './TrashBrowser'
 import { TRASH_BUTTON } from './trashView'
 
@@ -413,6 +416,16 @@ const NO_REASONS: Reasons = { changed: [], becameActive: false, focusRegained: f
 /** The pending deletes as last received from the main process, and when (epoch ms) they were received. */
 type Pending = { list: PendingDelete[]; at: number }
 
+/** The latest delete the user asked for (the ids that one call added), and the answer to its undo while that shows. */
+type LastDelete = { ids: string[]; names: string[]; result: string | null }
+
+/** Ctrl+Z must not take over the undo of a text box. */
+const isTextTarget = (t: EventTarget | null): boolean =>
+  t instanceof Element && t.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])') !== null
+
+/** How long the result of an undo stays on the toast. */
+const UNDO_RESULT_MS = 2000
+
 /** The delete the confirmation dialog asks about; `info` is already known for a file. */
 type Confirming = { entry: DirEntry; info?: DeleteInfo }
 
@@ -464,6 +477,9 @@ function Browser({
   // Whether deleted things go to the Drive trash, as the last `vault:deleteInfo` said (null: not asked yet).
   const [trash, setTrash] = useState<boolean | null>(null)
   const pendingVersion = useRef(0)
+  const knownPending = useRef<PendingDelete[]>([])
+  const [lastDelete, setLastDelete] = useState<LastDelete | null>(null)
+  const [undoingLast, setUndoingLast] = useState(false)
 
   // The picked rows, and what the toolbar, menu and keys opened.
   const [selection, setSelection] = useState<Selection>(NO_SELECTION)
@@ -602,8 +618,19 @@ function Browser({
 
   const applyPending = useCallback((list: PendingDelete[]): void => {
     pendingVersion.current++
+    knownPending.current = list
     setPending({ list, at: Date.now() })
   }, [])
+  // A delete this screen scheduled: what the call added to the list is the latest action (the toast and Ctrl+Z).
+  const scheduled = useCallback(
+    (list: PendingDelete[]): void => {
+      const before = new Set(knownPending.current.map((p) => p.id))
+      const added = list.filter((p) => !before.has(p.id))
+      applyPending(list)
+      if (added.length > 0) setLastDelete({ ids: added.map((p) => p.id), names: added.map((p) => p.name), result: null })
+    },
+    [applyPending]
+  )
   const addDeleteError = useCallback((text: string): void => setDeleteErrors((errors) => [...errors, text]), [])
 
   useEffect(() => {
@@ -744,7 +771,7 @@ function Browser({
       const info = await call('vault:deleteInfo', { path: entry.path, isDir: false })
       setTrash(info.trash)
       if (needsConfirm(false, info)) setConfirming({ entry, info })
-      else applyPending(await call('vault:delete', { path: entry.path, isDir: false, name: entry.name }))
+      else scheduled(await call('vault:delete', { path: entry.path, isDir: false, name: entry.name }))
     } catch (e) {
       addDeleteError(deleteFailedText({ name: entry.name, error: errorMessage(e) }))
     } finally {
@@ -770,6 +797,53 @@ function Browser({
       })
     }
   }
+
+  // What of the latest delete can still be taken back: waiting, not being sent.
+  const undoableIds = (list: readonly PendingDelete[], last: LastDelete | null): string[] =>
+    last === null || last.result !== null ? [] : list.filter((p) => !p.sending && last.ids.includes(p.id)).map((p) => p.id)
+  const undoable = undoableIds(pending.list, lastDelete)
+
+  // Takes back the whole latest delete (the toast button and Ctrl+Z).
+  const undoLast = async (): Promise<void> => {
+    const last = lastDelete
+    const ids = undoableIds(knownPending.current, last)
+    if (last === null || ids.length === 0 || undoingLast) return
+    setDeleteErrors([])
+    setUndoingLast(true)
+    try {
+      const r = await call('vault:undoDeletes', { ids })
+      applyPending(r.pending)
+      if (alive.current) setLastDelete((l) => (l === last ? { ...last, result: undoneText(last.ids.length, r.undone.length) } : l))
+    } catch (e) {
+      addDeleteError(errorMessage(e))
+    } finally {
+      if (alive.current) setUndoingLast(false)
+    }
+  }
+  const undoLastRef = useRef(undoLast)
+  undoLastRef.current = undoLast
+  const toastShown = useRef(false)
+  toastShown.current = active && !hidden && undoable.length > 0
+
+  // The result of an undo stays 2 s, then the toast closes.
+  const answered = lastDelete?.result != null
+  useEffect(() => {
+    if (!answered) return
+    const t = setTimeout(() => setLastDelete(null), UNDO_RESULT_MS)
+    return () => clearTimeout(t)
+  }, [answered, lastDelete])
+
+  // Ctrl+Z while the vault screen is shown: no dialog open, and not in a text box.
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent): void => {
+      if (!e.ctrlKey || e.shiftKey || e.altKey || e.metaKey || e.key.toLowerCase() !== 'z') return
+      if (!toastShown.current || document.querySelector('dialog[open]') !== null || isTextTarget(e.target)) return
+      e.preventDefault()
+      void undoLastRef.current()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
 
   const crumbs = path === '' ? [] : path.split('/').filter(Boolean)
   const downloading = download?.phase === 'busy'
@@ -1271,6 +1345,17 @@ function Browser({
           </div>
         )}
 
+        {active && lastDelete !== null && (lastDelete.result !== null || undoable.length > 0) && (
+          <UndoToast
+            text={deletedToastText(lastDelete.names)}
+            commitAt={Math.max(0, ...pending.list.filter((p) => undoable.includes(p.id)).map((p) => p.commitAt))}
+            receivedAt={pending.at}
+            result={lastDelete.result}
+            busy={undoingLast}
+            onUndo={() => void undoLast()}
+          />
+        )}
+
         {pending.list.length > 0 && (
           <PendingDeletes
             pending={pending}
@@ -1363,7 +1448,7 @@ function Browser({
           items={manyDelete.items}
           trash={manyDelete.trash}
           megaConnected={megaConnected}
-          onScheduled={applyPending}
+          onScheduled={scheduled}
           onClose={() => setManyDelete(null)}
         />
       )}
@@ -1374,7 +1459,7 @@ function Browser({
           known={confirming.info}
           megaConnected={megaConnected}
           onInfo={(info) => setTrash(info.trash)}
-          onScheduled={applyPending}
+          onScheduled={scheduled}
           onClose={() => setConfirming(null)}
         />
       )}

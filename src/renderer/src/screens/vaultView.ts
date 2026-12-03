@@ -85,6 +85,20 @@ export function undoTooLateText(name: string): string {
   return `‘${name}’ — 이미 지우기 시작해서 되돌릴 수 없습니다.`
 }
 
+/** The undo toast: what was deleted. */
+export function deletedToastText(names: string[]): string {
+  return names.length === 1 ? `‘${names[0]}’을(를) 지웠습니다.` : `${formatCount(names.length)}개 항목을 지웠습니다.`
+}
+
+export function undoCountdown(seconds: number): string {
+  return `${seconds}초 안에 되돌릴 수 있습니다`
+}
+
+/** The toast after an undo: how much of the action could be taken back. */
+export function undoneText(total: number, undone: number): string {
+  return undone >= total ? '되돌렸습니다.' : `${formatCount(total)}개 중 ${formatCount(undone)}개를 되돌렸습니다. 나머지는 이미 지워졌습니다.`
+}
+
 export function deleteFailedText(o: { name: string; error?: string }): string {
   return o.error ? `‘${o.name}’을 지우지 못했습니다: ${o.error}` : `‘${o.name}’을 지우지 못했습니다.`
 }
