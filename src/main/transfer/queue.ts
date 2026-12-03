@@ -19,7 +19,7 @@ import { rcloneIdentity } from '../rclone/job'
 import { FULL_MESSAGE, LaneBlocks, blockerOf, type Blocker } from './blocks'
 import { applyBwLimit } from './bwlimit'
 import { failedCount, notSending, plan, type Run } from './counting'
-import { pairKey } from './names'
+import { formBatches } from './batches'
 import { route, statItem, type Routed } from './route'
 import { scanBatch, type ContentChecker, type ScanResult } from './scan'
 import { sendRouted } from './send'
@@ -293,40 +293,9 @@ export class TransferQueue extends EventEmitter {
     clearTimeout(timer)
   }
 
-  /**
-   * One batch per drop, except that picks whose names pair (pairKey) go into separate batches: within one
-   * batch they would be sent to the same receiving path.
-   */
+  /** Batches are formed by formBatches (one per drop, paired names apart); this queues them. */
   private enqueue(direction: TransferDirection, sources: string[], target: string, nameOf: (p: string) => string): TransferBatch[] {
-    const parts: { sources: string[]; names: Set<string> }[] = []
-    for (const source of sources) {
-      const key = pairKey(nameOf(source))
-      let part = parts.find((p) => !p.names.has(key))
-      if (!part) parts.push((part = { sources: [], names: new Set() }))
-      part.sources.push(source)
-      part.names.add(key)
-    }
-    const createdAt = Date.now()
-    const batches = parts.map(
-      ({ sources }): TransferBatch => ({
-        id: randomUUID(),
-        direction,
-        sources,
-        target,
-        name: sources.length === 1 ? nameOf(sources[0]) : `${nameOf(sources[0])} 외 ${sources.length - 1}개`,
-        status: 'waiting',
-        plannedFiles: 0,
-        plannedBytes: 0,
-        doneFiles: 0,
-        doneBytes: 0,
-        skipped: 0,
-        failed: 0,
-        failedNames: [],
-        speed: 0,
-        eta: null,
-        createdAt
-      })
-    )
+    const batches = formBatches(direction, sources, target, nameOf, Date.now(), randomUUID)
     this.state.batches.push(...batches)
     this.changed()
     this.wakeLanes()

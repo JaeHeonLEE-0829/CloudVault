@@ -31,6 +31,7 @@ import { cryptcheckChecker } from './transfer/scan'
 import { applyBwLimit } from './transfer/bwlimit'
 import { loginNotice, needsAwake, newlyNeedsLogin, noticeText } from './transfer/notice'
 import { isVaultPath } from './transfer/paths'
+import { checkLocalPaths, QUITTING } from './transfer/batches'
 import { XDriveWatcher } from './vault/xdrive'
 import {
   cacheDirs,
@@ -919,8 +920,10 @@ function registerIpc(): void {
 
   handle('transfer:get', () => transferQueue.state)
   handle('transfer:enqueueUpload', (a) => {
+    if (quitting) throw new Error(QUITTING)
+    const checkedPaths = checkLocalPaths(a?.localPaths)
     if (!isVaultPath(a?.vaultFolder)) throw new Error(BAD_VAULT_PATH)
-    transferQueue.enqueueUpload(a.localPaths, a.vaultFolder)
+    transferQueue.enqueueUpload(checkedPaths, a.vaultFolder)
     return transferQueue.state
   })
   handle('transfer:enqueueDownload', async (a) => {
