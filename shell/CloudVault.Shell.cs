@@ -18,7 +18,7 @@
 // C# 5 only (csc.exe of .NET Framework 4).
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
+using System.ComponentModel;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -113,7 +113,7 @@ namespace CloudVault.Shell
                     throw new InvalidOperationException("설치 정보를 찾지 못했습니다. CloudVault 를 다시 설치해 주세요.");
                 if (!File.Exists(exe))
                     throw new FileNotFoundException("CloudVault.exe 를 찾지 못했습니다. CloudVault 를 다시 설치해 주세요.");
-                Start(exe, args, UploadRequest.WriteList(inbox, paths));
+                UploadRequest.Start(exe, args, UploadRequest.WriteList(inbox, paths));
             }
             catch (Exception e)
             {
@@ -136,24 +136,14 @@ namespace CloudVault.Shell
                 args = settings == null ? null : settings.GetValue("Args") as string;
             }
         }
-
-        // One process per request, started directly (not through the shell) in the exe's folder, with Explorer's
-        // environment as it is. Its handle is closed at once: nothing waits for CloudVault.
-        void Start(string exe, string args, string listFile)
-        {
-            ProcessStartInfo start = new ProcessStartInfo(exe, UploadRequest.Arguments(args, listFile));
-            start.UseShellExecute = false;
-            start.WorkingDirectory = Path.GetDirectoryName(exe);
-            using (Process.Start(start))
-            {
-            }
-        }
     }
 
     // What the handler hands to the app: the list file (format v1) and the arguments CloudVault.exe is started with.
     public static class UploadRequest
     {
-        // Every path of the selection, in order, from the CF_HDROP that Explorer hands to Drop.
+        // Every path of the selection, in order, from the CF_HDROP that Explorer hands to Drop. The block is copied out
+        // once and walked in one pass: DragQueryFileW per index walks the list from its start each time, which takes
+        // seconds for thousands of items on Explorer's thread. A malformed block cannot make it read past its end.
         public static List<string> ReadPaths(IDataObject data)
         {
             FORMATETC format = new FORMATETC();
@@ -166,21 +156,69 @@ namespace CloudVault.Shell
             data.GetData(ref format, out medium);
             try
             {
-                List<string> paths = new List<string>();
-                uint count = NativeMethods.DragQueryFile(medium.unionmember, 0xFFFFFFFF, null, 0);
-                for (uint i = 0; i < count; i++)
-                {
-                    uint length = NativeMethods.DragQueryFile(medium.unionmember, i, null, 0);
-                    StringBuilder path = new StringBuilder((int)length + 1);
-                    NativeMethods.DragQueryFile(medium.unionmember, i, path, length + 1);
-                    paths.Add(path.ToString());
-                }
-                return paths;
+                // Anything but an HGLOBAL is no CF_HDROP: no paths.
+                if (medium.tymed != TYMED.TYMED_HGLOBAL) return new List<string>();
+                // DROPFILES, 20 bytes: pFiles (DWORD) at 0, pt (POINT) at 4, fNC (BOOL) at 12, fWide (BOOL) at 16.
+                byte[] block = CopyBlock(medium.unionmember);
+                if (block.Length < 20) return new List<string>();
+                if (BitConverter.ToInt32(block, 16) == 0) return ReadAnsiPaths(medium.unionmember);
+                return ParseWidePaths(block, BitConverter.ToInt32(block, 0));
             }
             finally
             {
                 NativeMethods.ReleaseStgMedium(ref medium);
             }
+        }
+
+        // The whole block (GlobalSize bytes), copied while it is locked.
+        static byte[] CopyBlock(IntPtr handle)
+        {
+            IntPtr start = NativeMethods.GlobalLock(handle);
+            if (start == IntPtr.Zero) return new byte[0];
+            try
+            {
+                byte[] block = new byte[checked((int)NativeMethods.GlobalSize(handle).ToUInt64())];
+                Marshal.Copy(start, block, 0, block.Length);
+                return block;
+            }
+            finally
+            {
+                NativeMethods.GlobalUnlock(handle);
+            }
+        }
+
+        // The NUL-terminated UTF-16 names from offset pFiles, up to the empty name. Stops at the end of the block: a name
+        // whose NUL is not inside the block is left out.
+        static List<string> ParseWidePaths(byte[] block, int pFiles)
+        {
+            List<string> paths = new List<string>();
+            if (pFiles < 20 || pFiles > block.Length) return paths;
+            char[] text = new char[(block.Length - pFiles) / 2];
+            Buffer.BlockCopy(block, pFiles, text, 0, text.Length * 2);
+            int start = 0;
+            for (int i = 0; i < text.Length; i++)
+            {
+                if (text[i] != '\0') continue;
+                if (i == start) break; // the empty name ends the list
+                paths.Add(new string(text, start, i - start));
+                start = i + 1;
+            }
+            return paths;
+        }
+
+        // An ANSI CF_HDROP (fWide 0; Explorer does not make them): DragQueryFileW converts each name.
+        static List<string> ReadAnsiPaths(IntPtr drop)
+        {
+            List<string> paths = new List<string>();
+            uint count = NativeMethods.DragQueryFile(drop, 0xFFFFFFFF, null, 0);
+            for (uint i = 0; i < count; i++)
+            {
+                uint length = NativeMethods.DragQueryFile(drop, i, null, 0);
+                StringBuilder path = new StringBuilder((int)length + 1);
+                NativeMethods.DragQueryFile(drop, i, path, length + 1);
+                paths.Add(path.ToString());
+            }
+            return paths;
         }
 
         // Writes a new list file in the inbox (made if missing) and returns its full path: yyyyMMdd-HHmmss-<8 hex>.txt in
@@ -203,6 +241,25 @@ namespace CloudVault.Shell
                 }
             }
             return file;
+        }
+
+        // One process per request: CreateProcessW runs the exe with CommandLine(...) in the exe's folder, with this
+        // process's environment as it is, and lets it inherit no handle. The handler also runs in other apps' file
+        // dialogs; an app started with redirected standard streams holds inheritable pipe handles, and a long-lived
+        // CloudVault holding them would leave that app's parent waiting for ever. The handles CreateProcessW returns
+        // are closed at once: nothing waits for CloudVault.
+        public static void Start(string exe, string args, string listFile)
+        {
+            STARTUPINFO startup = new STARTUPINFO();
+            startup.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+            // CreateProcessW may write to the command line: a buffer, not a string.
+            StringBuilder commandLine = new StringBuilder(CommandLine(exe, args, listFile));
+            PROCESS_INFORMATION process;
+            if (!NativeMethods.CreateProcess(exe, commandLine, IntPtr.Zero, IntPtr.Zero, false, 0, IntPtr.Zero,
+                    Path.GetDirectoryName(exe), ref startup, out process))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            NativeMethods.CloseHandle(process.hThread);
+            NativeMethods.CloseHandle(process.hProcess);
         }
 
         // What CloudVault.exe is started with besides its own path: <args> --upload-list "<list file>", or only the switch
@@ -302,7 +359,63 @@ namespace CloudVault.Shell
         [DllImport("ole32.dll")]
         internal static extern void ReleaseStgMedium(ref STGMEDIUM pmedium);
 
+        [DllImport("kernel32.dll")]
+        internal static extern IntPtr GlobalLock(IntPtr hMem);
+
+        [DllImport("kernel32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool GlobalUnlock(IntPtr hMem);
+
+        [DllImport("kernel32.dll")]
+        internal static extern UIntPtr GlobalSize(IntPtr hMem);
+
         [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "MessageBoxW")]
         internal static extern int MessageBox(IntPtr hWnd, string lpText, string lpCaption, uint uType);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "CreateProcessW")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool CreateProcess(string lpApplicationName, StringBuilder lpCommandLine,
+            IntPtr lpProcessAttributes, IntPtr lpThreadAttributes, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandles,
+            uint dwCreationFlags, IntPtr lpEnvironment, string lpCurrentDirectory, [In] ref STARTUPINFO lpStartupInfo,
+            out PROCESS_INFORMATION lpProcessInformation);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool CloseHandle(IntPtr hObject);
     }
+
+// The native side fills or reads these fields; C# never assigns most of them.
+#pragma warning disable 0649
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct STARTUPINFO
+    {
+        public int cb;
+        public IntPtr lpReserved;
+        public IntPtr lpDesktop;
+        public IntPtr lpTitle;
+        public int dwX;
+        public int dwY;
+        public int dwXSize;
+        public int dwYSize;
+        public int dwXCountChars;
+        public int dwYCountChars;
+        public int dwFillAttribute;
+        public int dwFlags;
+        public short wShowWindow;
+        public short cbReserved2;
+        public IntPtr lpReserved2;
+        public IntPtr hStdInput;
+        public IntPtr hStdOutput;
+        public IntPtr hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct PROCESS_INFORMATION
+    {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public int dwProcessId;
+        public int dwThreadId;
+    }
+#pragma warning restore 0649
 }

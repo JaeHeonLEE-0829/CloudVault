@@ -2,14 +2,20 @@
 // stdout as UTF-8. Never installed, never registered. C# 5 (csc.exe of .NET Framework 4).
 //   write-list <inbox> <paths file> [times]    UploadRequest.WriteList, prints each list file
 //   command-line <exe> <args> <list file>      UploadRequest.CommandLine, then UploadRequest.Arguments
-//   read-drop <paths file>                     UploadRequest.ReadPaths on a CF_HDROP made of the paths
+//   read-drop <paths file> [ansi]              UploadRequest.ReadPaths on a CF_HDROP made of the paths (wide or ANSI)
+//   time-read-drop <paths file>                the same, timed in this process: count, same (as the input), ms
 //   failure-text <utc time> <count> <message>  UploadFailure.LogLine, then UploadFailure.Message (an IOException)
 //   log-path [inbox]                           UploadFailure.LogPathFor (no inbox: null)
 //   static-fields <dll> <class>                static fields of the class, and static non-constant fields of the DLL
 //   contract <dll> <class>                     GUID, assembly name and version, COM visibility, IDropTarget
+//   start-child <report file> <list file>      holds an inheritable handle to <report file>.marker and starts this exe
+//                                              through UploadRequest.Start; prints the command line and the marker
+//   child <report file> <handle> --upload-list <list file>
+//                                              (started by start-child) writes what it got to <report file>
 // A paths file is UTF-8 with one path per line.
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
@@ -31,7 +37,13 @@ static class ShellHarness
             if (command == "command-line")
                 return Print(UploadRequest.CommandLine(args[1], args[2], args[3]) + "\n" + UploadRequest.Arguments(args[2], args[3]));
             if (command == "read-drop")
-                return Print(string.Join("\n", UploadRequest.ReadPaths(new FakeDrop(ReadLines(args[1])))));
+                return Print(string.Join("\n", UploadRequest.ReadPaths(new FakeDrop(ReadLines(args[1]), !(args.Length > 2 && args[2] == "ansi")))));
+            if (command == "time-read-drop")
+                return Print(TimeReadDrop(args[1]));
+            if (command == "start-child")
+                return Print(StartChild(args[1], args[2]));
+            if (command == "child")
+                return Child(args);
             if (command == "failure-text")
                 return Print(FailureText(args[1], args[2], args[3]));
             if (command == "log-path")
@@ -72,6 +84,50 @@ static class ShellHarness
         for (int i = 0; i < times; i++) lists.Add(UploadRequest.WriteList(inbox, paths));
         return string.Join("\n", lists);
     }
+
+    static string TimeReadDrop(string pathsFile)
+    {
+        string[] paths = ReadLines(pathsFile);
+        FakeDrop drop = new FakeDrop(paths, true);
+        Stopwatch watch = Stopwatch.StartNew();
+        List<string> read = UploadRequest.ReadPaths(drop);
+        watch.Stop();
+        bool same = read.Count == paths.Length;
+        for (int i = 0; same && i < paths.Length; i++) same = read[i] == paths[i];
+        return "count=" + read.Count + "\nsame=" + same + "\nms=" + watch.ElapsedMilliseconds;
+    }
+
+    static string StartChild(string report, string listFile)
+    {
+        string self = Assembly.GetExecutingAssembly().Location;
+        // FileShare.Inheritable: the handle is made inheritable, as a host app's redirected pipes are.
+        using (FileStream marker = new FileStream(report + ".marker", FileMode.Create, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Inheritable))
+        {
+            string handle = marker.SafeFileHandle.DangerousGetHandle().ToInt64().ToString(CultureInfo.InvariantCulture);
+            string args = "child \"" + report + "\" " + handle;
+            UploadRequest.Start(self, args, listFile);
+            return UploadRequest.CommandLine(self, args, listFile) + "\n" + marker.Name;
+        }
+    }
+
+    static int Child(string[] args)
+    {
+        string report = args[1];
+        // The marker's path if the parent's handle value is a handle to it in this process too, else nothing.
+        StringBuilder handlePath = new StringBuilder(1024);
+        uint length = GetFinalPathNameByHandleW(new IntPtr(long.Parse(args[2], CultureInfo.InvariantCulture)), handlePath, (uint)handlePath.Capacity, 0);
+        string text = "commandLine=" + Environment.CommandLine
+            + "\ndirectory=" + Environment.CurrentDirectory
+            + "\nswitch=" + args[3]
+            + "\nlistFile=" + args[4]
+            + "\nhandlePath=" + (length == 0 ? "" : handlePath.ToString());
+        File.WriteAllText(report + ".tmp", text, new UTF8Encoding(false));
+        File.Move(report + ".tmp", report);
+        return 0;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    static extern uint GetFinalPathNameByHandleW(IntPtr file, StringBuilder path, uint size, uint flags);
 
     static string FailureText(string time, string count, string message)
     {
@@ -115,29 +171,30 @@ static class ShellHarness
     }
 }
 
-// Hands out its paths as CF_HDROP (a DROPFILES header and the wide names), the way Explorer's selection does.
+// Hands out its paths as CF_HDROP (a DROPFILES header and the names, NUL after each and after the last), the way
+// Explorer's selection does: wide names, or ANSI ones (system code page) for the fallback.
 sealed class FakeDrop : IDataObject
 {
-    readonly IList<string> paths;
+    readonly byte[] block;
 
-    public FakeDrop(IList<string> paths)
+    public FakeDrop(IList<string> paths, bool wide)
     {
-        this.paths = paths;
+        StringBuilder names = new StringBuilder();
+        foreach (string path in paths) names.Append(path).Append('\0');
+        names.Append('\0');
+        byte[] text = wide ? Encoding.Unicode.GetBytes(names.ToString()) : Encoding.Default.GetBytes(names.ToString());
+        block = new byte[20 + text.Length];
+        BitConverter.GetBytes(20).CopyTo(block, 0); // DROPFILES.pFiles: the names follow the 20-byte header
+        BitConverter.GetBytes(wide ? 1 : 0).CopyTo(block, 16); // DROPFILES.fWide
+        text.CopyTo(block, 20);
     }
 
     public void GetData(ref FORMATETC format, out STGMEDIUM medium)
     {
         if (format.cfFormat != 15 || (format.tymed & TYMED.TYMED_HGLOBAL) == 0)
             throw new COMException("only CF_HDROP in an HGLOBAL", unchecked((int)0x80040064)); // DV_E_FORMATETC
-        StringBuilder names = new StringBuilder();
-        foreach (string path in paths) names.Append(path).Append('\0');
-        names.Append('\0');
-        byte[] bytes = Encoding.Unicode.GetBytes(names.ToString());
-        IntPtr handle = GlobalAlloc(0x0042, new UIntPtr((uint)(20 + bytes.Length))); // GHND: movable, zeroed
-        IntPtr data = GlobalLock(handle);
-        Marshal.WriteInt32(data, 0, 20); // DROPFILES.pFiles: the names follow the 20-byte header
-        Marshal.WriteInt32(data, 16, 1); // DROPFILES.fWide
-        Marshal.Copy(bytes, 0, IntPtr.Add(data, 20), bytes.Length);
+        IntPtr handle = GlobalAlloc(0x0042, new UIntPtr((uint)block.Length)); // GHND: movable, zeroed
+        Marshal.Copy(block, 0, GlobalLock(handle), block.Length);
         GlobalUnlock(handle);
         medium = new STGMEDIUM();
         medium.tymed = TYMED.TYMED_HGLOBAL;

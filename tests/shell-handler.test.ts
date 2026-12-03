@@ -220,3 +220,46 @@ it.skipIf(noCsc)(
   },
   60_000
 )
+
+it.skipIf(noCsc)(
+  'Drop reads a 10,000-item CF_HDROP of 200-character paths in under 200 ms',
+  () => {
+    const paths = Array.from(
+      { length: 10000 },
+      (_, i) => `C:\\자료\\${'가나다라마바사아자차'.repeat(19)}\\${String(i).padStart(5, '0')}.txt`
+    )
+    expect(paths[0]).toHaveLength(206)
+    // Timed inside the harness: ReadPaths alone, from GetData to the list.
+    const timed = fields(shell('time-read-drop', pathsFile('timed.txt', paths)))
+    expect({ count: timed.count, same: timed.same }).toEqual({ count: '10000', same: 'True' })
+    expect(Number(timed.ms)).toBeLessThan(200)
+  },
+  60_000
+)
+
+it.skipIf(noCsc)('Drop still reads an ANSI CF_HDROP', () => {
+  const paths = ['C:\\docs\\a b.txt', '\\\\server\\share\\c', 'D:\\x']
+  expect(shell('read-drop', pathsFile('ansi.txt', paths), 'ansi').split('\n')).toEqual(paths)
+})
+
+it.skipIf(noCsc)(
+  'Start runs the exe in its folder with the command line and lets it inherit no handle',
+  async () => {
+    // The harness holds an inheritable handle to a marker file and starts itself through UploadRequest.Start; the
+    // child reports what it got. A child that inherited handles would keep e.g. a file dialog host's pipes open.
+    const report = path.join(tmp, 'child report.txt')
+    const listFile = path.join(tmp, '목록 폴더', 'l.txt')
+    const [commandLine, marker] = shell('start-child', report, listFile).split('\n')
+    expect(marker).toBe(`${report}.marker`)
+    const deadline = Date.now() + 20_000
+    while (!existsSync(report) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(fields(readFileSync(report, 'utf8'))).toEqual({
+      commandLine,
+      directory: path.dirname(harness),
+      switch: '--upload-list',
+      listFile,
+      handlePath: ''
+    })
+  },
+  30_000
+)
