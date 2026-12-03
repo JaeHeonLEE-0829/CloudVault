@@ -475,6 +475,18 @@ export type Api = {
   /** Schedules the delete; returns what is pending. */
   'vault:delete': [{ path: string; isDir: boolean; name: string }, PendingDelete[]]
   /** `undone` false: it was already being sent, or is not there. */
+  /** Makes a folder `name` directly in `parent` of the vault screen; its new path. */
+  'vault:newFolder': [{ parent: string; name: string }, { path: string }]
+  /** Renames one item in place; its new path. */
+  'vault:rename': [{ path: string; isDir: boolean; newName: string }, { path: string }]
+  /** Moves items (all of one folder) into `target` ('' is the top); nothing moves unless every one can. */
+  'vault:move': [{ items: VaultItem[]; target: string }, MoveResult]
+  /** The folders directly in a vault folder, for one move window (`dialog`) with its own fresh fs string. */
+  'vault:listFolders': [{ dialog: string; path: string }, DirEntry[]]
+  /** Whether deleting these goes to the Drive trash; throws why they can not all be deleted. */
+  'vault:deleteCheck': [{ items: VaultItem[] }, { trash: boolean }]
+  /** Schedules the delete of every item (all or none); returns what is pending. */
+  'vault:deleteMany': [{ items: VaultItem[] }, PendingDelete[]]
   'vault:undoDelete': [{ id: string }, { undone: boolean; pending: PendingDelete[] }]
   'vault:pendingDeletes': [void, PendingDelete[]]
   /** What disconnecting X: now would delay or lose (counted afresh); null when nothing, or when X: is not connected. */

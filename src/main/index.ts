@@ -18,14 +18,17 @@ import { appendFileSync, mkdirSync, readdirSync, readFileSync, statfsSync, write
 import path from 'node:path'
 import { RcloneDaemon } from './rclone/daemon'
 import { sleep } from './rclone/client'
-import { freshVaultFs, freshVaultTopFs, joinFs } from './rclone/commands'
+import { freshVaultFs, freshVaultTopFs, joinFs, vaultTopFs, type FreshVault } from './rclone/commands'
 import { classifyError, isTransient, MigrationQueue, type FastRunner } from './migration/queue'
 import { BIG_FILE_MIN, runFast } from './migration/fast'
 import { MegaCmd } from './megacmd'
 import { Verifier } from './verify/report'
 import * as setup from './setup'
 import * as vault from './vault/mount'
-import { checkFolderName, makeVaultFolder } from './vault/mkdir'
+import originalFs from 'original-fs'
+import { checkFolderName, makeBrowserFolder, makeVaultFolder } from './vault/mkdir'
+import { manyDeleteProblems, notDeletedText, placeRefusal, vaultItemsOf, type ChangeContext } from './vault/changeRules'
+import { moveVaultItems, renameVaultItem, type MoveDeps } from './vault/move'
 import { evaluate, LocalBackup, nextMorning, recordQuota, warningText, daysUntil } from './subscription'
 import { TransferQueue } from './transfer/queue'
 import { cryptcheckChecker } from './transfer/scan'
@@ -357,6 +360,7 @@ const QUIET_CHANNELS: readonly string[] = [
   'upload:size',
   'window:autoShow',
   'vault:pendingDeletes',
+  'vault:listFolders',
   'vault:unmountCheck',
   'trash:status',
   'trash:recent',
@@ -581,6 +585,45 @@ const deleteContext = (): DeleteContext => ({
   xdrive: { mounted: xdrive.state.mounted, queued: xdrive.queuedPaths(), leftover: xdrive.leftover() },
   restoring: restorer.runningPath()
 })
+
+/** What a rename, move, new folder or many-delete is checked against: the delete rules plus what is pending. */
+const changeContext = (): ChangeContext => ({ ...deleteContext(), pendingDeletes: pendingDeletes.list() })
+
+/**
+ * The one top-of-vault string a rename, a move or a new folder names both sides by (spec 2.1): one rclone has not seen
+ * before. null when the vault is not a crypt over a Drive folder (or anything fails): the plain string, as folderFs.
+ */
+async function freshVault(): Promise<FreshVault | null> {
+  try {
+    const src = await trashSource(daemon.rc, settings.vaultRemote)
+    const fresh: FreshVault = { driveRemote: src.driveRemote, vaultFolder: src.vaultFolder, nonce: freshNonce() }
+    // Checked once here: a config the builder refuses keeps the plain string.
+    vaultTopFs(settings.vaultRemote, fresh)
+    return fresh
+  } catch {
+    return null
+  }
+}
+
+/** What rename and move share; `drive` only while X: is this app's mount (Ruling 13). */
+async function moveDeps(): Promise<MoveDeps> {
+  const mounted = await vault.isMounted(daemon.rc, settings.mountPoint)
+  return {
+    rc: daemon.rc,
+    vaultRemote: settings.vaultRemote,
+    fresh: await freshVault(),
+    protectedRemotes: await protectedNow(),
+    drive: mounted
+      ? { letter: driveLetter(settings.mountPoint), rename: (a, b) => originalFs.promises.rename(a, b) }
+      : undefined
+  }
+}
+
+/** The move window's own top-of-vault string (one window at a time); a new id makes a new one. */
+let browserDialog: { id: string; top: Promise<string> } | undefined
+
+/** The last piece of a vault path. */
+const lastPiece = (p: string): string => p.slice(p.lastIndexOf('/') + 1)
 
 /** What a restore from the Drive trash is checked against (spec 4.3). That another one runs is the restorer's own rule. */
 const restoreContext = (): RestoreContext => ({
@@ -1091,6 +1134,80 @@ function registerIpc(): void {
     return pendingDeletes.list()
   })
   // A delete that is already being sent is not undone: the screen must not show it as taken back.
+  handle('vault:newFolder', async (a) => {
+    if (quitting) throw new Error(QUITTING)
+    if (!isVaultPath(a?.parent)) throw new Error(BAD_VAULT_PATH)
+    const refused = placeRefusal(a.parent, changeContext(), 'mkdir')
+    if (refused !== null) throw new Error(refused)
+    const name = checkFolderName(a?.name)
+    let r: { path: string }
+    try {
+      r = await makeBrowserFolder({
+        rc: daemon.rc,
+        fs: vaultTopFs(settings.vaultRemote, await freshVault()),
+        parent: a.parent,
+        name,
+        protectedRemotes: await protectedNow()
+      })
+    } catch (e: any) {
+      const why = String(e?.message ?? e)
+      // The same-name refusal is already the text for the screen.
+      throw new Error(why.startsWith('같은 이름이 이미 있습니다: ') ? why : mkdirFailed(why))
+    }
+    appLog(`보관함 새 폴더: ${r.path}`)
+    await vault.forget(daemon.rc, settings.vaultRemote, a.parent).catch(() => undefined)
+    return r
+  })
+  handle('vault:rename', async (a) => {
+    if (quitting) throw new Error(QUITTING)
+    if (!isVaultPath(a?.path) || a.path === '' || typeof a?.newName !== 'string') throw new Error(BAD_VAULT_PATH)
+    const r = await renameVaultItem({
+      ...(await moveDeps()),
+      path: a.path,
+      isDir: a.isDir === true,
+      newName: a.newName,
+      ctx: changeContext()
+    })
+    appLog(`보관함 이름 바꿈: ${a.path} → ${a.newName}`)
+    return r
+  })
+  handle('vault:move', async (a) => {
+    if (quitting) throw new Error(QUITTING)
+    const items = vaultItemsOf(a?.items)
+    if (!isVaultPath(a?.target)) throw new Error(BAD_VAULT_PATH)
+    const r = await moveVaultItems({ ...(await moveDeps()), paths: items.map((i) => i.path), target: a.target, ctx: changeContext() })
+    appLog(`보관함 옮김: ${r.moved}개 → ${a.target === '' ? '(맨 위)' : a.target}${r.moved < r.total ? `, ${r.total - r.moved}개에서 멈춤` : ''}`)
+    return r
+  })
+  handle('vault:listFolders', async (a) => {
+    if (!booted) throw new Error(PREPARING)
+    if (typeof a?.dialog !== 'string' || a.dialog === '' || a.dialog.length > 64) throw new Error(BAD_VAULT_PATH)
+    if (!isVaultPath(a?.path)) throw new Error(BAD_VAULT_PATH)
+    if (browserDialog?.id !== a.dialog) {
+      browserDialog = { id: a.dialog, top: freshVault().then((f) => vaultTopFs(settings.vaultRemote, f)) }
+    }
+    try {
+      return await vault.listFs(daemon.rc, await browserDialog.top, a.path, true)
+    } catch (e: any) {
+      throw new Error(listFailed(String(e?.message ?? e)))
+    }
+  })
+  handle('vault:deleteCheck', async (a) => {
+    const items = vaultItemsOf(a?.items)
+    const problems = manyDeleteProblems(items, changeContext())
+    if (problems.length > 0) throw new Error(notDeletedText(problems))
+    return { trash: await usesTrash(daemon.rc, settings.driveRemote) }
+  })
+  handle('vault:deleteMany', (a) => {
+    if (quitting) throw new Error(QUITTING)
+    const items = vaultItemsOf(a?.items)
+    // Checked again: the window may have been open a while.
+    const problems = manyDeleteProblems(items, changeContext())
+    if (problems.length > 0) throw new Error(notDeletedText(problems))
+    for (const i of items) pendingDeletes.add({ path: i.path, name: lastPiece(i.path), isDir: i.isDir })
+    appLog(`보관함 여러 개 삭제 예정: ${items.length}개`)
+    return pendingDeletes.list()
+  })
   handle('vault:undoDelete', (a) => ({ undone: pendingDeletes.undo(a?.id), pending: pendingDeletes.list() }))
   handle('vault:pendingDeletes', () => pendingDeletes.list())
 
