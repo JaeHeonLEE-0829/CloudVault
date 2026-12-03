@@ -53,16 +53,18 @@ export class PendingDeletes extends EventEmitter {
   }
 
   /** Schedules the delete. Throws when the path overlaps one that is already pending. */
-  add(o: { path: string; name: string; isDir: boolean }): PendingDelete {
-    return this.addMany([o])[0]
+  add(o: { path: string; name: string; isDir: boolean }, delayMs?: number): PendingDelete {
+    return this.addMany([o], delayMs)[0]
   }
 
   /**
    * Schedules all the deletes at once (one commitAt, one update). Throws, and adds nothing, when any path overlaps one
    * that is already pending, or when one item lies inside another of the batch. Paths that are not exactly equal are
    * kept apart even when they differ only in letter case; an exact duplicate counts once.
+   * `callDelayMs` is the wait of this call (default: the constructor's).
    */
-  addMany(items: { path: string; name: string; isDir: boolean }[]): PendingDelete[] {
+  addMany(items: { path: string; name: string; isDir: boolean }[], callDelayMs?: number): PendingDelete[] {
+    const delayMs = callDelayMs ?? this.delayMs
     const batch = new Map<string, { path: string; name: string; isDir: boolean }>()
     for (const o of items) if (!batch.has(o.path)) batch.set(o.path, o)
     for (const path of batch.keys()) {
@@ -73,14 +75,14 @@ export class PendingDeletes extends EventEmitter {
       const pending = [...this.entries.values()]
       for (const path of batch.keys()) if (pending.some((e) => overlaps(e.d.path, path))) throw new Error(ALREADY_PENDING)
     }
-    const commitAt = this.now() + this.delayMs
+    const commitAt = this.now() + delayMs
     const added: PendingDelete[] = []
     for (const o of batch.values()) {
       const d: PendingDelete = { id: randomUUID(), path: o.path, name: o.name, isDir: o.isDir, commitAt }
       const entry: Entry = { d, sending: false }
       // Asked for while held (not expected: the quit question is open): it waits for the release like the others.
-      if (this.held) entry.remaining = this.delayMs
-      else entry.timer = this.schedule(d.id, this.delayMs)
+      if (this.held) entry.remaining = delayMs
+      else entry.timer = this.schedule(d.id, delayMs)
       this.entries.set(d.id, entry)
       added.push({ ...d })
     }

@@ -17,7 +17,7 @@ import path from 'node:path'
 import type { RcCaller } from '../rclone/client'
 import { rcloneIdentity } from '../rclone/job'
 import { FULL_MESSAGE, LaneBlocks, blockerOf } from './blocks'
-import { applyBwLimit } from './bwlimit'
+import { applyBwLimit, effectiveLimits } from './bwlimit'
 import { failedCount, notSending, plan, type Run } from './counting'
 import { formBatches } from './batches'
 import { route, statItem, type Routed } from './route'
@@ -259,16 +259,20 @@ export class TransferQueue extends EventEmitter {
   /**
    * Speed limits in MB/s, one per direction. They are kept in the state (the app applies them whenever it
    * starts rclone) and applied to rclone now, which slows the transfers already running too. A value that is
-   * not a positive number means no limit.
+   * not a positive number means no limit. The numbers are replaced only when the call names one of them (even as
+   * undefined); `on: false` keeps them but applies none, and `{ on: true }` alone applies the kept ones again.
    */
-  async setLimits(l: { uploadMBps?: number; downloadMBps?: number }): Promise<void> {
+  async setLimits(l: { uploadMBps?: number; downloadMBps?: number; on?: boolean }): Promise<void> {
     const limiting = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0
-    const limits: TransferState['limits'] = {}
-    if (limiting(l.uploadMBps)) limits.uploadMBps = l.uploadMBps
-    if (limiting(l.downloadMBps)) limits.downloadMBps = l.downloadMBps
-    this.state.limits = limits
+    if ('uploadMBps' in l || 'downloadMBps' in l) {
+      const limits: TransferState['limits'] = {}
+      if (limiting(l.uploadMBps)) limits.uploadMBps = l.uploadMBps
+      if (limiting(l.downloadMBps)) limits.downloadMBps = l.downloadMBps
+      this.state.limits = limits
+    }
+    if (typeof l.on === 'boolean') this.state.limitsOn = l.on
     this.changed()
-    await applyBwLimit(this.rc, limits)
+    await applyBwLimit(this.rc, effectiveLimits(this.state))
   }
 
   /**

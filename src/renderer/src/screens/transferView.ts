@@ -165,8 +165,9 @@ export function conflictTexts(b: TransferBatch): { replace: string; explanation:
   }
 }
 
-/** Shown at the top while a limit is set: '속도 제한 중: 올리기 5MB/s · 내려받기 10MB/s' (only the limited sides). */
-export function limitText(limits: TransferState['limits']): string | null {
+/** Shown at the top while a limit is set and on: '속도 제한 중: 올리기 5MB/s · 내려받기 10MB/s' (only the limited sides). */
+export function limitText(limits: TransferState['limits'], on: boolean = true): string | null {
+  if (!on) return null
   const parts: string[] = []
   if (limits.uploadMBps) parts.push(`올리기 ${limits.uploadMBps}MB/s`)
   if (limits.downloadMBps) parts.push(`내려받기 ${limits.downloadMBps}MB/s`)

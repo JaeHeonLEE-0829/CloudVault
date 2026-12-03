@@ -92,7 +92,7 @@ export default function TransfersScreen({ live, xdrive, active, standalone }: Pr
   }, [choosing, state, asking])
 
   const buttons = state ? queueButtons(state) : null
-  const limit = state ? limitText(state.limits) : null
+  const limit = state ? limitText(state.limits, state.limitsOn !== false) : null
   const front = state ? frontIds(state) : new Set<string>()
 
   // The speed limit holds for X: and the app alike, so it sits at the top.
@@ -205,7 +205,7 @@ export default function TransfersScreen({ live, xdrive, active, standalone }: Pr
         <ConflictDialog key={asking.id} batch={asking} onApplied={set} onClose={() => setChoosing(null)} />
       )}
       {state && active && editingLimits && (
-        <LimitsDialog limits={state.limits} onApplied={set} onClose={() => setEditingLimits(false)} />
+        <LimitsDialog limits={state.limits} limitsOn={state.limitsOn !== false} onApplied={set} onClose={() => setEditingLimits(false)} />
       )}
     </Screen>
   )
@@ -571,13 +571,16 @@ function LimitField({
 
 function LimitsDialog({
   limits,
+  limitsOn,
   onApplied,
   onClose
 }: {
   limits: TransferState['limits']
+  limitsOn: boolean
   onApplied: (s: TransferState) => void
   onClose: () => void
 }) {
+  const [on, setOn] = useState(limitsOn)
   const [up, setUp] = useState(limits.uploadMBps ? String(limits.uploadMBps) : '')
   const [down, setDown] = useState(limits.downloadMBps ? String(limits.downloadMBps) : '')
   const upInput = parseLimit(up)
@@ -586,7 +589,7 @@ function LimitsDialog({
 
   const apply = useAction(async () => {
     if (!upInput.ok || !downInput.ok) return
-    onApplied(await call('transfer:setLimits', { uploadMBps: upInput.value, downloadMBps: downInput.value }))
+    onApplied(await call('transfer:setLimits', { uploadMBps: upInput.value, downloadMBps: downInput.value, on }))
     onClose()
   })
 
@@ -599,8 +602,14 @@ function LimitsDialog({
           if (valid) void apply.run()
         }}
       >
-        <LimitField label="올리기 (MB/s)" value={up} input={upInput} autoFocus onChange={setUp} />
-        <LimitField label="내려받기 (MB/s)" value={down} input={downInput} onChange={setDown} />
+        <label className="row row-tight">
+          <input type="checkbox" checked={on} data-autofocus onChange={(e) => setOn(e.target.checked)} />
+          <span>속도 제한 쓰기</span>
+        </label>
+        <div className="form" style={on ? undefined : { opacity: 0.5 }}>
+          <LimitField label="올리기 (MB/s)" value={up} input={upInput} onChange={setUp} />
+          <LimitField label="내려받기 (MB/s)" value={down} input={downInput} onChange={setDown} />
+        </div>
         <p className="muted small">이 제한은 X: 드라이브·새 파일 다시 확인·검증에도 함께 걸립니다.</p>
         <div className="row">
           <Button type="submit" variant="primary" busy={apply.busy} disabled={!valid}>

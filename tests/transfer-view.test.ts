@@ -266,6 +266,11 @@ describe('limitText', () => {
   it('is nothing without a limit', () => {
     expect(limitText({})).toBeNull()
   })
+
+  it('is nothing while the limit is switched off, and shows it when on', () => {
+    expect(limitText({ uploadMBps: 5 }, false)).toBeNull()
+    expect(limitText({ uploadMBps: 5 }, true)).toBe('속도 제한 중: 올리기 5MB/s')
+  })
 })
 
 describe('laneNotices', () => {

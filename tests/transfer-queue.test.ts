@@ -8,6 +8,7 @@ import path from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { RcError, sleep, type RcCaller } from '../src/main/rclone/client'
 import * as setup from '../src/main/setup'
+import { effectiveLimits } from '../src/main/transfer/bwlimit'
 import { TransferQueue, type TransferDeps } from '../src/main/transfer/queue'
 import { cryptcheckChecker, type ContentChecker } from '../src/main/transfer/scan'
 import type { ConflictPolicy, TransferBatch, TransferState } from '../src/shared/types'
@@ -2914,6 +2915,33 @@ describe('transfer queue', () => {
     expect(off.bytesPerSecondRx).toBeLessThan(0)
     expect(q.state.limits).toEqual({})
     expect((JSON.parse(fs.readFileSync(statePath, 'utf8')) as TransferState).limits).toEqual({})
+  })
+
+  it('setLimits keeps the numbers while the limit is off and applies them again when on', async () => {
+    const { q } = newQueue('q63b')
+    const rate = async () => {
+      const r = await fx.daemon.rc<{ bytesPerSecondTx: number; bytesPerSecondRx: number }>('core/bwlimit')
+      return [r.bytesPerSecondTx, r.bytesPerSecondRx]
+    }
+
+    await q.setLimits({ uploadMBps: 5, on: false })
+    expect((await rate()).every((v) => v < 0)).toBe(true)
+    expect(q.state.limits).toEqual({ uploadMBps: 5 })
+    expect(q.state.limitsOn).toBe(false)
+
+    await q.setLimits({ on: true })
+    const [tx, rx] = await rate()
+    expect(tx).toBe(5 * 1024 * 1024)
+    expect(rx).toBeLessThan(0)
+    expect(q.state.limitsOn).toBe(true)
+  })
+
+  it('a state without limitsOn counts as on', async () => {
+    const { q } = newQueue('q63c')
+    await q.setLimits({ uploadMBps: 2 })
+    expect(q.state.limitsOn).toBeUndefined()
+    expect(effectiveLimits(q.state)).toEqual({ uploadMBps: 2 })
+    expect(effectiveLimits({ ...q.state, limitsOn: false })).toEqual({})
   })
 
   it('a batch still tells the user it ended when saving its final state fails', async () => {

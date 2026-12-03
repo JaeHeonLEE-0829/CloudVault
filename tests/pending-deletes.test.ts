@@ -123,6 +123,19 @@ it('gives a readable reason even when the failure is not an Error', async () => 
   await settle()
   expect(events.at(-1)).toEqual({ pending: [], outcomes: [{ path: 'a.txt', name: 'a.txt', ok: false, error: 'rclone went away' }] })
 })
+it('uses the delay of the call when one is given', () => {
+  const p = new PendingDeletes({ commit: vi.fn(async (_d: PendingDelete) => {}), delayMs: 3000, now: () => 500 })
+  expect(p.add({ path: 'a.txt', name: 'a.txt', isDir: false }, 30_000).commitAt).toBe(30_500)
+  const many = p.addMany(
+    [
+      { path: 'b.txt', name: 'b.txt', isDir: false },
+      { path: 'c.txt', name: 'c.txt', isDir: false }
+    ],
+    5_000
+  )
+  expect(many.map((d) => d.commitAt)).toEqual([5_500, 5_500])
+  expect(p.add({ path: 'd.txt', name: 'd.txt', isDir: false }).commitAt).toBe(3_500)
+})
 it('keeps separate paths apart, each on its own clock', async () => {
   const commit = vi.fn(async (_d: PendingDelete) => {})
   const p = new PendingDeletes({ commit, delayMs: 3000, now: () => 500 })

@@ -16,6 +16,11 @@ export function bwlimitRate(l: BwLimits): string {
   return up === 'off' && down === 'off' ? 'off' : `${up}:${down}`
 }
 
+/** The limits that apply now: the saved numbers while the limit is on (missing = on), none while it is off. */
+export function effectiveLimits(s: { limits: BwLimits; limitsOn?: boolean }): BwLimits {
+  return s.limitsOn === false ? {} : s.limits
+}
+
 export async function applyBwLimit(rc: RcCaller, l: BwLimits): Promise<void> {
   await rc('core/bwlimit', { rate: bwlimitRate(l) })
 }

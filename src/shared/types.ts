@@ -264,6 +264,8 @@ export type TransferState = {
   blocked: { up?: LaneBlock; down?: LaneBlock }
   quotaRetryAt?: number
   limits: { uploadMBps?: number; downloadMBps?: number }
+  /** Whether `limits` apply; missing = on. Off keeps the numbers. */
+  limitsOn?: boolean
 }
 
 /**
@@ -373,6 +375,8 @@ export type Settings = {
   showTransferWindow?: boolean
   /** The vault folder of the last confirmed right-click upload; read only when isVaultPath allows it. */
   lastUploadFolder?: string
+  /** The folder the last asked-for download went to; where the folder dialog starts. */
+  lastDownloadFolder?: string
   /** Where the user last left an '올릴 곳 고르기' window. */
   pickerWindow?: { x: number; y: number; width: number; height: number }
   /** UI preferences, stored as given; read through uiPrefsOf (shared/uiPrefs). */
@@ -473,7 +477,7 @@ export type Api = {
   'transfer:pause': [void, TransferState]
   'transfer:resume': [void, TransferState]
   /** MB/s per direction; a missing, zero or negative value means no limit. */
-  'transfer:setLimits': [{ uploadMBps?: number; downloadMBps?: number }, TransferState]
+  'transfer:setLimits': [{ uploadMBps?: number; downloadMBps?: number; on?: boolean }, TransferState]
   'xdrive:get': [void, XDriveState]
   /** Empties the list of interrupted copies (and removes the files the app set aside for them). */
   'xdrive:clearInterrupted': [void, XDriveState]

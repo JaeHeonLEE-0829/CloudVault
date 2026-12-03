@@ -19,7 +19,10 @@ export function noticeText(b: TransferBatch): { title: string; body: string } {
   const sent = `${b.doneFiles}개 ${w.sent}` + (b.skipped ? `, ${b.skipped}개는 이미 있어 건너뜀` : '')
   switch (b.status) {
     case 'done':
-      return { title: `${name} ${w.action} 끝`, body: `${sent}, 실패 ${b.failed}개` }
+      return {
+        title: `${name} ${w.action} 끝`,
+        body: b.doneFiles === 0 && b.skipped > 0 && b.failed === 0 ? `모두 이미 있어 건너뜀 (${b.skipped}개)` : sent
+      }
     case 'failed': {
       const [first] = b.failedNames
       const others = Math.max(b.failed, b.failedNames.length) - 1

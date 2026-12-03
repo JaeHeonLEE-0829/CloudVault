@@ -38,6 +38,9 @@ import { TransferQueue } from './transfer/queue'
 import { cryptcheckChecker } from './transfer/scan'
 import { stopLeftoverChecks } from './transfer/leftoverChecks'
 import { applyBwLimit } from './transfer/bwlimit'
+import { stat } from 'node:fs/promises'
+import { effectiveLimits } from './transfer/bwlimit'
+import { downloadChoice } from './transfer/downloadTarget'
 import { loginNotice, needsAwake, newlyNeedsLogin, noticeText } from './transfer/notice'
 import { isVaultPath } from './transfer/paths'
 import { checkLocalPaths, QUITTING } from './transfer/batches'
@@ -1210,7 +1213,7 @@ function registerIpc(): void {
   handle('vault:delete', (a) => {
     const why = refusal(a?.path, deleteContext())
     if (why) throw new Error(why)
-    pendingDeletes.add({ path: a.path, name: a.name, isDir: a.isDir === true })
+    pendingDeletes.add({ path: a.path, name: a.name, isDir: a.isDir === true }, uiPrefs().undoSeconds * 1000)
     return pendingDeletes.list()
   })
   handle('vault:newFolder', async (a) => {
@@ -1289,7 +1292,10 @@ function registerIpc(): void {
     // Checked again: the window may have been open a while.
     const problems = manyDeleteProblems(items, changeContext())
     if (problems.length > 0) throw new Error(notDeletedText(problems))
-    pendingDeletes.addMany(items.map((i) => ({ path: i.path, name: lastPiece(i.path), isDir: i.isDir })))
+    pendingDeletes.addMany(
+      items.map((i) => ({ path: i.path, name: lastPiece(i.path), isDir: i.isDir })),
+      uiPrefs().undoSeconds * 1000
+    )
     appLog(`보관함 여러 개 삭제 예정: ${items.length}개`)
     return pendingDeletes.list()
   })
@@ -1482,11 +1488,19 @@ function registerIpc(): void {
   })
   handle('transfer:enqueueDownload', async (a) => {
     if (!Array.isArray(a?.items) || !a.items.every((i) => isVaultPath(i?.path))) throw new Error(BAD_VAULT_PATH)
+    const choice = await downloadChoice(uiPrefs().downloadDir, async (p) => (await stat(p)).isDirectory())
+    if (choice.kind === 'direct') {
+      transferQueue.enqueueDownload(a.items, choice.dir)
+      return transferQueue.state
+    }
     const r = await dialog.showOpenDialog(win!, {
       title: '내려받을 위치 선택',
-      properties: ['openDirectory', 'createDirectory']
+      properties: ['openDirectory', 'createDirectory'],
+      ...(settings.lastDownloadFolder ? { defaultPath: settings.lastDownloadFolder } : {})
     })
     if (r.canceled || !r.filePaths[0]) return null
+    settings.lastDownloadFolder = r.filePaths[0]
+    saveSettings()
     transferQueue.enqueueDownload(a.items, r.filePaths[0])
     return transferQueue.state
   })
@@ -1929,7 +1943,7 @@ const LIMIT_RETRY_MS = 5000
  * tried once more a little later, so that rclone does not run unlimited while the screen shows a limit.
  */
 function applyTransferLimits(retry = true): void {
-  void applyBwLimit(daemon.rc, transferQueue.state.limits).catch((e: any) => {
+  void applyBwLimit(daemon.rc, effectiveLimits(transferQueue.state)).catch((e: any) => {
     appLog(`전송 속도 제한 적용 실패${retry ? ' (잠시 뒤 다시 시도)' : ''}: ${String(e?.message ?? e)}`)
     if (retry && !quitting) setTimeout(() => applyTransferLimits(false), LIMIT_RETRY_MS)
   })

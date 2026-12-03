@@ -29,19 +29,24 @@ describe('noticeText', () => {
   it('tells what a finished upload sent and skipped', () => {
     expect(noticeText(batch({ status: 'done', doneFiles: 190, skipped: 3 }))).toEqual({
       title: '‘2024 여행’ 올리기 끝',
-      body: '190개 올림, 3개는 이미 있어 건너뜀, 실패 0개'
+      body: '190개 올림, 3개는 이미 있어 건너뜀'
     })
   })
 
   it('leaves out the skipped part when nothing was skipped', () => {
-    expect(noticeText(batch({ status: 'done', doneFiles: 190 })).body).toBe('190개 올림, 실패 0개')
+    expect(noticeText(batch({ status: 'done', doneFiles: 190 })).body).toBe('190개 올림')
   })
 
   it('words a finished download as received', () => {
     expect(noticeText(batch({ direction: 'down', name: '계약서.pdf', status: 'done', doneFiles: 1 }))).toEqual({
       title: '‘계약서.pdf’ 내려받기 끝',
-      body: '1개 받음, 실패 0개'
+      body: '1개 받음'
     })
+  })
+
+  it('says everything was skipped when nothing was sent and files were skipped', () => {
+    expect(noticeText(batch({ status: 'done', doneFiles: 0, skipped: 16 })).body).toBe('모두 이미 있어 건너뜀 (16개)')
+    expect(noticeText(batch({ direction: 'down', status: 'done', doneFiles: 0, skipped: 4 })).body).toBe('모두 이미 있어 건너뜀 (4개)')
   })
 
   it('counts the failures in the title and names the first failed file', () => {
