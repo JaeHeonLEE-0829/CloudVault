@@ -37,7 +37,7 @@ import {
   useNow
 } from '../ui'
 import { ManyDeleteDialog, NewFolderBox, MoveDialog, RenameDialog } from './BrowserDialogs'
-import { HOVER_MS, itemsLabel, listFocusAction, listScrollTarget, partialMoveLine, pickedLine, previewPlace, thumbCss, thumbKey } from './browserView'
+import { HOVER_MS, arrowTarget, itemsLabel, listFocusAction, listScrollTarget, partialMoveLine, pickedLine, previewPlace, scrollToShow, thumbCss, thumbKey } from './browserView'
 import { useThumbnails } from './useThumbnails'
 import { setUiPrefs, useUiPrefs } from '../uiPrefs'
 import { BrowserGrid, GridTile } from './BrowserGrid'
@@ -908,12 +908,44 @@ function Browser({
     if (!(e.target as Element).closest('.browser-row, .grid-tile, button')) setSelection(NO_SELECTION)
   }
 
+  // The tiles to a row of the grid (1 in the list), and the item the arrow keys last moved to (valid while the
+  // selection is the one that move made: a click or anything else starts from the anchor again).
+  const columnsRef = useRef(1)
+  const onColumns = useCallback((n: number) => {
+    columnsRef.current = n
+  }, [])
+  const lead = useRef<{ sel: Selection; path: string } | null>(null)
+
+  const moveSelection = (e: KeyboardEvent, scroller: HTMLElement): boolean => {
+    if (e.ctrlKey || e.altKey || e.metaKey) return false
+    const columns = iconView ? columnsRef.current : 1
+    const rowHeight = iconView ? tileBox(ICON_SIZE_PX[ui.iconSize]).height : ROW_HEIGHT
+    const from = lead.current !== null && lead.current.sel === selection ? lead.current.path : selection.anchor
+    const index = from === null ? -1 : order.indexOf(from)
+    const to = arrowTarget({
+      key: e.key,
+      index: index >= 0 ? index : null,
+      count: order.length,
+      columns,
+      pageItems: Math.max(1, Math.floor(scroller.clientHeight / rowHeight)) * columns
+    })
+    if (to === null) return false
+    e.preventDefault()
+    const path = order[to]
+    const next = clickSelect(selection, order, path, { ctrl: false, shift: e.shiftKey })
+    lead.current = { sel: next, path }
+    setSelection(next)
+    scroller.scrollTop = scrollToShow(scroller.scrollTop, scroller.clientHeight, Math.floor(to / columns) * rowHeight, rowHeight)
+    return true
+  }
+
   const onListKey = (e: KeyboardEvent): void => {
     // Keys of a button inside the list (a row's [삭제]) are its own.
     if (e.target !== e.currentTarget) return
-    // The scroller is the list inside this box, which is what has the focus after a click: the keys scroll it.
+    // The scroller is the list inside this box, which is what has the focus after a click.
     const scroller = e.currentTarget.querySelector<HTMLElement>('.vlist')
     if (scroller !== null) {
+      if (moveSelection(e, scroller)) return
       const to = listScrollTarget({
         key: e.key,
         shiftKey: e.shiftKey,
@@ -1211,6 +1243,7 @@ function Browser({
               iconPx={ICON_SIZE_PX[ui.iconSize]}
               resetKey={path}
               onRange={onRange}
+              onColumns={onColumns}
               renderTile={renderTile}
             />
           )}

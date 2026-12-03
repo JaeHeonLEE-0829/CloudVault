@@ -110,9 +110,9 @@ export function listFocusAction(p: {
 export const LIST_ROW_PX = 38
 
 /**
- * Where a key scrolls the focused list box to (scrollTop), or null when the key is not a scrolling key. Arrows go one
- * row, PageUp / PageDown / Space / Shift+Space the visible height minus one row, Home / End to the ends; clamped to the
- * content. Ctrl, Alt and Meta make a key someone else's; Shift counts only with Space.
+ * Where Space / Shift+Space scroll the focused list box to (scrollTop): a page (the visible height minus one row) down
+ * or up, clamped to the content; null for any other key and for Ctrl, Alt or Meta. The arrow, Home / End and page keys
+ * select instead (arrowTarget).
  */
 export function listScrollTarget(k: {
   key: string
@@ -125,34 +125,58 @@ export function listScrollTarget(k: {
   contentHeight: number
 }): number | null {
   if (k.ctrlKey || k.altKey || k.metaKey) return null
-  if (k.shiftKey && k.key !== ' ') return null
+  if (k.key !== ' ') return null
   const max = Math.max(0, k.contentHeight - k.viewHeight)
   const page = Math.max(LIST_ROW_PX, k.viewHeight - LIST_ROW_PX)
-  let to: number
-  switch (k.key) {
+  const to = k.shiftKey ? k.scrollTop - page : k.scrollTop + page
+  return Math.min(max, Math.max(0, to))
+}
+
+/**
+ * The item a navigation key moves the selection to (an index into the `count` items shown `columns` to a row; the list
+ * is 1 column), or null for any other key or no items. Up / Down go a row, Left / Right one item (only with several
+ * columns), Home / End the ends, PageUp / PageDown `pageItems` (at least a row); clamped. No current item (`index` null)
+ * starts at the first item, End at the last.
+ */
+export function arrowTarget(p: { key: string; index: number | null; count: number; columns: number; pageItems: number }): number | null {
+  const { key, index, count, columns } = p
+  if (count <= 0) return null
+  let step: number
+  switch (key) {
     case 'ArrowUp':
-      to = k.scrollTop - LIST_ROW_PX
+      step = -columns
       break
     case 'ArrowDown':
-      to = k.scrollTop + LIST_ROW_PX
+      step = columns
+      break
+    case 'ArrowLeft':
+      if (columns <= 1) return null
+      step = -1
+      break
+    case 'ArrowRight':
+      if (columns <= 1) return null
+      step = 1
       break
     case 'PageUp':
-      to = k.scrollTop - page
+      step = -Math.max(columns, p.pageItems)
       break
     case 'PageDown':
-      to = k.scrollTop + page
-      break
-    case ' ':
-      to = k.shiftKey ? k.scrollTop - page : k.scrollTop + page
+      step = Math.max(columns, p.pageItems)
       break
     case 'Home':
-      to = 0
-      break
+      return 0
     case 'End':
-      to = max
-      break
+      return count - 1
     default:
       return null
   }
-  return Math.min(max, Math.max(0, to))
+  if (index === null) return 0
+  return Math.min(count - 1, Math.max(0, index + step))
+}
+
+/** The scrollTop that brings the row [rowTop, rowTop + rowHeight) into the view with the least movement. */
+export function scrollToShow(scrollTop: number, viewHeight: number, rowTop: number, rowHeight: number): number {
+  if (rowTop < scrollTop) return rowTop
+  if (rowTop + rowHeight > scrollTop + viewHeight) return rowTop + rowHeight - viewHeight
+  return scrollTop
 }

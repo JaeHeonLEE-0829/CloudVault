@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { itemsLabel, listFocusAction, listScrollTarget, moveLine, partialMoveLine, pickedLine, previewPlace, shouldSendWants, thumbCss, takesThumb, stemRange, thumbKey, thumbWants } from '../src/renderer/src/screens/browserView'
+import { arrowTarget, itemsLabel, listFocusAction, listScrollTarget, moveLine, partialMoveLine, pickedLine, previewPlace, scrollToShow, shouldSendWants, thumbCss, takesThumb, stemRange, thumbKey, thumbWants } from '../src/renderer/src/screens/browserView'
 
 describe('stemRange', () => {
   it('selects a file name up to its last dot', () => {
@@ -155,33 +155,78 @@ describe('listFocusAction', () => {
 describe('listScrollTarget', () => {
   const at = (key: string, scrollTop: number, o: Record<string, unknown> = {}) =>
     listScrollTarget({ key, scrollTop, viewHeight: 380, contentHeight: 3800, ...o })
-  it('moves one row for the arrows and a page (the view minus one row) for the page keys and Space', () => {
-    expect(at('ArrowDown', 100)).toBe(138)
-    expect(at('ArrowUp', 100)).toBe(62)
-    expect(at('PageDown', 100)).toBe(442)
-    expect(at('PageUp', 500)).toBe(158)
+  it('moves a page (the view minus one row) for Space and Shift+Space', () => {
     expect(at(' ', 100)).toBe(442)
     expect(at(' ', 500, { shiftKey: true })).toBe(158)
   })
-  it('goes to the ends for Home and End', () => {
-    expect(at('Home', 900)).toBe(0)
-    expect(at('End', 900)).toBe(3420)
-  })
   it('stays inside the content at both ends', () => {
-    expect(at('ArrowUp', 10)).toBe(0)
-    expect(at('PageUp', 100)).toBe(0)
-    expect(at('ArrowDown', 3400)).toBe(3420)
-    expect(at('PageDown', 3300)).toBe(3420)
+    expect(at(' ', 10, { shiftKey: true })).toBe(0)
+    expect(at(' ', 3300)).toBe(3420)
   })
   it('does nothing to scroll in an empty or short list', () => {
-    expect(at('End', 0, { contentHeight: 0 })).toBe(0)
-    expect(at('PageDown', 0, { contentHeight: 120 })).toBe(0)
-    expect(at('ArrowDown', 0, { contentHeight: 380 })).toBe(0)
+    expect(at(' ', 0, { contentHeight: 0 })).toBe(0)
+    expect(at(' ', 0, { contentHeight: 120 })).toBe(0)
   })
-  it('leaves other keys, and keys with Ctrl / Alt / Meta (Shift only with Space), alone', () => {
-    for (const key of ['Enter', 'F2', 'Delete', 'a', 'Escape']) expect(at(key, 100)).toBeNull()
-    for (const m of ['ctrlKey', 'altKey', 'metaKey']) expect(at('PageDown', 100, { [m]: true })).toBeNull()
-    expect(at('ArrowDown', 100, { shiftKey: true })).toBeNull()
-    expect(at('Home', 100, { shiftKey: true })).toBeNull()
+  it('leaves the selecting keys, other keys and Ctrl / Alt / Meta + Space alone', () => {
+    for (const key of ['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End', 'Enter', 'F2', 'Delete', 'a', 'Escape']) expect(at(key, 100)).toBeNull()
+    for (const m of ['ctrlKey', 'altKey', 'metaKey']) expect(at(' ', 100, { [m]: true })).toBeNull()
+  })
+})
+
+describe('arrowTarget', () => {
+  const list = (key: string, index: number | null, o: Record<string, unknown> = {}) =>
+    arrowTarget({ key, index, count: 20, columns: 1, pageItems: 9, ...o })
+  const grid = (key: string, index: number | null, o: Record<string, unknown> = {}) =>
+    arrowTarget({ key, index, count: 10, columns: 4, pageItems: 8, ...o })
+  it('moves a row in the list and clamps at the ends', () => {
+    expect(list('ArrowDown', 3)).toBe(4)
+    expect(list('ArrowUp', 3)).toBe(2)
+    expect(list('ArrowUp', 0)).toBe(0)
+    expect(list('ArrowDown', 19)).toBe(19)
+  })
+  it('goes to the ends with Home and End and a page with PageUp / PageDown', () => {
+    expect(list('Home', 7)).toBe(0)
+    expect(list('End', 7)).toBe(19)
+    expect(list('PageDown', 2)).toBe(11)
+    expect(list('PageUp', 5)).toBe(0)
+    expect(list('PageDown', 15)).toBe(19)
+  })
+  it('moves at least a row for a page', () => {
+    expect(grid('PageDown', 0, { pageItems: 0 })).toBe(4)
+    expect(grid('PageUp', 9, { pageItems: 1 })).toBe(5)
+  })
+  it('leaves Left and Right to the grid', () => {
+    expect(list('ArrowLeft', 3)).toBeNull()
+    expect(list('ArrowRight', 3)).toBeNull()
+  })
+  it('moves a row up and down and one item left and right in the grid', () => {
+    expect(grid('ArrowDown', 1)).toBe(5)
+    expect(grid('ArrowUp', 5)).toBe(1)
+    expect(grid('ArrowRight', 3)).toBe(4)
+    expect(grid('ArrowLeft', 4)).toBe(3)
+    expect(grid('ArrowLeft', 0)).toBe(0)
+  })
+  it('clamps Down at the end of a short last row', () => {
+    expect(grid('ArrowDown', 9)).toBe(9)
+    expect(grid('ArrowDown', 7)).toBe(9)
+    expect(grid('ArrowRight', 9)).toBe(9)
+  })
+  it('starts at the first item when none is current, End at the last', () => {
+    for (const key of ['ArrowDown', 'ArrowUp', 'ArrowRight', 'PageDown', 'Home']) expect(grid(key, null)).toBe(0)
+    expect(grid('End', null)).toBe(9)
+  })
+  it('knows no item in an empty list and no other key', () => {
+    expect(grid('ArrowDown', null, { count: 0 })).toBeNull()
+    expect(grid('End', 0, { count: 0 })).toBeNull()
+    for (const key of ['Enter', ' ', 'a', 'Tab']) expect(grid(key, 2)).toBeNull()
+  })
+})
+
+describe('scrollToShow', () => {
+  it('leaves a row in view alone and brings others in with the least movement', () => {
+    expect(scrollToShow(100, 380, 200, 38)).toBe(100)
+    expect(scrollToShow(100, 380, 38, 38)).toBe(38)
+    expect(scrollToShow(100, 380, 456, 38)).toBe(114)
+    expect(scrollToShow(100, 380, 442, 38)).toBe(100)
   })
 })

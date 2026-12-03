@@ -49,6 +49,7 @@ export function BrowserGrid({
   iconPx,
   resetKey,
   onRange,
+  onColumns,
   renderTile
 }: {
   entries: readonly DirEntry[]
@@ -58,6 +59,8 @@ export function BrowserGrid({
   resetKey: string
   /** The entries in view, [first, last), whenever they change. */
   onRange: (first: number, last: number) => void
+  /** The tiles to a row, whenever it changes (the arrow keys move by it). */
+  onColumns: (columns: number) => void
   renderTile: (entry: DirEntry) => ReactNode
 }) {
   const box = useMemo(() => tileBox(iconPx), [iconPx])
@@ -76,6 +79,7 @@ export function BrowserGrid({
 
   const columns = gridColumns(width, box.width)
   const rows = useMemo(() => gridRows(entries, columns), [entries, columns])
+  useEffect(() => onColumns(columns), [columns, onColumns])
 
   // The rows in view become the entries in view; a new column count changes that without a scroll.
   const [rowRange, setRowRange] = useState<[number, number]>([0, 0])
