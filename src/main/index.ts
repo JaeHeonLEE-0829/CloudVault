@@ -1277,6 +1277,8 @@ async function shutdown(): Promise<void> {
 }
 
 async function boot(): Promise<void> {
+  // Only processes older than this start are leftovers of a crash (a check of this run may already be live).
+  const bootStartedAt = Date.now()
   settings = loadSettings()
   mkdirSync(path.dirname(logPath()), { recursive: true })
   daemon = new RcloneDaemon({
@@ -1468,7 +1470,7 @@ async function boot(): Promise<void> {
 
   if (queue.shouldAutoResume) queue.start()
   // A check a crash left running keeps reading the disk: end this profile's ones, then clear their files.
-  void stopLeftoverChecks(transferTmp, { log: appLog }).then(() => clearOwnTempFiles(transferTmp))
+  void stopLeftoverChecks(transferTmp, { bootStartedAt, log: appLog }).then(() => clearOwnTempFiles(transferTmp))
   try {
     transferQueue.start()
   } catch (e: any) {
