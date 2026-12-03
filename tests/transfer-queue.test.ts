@@ -2447,7 +2447,7 @@ describe('transfer queue', () => {
     q.start()
     const [b] = q.enqueueUpload([folder], 'up78')
     await until(
-      () => wentAway >= 0 && calls.slice(wentAway).filter((c) => c === 'core/pid').length > 2,
+      () => wentAway >= 0 && calls.slice(wentAway).filter((c) => c === 'job/list').length > 2,
       'rclone to be asked for three times'
     )
 
@@ -2514,8 +2514,7 @@ describe('transfer queue', () => {
 
     // The run still waits, asking at its pace, and its batch shows what it showed.
     expect(q.state.batches.find((x) => x.id === b.id)!.status).toBe('scanning')
-    // One question per round: job/list, and core/pid after it when that is refused too.
-    const asked = calls.slice(wentAway).filter((c) => c === 'job/list')
+    const asked = calls.slice(wentAway)
     expect(asked.length).toBeGreaterThanOrEqual(3)
     expect(asked.length).toBeLessThanOrEqual(10)
     expect(notified).toEqual([])
@@ -2601,12 +2600,11 @@ describe('transfer queue', () => {
   it("a job whose stop is never confirmed fails its batch even when the run's first core/pid was refused", async () => {
     const file = put(path.join(tmp, 'pc83', 'photo.jpg'), 'photo')
     const stuck = stuckJobRc((params) => String(params.dstFs).startsWith('gcrypt:'))
-    // rclone does not answer the run's first question for its identity (job/list, then core/pid); from then on the
-    // same rclone answers.
+    // rclone does not answer the run's first question for its identity (job/list); from then on the same rclone answers.
     let refusedPid = false
     const rc = ((p: string, params?: Record<string, unknown>) => {
-      if (IDENTITY_CALLS.includes(p) && !refusedPid) {
-        if (p === 'core/pid') refusedPid = true
+      if (p === 'job/list' && !refusedPid) {
+        refusedPid = true
         return Promise.reject(refused())
       }
       return stuck.rc(p, params)

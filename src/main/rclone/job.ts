@@ -81,11 +81,12 @@ export function statusReader(
 
 /**
  * Names the rclone process that answers: 'x:<executeId>' from job/list when it has one, else 'pid:<n>' from
- * core/pid (an rclone whose job/list gives no executeId). Throws when neither answers.
+ * core/pid when job/list answers without one (an older rclone). A job/list that fails throws its error and core/pid
+ * is not asked: one rclone process must not be named by pid at one time and by executeId at another.
  */
 export async function rcloneIdentity(rc: RcCaller): Promise<string> {
-  const list = await rc<{ executeId?: string }>('job/list').catch(() => undefined)
-  if (typeof list?.executeId === 'string' && list.executeId) return `x:${list.executeId}`
+  const list = await rc<{ executeId?: string }>('job/list')
+  if (typeof list.executeId === 'string' && list.executeId) return `x:${list.executeId}`
   const { pid } = await rc<{ pid: number }>('core/pid')
   return `pid:${pid}`
 }

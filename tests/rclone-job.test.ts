@@ -152,13 +152,15 @@ describe('rcloneIdentity', () => {
     expect(await rcloneIdentity(rc)).toBe('pid:42')
   })
 
-  it('falls back to core/pid when job/list fails', async () => {
-    const { rc } = scripted({ 'job/list': [failed()], 'core/pid': [{ pid: 42 }] })
-    expect(await rcloneIdentity(rc)).toBe('pid:42')
+  it('throws when job/list fails, without asking core/pid', async () => {
+    const err = failed()
+    const { rc, calls } = scripted({ 'job/list': [err], 'core/pid': [{ pid: 42 }] })
+    await expect(rcloneIdentity(rc)).rejects.toBe(err)
+    expect(calls).toEqual(['job/list'])
   })
 
-  it('throws when neither answers', async () => {
-    const { rc } = scripted({ 'job/list': [failed()], 'core/pid': [failed()] })
+  it('throws when job/list has no executeId and core/pid fails', async () => {
+    const { rc } = scripted({ 'job/list': [{ jobids: [] }], 'core/pid': [failed()] })
     await expect(rcloneIdentity(rc)).rejects.toThrow()
   })
 })
@@ -174,7 +176,7 @@ describe('rcloneIdentity on a real rcd', () => {
 
   it('names the rcd the same way every time', async () => {
     const first = await rcloneIdentity(fx.daemon.rc)
-    expect(first).toMatch(/^(x|pid):/)
+    expect(first).toMatch(/^x:/)
     expect(await rcloneIdentity(fx.daemon.rc)).toBe(first)
   })
 })
