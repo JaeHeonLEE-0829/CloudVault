@@ -5,6 +5,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  nativeTheme,
   Notification,
   powerMonitor,
   powerSaveBlocker,
@@ -31,6 +32,7 @@ import { manyDeleteProblems, notDeletedText, placeRefusal, vaultItemsOf, type Ch
 import { openFailed, openTarget } from './vault/open'
 import { moveFailed, moveVaultItems, renameFailed, renameVaultItem, type MoveDeps } from './vault/move'
 import { limiter } from './vault/limiter'
+import { menuPoint, mergeUiPrefs, uiPrefsOf, type UiPrefs } from '../shared/uiPrefs'
 import { evaluate, LocalBackup, nextMorning, recordQuota, warningText, daysUntil } from './subscription'
 import { TransferQueue } from './transfer/queue'
 import { cryptcheckChecker } from './transfer/scan'
@@ -341,6 +343,41 @@ function saveSettings(): void {
   settings.transfers = disk.transfers
   settings.smallTransfers = disk.smallTransfers
   writeFileSync(settingsPath(), JSON.stringify(settings, null, 2))
+}
+
+/** The UI preferences as stored, completed with defaults. */
+function uiPrefs(): UiPrefs {
+  return uiPrefsOf(settings.ui)
+}
+
+/**
+ * Sets the zoom of one of the app's own windows (main, transfer, upload picker) and keeps it across page loads.
+ * Never called for the hidden thumbnail worker windows.
+ */
+function zoomWindow(w: BrowserWindow): void {
+  const apply = (): void => {
+    try {
+      if (!w.isDestroyed() && !w.webContents.isDestroyed()) w.webContents.setZoomFactor(uiPrefs().zoom / 100)
+    } catch {
+      /* the window is going away */
+    }
+  }
+  apply()
+  w.webContents.on('did-finish-load', apply)
+}
+
+/** Applies the theme and the zoom of the UI preferences to the app and to its open windows. */
+function applyUiPrefs(): void {
+  const p = uiPrefs()
+  nativeTheme.themeSource = p.theme
+  const open: (BrowserWindow | undefined)[] = [win, transferWin, ...[...pickers.values()].map((v) => v.win)]
+  for (const w of open) {
+    try {
+      if (w && !w.isDestroyed() && !w.webContents.isDestroyed()) w.webContents.setZoomFactor(p.zoom / 100)
+    } catch {
+      /* the window is going away */
+    }
+  }
 }
 
 /**
@@ -1412,11 +1449,36 @@ function registerIpc(): void {
       const menu = Menu.buildFromTemplate(items.map((i) => ({ label: i.label, enabled: i.enabled, click: () => done(i.id) })))
       const pos: { x?: number; y?: number } = {}
       if (Number.isFinite(a.x) && Number.isFinite(a.y)) {
-        pos.x = Math.round(a.x as number)
-        pos.y = Math.round(a.y as number)
+        // clientX/clientY are CSS px; the native menu wants window DIPs, which differ by the zoom factor.
+        const zoom = win && !win.isDestroyed() ? win.webContents.getZoomFactor() * 100 : 100
+        Object.assign(pos, menuPoint(a.x as number, a.y as number, zoom))
       }
       menu.popup({ window: win, ...pos, callback: () => setTimeout(() => done(null), 50) })
     })
+  })
+  handle('ui:get', () => uiPrefs())
+  handle('ui:set', (patch) => {
+    settings.ui = mergeUiPrefs(uiPrefs(), patch)
+    saveSettings()
+    applyUiPrefs()
+    const next = uiPrefs()
+    send('ui:changed', next)
+    return next
+  })
+  handle('ui:pickDownloadDir', async () => {
+    const cur = uiPrefs()
+    const opts: Electron.OpenDialogOptions = {
+      title: '내려받을 폴더 고르기',
+      properties: ['openDirectory', 'createDirectory'],
+      ...(cur.downloadDir ? { defaultPath: cur.downloadDir } : {})
+    }
+    const r = win && !win.isDestroyed() ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts)
+    if (r.canceled || !r.filePaths[0]) return null
+    settings.ui = { ...cur, downloadDir: r.filePaths[0] }
+    saveSettings()
+    const next = uiPrefs()
+    send('ui:changed', next)
+    return next
   })
   handle('transfer:enqueueDownload', async (a) => {
     if (!Array.isArray(a?.items) || !a.items.every((i) => isVaultPath(i?.path))) throw new Error(BAD_VAULT_PATH)
@@ -1523,6 +1585,7 @@ function createWindow(show: boolean): void {
   })
   delayShutdownWhileBusy(win)
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  zoomWindow(win)
   if (process.env.ELECTRON_RENDERER_URL) void win.loadURL(process.env.ELECTRON_RENDERER_URL)
   else void win.loadFile(path.join(__dirname, '../renderer/index.html'))
 }
@@ -1626,6 +1689,7 @@ function openTransferWindow(o?: { inactive?: boolean }): void {
   })
   delayShutdownWhileBusy(w)
   w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  zoomWindow(w)
   loadPage(w, { window: 'transfers' })
   if (o?.inactive) w.showInactive()
   else w.show()
@@ -1684,6 +1748,7 @@ function openPickerWindow(id: string): void {
     requests.drop(id)
   })
   w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  zoomWindow(w)
   loadPage(w, { window: 'picker', id })
   w.show()
   w.focus()
@@ -1908,6 +1973,7 @@ async function boot(): Promise<void> {
   // Only processes older than this start are leftovers of a crash (a check of this run may already be live).
   const bootStartedAt = Date.now()
   settings = loadSettings()
+  nativeTheme.themeSource = uiPrefs().theme
   mkdirSync(path.dirname(logPath()), { recursive: true })
   // Before rclone is started (that can take a minute): a start from Explorer shows its picker window at once, at
   // '준비 중…' (spec 4).

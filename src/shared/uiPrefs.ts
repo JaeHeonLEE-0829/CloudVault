@@ -1,0 +1,75 @@
+// UI preferences: the values, their validation, and the native menu point at a zoom. Pure; used by main and renderer.
+
+export type ThemeChoice = 'system' | 'light' | 'dark'
+export type ListFont = 'small' | 'normal' | 'large'
+export type ViewMode = 'list' | 'icons'
+export type IconSize = 'medium' | 'large' | 'xlarge'
+export type PreviewSize = 'off' | 'normal' | 'large'
+export type UiPrefs = {
+  theme: ThemeChoice
+  /** Screen size in percent, one of ZOOM_CHOICES. */
+  zoom: number
+  listFont: ListFont
+  view: ViewMode
+  iconSize: IconSize
+  preview: PreviewSize
+  /** How long a move/rename/delete can be undone, one of UNDO_CHOICES. */
+  undoSeconds: number
+  /** Where downloads go without asking; set only by the folder dialog in main. */
+  downloadDir: string | null
+}
+
+export const ZOOM_CHOICES = [90, 100, 110, 125, 150] as const
+export const UNDO_CHOICES = [5, 10, 20, 30] as const
+export const LIST_FONT_PX: Record<ListFont, number> = { small: 13, normal: 14, large: 16 }
+export const ICON_SIZE_PX: Record<IconSize, number> = { medium: 96, large: 128, xlarge: 192 }
+export const PREVIEW_PX: Record<PreviewSize, number> = { off: 0, normal: 256, large: 384 }
+
+export const DEFAULT_UI_PREFS: UiPrefs = {
+  theme: 'system',
+  zoom: 100,
+  listFont: 'normal',
+  view: 'list',
+  iconSize: 'large',
+  preview: 'normal',
+  undoSeconds: 10,
+  downloadDir: null
+}
+
+const THEMES: readonly string[] = ['system', 'light', 'dark']
+const LIST_FONTS: readonly string[] = Object.keys(LIST_FONT_PX)
+const VIEWS: readonly string[] = ['list', 'icons']
+const ICON_SIZES: readonly string[] = Object.keys(ICON_SIZE_PX)
+const PREVIEWS: readonly string[] = Object.keys(PREVIEW_PX)
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+const oneOf = <T extends string>(allowed: readonly string[], v: unknown): v is T => typeof v === 'string' && allowed.includes(v)
+const numOf = (allowed: readonly number[], v: unknown): v is number => typeof v === 'number' && allowed.includes(v)
+
+/** Known keys with allowed values only; anything else keeps `current`. `downloadDir` from a patch may only be null. */
+export function mergeUiPrefs(current: UiPrefs, patch: unknown): UiPrefs {
+  const next: UiPrefs = { ...current }
+  if (!isRecord(patch)) return next
+  if (oneOf<ThemeChoice>(THEMES, patch.theme)) next.theme = patch.theme
+  if (numOf(ZOOM_CHOICES, patch.zoom)) next.zoom = patch.zoom
+  if (oneOf<ListFont>(LIST_FONTS, patch.listFont)) next.listFont = patch.listFont
+  if (oneOf<ViewMode>(VIEWS, patch.view)) next.view = patch.view
+  if (oneOf<IconSize>(ICON_SIZES, patch.iconSize)) next.iconSize = patch.iconSize
+  if (oneOf<PreviewSize>(PREVIEWS, patch.preview)) next.preview = patch.preview
+  if (numOf(UNDO_CHOICES, patch.undoSeconds)) next.undoSeconds = patch.undoSeconds
+  if (patch.downloadDir === null) next.downloadDir = null
+  return next
+}
+
+/** Prefs as stored (possibly partial or from an older version) → complete prefs (stored downloadDir kept if a non-empty string). */
+export function uiPrefsOf(stored: unknown): UiPrefs {
+  const base = mergeUiPrefs(DEFAULT_UI_PREFS, stored)
+  if (isRecord(stored) && typeof stored.downloadDir === 'string' && stored.downloadDir !== '') base.downloadDir = stored.downloadDir
+  return base
+}
+
+/** Native menu point in window DIPs from CSS px at a zoom percent. */
+export function menuPoint(x: number, y: number, zoom: number): { x: number; y: number } {
+  const f = zoom / 100
+  return { x: Math.round(x * f), y: Math.round(y * f) }
+}

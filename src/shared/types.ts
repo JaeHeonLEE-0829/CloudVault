@@ -1,4 +1,5 @@
 // IPC contract shared by main, preload and renderer.
+import type { UiPrefs } from './uiPrefs'
 
 export type RemoteInfo = { name: string; type: string }
 
@@ -374,6 +375,8 @@ export type Settings = {
   lastUploadFolder?: string
   /** Where the user last left an '올릴 곳 고르기' window. */
   pickerWindow?: { x: number; y: number; width: number; height: number }
+  /** UI preferences, stored as given; read through uiPrefsOf (shared/uiPrefs). */
+  ui?: unknown
   sourceRemote: string
   driveRemote: string
   vaultRemote: string
@@ -533,6 +536,11 @@ export type Api = {
   'vault:wantThumbnails': [{ folder: string; scale: number; items: ThumbItem[] }, ThumbResult[]]
   /** The hover (large) thumbnail of one item; `null`: none. */
   'vault:largeThumbnail': [{ folder: string; scale: number; item: ThumbItem }, string | null]
+  'ui:get': [void, UiPrefs]
+  /** Validated and merged in main; resolves to the complete prefs. */
+  'ui:set': [Partial<UiPrefs>, UiPrefs]
+  /** Folder dialog for the download folder; null when cancelled. */
+  'ui:pickDownloadDir': [void, UiPrefs | null]
 }
 
 export type Events = {
@@ -552,4 +560,6 @@ export type Events = {
   'upload:changed': { id: string }
   /** A small thumbnail made for the folder on display. Only to the main window. */
   'vault:thumbnail': ThumbResult
+  /** The UI preferences changed. To the main and the transfer window. */
+  'ui:changed': UiPrefs
 }
