@@ -23,6 +23,8 @@ export type MoveDeps = {
 
 const renameFailed = (why: string): string => `이름을 바꾸지 못했습니다: ${withoutIds(why)}`
 const JOB_POLL_MS = 200
+/** When rclone fails a move without saying why. */
+const NO_REASON = 'rclone 이 사유를 알려 주지 않았습니다'
 
 const lastName = (p: string): string => p.slice(p.lastIndexOf('/') + 1)
 const parentOf = (p: string): string => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '')
@@ -31,7 +33,9 @@ const messageOf = (e: unknown): string => String((e as { message?: unknown } | n
 
 /** operations/fsinfo of `top` lists both Move and DirMove (spec 9): else rclone would copy and delete instead. */
 export async function movesInside(rc: RcCaller, top: string): Promise<boolean> {
-  const r = await rc<{ Features?: Record<string, boolean> }>('operations/fsinfo', { fs: top })
+  const r = await rc<{ Features?: Record<string, boolean> }>('operations/fsinfo', { fs: top }).catch((e) => {
+    throw new Error(withoutIds(messageOf(e)))
+  })
   return r?.Features?.Move === true && r?.Features?.DirMove === true
 }
 
@@ -64,7 +68,7 @@ async function moveOne(o: MoveDeps, from: string, to: string, isDir: boolean): P
   const cmd = buildVaultMoveDir({ vaultRemote: o.vaultRemote, fresh: o.fresh, from, to, protectedRemotes: o.protectedRemotes, group: o.group })
   const { jobid } = await o.rc<{ jobid: number }>(cmd.path, cmd.params)
   const st = await waitJob(o.rc, jobid, { pollMs: JOB_POLL_MS })
-  if (!st.success) throw new Error(st.error || 'the move failed')
+  if (!st.success) throw new Error(st.error || NO_REASON)
 }
 
 /**

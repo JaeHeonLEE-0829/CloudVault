@@ -306,3 +306,29 @@ describe('with drive set (Ruling 13)', () => {
     expect(fileIds()).toEqual(before)
   })
 })
+
+describe('reasons that reach the user', () => {
+  it('a rejected operations/fsinfo goes through withoutIds', async () => {
+    await v.inVault('w1/a.txt', 'a')
+    await v.inVault('w1/t/k.txt', 'k')
+    const id = '1AbCdEfGhIjKlMnOpQrStUvWxYz0123'
+    const { rc } = recorder((p) => (p === 'operations/fsinfo' ? Promise.reject(new Error(`couldn't find root: file ${id} not found`)) : undefined))
+    const d = deps(rc)
+    for (const run of [
+      () => renameVaultItem({ ...d, path: 'w1/a.txt', isDir: false, newName: 'b.txt', ctx }),
+      () => moveVaultItems({ ...d, paths: ['w1/a.txt'], target: 'w1/t', ctx })
+    ]) {
+      const e = await run().catch((x) => x as Error)
+      expect(e).toBeInstanceOf(Error)
+      expect((e as Error).message).toContain('file … not found')
+      expect((e as Error).message).not.toContain(id)
+    }
+  })
+
+  it('a folder move that fails without a reason says so in Korean', async () => {
+    await v.inVault('w2/F/a.txt', 'a')
+    const { rc } = recorder((p) => (p === 'sync/move' ? Promise.resolve({ jobid: 7 }) : p === 'job/status' ? Promise.resolve({ finished: true, success: false, error: '' }) : undefined))
+    const d = deps(rc)
+    await expect(renameVaultItem({ ...d, path: 'w2/F', isDir: true, newName: 'F2', ctx })).rejects.toThrow('이름을 바꾸지 못했습니다: rclone 이 사유를 알려 주지 않았습니다')
+  })
+})
