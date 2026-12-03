@@ -40,7 +40,7 @@ export function NewFolderBox(p: { parent: string; onMade: (path: string) => void
           value={name}
           aria-label="새 폴더 이름"
           spellCheck={false}
-          disabled={make.busy}
+          readOnly={make.busy}
           onChange={(e) => setName(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Escape') {
@@ -106,7 +106,7 @@ export function RenameDialog(p: { entry: DirEntry; onRenamed: (path: string) => 
           value={name}
           aria-label="새 이름"
           spellCheck={false}
-          disabled={rename.busy}
+          readOnly={rename.busy}
           onChange={(e) => setName(e.target.value)}
         />
         <ErrorText>{rename.error}</ErrorText>
