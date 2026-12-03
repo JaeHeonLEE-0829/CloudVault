@@ -10,7 +10,7 @@
                     "start":  "electron-vite preview",
                     "test":  "vitest run",
                     "typecheck":  "tsc --noEmit -p tsconfig.json",
-                    "dist":  "electron-vite build \u0026\u0026 electron-builder --win nsis"
+                    "dist":  "node scripts/build-shell.mjs \u0026\u0026 electron-vite build \u0026\u0026 electron-builder --win nsis"
                 },
     "devDependencies":  {
                             "@types/node":  "^26.6.9",
@@ -36,6 +36,12 @@
                               "target":  "nsis",
                               "icon":  "build/icon.ico"
                           },
+                  "extraResources":  [
+                                       {
+                                           "from":  "build/shell-out/CloudVault.Shell.dll",
+                                           "to":  "shell/CloudVault.Shell.dll"
+                                       }
+                                   ],
                   "nsis":  {
                                "oneClick":  false,
                                "perMachine":  false
