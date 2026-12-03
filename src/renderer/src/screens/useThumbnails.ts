@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { DirEntry } from '../../../shared/types'
 import { call, subscribe } from '../api'
-import { THUMB_WANT_DELAY_MS, thumbKey, thumbWants } from './browserView'
+import { THUMB_WANT_DELAY_MS, shouldSendWants, thumbKey, thumbWants } from './browserView'
 
 const scaleNow = (): number => window.devicePixelRatio || 1
 
@@ -18,6 +18,8 @@ export function useThumbnails(o: {
   known.current = small
   // Bumped whenever the answers on display stop being valid (another folder, or switched off).
   const epoch = useRef(0)
+  // Whether the main process's list of waiting requests is empty as far as we know (true after a reset).
+  const mainEmpty = useRef(true)
 
   const put = useCallback((results: readonly { path: string; size: number; modTime: string; url: string | null }[]) => {
     if (results.length === 0) return
@@ -33,6 +35,7 @@ export function useThumbnails(o: {
     setSmall((prev) => (prev.size === 0 ? prev : new Map()))
     if (!enabled) return
     const mine = ++epoch.current
+    mainEmpty.current = true
     const off = subscribe('vault:thumbnail', (r) => {
       if (epoch.current === mine && r.folder === folder) put([r])
     })
@@ -45,11 +48,13 @@ export function useThumbnails(o: {
 
   // The rows in view, after a pause in scrolling.
   useEffect(() => {
-    if (!enabled || visible.length === 0) return
+    if (!enabled) return
     const mine = epoch.current
     const timer = setTimeout(() => {
       const items = thumbWants(visible, known.current)
-      if (items.length === 0) return
+      // Always replace what the main process still waits for with the rows in view now, "none" included.
+      if (!shouldSendWants(items, mainEmpty.current)) return
+      mainEmpty.current = items.length === 0
       call('vault:wantThumbnails', { folder, scale: scaleNow(), items }).then(
         (results) => {
           if (epoch.current === mine) put(results.filter((r) => r.folder === folder))

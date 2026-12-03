@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { itemsLabel, moveLine, partialMoveLine, pickedLine, previewPlace, stemRange, thumbKey, thumbWants } from '../src/renderer/src/screens/browserView'
+import { itemsLabel, moveLine, partialMoveLine, pickedLine, previewPlace, shouldSendWants, stemRange, thumbKey, thumbWants } from '../src/renderer/src/screens/browserView'
 
 describe('stemRange', () => {
   it('selects a file name up to its last dot', () => {
@@ -78,5 +78,17 @@ describe('previewPlace', () => {
   })
   it('never comes nearer than 8 px to the left or top', () => {
     expect(previewPlace({ x: 20, y: 20 }, { width: 200, height: 200 }, 180)).toEqual({ left: 8, top: 8 })
+  })
+})
+
+describe('shouldSendWants', () => {
+  const item = { path: 'a.jpg', size: 1, modTime: 't' }
+  it('always sends rows, and sends "none" once after rows so waiting requests are replaced', () => {
+    expect(shouldSendWants([item], true)).toBe(true)
+    expect(shouldSendWants([item], false)).toBe(true)
+    expect(shouldSendWants([], false)).toBe(true)
+  })
+  it('does not repeat an empty want', () => {
+    expect(shouldSendWants([], true)).toBe(false)
   })
 })

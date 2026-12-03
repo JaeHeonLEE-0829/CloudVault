@@ -53,6 +53,11 @@ export function thumbWants(visible: readonly DirEntry[], known: ReadonlyMap<stri
   return out
 }
 
+/** Whether a want must go to the main process: always when it names rows; an empty one only when the last sent was not empty. */
+export function shouldSendWants(items: readonly ThumbItem[], lastSentEmpty: boolean): boolean {
+  return items.length > 0 || !lastSentEmpty
+}
+
 /** Where the preview box (`box` px square) goes: 16 px right of and below the cursor, flipped left / up when it would leave the window, never nearer than 8 px to an edge. */
 export function previewPlace(
   cursor: { x: number; y: number },
