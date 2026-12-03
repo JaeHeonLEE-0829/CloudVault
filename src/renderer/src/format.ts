@@ -40,10 +40,21 @@ export function formatDuration(totalSeconds: number): string {
   return `${seconds}초`
 }
 
-/** rclone's ETA in seconds; null while it is still being estimated. */
+/**
+ * Time left in seconds -> a rounded estimate: '1분 이내', '약 3분' (whole minutes under 10 minutes), '약 25분' (5 minutes
+ * under an hour), '약 2시간 10분' (10 minutes under a day), '약 1일 3시간' (hours). null while it is still being estimated.
+ */
 export function formatEta(seconds: number | null | undefined): string {
   if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return '계산 중'
-  return `약 ${formatDuration(seconds)}`
+  if (seconds < 60) return '1분 이내'
+  const step = seconds < 600 ? 1 : seconds < 3600 ? 5 : seconds < 86400 ? 10 : 60
+  const minutes = Math.round(seconds / 60 / step) * step
+  const days = Math.floor(minutes / 1440)
+  const hours = Math.floor((minutes % 1440) / 60)
+  const rest = minutes % 60
+  if (days > 0) return hours > 0 ? `약 ${days}일 ${hours}시간` : `약 ${days}일`
+  if (hours > 0) return rest > 0 ? `약 ${hours}시간 ${rest}분` : `약 ${hours}시간`
+  return `약 ${rest}분`
 }
 
 /** Milliseconds left until a moment -> '59분 12초'. Zero or negative -> '0초'. */
