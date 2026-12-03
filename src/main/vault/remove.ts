@@ -31,15 +31,50 @@ const PURGE_POLL_MS = 500
 /** Batches that may still write (upload) or read (download) their vault paths. */
 const UNFINISHED: TransferStatus[] = ['waiting', 'scanning', 'asking', 'running']
 
+/** The normalised segments of a path (pairing rule); empty segments are dropped, so the root ('') has none. */
+const segmentsOf = (p: string): string[] => pairKey(p).split('/').filter((s) => s !== '')
+
 /** Same path, or one lies inside the other (compared segment by segment, NFC and case-insensitive). */
 export function overlaps(a: string, b: string): boolean {
-  // Empty segments are dropped, so the root ('') lies above every path.
-  const segments = (p: string): string[] => pairKey(p).split('/').filter((s) => s !== '')
+  const segments = segmentsOf
   const sa = segments(a)
   const sb = segments(b)
   const n = Math.min(sa.length, sb.length)
   for (let i = 0; i < n; i++) if (sa[i] !== sb[i]) return false
   return true
+}
+
+/** Built once per check from the paths to compare against: the normalised keys, and every proper ancestor of them. */
+export type PendingIndex = { keys: Set<string>; ancestors: Set<string>; hasRoot: boolean }
+
+export function pendingIndex(paths: Iterable<string>): PendingIndex {
+  const keys = new Set<string>()
+  const ancestors = new Set<string>()
+  let hasRoot = false
+  for (const p of paths) {
+    const segs = segmentsOf(p)
+    if (segs.length === 0) {
+      hasRoot = true
+      continue
+    }
+    keys.add(segs.join('/'))
+    for (let i = 1; i < segs.length; i++) ancestors.add(segs.slice(0, i).join('/'))
+  }
+  return { keys, ancestors, hasRoot }
+}
+
+/** The same answer as `paths.some((p) => overlaps(p, path))`, in time proportional to the depth of `path`. */
+export function overlapsAny(index: PendingIndex, path: string): boolean {
+  const segs = segmentsOf(path)
+  // The root lies above every path (and equals only the root): it overlaps whatever is indexed.
+  if (segs.length === 0) return index.hasRoot || index.keys.size > 0
+  if (index.hasRoot) return true
+  let prefix = ''
+  for (const s of segs) {
+    prefix = prefix === '' ? s : `${prefix}/${s}`
+    if (index.keys.has(prefix)) return true // equal, or an indexed path above it
+  }
+  return index.ancestors.has(prefix) // an indexed path lies inside it
 }
 
 export type DeleteContext = {

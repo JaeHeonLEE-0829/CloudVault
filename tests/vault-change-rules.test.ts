@@ -1,6 +1,6 @@
 // The refusal rules and texts for rename / move / many-delete (pure).
 import { describe, expect, it } from 'vitest'
-import { DELETE_REFUSAL, refusal, type DeleteContext } from '../src/main/vault/remove'
+import { DELETE_REFUSAL, overlaps, overlapsAny, pendingIndex, refusal, type DeleteContext } from '../src/main/vault/remove'
 import { ALREADY_PENDING } from '../src/main/vault/pendingDeletes'
 import { FOLDER_NAME_BAD, FOLDER_NAME_EMPTY, FOLDER_NAME_LONG, NAME_BAD, NAME_EMPTY, NAME_LONG, checkName } from '../src/main/vault/mkdir'
 import {
@@ -203,5 +203,59 @@ describe('manyDeleteProblems', () => {
     ])
     expect(ALREADY_PENDING).toBe('이미 삭제 예정인 항목입니다.')
     expect(manyDeleteProblems([{ path: 'a/ok' }], free)).toEqual([])
+  })
+})
+
+describe('pendingIndex / overlapsAny', () => {
+  // Small deterministic generator (no Math.random: a failing case must repeat).
+  let seed = 12345
+  const rnd = (n: number): number => {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff
+    return seed % n
+  }
+  const names = ['a', 'A', 'b', '한글', '한글'.normalize('NFD'), 'é', 'é', 'É', 'x y', '']
+  const randomPath = (): string => Array.from({ length: rnd(5) }, () => names[rnd(names.length)]).join('/')
+
+  it('always answers like paths.some(overlaps) on random sets (case, NFD, ancestors, descendants, siblings, root, empty segments)', () => {
+    for (let round = 0; round < 300; round++) {
+      const paths = Array.from({ length: rnd(8) }, randomPath)
+      const index = pendingIndex(paths)
+      for (let k = 0; k < 40; k++) {
+        const p = randomPath()
+        expect(overlapsAny(index, p), `${JSON.stringify(paths)} vs ${JSON.stringify(p)}`).toBe(paths.some((q) => overlaps(q, p)))
+      }
+    }
+  })
+
+  it('keeps v9 M-2: a sibling that differs only in case is another path only where overlaps says so', () => {
+    const index = pendingIndex(['a/b'])
+    expect(overlapsAny(index, 'a/b')).toBe(true)
+    expect(overlapsAny(index, 'a/b/c')).toBe(true)
+    expect(overlapsAny(index, 'a')).toBe(true)
+    expect(overlapsAny(index, 'a/bc')).toBe(false)
+    expect(overlapsAny(index, 'a/c')).toBe(false)
+    expect(overlapsAny(index, 'A/B')).toBe(overlaps('a/b', 'A/B'))
+    expect(overlapsAny(pendingIndex([]), '')).toBe(false)
+    expect(overlapsAny(pendingIndex(['']), 'x/y')).toBe(true)
+    expect(overlapsAny(index, '')).toBe(true)
+  })
+
+  it('checks 2,000 against 2,000 quickly', () => {
+    const pend = Array.from({ length: 2000 }, (_, i) => `애니/폴더 ${i}/하위/파일.txt`)
+    const asked = Array.from({ length: 2000 }, (_, i) => `애니/폴더 ${i + 1000}/하위`)
+    const t0 = Date.now()
+    const index = pendingIndex(pend)
+    let hits = 0
+    for (const p of asked) if (overlapsAny(index, p)) hits++
+    expect(Date.now() - t0).toBeLessThan(200)
+    expect(hits).toBe(1000)
+  })
+
+  it('manyDeleteProblems and changeRefusal give the same answers through the index', () => {
+    const ctx: ChangeContext = { ...free, pendingDeletes: [{ path: 'a/b' }, { path: 'Z' }] }
+    const items = ['a', 'a/b/c', 'a/c', 'z/q', 'q'].map((path) => ({ path }))
+    expect(manyDeleteProblems(items, ctx).map((p) => p.name)).toEqual(['a', 'c', 'q'])
+    expect(changeRefusal('a/b/c', ctx, 'move')).not.toBeNull()
+    expect(changeRefusal('a/c', ctx, 'move')).toBeNull()
   })
 })

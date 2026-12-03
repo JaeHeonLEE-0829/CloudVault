@@ -201,7 +201,9 @@ describe('ThumbnailService', () => {
     calls[0].resolve('late')
     await flush()
     expect(made).toEqual([])
-    expect(svc.want('f', 1, [item('f/1.jpg')])).toEqual([])
+    // 1.jpg was given up on: remembered, answered "none" without making it again
+    expect(svc.want('f', 1, [item('f/1.jpg')])).toEqual([{ path: 'f/1.jpg', size: 10, modTime: 't1', folder: 'f', url: null, css: 32 }])
+    expect(calls).toHaveLength(4)
     calls[2].resolve('data:h')
     await expect(hover).resolves.toBe('data:h')
   })
@@ -213,7 +215,10 @@ describe('ThumbnailService', () => {
     await expect(p).resolves.toBeNull()
     calls[0].resolve('late')
     await flush()
+    // the hover job (large key) was given up on; a small one of the same file is another key and is made
     expect(svc.want('f', 1, [item('f/h.jpg')])).toEqual([])
+    await expect(svc.large('f', 1, item('f/h.jpg'))).resolves.toBeNull()
+    expect(calls).toHaveLength(2)
   })
 
   it('uses giveUpMs when given', async () => {
@@ -250,7 +255,7 @@ describe('ThumbnailService', () => {
     expect(calls).toHaveLength(5)
   })
 
-  it('remembers Windows\' "none" but not a give-up, a dead worker or an answer that came while X: was away', async () => {
+  it('remembers Windows\' "none" but not a dead worker or an answer that came while X: was away', async () => {
     const { svc, calls, state } = setup({ giveUpMs: 100 })
     svc.want('f', 1, [item('f/none.mp4'), item('f/dead.jpg')])
     calls[0].resolve(null)
@@ -261,13 +266,11 @@ describe('ThumbnailService', () => {
     ])
     expect(svc.want('f', 1, [item('f/dead.jpg')])).toEqual([])
     expect(calls).toHaveLength(3)
-    // give-up
+    // the dead worker's answer was not remembered (made again above); the give-up of that new job is (task 2)
     await vi.advanceTimersByTimeAsync(100)
-    expect(svc.want('f', 1, [item('f/dead.jpg')])).toEqual([])
-    expect(calls).toHaveLength(4)
+    expect(svc.want('f', 1, [item('f/dead.jpg')])).toEqual([{ path: 'f/dead.jpg', size: 10, modTime: 't1', folder: 'f', url: null, css: 32 }])
+    expect(calls).toHaveLength(3)
     // an answer that comes while X: is away
-    calls[3].resolve(null)
-    await flush()
     svc.want('f', 1, [item('f/away.jpg')])
     const c = calls[calls.length - 1]
     state.usable = false
@@ -295,6 +298,69 @@ describe('ThumbnailService', () => {
     calls[1].resolve('b')
     await flush()
     expect(calls).toHaveLength(2)
+  })
+
+  describe('remembering give-ups', () => {
+    const none = (path: string, size = 10, modTime = 't1'): ThumbResult => ({ path, size, modTime, folder: 'f', url: null, css: 32 })
+
+    it('does not make a given-up item again; another size or modTime, or a new scale, is made', async () => {
+      const { svc, calls } = setup({ giveUpMs: 100 })
+      svc.want('f', 1, [item('f/slow.jpg')])
+      await vi.advanceTimersByTimeAsync(100)
+      expect(calls).toHaveLength(1)
+      expect(svc.want('f', 1, [item('f/slow.jpg')])).toEqual([none('f/slow.jpg')])
+      expect(calls).toHaveLength(1)
+      expect(svc.want('f', 1, [item('f/slow.jpg', 11, 't1')])).toEqual([])
+      expect(svc.want('f', 1, [item('f/slow.jpg', 10, 't2')])).toEqual([])
+      expect(svc.want('f', 2, [item('f/slow.jpg')])).toEqual([])
+      // the first give-up call + two slots busy with the size and modTime changes; the new scale waits for a slot
+      expect(calls).toHaveLength(3)
+      expect(calls[1].px).toBe(32)
+      calls[1].resolve('a')
+      await flush()
+      expect(calls).toHaveLength(4)
+      expect(calls[3].px).toBe(64)
+    })
+
+    it('a given-up hover preview answers null at once next time', async () => {
+      const { svc, calls } = setup({ giveUpMs: 100 })
+      const p = svc.large('f', 1, item('f/h.jpg'))
+      await vi.advanceTimersByTimeAsync(100)
+      await expect(p).resolves.toBeNull()
+      await expect(svc.large('f', 1, item('f/h.jpg'))).resolves.toBeNull()
+      expect(calls).toHaveLength(1)
+    })
+
+    it('remembers at most 2,000: the oldest drops out on the 2,001st', async () => {
+      const { svc, calls } = setup({ giveUpMs: 10 })
+      const all = Array.from({ length: 2001 }, (_, i) => item(`f/${i}.jpg`))
+      svc.want('f', 1, all)
+      await vi.advanceTimersByTimeAsync(10 * 1100)
+      expect(calls).toHaveLength(2001)
+      expect(svc.want('f', 1, [item('f/2000.jpg')])).toEqual([none('f/2000.jpg')])
+      expect(svc.want('f', 1, [item('f/1.jpg')])).toEqual([none('f/1.jpg')])
+      expect(calls).toHaveLength(2001)
+      expect(svc.want('f', 1, [item('f/0.jpg')])).toEqual([]) // the oldest was forgotten: made again
+      expect(calls).toHaveLength(2002)
+    })
+
+    it('dropAll (X: disconnected) forgets them', async () => {
+      const { svc, calls } = setup({ giveUpMs: 100 })
+      svc.want('f', 1, [item('f/slow.jpg')])
+      await vi.advanceTimersByTimeAsync(100)
+      svc.dropAll()
+      expect(svc.want('f', 1, [item('f/slow.jpg')])).toEqual([])
+      expect(calls).toHaveLength(2)
+    })
+
+    it('a dead worker is not remembered', async () => {
+      const { svc, calls } = setup()
+      svc.want('f', 1, [item('f/d.jpg')])
+      calls[0].reject(new Error('died'))
+      await flush()
+      expect(svc.want('f', 1, [item('f/d.jpg')])).toEqual([])
+      expect(calls).toHaveLength(2)
+    })
   })
 
   it('memory keeps the most recently used', async () => {

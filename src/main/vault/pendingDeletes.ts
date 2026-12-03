@@ -5,7 +5,7 @@
 // (see COALESCE_MS), so a big batch does not make the main process and the windows work in proportion to its square.
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { overlaps } from './remove'
+import { overlapsAny, pendingIndex } from './remove'
 import type { DeleteOutcome, PendingDelete } from '../../shared/types'
 
 export const DELETE_DELAY_MS = 10_000
@@ -72,8 +72,8 @@ export class PendingDeletes extends EventEmitter {
       for (let i = path.indexOf('/'); i !== -1; i = path.indexOf('/', i + 1)) if (batch.has(path.slice(0, i))) throw new Error(ALREADY_PENDING)
     }
     if (this.entries.size > 0) {
-      const pending = [...this.entries.values()]
-      for (const path of batch.keys()) if (pending.some((e) => overlaps(e.d.path, path))) throw new Error(ALREADY_PENDING)
+      const pending = pendingIndex([...this.entries.values()].map((e) => e.d.path))
+      for (const path of batch.keys()) if (overlapsAny(pending, path)) throw new Error(ALREADY_PENDING)
     }
     const commitAt = this.now() + delayMs
     const added: PendingDelete[] = []

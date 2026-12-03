@@ -8,6 +8,8 @@ import type { ThumbItem, ThumbResult } from '../../shared/types'
 export const THUMB_CONCURRENCY = 2
 export const THUMB_GIVE_UP_MS = 15_000
 export const THUMB_CACHE = { small: 4000, large: 100, tile: 600 } as const
+/** How many given-up job keys are remembered (the oldest drops out first). */
+export const THUMB_GIVE_UP_MEMORY = 2000
 
 /** The css sizes a tile (large-icon view) and a hover preview may be asked for. */
 export const TILE_CSS: readonly number[] = Object.values(ICON_SIZE_PX)
@@ -86,6 +88,11 @@ export class ThumbnailService {
   private waitingSmall: Request[] = []
   private waitingLarge: Request | null = null
   private folder: string | null = null
+  /**
+   * Keys (size class, px, path, size, modTime) of jobs given up on after giveUpMs: answered "none" without making them
+   * again. A changed file has another key. A dead worker, X: gone or another mount are never remembered. Insertion order = age.
+   */
+  private readonly gaveUp = new Set<string>()
 
   constructor(private readonly deps: ThumbDeps) {
     this.giveUpMs = deps.giveUpMs ?? THUMB_GIVE_UP_MS
@@ -118,6 +125,10 @@ export class ThumbnailService {
         answered.push({ ...item, folder, url: cached, css })
         continue
       }
+      if (this.gaveUp.has(key)) {
+        answered.push({ ...item, folder, url: null, css })
+        continue
+      }
       const running = this.running.find((r) => r !== null && r.key === key)
       if (running) {
         // Still being made: it belongs to the folder on display now.
@@ -146,6 +157,7 @@ export class ThumbnailService {
     const key = keyOf('large', px, item)
     const cached = this.caches.large.get(key)
     if (cached !== undefined) return Promise.resolve(cached)
+    if (this.gaveUp.has(key)) return Promise.resolve(null)
     return new Promise<string | null>((resolve) => {
       const running = this.running.find((r) => r !== null && r.key === key)
       if (running) {
@@ -165,6 +177,7 @@ export class ThumbnailService {
 
   dropAll(): void {
     this.dropWaiting()
+    this.gaveUp.clear()
   }
 
   /** Another folder on display: everything waiting belongs to the old one. */
@@ -225,6 +238,12 @@ export class ThumbnailService {
     if (job.over) return
     job.over = true
     this.running[slot] = null
+    // Only while X: is this app's mount: a give-up caused by X: going away says nothing about the file.
+    if (this.deps.usable()) {
+      this.gaveUp.delete(job.key)
+      this.gaveUp.add(job.key)
+      while (this.gaveUp.size > THUMB_GIVE_UP_MEMORY) this.gaveUp.delete(this.gaveUp.values().next().value as string)
+    }
     try {
       this.deps.maker.reset(slot)
     } catch {

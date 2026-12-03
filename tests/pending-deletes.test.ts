@@ -350,3 +350,16 @@ describe('coalesced updates', () => {
     expect(events).toEqual([{ pending: [b] }])
   })
 })
+
+it('addMany checks a big batch against a big pending list quickly, with the same refusals', () => {
+  const { p } = make()
+  p.addMany(Array.from({ length: 2000 }, (_, i) => ({ path: `애니/폴더 ${i}/파일.txt`, name: 'f', isDir: false })))
+  const t0 = Date.now()
+  const fresh = Array.from({ length: 2000 }, (_, i) => ({ path: `애니/다른 ${i}/파일.txt`, name: 'f', isDir: false }))
+  expect(p.addMany(fresh)).toHaveLength(2000)
+  expect(Date.now() - t0).toBeLessThan(500)
+  expect(() => p.addMany([{ path: '애니/폴더 7', name: 'x', isDir: true }])).toThrow(ALREADY_PENDING)
+  expect(() => p.addMany([{ path: '애니/폴더 7/파일.txt/속', name: 'x', isDir: false }])).toThrow(ALREADY_PENDING)
+  expect(() => p.addMany([{ path: '애니/폴더 7/파일.TXT', name: 'x', isDir: false }])).toThrow(ALREADY_PENDING)
+  expect(() => p.addMany([{ path: '애니/폴더 7/다른.txt', name: 'x', isDir: false }])).not.toThrow()
+})

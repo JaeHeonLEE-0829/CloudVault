@@ -2,7 +2,7 @@
 // for it (pure). Built on delete's rules (remove.ts); names are compared by the pairing rule (pairKey).
 import { pairKey } from '../transfer/names'
 import { isVaultPath } from '../transfer/paths'
-import { DELETE_REFUSAL, overlaps, refusal, refusalReason, type DeleteContext } from './remove'
+import { DELETE_REFUSAL, overlapsAny, pendingIndex, refusal, refusalReason, type DeleteContext, type PendingIndex } from './remove'
 import { ALREADY_PENDING } from './pendingDeletes'
 import type { VaultItem } from '../../shared/types'
 
@@ -31,14 +31,25 @@ function isInside(inner: string, outer: string): boolean {
   return so.length <= si.length && so.every((s, i) => s === si[i])
 }
 
-/** Why `path` may not be renamed or moved now, or null: delete's reasons in their order, then a pending delete. */
-export function changeRefusal(path: string, ctx: ChangeContext, verb: 'rename' | 'move'): string | null {
+/** `paths.some((p) => isInside(inner, p))` through the index: `inner` is, or lies inside, one of the indexed paths. */
+function insideAny(index: PendingIndex, inner: string): boolean {
+  if (index.hasRoot) return true
+  let prefix = ''
+  for (const s of pairKey(inner).split('/').filter((x) => x !== '')) {
+    prefix = prefix === '' ? s : `${prefix}/${s}`
+    if (index.keys.has(prefix)) return true
+  }
+  return false
+}
+
+/** Why `path` may not be renamed or moved now, or null: delete's reasons in their order, then a pending delete. `pending`: the index of ctx.pendingDeletes when the caller checks many paths. */
+export function changeRefusal(path: string, ctx: ChangeContext, verb: 'rename' | 'move', pending?: PendingIndex): string | null {
   const reason = refusalReason(path, ctx)
   if (reason !== null) {
     const text = DELETE_REFUSAL[reason]
     return verb === 'rename' ? text.replace('지울', '바꿀').replace('지워', '바꿔') : text.replace('지울', '옮길').replace('지워', '옮겨')
   }
-  if (ctx.pendingDeletes.some((d) => overlaps(path, d.path))) {
+  if (overlapsAny(pending ?? pendingIndex(ctx.pendingDeletes.map((d) => d.path)), path)) {
     return `삭제 예정이거나 지우는 중인 항목과 겹칩니다. 끝난 뒤에 ${verb === 'rename' ? '바꿔' : '옮겨'} 주세요.`
   }
   return null
@@ -49,7 +60,7 @@ export function placeRefusal(folder: string, ctx: Pick<ChangeContext, 'pendingDe
   if (folder === '') return null
   const where = use === 'move' ? '옮길 곳이 ' : ''
   const after = use === 'move' ? '옮겨' : '만들어'
-  if (ctx.pendingDeletes.some((d) => isInside(folder, d.path))) return `${where}삭제 예정이거나 지우는 중인 항목과 겹칩니다. 끝난 뒤에 ${after} 주세요.`
+  if (insideAny(pendingIndex(ctx.pendingDeletes.map((d) => d.path)), folder)) return `${where}삭제 예정이거나 지우는 중인 항목과 겹칩니다. 끝난 뒤에 ${after} 주세요.`
   if (ctx.restoring != null && isInside(folder, ctx.restoring)) return `${where}되살리는 중인 항목과 겹칩니다. 끝난 뒤에 ${after} 주세요.`
   return null
 }
@@ -102,12 +113,13 @@ export function moveProblems(o: {
     if (!taken.has(key)) taken.set(key, e.name)
   }
   const targetPieces = o.target.split('/')
+  const pending = pendingIndex(o.ctx.pendingDeletes.map((d) => d.path))
   for (const item of o.items) {
     const name = lastName(item.path)
     const refuse = (reason: string): void => {
       problems.push({ name, reason })
     }
-    const reason = changeRefusal(item.path, o.ctx, 'move')
+    const reason = changeRefusal(item.path, o.ctx, 'move', pending)
     if (reason !== null) {
       refuse(reason)
       continue
@@ -145,8 +157,9 @@ export function notMovedText(problems: readonly Problem[], total: number): strin
 /** Items that can not be deleted with the others, each with its reason: delete's refusal, then a pending delete. */
 export function manyDeleteProblems(items: readonly { path: string }[], ctx: ChangeContext): Problem[] {
   const problems: Problem[] = []
+  const pending = pendingIndex(ctx.pendingDeletes.map((d) => d.path))
   for (const item of items) {
-    const reason = refusal(item.path, ctx) ?? (ctx.pendingDeletes.some((d) => overlaps(item.path, d.path)) ? ALREADY_PENDING : null)
+    const reason = refusal(item.path, ctx) ?? (overlapsAny(pending, item.path) ? ALREADY_PENDING : null)
     if (reason !== null) problems.push({ name: lastName(item.path), reason })
   }
   return problems
