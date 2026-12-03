@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { DirEntry } from '../src/shared/types'
-import { flattenTree, type NodeState } from '../src/renderer/src/folderTree'
+import { flattenTree, rowsWithRoot, type NodeState } from '../src/renderer/src/folderTree'
 
 const dir = (path: string): DirEntry => ({
   name: path.split('/').pop() ?? path,
@@ -70,5 +70,21 @@ describe('flattenTree', () => {
     ])
     const rows = flattenTree(nodes, new Set(['a']), '')
     expect(rows[1]).toEqual({ kind: 'error', key: 'error:a', depth: 1, path: 'a', message: '실패' })
+  })
+})
+
+describe('rowsWithRoot', () => {
+  it('puts the root first and the opened tree one level deeper', () => {
+    const nodes = new Map<string, NodeState>([
+      ['', loaded('a', 'b')],
+      ['a', loaded('a/x')]
+    ])
+    const rows = rowsWithRoot(nodes, new Set(['a']))
+    expect(rows.map((r) => [r.kind, r.key, r.depth])).toEqual([
+      ['root', 'root', 0],
+      ['dir', 'dir:a', 1],
+      ['dir', 'dir:a/x', 2],
+      ['dir', 'dir:b', 1]
+    ])
   })
 })

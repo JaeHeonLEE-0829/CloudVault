@@ -1892,13 +1892,31 @@ body:has(> #root > .pw) {
   min-height: 140px;
 }
 
-.pw-tree .tree-row.is-active {
+.tree-view .tree-row.is-active {
   background: var(--accent-bg);
   color: var(--accent-text);
 }
 
-.pw-tree .tree-row {
+.tree-view .tree-row {
   cursor: pointer;
+}
+
+.move-tree {
+  display: flex;
+  flex-direction: column;
+  height: 320px;
+}
+
+.browser-new {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 0;
+}
+
+.browser-new input[type='text'] {
+  flex: 1;
+  min-width: 0;
 }
 
 .pw-new input[type='text'] {

@@ -65,6 +65,15 @@ export function deleteNotes(trash: boolean, megaConnected: boolean): string[] {
   return megaConnected ? [trash ? TRASH_NOTE : NO_TRASH_NOTE, MEGA_NOTE] : [trash ? TRASH_NOTE : NO_TRASH_NOTE]
 }
 
+/** The question before deleting several selected items at once. */
+export function manyDeleteDialog(
+  count: number,
+  trash: boolean,
+  megaConnected: boolean
+): { title: string; lines: string[] } {
+  return { title: `${formatCount(count)}개 항목을 삭제할까요?`, lines: deleteNotes(trash, megaConnected) }
+}
+
 export function undoLine(p: PendingDelete, now: number): string {
   if (p.sending) return `‘${p.name}’ 지우는 중…`
   const seconds = Math.max(0, Math.ceil((p.commitAt - now) / 1000))

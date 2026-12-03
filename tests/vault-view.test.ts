@@ -8,6 +8,7 @@ import {
   deleteDialog,
   deleteFailedText,
   deleteNotes,
+  manyDeleteDialog,
   needsConfirm,
   shouldReload,
   undoLine,
@@ -193,5 +194,12 @@ describe('refreshing the folder on display', () => {
     expect(shouldReload({ ...base, focusRegained: true })).toBe(true)
     expect(shouldReload({ ...base, focusRegained: true, lastLoadedAt: 45_000 })).toBe(false)
     expect(shouldReload({ ...base, becameActive: true, lastLoadedAt: 59_000 })).toBe(false)
+  })
+})
+
+describe('manyDeleteDialog', () => {
+  it('names the count and the small print', () => {
+    expect(manyDeleteDialog(3, true, true)).toEqual({ title: '3개 항목을 삭제할까요?', lines: [TRASH_NOTE, MEGA_NOTE] })
+    expect(manyDeleteDialog(1200, false, false)).toEqual({ title: '1,200개 항목을 삭제할까요?', lines: [NO_TRASH_NOTE] })
   })
 })

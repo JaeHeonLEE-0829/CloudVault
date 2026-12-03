@@ -15,6 +15,9 @@ export type TreeRow =
   | { kind: 'empty'; key: string; depth: number }
   | { kind: 'error'; key: string; depth: number; path: string; message: string }
 
+/** A row of a tree with the vault's top as its first row: the top itself, or one of the rows below it. */
+export type PickRow = { kind: 'root'; key: string; depth: number } | TreeRow
+
 const collator = new Intl.Collator('ko', { numeric: true, sensitivity: 'base' })
 
 /** Flattens the opened part of the tree under `root` into rows. A folder without a listing yet counts as loading. */
@@ -40,6 +43,13 @@ export function flattenTree(
     }
   }
   walk(root, 0)
+  return out
+}
+
+/** The root row (depth 0), then the opened tree one level deeper. */
+export function rowsWithRoot(nodes: ReadonlyMap<string, NodeState>, expanded: ReadonlySet<string>): PickRow[] {
+  const out: PickRow[] = [{ kind: 'root', key: 'root', depth: 0 }]
+  for (const row of flattenTree(nodes, expanded, '')) out.push({ ...row, depth: row.depth + 1 })
   return out
 }
 
