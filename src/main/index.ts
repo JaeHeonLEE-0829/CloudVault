@@ -32,6 +32,7 @@ import { manyDeleteProblems, notDeletedText, placeRefusal, vaultItemsOf, type Ch
 import { openFailed, openTarget } from './vault/open'
 import { moveFailed, moveVaultItems, renameFailed, renameVaultItem, type MoveDeps } from './vault/move'
 import { limiter } from './vault/limiter'
+import { RecentChanges, type VaultChange } from './vault/recentChanges'
 import { menuPoint, mergeUiPrefs, uiPrefsOf, type UiPrefs } from '../shared/uiPrefs'
 import { evaluate, LocalBackup, nextMorning, recordQuota, warningText, daysUntil } from './subscription'
 import { TransferQueue } from './transfer/queue'
@@ -738,6 +739,33 @@ let browserDialog: { id: string; top: Promise<string> } | undefined
 /** The last piece of a vault path. */
 const lastPiece = (p: string): string => p.slice(p.lastIndexOf('/') + 1)
 
+/** What the app changed in the vault lately, laid over its listings (spec 4). */
+const recent = new RecentChanges()
+/** Who hears of a change the app made to the vault (the search index); each is called inside try/catch. */
+const vaultChangeListeners: ((c: VaultChange) => void)[] = []
+
+/** Records a change of the app's own and tells every listener; a failure here never reaches the caller. */
+function vaultChanged(c: VaultChange): void {
+  try {
+    recent.record(c)
+  } catch (e: any) {
+    appLog(`보관함 변경 기록 실패: ${String(e?.message ?? e)}`)
+  }
+  for (const l of vaultChangeListeners) {
+    try {
+      l(c)
+    } catch (e: any) {
+      appLog(`보관함 변경 알림 실패: ${String(e?.message ?? e)}`)
+    }
+  }
+}
+
+/** The vault path of `name` inside `dir` ('' is the top). */
+const joinVault = (dir: string, name: string): string => (dir === '' ? name : `${dir}/${name}`)
+
+/** The X: files whose upload was already told as a change (`at|path`, at most 1,000). */
+const xdriveTold = new Set<string>()
+
 /** What a restore from the Drive trash is checked against (spec 4.3). That another one runs is the restorer's own rule. */
 const restoreContext = (): RestoreContext => ({
   migrationBusy: migrationBusy(),
@@ -796,6 +824,7 @@ async function commitDelete(d: PendingDelete): Promise<void> {
       /* the delete has happened; only the way to restore it without searching is lost */
     }
   }
+  vaultChanged({ kind: 'remove', path: d.path, isDir: d.isDir })
   await vault.forget(daemon.rc, settings.vaultRemote, parentOf(d.path))
 }
 
@@ -1118,7 +1147,18 @@ function registerIpc(): void {
     return { saved: true, path: r.filePath }
   })
 
-  handle('fs:list', (a) => vault.list(daemon.rc, remoteName(a.remote), a.path, a.dirsOnly))
+  handle('fs:list', async (a) => {
+    const list = await vault.list(daemon.rc, remoteName(a.remote), a.path, a.dirsOnly)
+    // Only the vault gets the app's own changes laid over it.
+    if (a.remote !== 'vault') return list
+    try {
+      if (a.dirsOnly !== true) recent.seen(list)
+      return recent.apply(a.path, list, a.dirsOnly === true)
+    } catch (e: any) {
+      appLog(`목록 덧씌우기 실패: ${String(e?.message ?? e)}`)
+      return list
+    }
+  })
 
   handle('migration:get', () => queue.state)
   handle('migration:setItems', (a) => queue.setItems(a.items))
@@ -1269,6 +1309,7 @@ function registerIpc(): void {
       throw new Error(why.startsWith('같은 이름이 이미 있습니다: ') ? why : mkdirFailed(why))
     }
     appLog(`보관함 새 폴더: ${r.path}`)
+    vaultChanged({ kind: 'add', entry: { name, path: r.path, isDir: true, size: 0, modTime: new Date().toISOString() } })
     await vault.forget(daemon.rc, settings.vaultRemote, a.parent).catch(() => undefined)
     return r
   })
@@ -1286,6 +1327,7 @@ function registerIpc(): void {
       ctx: changeContext()
     })
     appLog(`보관함 이름 바꿈: ${a.path} → ${a.newName}`)
+    vaultChanged({ kind: 'move', from: a.path, to: r.path, isDir: a.isDir === true })
     return r
   })
   handle('vault:move', async (a) => {
@@ -1297,6 +1339,9 @@ function registerIpc(): void {
     })
     const r = await moveVaultItems({ ...deps, paths: items.map((i) => i.path), target: a.target, ctx: changeContext() })
     appLog(`보관함 옮김: ${r.moved}개 → ${a.target === '' ? '(맨 위)' : a.target}${r.moved < r.total ? `, ${r.total - r.moved}개에서 멈춤` : ''}`)
+    for (const it of items.slice(0, r.moved)) {
+      vaultChanged({ kind: 'move', from: it.path, to: joinVault(a.target, lastPiece(it.path)), isDir: it.isDir })
+    }
     return r
   })
   handle('vault:listFolders', async (a) => {
@@ -1307,7 +1352,13 @@ function registerIpc(): void {
       browserDialog = { id: a.dialog, top: freshVault().then((f) => vaultTopFs(settings.vaultRemote, f)) }
     }
     try {
-      return await vault.listFs(daemon.rc, await browserDialog.top, a.path, true)
+      const list = await vault.listFs(daemon.rc, await browserDialog.top, a.path, true)
+      try {
+        return recent.apply(a.path, list, true)
+      } catch (e: any) {
+        appLog(`목록 덧씌우기 실패: ${String(e?.message ?? e)}`)
+        return list
+      }
     } catch (e: any) {
       throw new Error(listFailed(String(e?.message ?? e)))
     }
@@ -1349,7 +1400,18 @@ function registerIpc(): void {
   handle('trash:restore', (a) =>
     screened(async () => {
       if (quitting) throw new TrashError(RESTORE_ERROR.stopped)
-      return restorer.restore(a)
+      const r = await restorer.restore(a)
+      try {
+        if (r.result === 'restored' || r.result === 'partial') {
+          vaultChanged({
+            kind: 'add',
+            entry: { name: lastPiece(r.path), path: r.path, isDir: a?.isDir === true, size: a?.size ?? 0, modTime: '' }
+          })
+        }
+      } catch {
+        /* a failure here must not turn a finished restore into an error */
+      }
+      return r
     })
   )
   handle('trash:dropMarker', () => {
@@ -2069,6 +2131,25 @@ async function boot(): Promise<void> {
     send('xdrive:update', s)
     if (!s.mounted) thumbs?.dropAll()
     try {
+      // A file X: just uploaded is shown in the listing at once, once per upload (spec 4).
+      for (const f of s.recent) {
+        if (f.result !== 'uploaded') continue
+        const key = `${f.at}|${f.path}`
+        if (xdriveTold.has(key)) continue
+        xdriveTold.add(key)
+        if (xdriveTold.size > 1000) {
+          const oldest = xdriveTold.values().next()
+          if (!oldest.done) xdriveTold.delete(oldest.value)
+        }
+        vaultChanged({
+          kind: 'add',
+          entry: { name: lastPiece(f.path), path: f.path, isDir: false, size: f.size, modTime: new Date(f.at).toISOString() }
+        })
+      }
+    } catch {
+      /* a listener's failure must not reach the watcher */
+    }
+    try {
       keepAwakeForXDrive(xdrive.active())
       autoShowTransfers()
     } catch {
@@ -2175,6 +2256,32 @@ async function boot(): Promise<void> {
       // upload batch has usually uploaded part of its files.
       if ((b.status === 'done' || b.status === 'failed') && b.direction === 'up') {
         void vault.forget(daemon.rc, settings.vaultRemote, b.target)
+      }
+      // A finished upload shows its top items in the listing at once, whatever Drive's listing says (spec 4).
+      if (b.status === 'done' && b.direction === 'up') {
+        try {
+          for (const src of b.sources) {
+            try {
+              const base = path.basename(src)
+              const name = b.keepBothNames?.[base] ?? base
+              const st = stageFs.statSync(src)
+              vaultChanged({
+                kind: 'add',
+                entry: {
+                  name,
+                  path: joinVault(b.target, name),
+                  isDir: st.isDirectory(),
+                  size: st.isDirectory() ? 0 : st.size,
+                  modTime: st.mtime.toISOString()
+                }
+              })
+            } catch {
+              /* gone from the disk since: nothing to show */
+            }
+          }
+        } catch (e: any) {
+          appLog(`올리기 변경 기록 실패: ${String(e?.message ?? e)}`)
+        }
       }
     }
   })
