@@ -438,6 +438,91 @@ describe('index service', () => {
     await r.svc.stop()
   })
 
+  it('a restore within 2 minutes of a delete is still refreshed', async () => {
+    const r = await built()
+    r.clock.t += 1000
+    // Deleted, then restored from the trash a little later; the folder holds more than the restore tells.
+    r.svc.changed({ kind: 'remove', path: '사진', isDir: true })
+    expect(r.svc.search('바다').total).toBe(0)
+    r.clock.t += 1000
+    r.svc.changed({ kind: 'add', entry: entry('사진', true) })
+    // A file deleted and one of the same name uploaded.
+    r.svc.changed({ kind: 'remove', path: '문서/보고서.txt', isDir: false })
+    r.svc.changed({ kind: 'add', entry: entry('문서/보고서.txt') })
+    // Renamed away and back.
+    r.svc.changed({ kind: 'move', from: 'top.txt', to: 'top2.txt', isDir: false })
+    r.svc.changed({ kind: 'move', from: 'top2.txt', to: 'top.txt', isDir: false })
+    vi.useFakeTimers({ toFake: ['setTimeout'] })
+    r.svc.refreshSubtree('사진', true)
+    r.svc.refreshSubtree('문서/보고서.txt', false)
+    await vi.advanceTimersByTimeAsync(REFRESH_DELAY_MS + 1)
+    vi.useRealTimers()
+    await until(() => r.svc.search('바다').total === 1)
+    expect(r.svc.search('보고서').hits[0].size).toBe(20)
+    await r.svc.stop()
+  })
+
+  it('a refresh does not put back what the app deleted since', async () => {
+    const r = await built()
+    r.clock.t += 1000
+    r.svc.changed({ kind: 'remove', path: '사진', isDir: true })
+    vi.useFakeTimers({ toFake: ['setTimeout'] })
+    r.svc.refreshSubtree('사진', true)
+    await vi.advanceTimersByTimeAsync(REFRESH_DELAY_MS + 1)
+    vi.useRealTimers()
+    await new Promise((res) => setTimeout(res, 50))
+    expect(r.svc.search('바다').total).toBe(0)
+  })
+
+  it('a large folder listing is put across several turns', async () => {
+    const fake = new FakeVault()
+    for (let i = 0; i < 12_000; i++) fake.tree[`문서/f${i}.txt`] = { isDir: false, size: 1 }
+    let turns = 0
+    const r = rig(fake)
+    const svc = new IndexService({ ...r.deps, yieldTurn: () => { turns++; return new Promise((res) => setImmediate(res)) } } as IndexDeps)
+    await svc.start()
+    await until(() => svc.status().state === 'ready', 15_000)
+    expect(turns).toBeGreaterThanOrEqual(2)
+    expect(svc.status()).toMatchObject({ count: 12_000 + 6 })
+    await svc.stop()
+  })
+
+  it('changes queued during a large ingest are replayed, and a stop between chunks writes nothing', async () => {
+    const fake = new FakeVault()
+    for (let i = 0; i < 12_000; i++) fake.tree[`문서/f${i}.txt`] = { isDir: false, size: 1 }
+    const r = rig(fake)
+    let svc!: IndexService
+    let n = 0
+    svc = new IndexService({
+      ...r.deps,
+      yieldTurn: () => {
+        // Between chunks a change arrives: it is journalled and lands in the new index.
+        if (++n === 1) svc.changed({ kind: 'add', entry: entry('틈새.txt') })
+        return new Promise((res) => setImmediate(res))
+      }
+    } as IndexDeps)
+    await svc.start()
+    await until(() => svc.status().state === 'ready', 15_000)
+    expect(svc.search('틈새').total).toBe(1)
+    await svc.stop()
+
+    // Stopping while the build yields ends it without writing a file.
+    const dir2 = tmpDir()
+    let svc2!: IndexService
+    svc2 = new IndexService({
+      ...r.deps,
+      dir: dir2,
+      yieldTurn: () => {
+        void svc2.stop()
+        return new Promise((res) => setImmediate(res))
+      }
+    } as IndexDeps)
+    await svc2.start()
+    await new Promise((res) => setTimeout(res, 500))
+    expect(fs.existsSync(path.join(dir2, INDEX_FILE))).toBe(false)
+    expect(svc2.status().state).not.toBe('ready')
+  })
+
   it('vaultIdentity reads only the vault remote of the dump', async () => {
     const fake = new FakeVault()
     expect(await vaultIdentity(fake.rc, 'gcrypt')).toBe('gcrypt|gdrive:vault')

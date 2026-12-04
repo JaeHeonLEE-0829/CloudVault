@@ -31,7 +31,13 @@ export type IndexDeps = {
   now?: () => number
   /** How often a running list job is asked how it goes (tests make it short). */
   pollMs?: number
+  /** Gives the main process a turn between chunks of a large ingest (tests count it). */
+  yieldTurn?: () => Promise<void>
 }
+
+/** A large list is put in chunks of this many items, with a turn for the rest of the app between them. */
+export const INGEST_CHUNK = 5_000
+const nextTurn = (): Promise<void> => new Promise((resolve) => setImmediate(resolve))
 
 const lastPiece = (p: string): string => p.slice(p.lastIndexOf('/') + 1)
 const parentOf = (p: string): string => {
@@ -63,6 +69,11 @@ class Stamps {
       if (at - v < RECENT_MS) break
       this.m.delete(k)
     }
+  }
+  /** Drops the path and everything below it. */
+  forget(p: string): void {
+    const prefix = p + '/'
+    for (const k of [...this.m.keys()]) if (k === p || k.startsWith(prefix)) this.m.delete(k)
   }
   /** True when the path, or a folder above it, was named within RECENT_MS before `now`. */
   covers(p: string, now: number): boolean {
@@ -212,9 +223,11 @@ export class IndexService extends EventEmitter {
       const top = await rc<{ list: RcItem[] }>('operations/list', { fs: `${remote}:`, remote: '', opt: { noMimeType: true } })
       this.checkStop(gen)
       const folders: string[] = []
+      let n = 0
       for (const it of top.list ?? []) {
         put(it, '')
         if (it.IsDir) folders.push(it.Path ?? it.Name ?? '')
+        if (++n % INGEST_CHUNK === 0) await this.turn(gen)
       }
       this.buildCount = next.size
       this.emitUpdate()
@@ -233,13 +246,22 @@ export class IndexService extends EventEmitter {
         })
         if (st.stopped) throw new Stopped()
         if (!st.success) throw new Error(st.error || 'rclone 목록 읽기 실패')
-        for (const it of (st.output?.list as RcItem[] | undefined) ?? []) put(it, folder)
+        let k = 0
+        for (const it of (st.output?.list as RcItem[] | undefined) ?? []) {
+          put(it, folder)
+          if (++k % INGEST_CHUNK === 0) await this.turn(gen)
+        }
         this.buildCount = next.size
         this.emitUpdate()
       }
       this.checkStop(gen)
       // What the app changed meanwhile goes on top of what was read, then the new index replaces the old one.
-      for (const { c, at } of this.queued) next.apply(c, at)
+      // The journal may grow while it is replayed (changes arrive between chunks): the loop reads its length afresh, and
+      // nothing awaits between its end and the swap, so no change is missed.
+      for (let i = 0; i < this.queued.length; i++) {
+        next.apply(this.queued[i].c, this.queued[i].at)
+        if ((i + 1) % INGEST_CHUNK === 0) await this.turn(gen)
+      }
       this.queued = []
       this.queueing = false
       this.active = next
@@ -263,6 +285,12 @@ export class IndexService extends EventEmitter {
     }
   }
 
+  /** A turn for the rest of the app; a stop or forget that came meanwhile ends the build. */
+  private async turn(gen: number): Promise<void> {
+    await (this.deps.yieldTurn ?? nextTurn)()
+    this.checkStop(gen)
+  }
+
   private checkStop(gen: number): void {
     if (this.stopRequested || gen !== this.generation) throw new Stopped()
   }
@@ -277,8 +305,12 @@ export class IndexService extends EventEmitter {
   /** The app changed the vault. */
   changed(c: VaultChange): void {
     const at = this.now()
-    if (c.kind === 'add') this.made.set(c.entry.path, at)
-    else if (c.kind === 'move') {
+    if (c.kind === 'add') {
+      // Back again (restored, uploaded over a delete): the delete no longer speaks for it or what is below it.
+      this.removed.forget(c.entry.path)
+      this.made.set(c.entry.path, at)
+    } else if (c.kind === 'move') {
+      this.removed.forget(c.to)
       this.made.set(c.to, at)
       this.removed.set(c.from, at)
     } else this.removed.set(c.path, at)
@@ -324,7 +356,13 @@ export class IndexService extends EventEmitter {
     })
     if (gen !== this.generation) return
     const at = this.now()
+    let n = 0
     for (const it of r.list ?? []) {
+      // A turn for the rest of the app between chunks; a forget meanwhile ends it.
+      if (++n % INGEST_CHUNK === 0) {
+        await (this.deps.yieldTurn ?? nextTurn)()
+        if (gen !== this.generation) return
+      }
       const name = it.Name ?? lastPiece(it.Path ?? '')
       const full = it.Path ?? joinPath(where, name)
       // A file listed in the folder of the one that was uploaded is not what this refresh is for.
