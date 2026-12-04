@@ -24,7 +24,9 @@ const parentOf = (p: string): string => {
   const i = p.lastIndexOf('/')
   return i < 0 ? '' : p.slice(0, i)
 }
-const join = (dir: string, name: string): string => (dir === '' ? name : `${dir}/${name}`)
+/** True when `to` is `from` itself or lies under it. */
+const isInside = (from: string, to: string): boolean => to === from || to.startsWith(from + '/')
+const join =(dir: string, name: string): string => (dir === '' ? name : `${dir}/${name}`)
 
 const collator = new Intl.Collator('ko', { numeric: true })
 
@@ -94,32 +96,37 @@ export class NameIndex {
     if (node === undefined || node.e.isDir) this.dropTree(path)
   }
 
-  /** Moves the item; a folder takes everything under it. Nothing happens when `from` is not in the index. */
-  move(from: string, to: string, now: number): void {
-    if (from === to) return
+  /**
+   * Moves the item; a folder takes everything under it, even when its own entry is missing. Returns false (and does
+   * nothing) when the index knows nothing at `from`, or when `to` is `from` or inside it.
+   */
+  move(from: string, to: string, now: number): boolean {
+    if (isInside(from, to)) return false
     const fromMap = this.dirs.get(parentOf(from))
     const node = fromMap?.get(lastPiece(from))
-    if (!fromMap || !node) return
     // Collect what lies under a folder before anything changes (`to` may sit inside `from`'s parent chain).
     const moved: [string, Map<string, Node>][] = []
     const prefix = from + '/'
-    if (node.e.isDir) {
+    if (node === undefined || node.e.isDir) {
       for (const [dir, m] of this.dirs) {
         if (dir === from || dir.startsWith(prefix)) moved.push([dir, m])
       }
     }
+    if (node === undefined && moved.length === 0) return false
     for (const [dir] of moved) this.dirs.delete(dir)
-    fromMap.delete(lastPiece(from))
-    this.count--
     for (const [, m] of moved) this.count -= m.size
+    if (node) {
+      fromMap!.delete(lastPiece(from))
+      this.count--
+    }
     // Whatever was at the target is replaced.
     this.remove(to)
-    this.put(to, { ...node.e, name: lastPiece(to) }, now)
+    if (node) this.put(to, { ...node.e, name: lastPiece(to) }, now)
     for (const [dir, m] of moved) {
-      const target = to + dir.slice(from.length)
-      this.dirs.set(target, m)
+      this.dirs.set(to + dir.slice(from.length), m)
       this.count += m.size
     }
+    return true
   }
 
   apply(c: VaultChange, now: number): void {
@@ -128,8 +135,9 @@ export class NameIndex {
       this.put(c.entry.path, { name, isDir, size, modTime }, now)
     } else if (c.kind === 'remove') {
       this.remove(c.path)
-    } else {
-      this.move(c.from, c.to, now)
+    } else if (!isInside(c.from, c.to) && !this.move(c.from, c.to, now)) {
+      // The index knew nothing at `from`: show the destination anyway, with what the change tells.
+      this.put(c.to, { name: lastPiece(c.to), isDir: c.isDir, size: 0, modTime: '' }, now)
     }
   }
 

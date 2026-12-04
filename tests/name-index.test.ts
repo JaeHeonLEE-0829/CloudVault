@@ -94,6 +94,34 @@ describe('NameIndex', () => {
     expect(ix.size).toBe(0)
   })
 
+  it('move carries the children of a folder that has no entry of its own', () => {
+    const ix = new NameIndex()
+    ix.put('a/x.txt', f('x.txt'), 1) // 'a' itself was never put (filled by fitFolder before its parent)
+    expect(ix.move('a', 'b', 2)).toBe(true)
+    expect(paths(ix.search('x.txt', never))).toEqual(['b/x.txt'])
+    expect(ix.size).toBe(1)
+  })
+
+  it('apply of a move the index knew nothing about puts a stub at the destination', () => {
+    const ix = new NameIndex()
+    ix.apply({ kind: 'move', from: 'p/gone.txt', to: 'q/here.txt', isDir: false }, 5)
+    const r = ix.search('here', never)
+    expect(r.hits).toHaveLength(1)
+    expect(r.hits[0]).toMatchObject({ path: 'q/here.txt', isDir: false, size: 0, modTime: '', folder: 'q' })
+    ix.apply({ kind: 'move', from: 'p/dir', to: 'q/dir2', isDir: true }, 6)
+    expect(ix.search('dir2', never).hits[0].isDir).toBe(true)
+  })
+
+  it('a move into its own subtree does nothing', () => {
+    const ix = new NameIndex()
+    ix.put('a', d('a'), 1)
+    ix.put('a/x.txt', f('x.txt'), 1)
+    expect(ix.move('a', 'a/b', 2)).toBe(false)
+    ix.apply({ kind: 'move', from: 'a', to: 'a/b', isDir: true }, 2)
+    expect(ix.size).toBe(2)
+    expect(paths(ix.search('x.txt', never))).toEqual(['a/x.txt'])
+  })
+
   it('fitFolder removes only what was there before the listing started and is not protected', () => {
     const ix = new NameIndex()
     ix.put('d/old.txt', f('old.txt'), 100)

@@ -44,6 +44,37 @@ describe('index file', () => {
     }
   })
 
+  it('writes a consistent file even when the index changes during the save', async () => {
+    const dir = tmp()
+    const ix = new NameIndex()
+    for (let i = 0; i < 300; i++) {
+      for (let j = 0; j < 100; j++) ix.put(`f${i}/file number ${j}.dat`, { name: `file number ${j}.dat`, isDir: false, size: j, modTime: '' }, 1)
+    }
+    const before = ix.size
+    const answer = ix.search('file number 7', never)
+    const saving = saveIndex(dir, { identity: 'id-1', builtAt: 1 }, ix)
+    // Mutations while the stream is busy: a folder move re-inserts keys, a remove and an add change the count.
+    ix.put('f0', { name: 'f0', isDir: true, size: 0, modTime: '' }, 2)
+    ix.move('f0', 'moved', 3)
+    ix.remove('f1')
+    ix.put('late/new.dat', { name: 'new.dat', isDir: false, size: 1, modTime: '' }, 3)
+    await saving
+    const got = await loadIndex(dir, 'id-1')
+    expect(got).not.toBeNull()
+    expect(got!.head.count).toBe(before)
+    expect(got!.index.size).toBe(before)
+    expect(got!.index.search('file number 7', never)).toEqual(answer)
+    expect(fs.existsSync(path.join(dir, INDEX_FILE + '.tmp'))).toBe(false)
+  })
+
+  it('rejects and leaves no temp file when the file cannot be written', async () => {
+    const dir = tmp()
+    fs.mkdirSync(dir, { recursive: true })
+    // A folder where the temp file should go makes opening it fail.
+    fs.mkdirSync(path.join(dir, INDEX_FILE + '.tmp'))
+    await expect(saveIndex(dir, { identity: 'id-1', builtAt: 1 }, sample())).rejects.toThrow()
+  })
+
   it('returns null when there is no file', async () => {
     expect(await loadIndex(tmp(), 'id-1')).toBeNull()
   })

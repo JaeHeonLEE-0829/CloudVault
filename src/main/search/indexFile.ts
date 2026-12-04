@@ -9,32 +9,72 @@ import { NameIndex, type IndexEntry } from './nameIndex'
 export const INDEX_FILE = 'names.jsonl'
 export type IndexHead = { version: 1; identity: string; builtAt: number; count: number }
 
-const write = (out: fs.WriteStream, text: string): Promise<void> =>
-  out.write(text) ? Promise.resolve() : new Promise((resolve) => out.once('drain', () => resolve()))
+/** Writes a chunk; waits for `drain` when the stream is full, and rejects if the stream fails meanwhile. */
+const write = (out: fs.WriteStream, text: string): Promise<void> => {
+  if (out.destroyed) return Promise.reject(new Error('index file stream closed'))
+  if (out.write(text)) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    const onDrain = (): void => {
+      out.off('error', onError)
+      out.off('close', onClose)
+      resolve()
+    }
+    const onError = (err: Error): void => {
+      out.off('drain', onDrain)
+      out.off('close', onClose)
+      reject(err)
+    }
+    const onClose = (): void => onError(new Error('index file stream closed'))
+    out.once('drain', onDrain)
+    out.once('error', onError)
+    out.once('close', onClose)
+  })
+}
 
-/** Writes `names.jsonl.tmp` and renames it over `names.jsonl`; the directory is created when it is missing. */
+const closeStream = (out: fs.WriteStream): Promise<void> =>
+  new Promise((resolve) => {
+    if (out.closed) return resolve()
+    out.once('close', () => resolve())
+    out.destroy()
+  })
+
+/**
+ * Writes `names.jsonl.tmp` and renames it over `names.jsonl`; the directory is created when it is missing. The index
+ * may change while the file is being written, so what is written is a snapshot taken at the start (the entries are
+ * shared, not copied) and the head count is counted from it.
+ */
 export async function saveIndex(dir: string, head: Omit<IndexHead, 'version' | 'count'>, index: NameIndex): Promise<void> {
+  const snapshot: [string, [string, IndexEntry][]][] = []
+  let count = 0
+  for (const [folder, items] of index.folders()) {
+    const rows = [...items]
+    count += rows.length
+    snapshot.push([folder, rows])
+  }
   await fs.promises.mkdir(dir, { recursive: true })
   const file = path.join(dir, INDEX_FILE)
   const tmp = file + '.tmp'
   const out = fs.createWriteStream(tmp, { encoding: 'utf8' })
-  const failed = new Promise<never>((_, reject) => out.once('error', reject))
-  failed.catch(() => undefined)
+  // An error with nobody waiting on a write must not escape as an unhandled event.
+  let streamError: Error | null = null
+  out.on('error', (err) => {
+    streamError = err
+  })
   try {
-    const body = async (): Promise<void> => {
-      const full: IndexHead = { version: 1, identity: head.identity, builtAt: head.builtAt, count: index.size }
-      await write(out, JSON.stringify(full) + '\n')
-      for (const [folder, items] of index.folders()) {
-        const rows: [string, number, number, string][] = []
-        for (const [name, e] of items) rows.push([name, e.isDir ? 1 : 0, e.size, e.modTime])
-        await write(out, JSON.stringify([folder, rows]) + '\n')
-      }
-      await new Promise<void>((resolve) => out.end(() => resolve()))
+    const full: IndexHead = { version: 1, identity: head.identity, builtAt: head.builtAt, count }
+    await write(out, JSON.stringify(full) + '\n')
+    for (const [folder, items] of snapshot) {
+      const rows = items.map(([name, e]) => [name, e.isDir ? 1 : 0, e.size, e.modTime])
+      await write(out, JSON.stringify([folder, rows]) + '\n')
     }
-    await Promise.race([body(), failed])
+    await new Promise<void>((resolve, reject) => {
+      out.once('error', reject)
+      out.end(() => resolve())
+    })
+    if (streamError) throw streamError
     await fs.promises.rename(tmp, file)
   } catch (err) {
-    out.destroy()
+    await closeStream(out)
     await fs.promises.rm(tmp, { force: true }).catch(() => undefined)
     throw err
   }
