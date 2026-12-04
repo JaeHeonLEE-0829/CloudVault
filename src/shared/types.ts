@@ -440,6 +440,11 @@ export type Api = {
   'setup:resetVault': [void, void]
   'setup:exportRecoveryKit': [void, { saved: boolean; path?: string }]
   'fs:list': [{ remote: 'source' | 'vault'; path: string; dirsOnly?: boolean }, DirEntry[]]
+  /** Finds by name in the whole vault through the name index; `ready: false` when there is no index yet. */
+  'search:query': [{ query: string }, SearchResult]
+  'search:status': [void, IndexStatus]
+  /** Reads the whole vault again; a build that is running is left as it is. */
+  'search:rebuild': [void, IndexStatus]
   'migration:get': [void, MigrationState]
   'migration:setItems': [{ items: { src: string; rootFilesOnly?: boolean }[] }, MigrationState]
   'migration:start': [void, MigrationState]
@@ -570,6 +575,8 @@ export type Events = {
   'vault:deletes': { pending: PendingDelete[]; outcomes?: DeleteOutcome[] }
   'trash:recent': TrashRecent
   'trash:running': { running: TrashRunning | null }
+  /** The name index changed its state or its count. To the main and the transfer window. */
+  'search:update': IndexStatus
   /** Main asks the main window to show a screen (tray menu, a clicked notification). Never sent to the transfer window. */
   'app:navigate': { screen: 'setup' | 'migration' | 'verify' | 'vault' | 'transfers' | 'mega' | 'settings' }
   /** The request's state changed (rclone is ready, a sign-in ran out): read upload:get again. Only to its picker window. */

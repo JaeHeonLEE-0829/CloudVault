@@ -33,6 +33,7 @@ import { openFailed, openTarget } from './vault/open'
 import { moveFailed, moveVaultItems, renameFailed, renameVaultItem, type MoveDeps } from './vault/move'
 import { limiter } from './vault/limiter'
 import { RecentChanges, type VaultChange } from './vault/recentChanges'
+import { IndexService } from './search/indexService'
 import { menuPoint, mergeUiPrefs, uiPrefsOf, type UiPrefs } from '../shared/uiPrefs'
 import { evaluate, LocalBackup, nextMorning, recordQuota, warningText, daysUntil } from './subscription'
 import { TransferQueue } from './transfer/queue'
@@ -164,6 +165,8 @@ let thumbs: ThumbnailService | undefined
 let deletedLog: DeletedLog
 /** Restores one thing at a time out of the Google Drive trash. */
 let restorer: TrashRestorer
+/** The name index of the vault (spec 7): made in boot() before any channel is registered. */
+let indexService: IndexService
 /** X: was connected by the app and has not been disconnected by the user since: it comes back with rclone. */
 let driveWanted = false
 /** The transfer window was closed during the current activity: it does not open by itself again until that ends. */
@@ -440,6 +443,7 @@ function send<K extends keyof Events>(event: K, payload: Events[K]): void {
 /** Reads that are not named like one but come as often (several on every window focus); their failures still log. */
 const QUIET_CHANNELS: readonly string[] = [
   'fs:list',
+  'search:query',
   'upload:listFolders',
   // Asked every second while the picker window counts.
   'upload:size',
@@ -1120,7 +1124,15 @@ function registerIpc(): void {
     }
   })
   handle('setup:cancelDrive', () => setup.cancelDriveLogin())
-  handle('setup:createVault', (a) => setup.createVault(daemon.rc, settings, a))
+  handle('setup:createVault', async (a) => {
+    await setup.createVault(daemon.rc, settings, a)
+    // The first build of the name index begins; it runs on without this call.
+    try {
+      void indexService.start().catch((e: any) => appLog(`색인 시작 실패: ${String(e?.message ?? e)}`))
+    } catch (e: any) {
+      appLog(`색인 시작 실패: ${String(e?.message ?? e)}`)
+    }
+  })
   handle('setup:resetVault', async () => {
     if (migrationBusy()) throw new Error('이전이 진행 중일 때는 보관함을 다시 만들 수 없습니다.')
     if (await vault.isMounted(daemon.rc, settings.mountPoint)) await vault.unmount(daemon.rc, settings.mountPoint)
@@ -1132,6 +1144,12 @@ function registerIpc(): void {
     // The saved kit holds the old passwords: it must be exported again.
     settings.recoveryKitSaved = false
     saveSettings()
+    // The names of the old vault are of no use for the new one.
+    try {
+      await indexService.forget()
+    } catch (e: any) {
+      appLog(`색인 지우기 실패: ${String(e?.message ?? e)}`)
+    }
   })
   handle('setup:exportRecoveryKit', async () => {
     const text = await setup.recoveryKitText(daemon.rc, daemon.rclonePath, settings)
@@ -1147,10 +1165,22 @@ function registerIpc(): void {
     return { saved: true, path: r.filePath }
   })
 
+  handle('search:query', (a) => indexService.search(String(a?.query ?? '')))
+  handle('search:status', () => indexService.status())
+  handle('search:rebuild', () => indexService.rebuild())
+
   handle('fs:list', async (a) => {
+    // Taken before the list is read: the index drops only what it already held at this moment (spec 7).
+    const startedAt = Date.now()
     const list = await vault.list(daemon.rc, remoteName(a.remote), a.path, a.dirsOnly)
     // Only the vault gets the app's own changes laid over it.
     if (a.remote !== 'vault') return list
+    try {
+      // The raw list, before the overlay: the index fits itself to what Drive says.
+      if (a.dirsOnly !== true) indexService.fitFolder(a.path, list, startedAt)
+    } catch (e: any) {
+      appLog(`색인 폴더 맞추기 실패: ${String(e?.message ?? e)}`)
+    }
     try {
       if (a.dirsOnly !== true) recent.seen(list)
       return recent.apply(a.path, list, a.dirsOnly === true)
@@ -1410,6 +1440,12 @@ function registerIpc(): void {
         }
       } catch {
         /* a failure here must not turn a finished restore into an error */
+      }
+      try {
+        // A restored folder brings what was inside it: read a little later (spec 7).
+        if (r.result === 'restored' || r.result === 'partial') indexService.refreshSubtree(r.path, a?.isDir === true)
+      } catch {
+        /* the same */
       }
       return r
     })
@@ -2078,6 +2114,8 @@ async function shutdown(): Promise<void> {
   // A restore that runs is stopped; a folder's marker stays, so the next restore of it goes on. Its wait for the job's
   // end is an rc call without a time limit: 2 s at most.
   await Promise.race([restorer?.stop(), sleep(2000)]).catch(() => undefined)
+  // A build of the name index is stopped (its list job too) and a changed index is saved: 3 s at most.
+  await Promise.race([indexService?.stop(), sleep(3000)]).catch(() => undefined)
   // A delete already being sent ends (and is logged) before rclone is stopped; like the transfer queue, 5 s at most.
   await Promise.race([pendingDeletes.idle(), sleep(5000)]).catch(() => undefined)
   await queue?.pause().catch(() => undefined)
@@ -2193,6 +2231,24 @@ async function boot(): Promise<void> {
     }
   })
 
+  // The name index (spec 7): made here, before any channel is registered; it starts at the end of boot().
+  indexService = new IndexService({
+    rc: () => daemon.rc,
+    vaultRemote: () => settings.vaultRemote,
+    dir: path.join(userData(), 'index'),
+    transfersIdle: () => unfinishedBatches() === 0 && !xdrive.active(),
+    pending: () => pendingDeletes.list(),
+    log: appLog
+  })
+  indexService.on('update', (s) => {
+    try {
+      send('search:update', s)
+    } catch {
+      /* the window is going away; the next update reaches the next one */
+    }
+  })
+  vaultChangeListeners.push((c) => indexService.changed(c))
+
   queue = new MigrationQueue({
     rc: () => daemon.rc,
     statePath: path.join(userData(), 'migration.json'),
@@ -2275,12 +2331,34 @@ async function boot(): Promise<void> {
                   modTime: st.mtime.toISOString()
                 }
               })
+              try {
+                // The index learns what is inside an uploaded folder (and the uploaded file's own data) a little later.
+                indexService.refreshSubtree(joinVault(b.target, name), st.isDirectory())
+              } catch (e: any) {
+                appLog(`색인 고치기 예약 실패: ${String(e?.message ?? e)}`)
+              }
             } catch {
               /* gone from the disk since: nothing to show */
             }
           }
         } catch (e: any) {
           appLog(`올리기 변경 기록 실패: ${String(e?.message ?? e)}`)
+        }
+      }
+      // A failed upload has usually uploaded part of its files: the index reads what is there a little later.
+      if (b.status === 'failed' && b.direction === 'up') {
+        try {
+          for (const src of b.sources) {
+            try {
+              const base = path.basename(src)
+              const name = b.keepBothNames?.[base] ?? base
+              indexService.refreshSubtree(joinVault(b.target, name), stageFs.statSync(src).isDirectory())
+            } catch {
+              /* gone from the disk since: nothing to read */
+            }
+          }
+        } catch (e: any) {
+          appLog(`색인 고치기 예약 실패: ${String(e?.message ?? e)}`)
         }
       }
     }
@@ -2367,6 +2445,16 @@ async function boot(): Promise<void> {
   // Files a previous run left waiting in the drive's cache are uploaded only while X: is connected (spec 5.1).
   if (xdrive.leftover() > 0 || settings.autoMount) {
     void connectDrive().catch((e: unknown) => connectFailed('X: 자동 연결 실패', e))
+  }
+
+  // The name index: loaded, or built for the first time, in the background (nothing when there is no vault yet).
+  try {
+    const dump = await setup.dumpConfig(daemon.rc)
+    if (dump[settings.vaultRemote]) {
+      void indexService.start().catch((e: any) => appLog(`색인 시작 실패: ${String(e?.message ?? e)}`))
+    }
+  } catch (e: any) {
+    appLog(`색인 시작 실패: ${String(e?.message ?? e)}`)
   }
 
   // Every channel works from here on: the picker windows read their state again, and a plain second start that came
