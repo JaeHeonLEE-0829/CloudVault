@@ -25,6 +25,8 @@ import {
   type DownloadMode
 } from './settingsView'
 import { limitText, parseLimit } from './transferView'
+import { INDEX_HELP, REBUILD_BUTTON, indexLine } from './searchView'
+import { useSearchStatus } from '../searchStatus'
 
 type Props = {
   /** Owned by the window (App), like the transfers screen's. */
@@ -110,6 +112,7 @@ export default function SettingsScreen({ transfers, active, status, subscription
             onChange={(undoSeconds) => void save.run({ undoSeconds })}
           />
         </Row>
+        {hasVault && <IndexRow />}
       </section>
 
       <section className="card">
@@ -142,6 +145,27 @@ function Row({ label, help, children }: { label: string; help?: string; children
       </div>
       <div className="set-control">{children}</div>
     </div>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// 색인
+// ---------------------------------------------------------------------------
+
+function IndexRow() {
+  const index = useSearchStatus()
+  const rebuild = useAction(async () => index.set(await call('search:rebuild')))
+  const building = index.state?.state === 'building'
+  return (
+    <>
+      <Row label="색인" help={INDEX_HELP}>
+        <span className="set-path">{indexLine(index.state)}</span>
+        <Button small busy={rebuild.busy} disabled={building} onClick={() => void rebuild.run()}>
+          {REBUILD_BUTTON}
+        </Button>
+      </Row>
+      <ErrorText>{rebuild.error}</ErrorText>
+    </>
   )
 }
 

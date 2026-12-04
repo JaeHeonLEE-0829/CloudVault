@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react'
-import type { DirEntry, PendingDelete, SetupStatus, TransferState, TrashStatus, XDriveState } from '../../../shared/types'
+import type { DirEntry, PendingDelete, SearchHit, SearchResult, SetupStatus, TransferState, TrashStatus, XDriveState } from '../../../shared/types'
 import { call, pathForFile, subscribe } from '../api'
 import { formatBytes, formatCount, formatDateTime } from '../format'
 import { errorMessage, useAction } from '../useAction'
@@ -77,8 +77,22 @@ import {
   upTarget,
   visit,
   type History,
-  type NavMove
+  type NavMove,
+  type Place
 } from './folderHistory'
+import {
+  NOTHING_FOUND,
+  SEARCH_DELAY_MS,
+  SEARCH_PLACEHOLDER,
+  folderOnlyLine,
+  foundLine,
+  leaveSearch,
+  resultTarget,
+  shownResults,
+  tooManyLine,
+  typeInSearch
+} from './searchView'
+import { useSearchStatus } from '../searchStatus'
 import ConnectionLine from './ConnectionLine'
 import { uploadHint } from './connectionView'
 
@@ -117,6 +131,10 @@ export default function VaultScreen({
       canBack: history.back.length > 0,
       canForward: history.forward.length > 0,
       canUp: upTarget(history.here) !== null,
+      here: history.here,
+      // The search box: the text it holds now (an empty one ends the search), and leaving the search (Esc, [새 폴더]).
+      type: (text: string): void => setHistory((h) => typeInSearch(h, text)),
+      leave: (): void => setHistory((h) => leaveSearch(h)),
       move: (m: NavMove): void =>
         setHistory((h) => {
           if (m === 'back') return goBack(h) ?? h
@@ -273,7 +291,17 @@ type BrowserProps = {
   path: string
   setPath: (path: string) => void
   /** Back, forward and up through the places visited, and what is possible now. */
-  nav: { canBack: boolean; canForward: boolean; canUp: boolean; move: (m: NavMove) => void; gone: (path: string) => void }
+  nav: {
+    canBack: boolean
+    canForward: boolean
+    canUp: boolean
+    /** A search place shows results over `path`, the folder it started from. */
+    here: Place
+    type: (text: string) => void
+    leave: () => void
+    move: (m: NavMove) => void
+    gone: (path: string) => void
+  }
   /** Whether the trash view can be used; null while it is being asked (nothing is shown then). */
   trashStatus: TrashStatus | null
   onOpenTrash: () => void
@@ -497,6 +525,8 @@ function Browser({
       setListing((l) => (l.status === 'loaded' ? { ...l, entries: withoutPending(l.entries, done.map((o) => ({ path: o.path, isDir: false }))) } : l))
       // The deleted paths themselves: the folder on display changed if it holds one or lies inside it.
       want({ changed: done.map((o) => o.path) })
+      // A search asks again: what was deleted is no longer in the index.
+      setAgain((n) => n + 1)
     })
     // What is already pending; anything received while asking is newer than this answer.
     const asked = pendingVersion.current
@@ -514,21 +544,63 @@ function Browser({
     [listing, pending.list]
   )
 
-  const order = useMemo(() => entries.map((e) => e.path), [entries])
+  // The search: the place is a search while its results replace the list. The answer is asked for 0.2 s after the text
+  // stopped changing (`again` asks once more: a rename, move or delete, or the index changing); a late answer is dropped.
+  const searching = nav.here.kind === 'search'
+  const query = nav.here.kind === 'search' ? nav.here.query : ''
+  const index = useSearchStatus().state
+  const indexStamp = index === null ? '' : `${index.state}:${index.state === 'ready' ? index.builtAt : ''}`
+  const [answer, setAnswer] = useState<SearchResult | null>(null)
+  const [searchError, setSearchError] = useState<string | null>(null)
+  const [again, setAgain] = useState(0)
+  const searchRequest = useRef(0)
+  useEffect(() => {
+    const mine = ++searchRequest.current
+    setSearchError(null)
+    // The answer before stays on display until the next one comes; an empty query or leaving the search forgets it.
+    if (!searching || query.trim() === '') {
+      setAnswer(null)
+      return
+    }
+    const timer = setTimeout(() => {
+      call('search:query', { query }).then(
+        (r) => {
+          if (mine === searchRequest.current) setAnswer(r)
+        },
+        (e: unknown) => {
+          if (mine === searchRequest.current) setSearchError(errorMessage(e))
+        }
+      )
+    }, SEARCH_DELAY_MS)
+    return () => clearTimeout(timer)
+  }, [searching, query, again, indexStamp])
+  const found = useMemo(
+    () => (searching ? shownResults(answer, listing.status === 'loaded' ? entries : null, path, query) : null),
+    [searching, answer, listing.status, entries, path, query]
+  )
+  // What a delete that is waiting hides, hidden from the results too.
+  const hits = useMemo(() => withoutPending(found?.hits ?? [], pending.list), [found, pending.list])
+  const foundTotal = found === null ? 0 : found.total - (found.hits.length - hits.length)
+  // The rows the list holds: the folder's entries, or the results.
+  const listed: DirEntry[] = searching ? hits : entries
+  const foundNote = found === null ? null : found.folderOnly ? folderOnlyLine(index) : tooManyLine(found.total)
+
+  const order = useMemo(() => listed.map((e) => e.path), [listed])
 
   // Thumbnails of the rows in view, and the large one shown while the mouse rests on a row.
   const [range, setRange] = useState<[number, number]>([0, 0])
-  const visibleRows = useMemo(() => entries.slice(range[0], range[1]), [entries, range])
+  const visibleRows = useMemo(() => (searching ? [] : entries.slice(range[0], range[1])), [searching, entries, range])
   const ui = useUiPrefs()
   // A failed save of the view shows its error instead of being lost.
   const saveView = useAction(async (view: 'list' | 'icons') => setUiPrefs({ view }))
   const previewCss = PREVIEW_PX[ui.preview]
-  const iconView = ui.view === 'icons'
+  // Results are always a list, without thumbnails.
+  const iconView = ui.view === 'icons' && !searching
   const tile = iconView ? ICON_SIZE_PX[ui.iconSize] : undefined
   const { small, large } = useThumbnails({
     folder: path,
     visible: visibleRows,
-    enabled: !hidden && active && xdrive?.mounted === true,
+    enabled: !hidden && active && !searching && xdrive?.mounted === true,
     ...(tile === undefined ? {} : { tile })
   })
   const [preview, setPreview] = useState<{ url: string; left: number; top: number } | null>(null)
@@ -641,7 +713,7 @@ function Browser({
     const at = current.current === null ? -1 : order.indexOf(current.current.path)
     if (current.current !== null && at >= 0) current.current = { path: current.current.path, index: at }
   }, [order, selection])
-  const picked = useMemo(() => pickedInOrder(selection, entries), [selection, entries])
+  const picked = useMemo(() => pickedInOrder(selection, listed), [selection, listed])
 
   // A file goes straight to 'pending' unless deleted things would not go to the trash; a folder is always confirmed.
   const startDelete = async (entry: DirEntry): Promise<void> => {
@@ -866,6 +938,8 @@ function Browser({
         else if (items.length > 1) void startManyDelete(items)
         break
       case 'newFolder':
+        // From the results the folder box opens in the folder view the search started from.
+        if (searching) nav.leave()
         setCreating(true)
         break
       case 'uploadFiles':
@@ -897,13 +971,13 @@ function Browser({
     const sel = contextSelect(selection, entry.path)
     setCurrent(entry.path)
     setSelection(sel)
-    const over = pickedInOrder(sel, entries)
+    const over = pickedInOrder(sel, listed)
     void showMenu(menuFor(over), Math.round(e.clientX), Math.round(e.clientY), over)
   }
 
   const onBodyContext = (e: MouseEvent): void => {
     e.preventDefault()
-    if (listing.status !== 'loaded') return
+    if (!searching && listing.status !== 'loaded') return
     setSelection(NO_SELECTION)
     void showMenu(menuFor(null), Math.round(e.clientX), Math.round(e.clientY), [])
   }
@@ -922,6 +996,34 @@ function Browser({
   const setCurrent = (path: string): void => {
     current.current = { path, index: order.indexOf(path) }
   }
+
+  // A result opened (double click, Enter): its folder is shown, then the item is picked and scrolled into view once that
+  // folder is read. `armed` once the read has started (the list on display until then is the old folder's).
+  const wantPick = useRef<{ folder: string; pick: string; armed: boolean } | null>(null)
+  const goToResult = (hit: SearchHit): void => {
+    const t = resultTarget(hit)
+    setOpenError(null)
+    setMoveNote(null)
+    wantPick.current = t.pick === null ? null : { folder: t.folder, pick: t.pick, armed: t.folder === path }
+    setPath(t.folder)
+  }
+  useEffect(() => {
+    const w = wantPick.current
+    if (w === null || searching) return
+    if (listing.status === 'loading') w.armed = true
+    if (!w.armed || listing.status !== 'loaded' || w.folder !== path) return
+    wantPick.current = null
+    const at = order.indexOf(w.pick)
+    if (at < 0) return
+    current.current = { path: w.pick, index: at }
+    setSelection(pickOnly(w.pick))
+    const scroller = listBox.current?.querySelector<HTMLElement>('.vlist')
+    if (scroller) {
+      const columns = iconView ? columnsRef.current : 1
+      const rowHeight = iconView ? tileBox(ICON_SIZE_PX[ui.iconSize]).height : ROW_HEIGHT
+      scroller.scrollTop = scrollToShow(scroller.scrollTop, scroller.clientHeight, Math.floor(at / columns) * rowHeight, rowHeight)
+    }
+  })
 
   const moveSelection = (e: KeyboardEvent, scroller: HTMLElement): boolean => {
     if (e.ctrlKey || e.altKey || e.metaKey) return false
@@ -973,6 +1075,7 @@ function Browser({
     e.preventDefault()
     if (action === 'selectAll') setSelection((s) => selectAll(s, order))
     else if (action === 'clear') setSelection(NO_SELECTION)
+    else if (action === 'open' && searching && picked.length === 1) goToResult(picked[0] as SearchHit)
     else act(action, picked)
   }
 
@@ -1036,7 +1139,7 @@ function Browser({
       setCurrent(entry.path)
       setSelection((s) => clickSelect(s, order, entry.path, { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey }))
     },
-    onDoubleClick: () => void openEntry(entry),
+    onDoubleClick: () => (searching ? goToResult(entry as SearchHit) : void openEntry(entry)),
     onContextMenu: (e: MouseEvent) => onRowContext(e, entry),
     // Folders never have a thumbnail, so they take no part; a file is remembered under the mouse even before its thumbnail.
     onMouseEnter: entry.isDir ? undefined : (e: MouseEvent) => startHover(entry, e.clientX, e.clientY, thumb !== null),
@@ -1058,10 +1161,12 @@ function Browser({
     const busyHere = downloading && download?.path === entry.path
     const preparingHere = preparing === entry.path
     const isPicked = selection.picked.has(entry.path)
-    const thumb = entry.isDir ? null : (small.get(thumbKey(entry, thumbCss(undefined))) ?? null)
+    // A result row shows the folder holding the item, and never a thumbnail.
+    const hit = searching ? (entry as SearchHit) : null
+    const thumb = entry.isDir || hit !== null ? null : (small.get(thumbKey(entry, thumbCss(undefined))) ?? null)
     return (
       <div
-        className={cx('browser-row', isPicked && 'is-selected')}
+        className={cx('browser-row', hit !== null && 'is-results', isPicked && 'is-selected')}
         role="option"
         aria-selected={isPicked}
         {...entryHandlers(entry, thumb)}
@@ -1078,6 +1183,11 @@ function Browser({
           </span>
           <span>{entry.name}</span>
         </span>
+        {hit !== null && (
+          <span className="browser-folder" title={folderLabel(hit.folder)}>
+            {folderLabel(hit.folder)}
+          </span>
+        )}
         <span className="browser-size">{entry.isDir ? '' : formatBytes(entry.size)}</span>
         <span className="browser-date">{formatDateTime(entry.modTime)}</span>
         <span
@@ -1117,6 +1227,20 @@ function Browser({
       >
         <div className="card-head">
           <div className="row browser-tools">
+            <input
+              type="search"
+              className="search-box"
+              placeholder={SEARCH_PLACEHOLDER}
+              aria-label={SEARCH_PLACEHOLDER}
+              value={query}
+              onChange={(e) => nav.type(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' && searching) {
+                  e.preventDefault()
+                  nav.leave()
+                }
+              }}
+            />
             <Button
               small
               busy={picking}
@@ -1126,7 +1250,7 @@ function Browser({
             >
               올리기 ▾
             </Button>
-            <Button small disabled={creating} onClick={() => setCreating(true)}>
+            <Button small disabled={creating} onClick={() => act('newFolder', [])}>
               새 폴더
             </Button>
             <Button small busy={listing.status === 'loading'} onClick={() => void load(path)}>
@@ -1173,6 +1297,13 @@ function Browser({
               </button>
             ))}
           </span>
+        {searching ? (
+          <div className="found-line">
+            {found !== null && <span>{foundLine(foundTotal)}</span>}
+            {foundNote !== null && <span className="muted small">{foundNote}</span>}
+            {searchError !== null && <ErrorText>{searchError}</ErrorText>}
+          </div>
+        ) : (
         <nav className="crumbs" aria-label="현재 위치">
           <button type="button" className="crumb" disabled={path === ''} onClick={() => setPath('')}>
             보관함
@@ -1192,6 +1323,7 @@ function Browser({
             )
           })}
         </nav>
+        )}
         </div>
 
         {creating && (
@@ -1234,12 +1366,13 @@ function Browser({
               </>
             )}
           </div>
-          {listing.status === 'loaded' && <span className="muted">{formatCount(entries.length)}개 항목</span>}
+          {!searching && listing.status === 'loaded' && <span className="muted">{formatCount(entries.length)}개 항목</span>}
         </div>
 
         {!iconView && (
-          <div className="browser-row browser-header" aria-hidden="true">
+          <div className={cx('browser-row browser-header', searching && 'is-results')} aria-hidden="true">
             <span>이름</span>
+            {searching && <span>들어 있는 폴더</span>}
             <span className="browser-size">크기</span>
             <span className="browser-date">수정한 날짜</span>
             <span className="browser-action" />
@@ -1258,8 +1391,20 @@ function Browser({
           onContextMenu={onBodyContext}
           onScrollCapture={hidePreview}
         >
-          {listing.status === 'loading' && <Loading>폴더 내용을 불러오는 중…</Loading>}
-          {listing.status === 'error' && (
+          {searching && found !== null && hits.length === 0 && <Empty>{NOTHING_FOUND}</Empty>}
+          {searching && hits.length > 0 && (
+            <VirtualList
+              key={`search:${query}`}
+              className="browser-list"
+              items={hits}
+              rowHeight={ROW_HEIGHT}
+              getKey={(entry) => entry.path}
+              renderRow={renderRow}
+              onRangeChange={onRange}
+            />
+          )}
+          {!searching && listing.status === 'loading' && <Loading>폴더 내용을 불러오는 중…</Loading>}
+          {!searching && listing.status === 'error' && (
             <div className="state-block">
               <ErrorText>폴더 내용을 불러오지 못했습니다: {listing.message}</ErrorText>
               <Button small onClick={() => void load(path)}>
@@ -1267,10 +1412,10 @@ function Browser({
               </Button>
             </div>
           )}
-          {listing.status === 'loaded' && entries.length === 0 && (
+          {!searching && listing.status === 'loaded' && entries.length === 0 && (
             <Empty>이 폴더는 비어 있습니다. 파일이나 폴더를 여기로 끌어다 놓으면 올라갑니다.</Empty>
           )}
-          {listing.status === 'loaded' && entries.length > 0 && iconView && (
+          {!searching && listing.status === 'loaded' && entries.length > 0 && iconView && (
             <BrowserGrid
               entries={entries}
               iconPx={ICON_SIZE_PX[ui.iconSize]}
@@ -1280,7 +1425,7 @@ function Browser({
               renderTile={renderTile}
             />
           )}
-          {listing.status === 'loaded' && entries.length > 0 && !iconView && (
+          {!searching && listing.status === 'loaded' && entries.length > 0 && !iconView && (
             <VirtualList
               key={path}
               className="browser-list"
@@ -1382,6 +1527,7 @@ function Browser({
           onClose={() => setRenaming(null)}
           onRenamed={(made) => {
             setRenaming(null)
+            setAgain((n) => n + 1)
             const folder = path
             void load(folder, true).then(() => {
               if (alive.current && shown.current.path === folder) {
@@ -1398,6 +1544,7 @@ function Browser({
           onClose={() => setMoving(null)}
           onMoved={(r) => {
             setMoving(null)
+            setAgain((n) => n + 1)
             void load(path, true).then(() => {
               if (!alive.current) return
               setSelection(NO_SELECTION)

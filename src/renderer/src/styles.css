@@ -2284,3 +2284,47 @@ body:has(> #root > .pw) {
 .grid-tile-name.is-dir {
   font-weight: 600;
 }
+
+/* search: the box at the start of the tool row, and the results list (one more column: the folder holding the item) */
+.search-box {
+  flex: 0 1 260px;
+  min-width: 140px;
+  min-height: 30px;
+  margin-right: auto;
+  padding: 4px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-small);
+  background: var(--surface);
+}
+
+.search-box:focus-visible {
+  outline-offset: 0;
+  border-color: var(--accent);
+}
+
+.browser-row.is-results {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 220px) 92px 132px 150px;
+}
+
+.browser-folder {
+  font-size: 13px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.browser-row.is-selected .browser-folder {
+  color: inherit;
+}
+
+.found-line {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+.set-control .set-path {
+  margin-right: 10px;
+}
