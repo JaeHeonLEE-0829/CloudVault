@@ -3,7 +3,7 @@ import type { MountState } from '../../../shared/types'
 import { call } from '../api'
 import { useAction } from '../useAction'
 import { Button, ErrorText, Modal, cx } from '../ui'
-import { connectionText, toggleLabel, toggleShort, winfspMissingText } from './connectionView'
+import { connectionNote, connectionText, toggleLabel, toggleShort, winfspMissingText } from './connectionView'
 
 /**
  * The drive-letter connection of the vault screen, in the three places it shows: `line` at the right end of the command
@@ -59,7 +59,7 @@ export function useConnection({ winfspInstalled, active }: { winfspInstalled: bo
   const line = (
     <div className="conn-line">
       {mount && (
-        <span className={cx('conn-state', mount.mounted && 'is-on')}>
+        <span className={cx('conn-state', mount.mounted && 'is-on')} title={connectionNote(mount)}>
           <span className="conn-dot" aria-hidden="true" />
           {connectionText(mount)}
         </span>

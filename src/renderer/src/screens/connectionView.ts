@@ -20,9 +20,23 @@ export function toggleShort(mounted: boolean): string {
   return mounted ? '연결 해제' : '연결'
 }
 
+/**
+ * What the drive letter does not do: a file put on it with Explorer is sent again even when the vault holds the same
+ * one (rclone's mount can not skip it), while every upload through the app skips what is already there.
+ */
+function sentAgain(mountPoint: string): string {
+  return `탐색기로 ${mountPoint} 에 넣은 파일은 같은 것이 보관함에 있어도 다시 올립니다.`
+}
+
+/** The tooltip of 'X: 연결됨' on the vault screen; none while the drive is not connected. */
+export function connectionNote(m: { mounted: boolean; mountPoint: string }): string | undefined {
+  if (!m.mounted) return undefined
+  return `${sentAgain(m.mountPoint)} 많은 파일은 [올리기]나 이 창에 끌어다 놓기를 쓰면 이미 있는 것을 건너뜁니다.`
+}
+
 export function mountExplain(m: { mounted: boolean; mountPoint: string }): string {
   return m.mounted
-    ? `보관함이 ${m.mountPoint} 드라이브로 연결되어 있습니다. 파일 탐색기에서 일반 드라이브처럼 열고 저장할 수 있습니다.`
+    ? `보관함이 ${m.mountPoint} 드라이브로 연결되어 있습니다. 파일 탐색기에서 일반 드라이브처럼 열고 저장할 수 있습니다. ${sentAgain(m.mountPoint)} 많은 파일은 ‘보관함’ 화면의 [올리기]나 끌어다 놓기를 쓰면 이미 있는 것을 건너뜁니다.`
     : `연결하면 보관함이 파일 탐색기에 ${m.mountPoint} 드라이브로 나타나, 일반 폴더처럼 쓸 수 있습니다.`
 }
 
@@ -41,7 +55,7 @@ export function uploadHint(folderLabel: string): { before: string; folder: strin
   return {
     before: '탐색기에서 파일과 폴더를 섞어 여러 개 골라 이 상자에 끌어다 놓으면 지금 보고 있는 폴더(',
     folder: folderLabel,
-    after: `)에 암호화되어 올라갑니다. 탐색기에서 고른 뒤 마우스 오른쪽 단추의 ‘${MENU_TEXT}’ 로도 한 번에 올릴 수 있습니다.`
+    after: `)에 암호화되어 올라갑니다. 탐색기에서 고른 뒤 마우스 오른쪽 단추의 ‘${MENU_TEXT}’ 로도 한 번에 올릴 수 있습니다. 어느 쪽이든 이미 보관함에 있는 같은 파일은 건너뜁니다.`
   }
 }
 
@@ -52,7 +66,7 @@ export function uploadHintText(folderLabel: string): string {
 }
 
 /** The one-line hint on the status line under the list (cut with an ellipsis when the line is too narrow). */
-export const UPLOAD_HINT_SHORT = `탐색기에서 파일·폴더를 이 창에 끌어다 놓으면 지금 폴더에 올라갑니다 · 탐색기 우클릭 ‘${MENU_TEXT}’ 도 됩니다`
+export const UPLOAD_HINT_SHORT = `탐색기에서 끌어다 놓으면 지금 폴더에 올라갑니다 (이미 있는 파일은 건너뜀) · 우클릭 ‘${MENU_TEXT}’ 도 됩니다`
 
 /** Over the list while files are dragged above the window. */
 export function dropText(folderLabel: string): string {
