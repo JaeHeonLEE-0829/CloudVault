@@ -1,0 +1,221 @@
+// The name index (spec 7): every name of the vault in memory, grouped by folder.
+//
+// File names are encrypted on Drive, so Drive cannot search them; this index is kept on this PC instead.
+// Layout: Map<folder path, Map<name, node>>. A folder entry sits in its parent's Map; what is inside it sits in the Map
+// of its own path. '' is the top of the vault.
+import { matchesWords, nameKey, queryWords } from '../../shared/searchText'
+import type { DirEntry, SearchHit } from '../../shared/types'
+import type { VaultChange } from '../vault/recentChanges'
+
+export const SEARCH_MAX = 500
+
+export type IndexEntry = { name: string; isDir: boolean; size: number; modTime: string }
+
+type Node = {
+  e: IndexEntry
+  /** Only when nameKey(name) differs from the name. */
+  key?: string
+  /** When it was put (ms). */
+  at: number
+}
+
+const lastPiece = (p: string): string => p.slice(p.lastIndexOf('/') + 1)
+const parentOf = (p: string): string => {
+  const i = p.lastIndexOf('/')
+  return i < 0 ? '' : p.slice(0, i)
+}
+const join = (dir: string, name: string): string => (dir === '' ? name : `${dir}/${name}`)
+
+const collator = new Intl.Collator('ko', { numeric: true })
+
+type Cand = { dir: string; name: string; e: IndexEntry }
+const compare = (a: Cand, b: Cand): number => {
+  if (a.e.isDir !== b.e.isDir) return a.e.isDir ? -1 : 1
+  return collator.compare(a.name, b.name) || collator.compare(a.dir, b.dir)
+}
+
+/** Keeps the best SEARCH_MAX candidates of a stream without sorting all of them. */
+class Best {
+  private buf: Cand[] = []
+  private worst: Cand | null = null
+  total = 0
+
+  add(c: Cand): void {
+    this.total++
+    if (this.worst && compare(c, this.worst) >= 0) return
+    this.buf.push(c)
+    if (this.buf.length >= SEARCH_MAX * 3) this.cut()
+  }
+
+  result(): Cand[] {
+    this.cut()
+    return this.buf
+  }
+
+  private cut(): void {
+    this.buf.sort(compare)
+    if (this.buf.length > SEARCH_MAX) this.buf.length = SEARCH_MAX
+    if (this.buf.length === SEARCH_MAX) this.worst = this.buf[SEARCH_MAX - 1]
+  }
+}
+
+export class NameIndex {
+  private readonly dirs = new Map<string, Map<string, Node>>()
+  private count = 0
+
+  get size(): number {
+    return this.count
+  }
+
+  put(path: string, e: IndexEntry, now: number): void {
+    const dir = parentOf(path)
+    const name = lastPiece(path)
+    let m = this.dirs.get(dir)
+    if (!m) {
+      m = new Map()
+      this.dirs.set(dir, m)
+    }
+    if (!m.has(name)) this.count++
+    const k = nameKey(name)
+    m.set(name, { e, key: k !== name ? k : undefined, at: now })
+  }
+
+  /** Removes the item; a folder takes everything under it. */
+  remove(path: string): void {
+    const dir = parentOf(path)
+    const name = lastPiece(path)
+    const m = this.dirs.get(dir)
+    const node = m?.get(name)
+    if (node) {
+      m!.delete(name)
+      this.count--
+    }
+    // Scanning every folder is only worth it for a folder.
+    if (node === undefined || node.e.isDir) this.dropTree(path)
+  }
+
+  /** Moves the item; a folder takes everything under it. Nothing happens when `from` is not in the index. */
+  move(from: string, to: string, now: number): void {
+    if (from === to) return
+    const fromMap = this.dirs.get(parentOf(from))
+    const node = fromMap?.get(lastPiece(from))
+    if (!fromMap || !node) return
+    // Collect what lies under a folder before anything changes (`to` may sit inside `from`'s parent chain).
+    const moved: [string, Map<string, Node>][] = []
+    const prefix = from + '/'
+    if (node.e.isDir) {
+      for (const [dir, m] of this.dirs) {
+        if (dir === from || dir.startsWith(prefix)) moved.push([dir, m])
+      }
+    }
+    for (const [dir] of moved) this.dirs.delete(dir)
+    fromMap.delete(lastPiece(from))
+    this.count--
+    for (const [, m] of moved) this.count -= m.size
+    // Whatever was at the target is replaced.
+    this.remove(to)
+    this.put(to, { ...node.e, name: lastPiece(to) }, now)
+    for (const [dir, m] of moved) {
+      const target = to + dir.slice(from.length)
+      this.dirs.set(target, m)
+      this.count += m.size
+    }
+  }
+
+  apply(c: VaultChange, now: number): void {
+    if (c.kind === 'add') {
+      const { name, isDir, size, modTime } = c.entry
+      this.put(c.entry.path, { name, isDir, size, modTime }, now)
+    } else if (c.kind === 'remove') {
+      this.remove(c.path)
+    } else {
+      this.move(c.from, c.to, now)
+    }
+  }
+
+  /**
+   * Makes one folder agree with a listing read for it. Everything listed is put. A name the listing lacks goes only if
+   * it was already there when the listing started and the app did not just make it (`protect`).
+   */
+  fitFolder(
+    dir: string,
+    listing: readonly DirEntry[],
+    startedAt: number,
+    now: number,
+    protect: (path: string) => boolean
+  ): void {
+    const listed = new Set<string>()
+    for (const e of listing) {
+      listed.add(e.name)
+      this.put(join(dir, e.name), { name: e.name, isDir: e.isDir, size: e.size, modTime: e.modTime }, now)
+    }
+    const m = this.dirs.get(dir)
+    if (!m) return
+    const gone: string[] = []
+    for (const [name, node] of m) {
+      if (listed.has(name)) continue
+      if (node.at < startedAt && !protect(join(dir, name))) gone.push(name)
+    }
+    for (const name of gone) this.remove(join(dir, name))
+  }
+
+  search(query: string, hidden: (path: string) => boolean): { total: number; hits: SearchHit[] } {
+    const words = queryWords(query)
+    if (words.length === 0) return { total: 0, hits: [] }
+    const whole = words.join(' ')
+    const first = words[0]
+    const ranks = [new Best(), new Best(), new Best()]
+    for (const [dir, m] of this.dirs) {
+      for (const [name, node] of m) {
+        const key = node.key ?? name
+        if (!matchesWords(key, words)) continue
+        if (hidden(join(dir, name))) continue
+        const rank = key === whole ? 0 : key.startsWith(first) ? 1 : 2
+        ranks[rank].add({ dir, name, e: node.e })
+      }
+    }
+    const hits: SearchHit[] = []
+    let total = 0
+    for (const r of ranks) {
+      total += r.total
+      for (const c of r.result()) {
+        if (hits.length >= SEARCH_MAX) break
+        hits.push({
+          name: c.name,
+          path: join(c.dir, c.name),
+          isDir: c.e.isDir,
+          size: c.e.size,
+          modTime: c.e.modTime,
+          folder: c.dir
+        })
+      }
+    }
+    return { total, hits }
+  }
+
+  /** Every folder with what it holds, for the file. */
+  folders(): Iterable<[string, Iterable<[string, IndexEntry]>]> {
+    const dirs = this.dirs
+    return (function* () {
+      for (const [dir, m] of dirs) {
+        yield [
+          dir,
+          (function* (): Generator<[string, IndexEntry]> {
+            for (const [name, node] of m) yield [name, node.e]
+          })()
+        ] as [string, Iterable<[string, IndexEntry]>]
+      }
+    })()
+  }
+
+  /** Drops the Maps of a folder and of every folder below it. */
+  private dropTree(path: string): void {
+    const prefix = path + '/'
+    for (const [dir, m] of [...this.dirs]) {
+      if (dir === path || dir.startsWith(prefix)) {
+        this.count -= m.size
+        this.dirs.delete(dir)
+      }
+    }
+  }
+}

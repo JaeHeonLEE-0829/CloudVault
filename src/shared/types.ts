@@ -45,6 +45,16 @@ export type DirEntry = {
   modTime: string
 }
 
+/** One match of the name search; `folder` is the folder holding it ('' = the top of the vault). */
+export type SearchHit = DirEntry & { folder: string }
+/** `ready` false: there is no usable index yet. */
+export type SearchResult = { ready: boolean; total: number; hits: SearchHit[] }
+export type IndexStatus =
+  | { state: 'none' }
+  | { state: 'building'; count: number; has: { count: number; builtAt: number } | null }
+  | { state: 'ready'; count: number; builtAt: number }
+  | { state: 'failed'; reason: string; has: { count: number; builtAt: number } | null }
+
 export type ItemStatus = 'pending' | 'running' | 'done' | 'error'
 
 export type MigrationItem = {
