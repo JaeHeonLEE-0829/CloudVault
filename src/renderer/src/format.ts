@@ -43,10 +43,15 @@ export function formatDuration(totalSeconds: number): string {
 /**
  * Time left in seconds -> a rounded estimate: '1분 이내', '약 3분' (whole minutes under 10 minutes), '약 25분' (5 minutes
  * under an hour), '약 2시간 10분' (10 minutes under a day), '약 1일 3시간' (hours). null while it is still being estimated.
+ * With { seconds: true } under a minute is '약 10초' ... '약 50초' (10 s steps, rounded up) and 51 s or more '약 1분'.
  */
-export function formatEta(seconds: number | null | undefined): string {
+export function formatEta(seconds: number | null | undefined, opts?: { seconds?: boolean }): string {
   if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return '계산 중'
-  if (seconds < 60) return '1분 이내'
+  if (seconds < 60) {
+    if (!opts?.seconds) return '1분 이내'
+    const n = Math.max(10, Math.ceil(seconds / 10) * 10)
+    return n < 60 ? `약 ${n}초` : '약 1분'
+  }
   const step = seconds < 600 ? 1 : seconds < 3600 ? 5 : seconds < 86400 ? 10 : 60
   const minutes = Math.round(seconds / 60 / step) * step
   const days = Math.floor(minutes / 1440)

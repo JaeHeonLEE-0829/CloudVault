@@ -84,6 +84,7 @@ import { stageFs } from './stagefs'
 import { isBusy, quitLines, shouldAutoShow, type Work } from './busy'
 import { placeTransferWindow, TRANSFER_WINDOW, type Bounds } from './transferWindow'
 import { pickerPlaceChanged, placePickerWindow, PICKER_WINDOW } from './pickerWindow'
+import { grownBounds, MAIN_WINDOW, zoomedMin } from './windowZoom'
 import { INBOX_DIR } from '../shared/shellContract'
 import type {
   Api,
@@ -369,14 +370,45 @@ function zoomWindow(w: BrowserWindow): void {
   w.webContents.on('did-finish-load', apply)
 }
 
-/** Applies the theme and the zoom of the UI preferences to the app and to its open windows. */
+/**
+ * A window's place `place` (a size, with a position when one is kept) grown to the least size at the current zoom on
+ * the display that shows it (the primary display when it has no position); never shrunk, kept within the work area.
+ */
+function growPlace(
+  place: { width: number; height: number; x?: number; y?: number },
+  base: { minWidth: number; minHeight: number }
+): { width: number; height: number; x?: number; y?: number } {
+  const zoom = uiPrefs().zoom
+  if (place.x !== undefined && place.y !== undefined) {
+    const b = { x: place.x, y: place.y, width: place.width, height: place.height }
+    const work = screen.getDisplayMatching(b).workArea
+    return grownBounds(b, zoomedMin(base, zoom, work), work) ?? place
+  }
+  const work = screen.getPrimaryDisplay().workArea
+  const min = zoomedMin(base, zoom, work)
+  return { width: Math.min(Math.max(place.width, min.minWidth), work.width), height: Math.min(Math.max(place.height, min.minHeight), work.height) }
+}
+
+/** Applies the theme and the zoom of the UI preferences to the app and to its open windows, which grow to the zoom. */
 function applyUiPrefs(): void {
   const p = uiPrefs()
   nativeTheme.themeSource = p.theme
-  const open: (BrowserWindow | undefined)[] = [win, transferWin, ...[...pickers.values()].map((v) => v.win)]
-  for (const w of open) {
+  const open: [BrowserWindow | undefined, { minWidth: number; minHeight: number }][] = [
+    [win, MAIN_WINDOW],
+    [transferWin, TRANSFER_WINDOW],
+    ...[...pickers.values()].map((v): [BrowserWindow, { minWidth: number; minHeight: number }] => [v.win, PICKER_WINDOW])
+  ]
+  for (const [w, base] of open) {
     try {
-      if (w && !w.isDestroyed() && !w.webContents.isDestroyed()) w.webContents.setZoomFactor(p.zoom / 100)
+      if (!w || w.isDestroyed() || w.webContents.isDestroyed()) continue
+      w.webContents.setZoomFactor(p.zoom / 100)
+      const work = screen.getDisplayMatching(w.getBounds()).workArea
+      const min = zoomedMin(base, p.zoom, work)
+      w.setMinimumSize(min.minWidth, min.minHeight)
+      // A maximized, full-screen or minimized window keeps its size (only the minimum changes).
+      if (w.isMaximized() || w.isFullScreen() || w.isMinimized()) continue
+      const grown = grownBounds(w.getBounds(), min, work)
+      if (grown) w.setBounds(grown)
     } catch {
       /* the window is going away */
     }
@@ -1585,11 +1617,13 @@ function delayShutdownWhileBusy(w: BrowserWindow): void {
 }
 
 function createWindow(show: boolean): void {
+  const work = screen.getPrimaryDisplay().workArea
+  const min = zoomedMin(MAIN_WINDOW, uiPrefs().zoom, work)
   win = new BrowserWindow({
-    width: 1120,
-    height: 760,
-    minWidth: 960,
-    minHeight: 640,
+    width: Math.min(Math.max(MAIN_WINDOW.width, min.minWidth), work.width),
+    height: Math.min(Math.max(MAIN_WINDOW.height, min.minHeight), work.height),
+    minWidth: min.minWidth,
+    minHeight: min.minHeight,
     show,
     icon: appIcon,
     title: 'CloudVault',
@@ -1675,14 +1709,18 @@ function openTransferWindow(o?: { inactive?: boolean }): void {
     }
     return
   }
-  const place = placeTransferWindow(
-    settings.transferWindow,
-    screen.getAllDisplays().map((d) => d.workArea)
+  const place = growPlace(
+    placeTransferWindow(
+      settings.transferWindow,
+      screen.getAllDisplays().map((d) => d.workArea)
+    ),
+    TRANSFER_WINDOW
   )
+  const min = zoomedMin(TRANSFER_WINDOW, uiPrefs().zoom, screen.getDisplayNearestPoint({ x: place.x ?? 0, y: place.y ?? 0 }).workArea)
   const w = new BrowserWindow({
     ...place,
-    minWidth: TRANSFER_WINDOW.minWidth,
-    minHeight: TRANSFER_WINDOW.minHeight,
+    minWidth: min.minWidth,
+    minHeight: min.minHeight,
     show: false,
     icon: appIcon,
     title: 'CloudVault 전송',
@@ -1734,10 +1772,12 @@ const FLASH_CHECK_MS = 100
 function openPickerWindow(id: string): void {
   const primary = screen.getPrimaryDisplay()
   const displays = [primary, ...screen.getAllDisplays().filter((d) => d.id !== primary.id)].map((d) => d.workArea)
+  const place = growPlace(placePickerWindow(settings.pickerWindow, displays, pickers.size), PICKER_WINDOW)
+  const min = zoomedMin(PICKER_WINDOW, uiPrefs().zoom, screen.getDisplayNearestPoint({ x: place.x ?? primary.workArea.x, y: place.y ?? primary.workArea.y }).workArea)
   const w = new BrowserWindow({
-    ...placePickerWindow(settings.pickerWindow, displays, pickers.size),
-    minWidth: PICKER_WINDOW.minWidth,
-    minHeight: PICKER_WINDOW.minHeight,
+    ...place,
+    minWidth: min.minWidth,
+    minHeight: min.minHeight,
     show: false,
     icon: appIcon,
     title: 'CloudVault — 올릴 곳 고르기',

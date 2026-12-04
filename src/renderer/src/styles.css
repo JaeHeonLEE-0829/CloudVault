@@ -87,8 +87,8 @@ body,
 
 body {
   margin: 0;
-  min-width: 960px;
-  min-height: 640px;
+  min-width: 930px;
+  min-height: 650px;
   background: var(--bg);
   color: var(--text);
   -webkit-font-smoothing: antialiased;

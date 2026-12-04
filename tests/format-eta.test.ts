@@ -34,4 +34,15 @@ describe('formatEta', () => {
   it.each(cases)('%s s → %s', (seconds, text) => {
     expect(formatEta(seconds)).toBe(text)
   })
+
+  it('with { seconds: true } gives 10 s steps under a minute', () => {
+    expect(formatEta(0, { seconds: true })).toBe('약 10초')
+    expect(formatEta(5, { seconds: true })).toBe('약 10초')
+    expect(formatEta(11, { seconds: true })).toBe('약 20초')
+    expect(formatEta(50, { seconds: true })).toBe('약 50초')
+    expect(formatEta(51, { seconds: true })).toBe('약 1분')
+    expect(formatEta(59)).toBe('1분 이내') // without the option: as before
+    expect(formatEta(null, { seconds: true })).toBe('계산 중')
+    expect(formatEta(600, { seconds: true })).toBe(formatEta(600))
+  })
 })

@@ -433,7 +433,7 @@ function BatchRow({
           {running && (
             <>
               <span className="tr-num">{formatSpeed(batch.speed)}</span>
-              <span className="tr-num">{formatEta(batch.eta)}</span>
+              <span className="tr-num">{formatEta(batch.eta, { seconds: true })}</span>
             </>
           )}
         </div>
