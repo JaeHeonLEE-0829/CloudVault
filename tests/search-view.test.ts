@@ -115,7 +115,8 @@ describe('typing in the search box', () => {
   it('an empty box returns to the folder it started from', () => {
     const h = typeInSearch(typeInSearch(start, 'p'), '')
     expect(h.here).toEqual({ kind: 'folder', path: 'A' })
-    expect(h.back).toHaveLength(1)
+    // The folder it came from equals the place it returns to: no dead [뒤로] step is left.
+    expect(h.back).toHaveLength(0)
   })
 
   it('an empty box over a folder changes nothing', () => {

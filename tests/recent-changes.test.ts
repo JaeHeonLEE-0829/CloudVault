@@ -103,6 +103,40 @@ describe('RecentChanges', () => {
     expect(names(rc.apply('a', [file('a/b'), dir('a/z'), file('a/a')]))).toEqual([...['나', 'z', 'a', 'b', '가'].slice(0, 2), ...['가', 'a', 'b'].sort((x, y) => x.localeCompare(y, 'ko'))])
   })
 
+  it('a listing no live fact concerns comes back as the same array', () => {
+    const { rc, tick } = make()
+    const listing = [file('b/z'), file('b/a')]
+    expect(rc.apply('b', listing)).toBe(listing)
+    rc.record({ kind: 'add', entry: dir('a/new') })
+    expect(rc.apply('b', listing)).toBe(listing)
+    // A folders-only listing of the folder says nothing about a file fact.
+    rc.record({ kind: 'add', entry: file('c/f') })
+    const only = [dir('c/d')]
+    expect(rc.apply('c', only, true)).toBe(only)
+    expect(rc.apply('a', listing)).not.toBe(listing)
+    tick(RECENT_MS)
+    expect(rc.apply('a', listing)).toBe(listing)
+  })
+
+  it('a move whose data is still a stub concerns the old folder', () => {
+    const { rc } = make()
+    rc.record({ kind: 'move', from: 'o/x', to: 'n/x', isDir: false })
+    const old = [file('o/x', 7)]
+    expect(rc.apply('o', old)).not.toBe(old)
+    expect(rc.apply('n', []).find((e) => e.name === 'x')?.size).toBe(7)
+  })
+
+  it('clear forgets facts and what was seen', () => {
+    const { rc } = make()
+    rc.record({ kind: 'add', entry: dir('a/new') })
+    rc.clear()
+    expect(names(rc.apply('a', []))).toEqual([])
+    rc.seen([file('d/f', 9)])
+    rc.clear()
+    rc.record({ kind: 'move', from: 'd/f', to: 'e/f', isDir: false })
+    expect(rc.apply('e', []).find((e) => e.name === 'f')?.size).toBe(0)
+  })
+
   it('seen keeps the newest 5,000', () => {
     const { rc } = make()
     const many: DirEntry[] = []

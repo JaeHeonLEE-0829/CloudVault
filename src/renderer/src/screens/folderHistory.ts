@@ -27,9 +27,11 @@ export function visit(h: History, to: Place): History {
   return { back: back.length > HISTORY_MAX ? back.slice(back.length - HISTORY_MAX) : back, here: to, forward: [] }
 }
 
-/** Swaps the current place without touching what is behind or ahead. */
+/** Swaps the current place without touching what is ahead; a last back entry equal to the new place is dropped (it would be a dead step). */
 export function replaceHere(h: History, to: Place): History {
-  return { back: h.back, here: to, forward: h.forward }
+  const last = h.back[h.back.length - 1]
+  const back = last !== undefined && samePlace(last, to) ? h.back.slice(0, -1) : h.back
+  return { back, here: to, forward: h.forward }
 }
 
 export function goBack(h: History): History | null {

@@ -19,6 +19,13 @@ export const DAILY_MS = 86_400_000
 /** The daily check and the save of a changed index. */
 export const TICK_MS = 600_000
 export const REFRESH_DELAY_MS = 10_000
+/** While there is no usable index and the last build failed: how long after the failure the tick tries again. */
+export const FIRST_RETRY_MS = 1_800_000
+/** At most this many refresh lists run at once; the rest wait their turn. */
+const REFRESH_PARALLEL = 2
+
+/** A refresh that waits for its time, keyed by the folder it lists. */
+type PendingRefresh = { where: string; recursive: boolean; wanted: Set<string>; timer: NodeJS.Timeout }
 
 export type IndexDeps = {
   rc: () => RcCaller
@@ -103,12 +110,18 @@ export class IndexService extends EventEmitter {
   private buildPromise: Promise<void> | null = null
   private lastBuildAt = 0
   private failure: string | null = null
+  private failedAt = 0
+  /** True from `start` until the saved index is loaded (or the first build takes over): no build may begin meanwhile. */
+  private loading = false
 
   private started: Promise<void> | null = null
   /** Counted up by `forget`: a step that began before it must not touch the state afterwards. */
   private generation = 0
   private timer: NodeJS.Timeout | null = null
-  private readonly refreshTimers = new Set<NodeJS.Timeout>()
+  /** Refreshes waiting for their time (by the folder they list), those due and waiting for a free place, and those running. */
+  private readonly pendingRefresh = new Map<string, PendingRefresh>()
+  private refreshQueue: { where: string; recursive: boolean; wanted: Set<string> }[] = []
+  private refreshRunning = 0
   private saving: Promise<void> = Promise.resolve()
 
   /** What the app made or moved in (protected from `fitFolder`), and what it removed (not put back by a refresh). */
@@ -141,7 +154,16 @@ export class IndexService extends EventEmitter {
 
   start(): Promise<void> {
     if (!this.started) {
+      // Changes that arrive before the saved index is read are kept: they go on it, or the first build replays them.
+      this.loading = true
+      this.queueing = true
+      this.queued = []
       this.started = this.load().catch((e: any) => {
+        this.loading = false
+        if (!this.building) {
+          this.queueing = false
+          this.queued = []
+        }
         this.fail(e)
       })
       if (!this.timer) {
@@ -170,12 +192,20 @@ export class IndexService extends EventEmitter {
       this.active = loaded.index
       this.builtAt = loaded.head.builtAt
       this.dirty = false
+      // What changed while the file was read goes on the loaded index (nothing awaits between here and the end).
+      for (const q of this.queued) loaded.index.apply(q.c, q.at)
+      if (this.queued.length > 0) this.dirty = true
+      this.queued = []
+      this.queueing = false
+      this.loading = false
       this.emitUpdate()
       return
     }
     // Absent, another vault's, or broken: whatever is there goes.
     await this.deleteFiles()
     if (gen !== this.generation || this.stopRequested) return
+    // The first build takes over the queue: its journal replays what changed so far.
+    this.loading = false
     this.startBuild()
   }
 
@@ -185,15 +215,17 @@ export class IndexService extends EventEmitter {
   }
 
   rebuild(): IndexStatus {
-    if (!this.building) this.startBuild()
+    this.startBuild()
     return this.status()
   }
 
   private startBuild(): void {
+    // Not while a build runs or the saved index is still being read.
+    if (this.building || this.loading) return
     this.building = true
     this.buildCount = 0
     this.queueing = true
-    this.queued = []
+    // `queued` is empty here, except for changes made before the saved index could be read: those stay.
     this.failure = null
     this.lastBuildAt = this.now()
     const gen = this.generation
@@ -298,6 +330,7 @@ export class IndexService extends EventEmitter {
   private fail(e: any): void {
     const first = String(e?.message ?? e).split(/\r?\n/)[0].slice(0, 200)
     this.failure = first
+    this.failedAt = this.now()
     this.deps.log(`색인 만들기 실패: ${first}`)
     this.emitUpdate()
   }
@@ -329,30 +362,56 @@ export class IndexService extends EventEmitter {
     const ix = this.active
     if (!ix) return
     const now = this.now()
-    ix.fitFolder(dir, listing, startedAt, now, (p) => this.made.covers(p, now))
+    // A listing that lags behind a delete must not bring the deleted item back: what the app removed lately is left out.
+    const fresh = listing.filter((e) => !this.removed.covers(e.path, now))
+    ix.fitFolder(dir, fresh, startedAt, now, (p) => this.made.covers(p, now))
     this.dirty = true
   }
 
   /** A little later: a folder -> its recursive list, a file -> its folder's list. Only puts. */
   refreshSubtree(p: string, isDir: boolean): void {
+    // A refresh is keyed by the folder it lists (a file -> its parent, non-recursive; a folder -> itself, recursive).
+    const where = isDir ? p : parentOf(p)
+    const waiting = this.pendingRefresh.get(where)
+    if (waiting) {
+      // The same list is already due: a recursive one replaces a non-recursive one, a file joins the files wanted.
+      if (isDir) waiting.recursive = true
+      else waiting.wanted.add(p)
+      return
+    }
     const timer = setTimeout(() => {
-      this.refreshTimers.delete(timer)
-      this.refresh(p, isDir).catch((e: any) => this.deps.log(`색인 고치기 실패: ${String(e?.message ?? e)}`))
+      this.pendingRefresh.delete(where)
+      this.refreshQueue.push({ where, recursive: job.recursive, wanted: job.wanted })
+      this.pumpRefresh()
     }, REFRESH_DELAY_MS)
     timer.unref?.()
-    this.refreshTimers.add(timer)
+    const job: PendingRefresh = { where, recursive: isDir, wanted: new Set(isDir ? [] : [p]), timer }
+    this.pendingRefresh.set(where, job)
   }
 
-  private async refresh(p: string, isDir: boolean): Promise<void> {
+  /** Starts the waiting refreshes, at most REFRESH_PARALLEL at a time. */
+  private pumpRefresh(): void {
+    while (this.refreshRunning < REFRESH_PARALLEL && this.refreshQueue.length > 0) {
+      const job = this.refreshQueue.shift()!
+      this.refreshRunning++
+      this.refresh(job.where, job.recursive, job.wanted)
+        .catch((e: any) => this.deps.log(`색인 고치기 실패: ${String(e?.message ?? e)}`))
+        .finally(() => {
+          this.refreshRunning--
+          this.pumpRefresh()
+        })
+    }
+  }
+
+  private async refresh(where: string, recursive: boolean, wanted: ReadonlySet<string>): Promise<void> {
     if (!this.active && !this.queueing) return
     const gen = this.generation
     const remote = this.deps.vaultRemote()
-    const where = isDir ? p : parentOf(p)
     const r = await this.deps.rc()<{ list: RcItem[] }>('operations/list', {
       fs: `${remote}:`,
       remote: where,
-      opt: isDir ? { recurse: true, noMimeType: true } : { noMimeType: true },
-      ...(isDir ? { _config: { UseListR: true } } : {})
+      opt: recursive ? { recurse: true, noMimeType: true } : { noMimeType: true },
+      ...(recursive ? { _config: { UseListR: true } } : {})
     })
     if (gen !== this.generation) return
     const at = this.now()
@@ -365,8 +424,8 @@ export class IndexService extends EventEmitter {
       }
       const name = it.Name ?? lastPiece(it.Path ?? '')
       const full = it.Path ?? joinPath(where, name)
-      // A file listed in the folder of the one that was uploaded is not what this refresh is for.
-      if (!isDir && full !== p) continue
+      // A file listed in the folder of the ones that were uploaded is not what this refresh is for.
+      if (!recursive && !wanted.has(full)) continue
       // What the app removed since then is not put back by a list that may be older than the delete.
       if (this.removed.covers(full, at)) continue
       const isD = !!it.IsDir
@@ -409,7 +468,14 @@ export class IndexService extends EventEmitter {
       this.deps.log(`색인 저장 실패: ${String(e?.message ?? e)}`)
     }
     try {
-      if (!this.started || this.building || this.stopRequested) return
+      if (!this.started || this.building || this.loading || this.stopRequested) return
+      if (this.active === null && this.failure !== null) {
+        // No usable index and the last build failed: try again 30 minutes after the failure, not a day.
+        if (this.now() - this.failedAt < FIRST_RETRY_MS) return
+        if (!this.deps.transfersIdle()) return
+        this.startBuild()
+        return
+      }
       if (this.now() - Math.max(this.builtAt, this.lastBuildAt) <= DAILY_MS) return
       if (!this.deps.transfersIdle()) return
       this.startBuild()
@@ -440,8 +506,9 @@ export class IndexService extends EventEmitter {
   private clearTimers(): void {
     if (this.timer) clearInterval(this.timer)
     this.timer = null
-    for (const t of this.refreshTimers) clearTimeout(t)
-    this.refreshTimers.clear()
+    for (const j of this.pendingRefresh.values()) clearTimeout(j.timer)
+    this.pendingRefresh.clear()
+    this.refreshQueue = []
   }
 
   /** The vault was reset: stop, empty, delete the file. */
@@ -456,9 +523,11 @@ export class IndexService extends EventEmitter {
     this.builtAt = 0
     this.dirty = false
     this.building = false
+    this.loading = false
     this.queueing = false
     this.queued = []
     this.failure = null
+    this.failedAt = 0
     this.lastBuildAt = 0
     this.made.clear()
     this.removed.clear()

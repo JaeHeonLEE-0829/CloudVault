@@ -4,7 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { RcCaller } from '../src/main/rclone/client'
 import { INDEX_FILE, loadIndex, saveIndex } from '../src/main/search/indexFile'
-import { DAILY_MS, IndexService, REFRESH_DELAY_MS, vaultIdentity, type IndexDeps } from '../src/main/search/indexService'
+import { DAILY_MS, FIRST_RETRY_MS, IndexService, REFRESH_DELAY_MS, vaultIdentity, type IndexDeps } from '../src/main/search/indexService'
 import { NameIndex } from '../src/main/search/nameIndex'
 import { RECENT_MS } from '../src/main/vault/recentChanges'
 import type { DirEntry, IndexStatus } from '../src/shared/types'
@@ -472,6 +472,123 @@ describe('index service', () => {
     vi.useRealTimers()
     await new Promise((res) => setTimeout(res, 50))
     expect(r.svc.search('바다').total).toBe(0)
+  })
+
+  it('300 file refreshes in one folder make one list; at most 2 refreshes run at once', async () => {
+    const r = await built()
+    for (let i = 0; i < 300; i++) r.fake.tree[`사진/2024/up${i}.jpg`] = { isDir: false, size: 3 }
+    const lists = (): number =>
+      r.fake.calls.filter((c) => c.path === 'operations/list' && !c.params._async && c.params.remote === '사진/2024').length
+    const before = lists()
+    vi.useFakeTimers({ toFake: ['setTimeout'] })
+    for (let i = 0; i < 300; i++) r.svc.refreshSubtree(`사진/2024/up${i}.jpg`, false)
+    await vi.advanceTimersByTimeAsync(REFRESH_DELAY_MS + 1)
+    vi.useRealTimers()
+    await until(() => r.svc.search('up299').total === 1)
+    expect(lists() - before).toBe(1)
+    expect(r.svc.search('up0.jpg').total).toBe(1)
+    // A folder request on the same key is recursive and replaces the file ones; the other folders wait their turn (max 2).
+    let running = 0
+    let peak = 0
+    const inner = r.fake.rc
+    const gate = deferred()
+    const rc: RcCaller = async (p: string, params: any = {}): Promise<any> => {
+      if (p === 'operations/list' && !params._async) {
+        running++
+        peak = Math.max(peak, running)
+        await gate.promise
+        running--
+      }
+      return inner(p, params)
+    }
+    const r2 = await built()
+    ;(r2.deps as any).rc = () => rc
+    vi.useFakeTimers({ toFake: ['setTimeout'] })
+    for (const f of ['사진', '문서', '사진/2024', 'a', 'b']) r2.svc.refreshSubtree(f, true)
+    await vi.advanceTimersByTimeAsync(REFRESH_DELAY_MS + 1)
+    vi.useRealTimers()
+    await new Promise((res) => setTimeout(res, 30))
+    expect(peak).toBe(2)
+    gate.release()
+    await new Promise((res) => setTimeout(res, 30))
+    await r.svc.stop()
+    await r2.svc.stop()
+  })
+
+  it('a lagging listing does not bring a just-deleted item back (fitFolder)', async () => {
+    const r = await built()
+    r.clock.t += 1000
+    r.svc.changed({ kind: 'remove', path: '사진/2024', isDir: true })
+    expect(r.svc.search('바다').total).toBe(0)
+    r.clock.t += 1000
+    // The listing is older than the delete and still holds it (and what is below it).
+    r.svc.fitFolder('사진', [entry('사진/2024', true)], r.clock.t - 500)
+    r.svc.fitFolder('사진/2024', [entry('사진/2024/바다.jpg')], r.clock.t - 500)
+    expect(r.svc.search('2024').total).toBe(0)
+    expect(r.svc.search('바다').total).toBe(0)
+    // After 2 minutes the stamp no longer speaks.
+    r.clock.t += RECENT_MS + 1
+    r.svc.fitFolder('사진', [entry('사진/2024', true)], r.clock.t)
+    expect(r.svc.search('2024').total).toBe(1)
+  })
+
+  it('a failed first build is tried again 30 minutes after the failure, when transfers rest', async () => {
+    const fake = new FakeVault()
+    fake.failFolder = { folder: '사진', message: 'nope' }
+    const r = rig(fake)
+    await r.svc.start()
+    await until(isState(r, 'failed'))
+    const tops = (): number => fake.calls.filter((c) => c.path === 'operations/list' && !c.params._async && c.params.remote === '').length
+    expect(tops()).toBe(1)
+    r.clock.t += FIRST_RETRY_MS - 1
+    await r.svc.tick()
+    expect(tops()).toBe(1)
+    r.clock.t += 2
+    r.idle.v = false
+    await r.svc.tick()
+    expect(tops()).toBe(1)
+    r.idle.v = true
+    fake.failFolder = null
+    await r.svc.tick()
+    await until(isState(r, 'ready'))
+    expect(tops()).toBe(2)
+    await r.svc.stop()
+  })
+
+  it('changes made before the saved index loads are applied to it', async () => {
+    const r1 = await built()
+    await r1.svc.stop()
+    const r2 = rig(new FakeVault(), r1.dir)
+    const started = r2.svc.start()
+    r2.svc.changed({ kind: 'add', entry: entry('틈새.txt') })
+    await started
+    expect(r2.svc.status().state).toBe('ready')
+    expect(r2.svc.search('틈새').total).toBe(1)
+    await r2.svc.stop()
+  })
+
+  it('changes made before the first build begins are replayed by it', async () => {
+    const r = rig()
+    const started = r.svc.start()
+    r.svc.changed({ kind: 'add', entry: entry('먼저.txt') })
+    await started
+    await until(isState(r, 'ready'))
+    expect(r.svc.search('먼저').total).toBe(1)
+    await r.svc.stop()
+  })
+
+  it('no build starts while the saved index is still being read', async () => {
+    const r1 = await built()
+    await r1.svc.stop()
+    const fake2 = new FakeVault()
+    const r2 = rig(fake2, r1.dir)
+    const started = r2.svc.start()
+    expect(r2.svc.rebuild().state).not.toBe('building')
+    await r2.svc.tick()
+    await started
+    expect(r2.svc.status().state).toBe('ready')
+    expect(fake2.calls.filter((c) => c.path === 'operations/list')).toHaveLength(0)
+    await r2.svc.stop()
   })
 
   it('a large folder listing is put across several turns', async () => {

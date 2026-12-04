@@ -78,6 +78,16 @@ describe('folder history', () => {
     expect(r.forward).toEqual(h.forward)
   })
 
+  it('replaceHere drops the last back entry when it equals the new place', () => {
+    const h = visit(visit(startHistory(''), folder('a')), { kind: 'search', query: 'q', from: 'a' })
+    const r = replaceHere(h, folder('a'))
+    expect(r.here).toEqual(folder('a'))
+    expect(r.back).toEqual([folder('')])
+    const s = replaceHere(visit(startHistory('x'), { kind: 'search', query: 'q', from: 'x' }), { kind: 'search', query: 'q', from: 'x' })
+    expect(s.back).toEqual([folder('x')])
+    expect(replaceHere(h, { kind: 'search', query: 'z', from: 'a' }).back).toEqual(h.back)
+  })
+
   it('upTarget', () => {
     expect(upTarget(folder('a/b'))).toBe('a')
     expect(upTarget(folder('a'))).toBe('')

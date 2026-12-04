@@ -206,6 +206,7 @@ input {
 .app {
   display: grid;
   grid-template-columns: 224px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   height: 100%;
 }
 
@@ -217,6 +218,7 @@ input {
   background: var(--sidebar);
   border-right: 1px solid var(--border);
   min-height: 0;
+  overflow-y: auto;
 }
 
 .brand {
@@ -529,7 +531,7 @@ input {
   flex: 1 0 auto;
   max-width: none;
   width: 100%;
-  padding-bottom: 16px;
+  padding-bottom: 8px;
 }
 
 .screen-fill .browser:not([hidden]) {
@@ -2303,7 +2305,7 @@ body:has(> #root > .pw) {
 }
 
 .browser-row.is-results {
-  grid-template-columns: minmax(0, 1fr) minmax(0, 220px) 92px 132px 150px;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr) 92px 132px;
 }
 
 .browser-folder {

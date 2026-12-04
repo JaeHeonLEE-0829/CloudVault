@@ -1141,6 +1141,8 @@ function registerIpc(): void {
     await setup.resetVault(daemon.rc, settings)
     // Nothing of the old vault (encrypted under the old passwords) may be restored into the new one (spec 4.2).
     deletedLog.clear()
+    // What the app recently changed in the old vault must not be laid over the new one's listings.
+    recent.clear()
     // The saved kit holds the old passwords: it must be exported again.
     settings.recoveryKitSaved = false
     saveSettings()
@@ -2114,10 +2116,11 @@ async function shutdown(): Promise<void> {
   // A restore that runs is stopped; a folder's marker stays, so the next restore of it goes on. Its wait for the job's
   // end is an rc call without a time limit: 2 s at most.
   await Promise.race([restorer?.stop(), sleep(2000)]).catch(() => undefined)
-  // A build of the name index is stopped (its list job too) and a changed index is saved: 3 s at most.
-  await Promise.race([indexService?.stop(), sleep(3000)]).catch(() => undefined)
   // A delete already being sent ends (and is logged) before rclone is stopped; like the transfer queue, 5 s at most.
   await Promise.race([pendingDeletes.idle(), sleep(5000)]).catch(() => undefined)
+  // A build of the name index is stopped (its list job too) and a changed index is saved: 3 s at most. After the deletes
+  // above, so that a delete that ends meanwhile is in the saved index.
+  await Promise.race([indexService?.stop(), sleep(3000)]).catch(() => undefined)
   await queue?.pause().catch(() => undefined)
   // An rc call has no time limit, and one the transfer queue waits on must not keep the app from closing.
   await Promise.race([transferQueue?.stop(), sleep(5000)]).catch(() => undefined)

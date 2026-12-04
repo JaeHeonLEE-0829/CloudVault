@@ -88,6 +88,14 @@ export class RecentChanges {
     for (const [key, f] of this.facts) {
       if (now - f.at >= RECENT_MS) this.facts.delete(key)
     }
+    // Nothing live concerns this folder (and no move waits for its data here): the listing goes back as it came.
+    let concerned = false
+    for (const f of this.facts.values()) {
+      if (f.dir === dir && !(dirsOnly && !f.isDir)) concerned = true
+      else if (f.stubFrom !== undefined && f.entry !== undefined && parentOf(f.stubFrom) === dir) concerned = true
+      if (concerned) break
+    }
+    if (!concerned) return listing as DirEntry[]
     const byName = new Map<string, DirEntry>()
     for (const e of listing) byName.set(e.name, e)
     const out = new Map(byName)
@@ -116,6 +124,12 @@ export class RecentChanges {
       }
     }
     return [...out.values()].sort(byFolderThenName)
+  }
+
+  /** The vault was reset: nothing of what was recorded or seen holds any more. */
+  clear(): void {
+    this.facts.clear()
+    this.seenByPath.clear()
   }
 
   private put(f: Fact): void {

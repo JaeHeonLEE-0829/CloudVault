@@ -814,6 +814,8 @@ function Browser({
         byKey
       })
     const onKey = (e: globalThis.KeyboardEvent): void => {
+      // A held key must not repeat the move.
+      if (e.repeat) return
       const move = navKey(e)
       if (move === null || !allowed(true, e.target)) return
       e.preventDefault()
@@ -1074,7 +1076,11 @@ function Browser({
     if (action === null) return
     e.preventDefault()
     if (action === 'selectAll') setSelection((s) => selectAll(s, order))
-    else if (action === 'clear') setSelection(NO_SELECTION)
+    else if (action === 'clear') {
+      // Esc with nothing picked in the results leaves the search; with something picked it clears the selection.
+      if (searching && picked.length === 0) nav.leave()
+      else setSelection(NO_SELECTION)
+    }
     else if (action === 'open' && searching && picked.length === 1) goToResult(picked[0] as SearchHit)
     else act(action, picked)
   }
@@ -1190,24 +1196,26 @@ function Browser({
         )}
         <span className="browser-size">{entry.isDir ? '' : formatBytes(entry.size)}</span>
         <span className="browser-date">{formatDateTime(entry.modTime)}</span>
-        <span
-          className="browser-action"
-          onClick={(e) => e.stopPropagation()}
-          onDoubleClick={(e) => e.stopPropagation()}
-        >
-          <Button small busy={busyHere} disabled={downloading && !busyHere} onClick={() => void startDownload([entry])}>
-            내려받기
-          </Button>
-          <Button
-            small
-            variant="danger"
-            busy={preparingHere}
-            disabled={preparing !== null && !preparingHere}
-            onClick={() => void startDelete(entry)}
+        {hit === null && (
+          <span
+            className="browser-action"
+            onClick={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
           >
-            삭제
-          </Button>
-        </span>
+            <Button small busy={busyHere} disabled={downloading && !busyHere} onClick={() => void startDownload([entry])}>
+              내려받기
+            </Button>
+            <Button
+              small
+              variant="danger"
+              busy={preparingHere}
+              disabled={preparing !== null && !preparingHere}
+              onClick={() => void startDelete(entry)}
+            >
+              삭제
+            </Button>
+          </span>
+        )}
       </div>
     )
   }
@@ -1235,7 +1243,8 @@ function Browser({
               value={query}
               onChange={(e) => nav.type(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Escape' && searching) {
+                // Esc that ends a Korean IME composition belongs to the IME, not to the search.
+                if (e.key === 'Escape' && searching && !e.nativeEvent.isComposing) {
                   e.preventDefault()
                   nav.leave()
                 }
@@ -1375,7 +1384,7 @@ function Browser({
             {searching && <span>들어 있는 폴더</span>}
             <span className="browser-size">크기</span>
             <span className="browser-date">수정한 날짜</span>
-            <span className="browser-action" />
+            {!searching && <span className="browser-action" />}
           </div>
         )}
 
