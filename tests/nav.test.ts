@@ -44,6 +44,7 @@ describe('side menu grouping', () => {
       ['verify', '옮긴 것 확인 (검증)']
     ])
     expect(MIGRATION_GROUP.title).toBe('MEGA에서 옮겨 오기')
+    expect(MAIN_SCREENS.at(-1)).toMatchObject({ id: 'settings', label: '설정', hint: '연결 · 화면 · 보관함 · 내려받기 · 전송' })
   })
   it('labels the group by the state of the migration', () => {
     expect(migrationBadge(null)).toBeNull()

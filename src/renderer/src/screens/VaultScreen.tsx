@@ -1,23 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react'
-import type {
-  BackupState,
-  DirEntry,
-  MountState,
-  PendingDelete,
-  SetupStatus,
-  SubscriptionState,
-  TransferState,
-  TrashStatus,
-  Usage,
-  XDriveState
-} from '../../../shared/types'
+import type { DirEntry, PendingDelete, SetupStatus, TransferState, TrashStatus, XDriveState } from '../../../shared/types'
 import { call, pathForFile, subscribe } from '../api'
-import { formatBytes, formatCount, formatDateTime, percent } from '../format'
-import { SubscriptionCard } from '../subscription'
+import { formatBytes, formatCount, formatDateTime } from '../format'
 import { errorMessage, useAction } from '../useAction'
-import type { Live } from '../useLive'
 import {
-  Badge,
   Button,
   Choice,
   Empty,
@@ -26,8 +12,6 @@ import {
   FolderIcon,
   Loading,
   Modal,
-  Notice,
-  ProgressBar,
   Screen,
   SetupRequired,
   Spinner,
@@ -78,6 +62,8 @@ import {
 import UndoToast from './UndoToast'
 import TrashBrowser, { useTrashRestores } from './TrashBrowser'
 import { TRASH_BUTTON } from './trashView'
+import ConnectionLine from './ConnectionLine'
+import { uploadHint } from './connectionView'
 
 type Props = {
   status: SetupStatus | null
@@ -85,8 +71,6 @@ type Props = {
   goSetup: () => void
   /** True while this screen is the one on display. Its dialogs exist only then (see Modal). */
   active: boolean
-  subscription: Live<SubscriptionState>
-  backup: Live<BackupState>
   /** Applies the transfer state an enqueue returns. */
   setTransfers: (s: TransferState) => void
   goTransfers: () => void
@@ -100,8 +84,6 @@ export default function VaultScreen({
   statusError,
   goSetup,
   active,
-  subscription,
-  backup,
   setTransfers,
   goTransfers,
   transfers,
@@ -153,17 +135,6 @@ export default function VaultScreen({
   } else {
     body = (
       <>
-        <Notice tone="info" title="이 파일들은 이 앱으로만 볼 수 있습니다">
-          <p>
-            보관함의 파일은 암호화되어 있어서 Google Drive 웹사이트나 휴대폰 앱에서는 이름도 내용도 알아볼 수 없습니다.
-            파일을 보거나 꺼내려면 이 앱을 사용하세요.
-          </p>
-        </Notice>
-        <div className="cols">
-          <MountCard winfspInstalled={status.winfspInstalled} active={active} />
-          <UsageCard />
-        </div>
-        <SubscriptionCard sub={subscription} backup={backup} />
         {/* Hidden, not taken away, while the trash view is shown: its pending deletes and notices stay. Shown again it
             reads its folder anew: the one the trash view sends it to, and the same one too (it becomes active again). */}
         <Browser
@@ -196,202 +167,21 @@ export default function VaultScreen({
     )
   }
 
+  // The list font for both lists (the vault's and the trash's); the wrapper takes no box of its own.
+  const listBody = <div style={{ display: 'contents', '--list-font': `${LIST_FONT_PX[listFont]}px` } as CSSProperties}>{body}</div>
+
+  // With a vault the screen is the folder area alone, filling the window; the connection sits on the title line.
+  if (status?.hasVault === true) {
+    return (
+      <Screen title="보관함" fill actions={<ConnectionLine winfspInstalled={status.winfspInstalled} active={active} />}>
+        {listBody}
+      </Screen>
+    )
+  }
   return (
     <Screen title="보관함" lead="Google Drive에 있는 암호화 보관함을 열어 보고, 파일을 올리거나 내려받습니다.">
-      {/* The list font for both lists (the vault's and the trash's); the wrapper takes no box of its own. */}
-      <div style={{ display: 'contents', '--list-font': `${LIST_FONT_PX[listFont]}px` } as CSSProperties}>{body}</div>
+      {listBody}
     </Screen>
-  )
-}
-
-// ---------------------------------------------------------------------------
-// Drive-letter connection
-// ---------------------------------------------------------------------------
-
-function MountCard({ winfspInstalled, active }: { winfspInstalled: boolean; active: boolean }) {
-  const [mount, setMount] = useState<MountState | null>(null)
-  // What disconnecting now would delay or lose; the question stays open until it is answered.
-  const [warning, setWarning] = useState<string | null>(null)
-
-  const load = useAction(async () => setMount(await call('vault:mountState')))
-  const loadRun = load.run
-  // Re-check whenever the screen comes back into view: the drive can be
-  // connected at start-up or disconnected from outside this window.
-  useEffect(() => {
-    if (active) void loadRun()
-  }, [active, loadRun])
-
-  const toggle = useAction(async () => {
-    if (!mount) return
-    if (!mount.mounted) {
-      setMount(await call('vault:mount'))
-      return
-    }
-    // The main process counts afresh what is still waiting to be uploaded or being copied in.
-    const check = await call('vault:unmountCheck')
-    if (check.warning) setWarning(check.warning)
-    else setMount(await call('vault:unmount'))
-  })
-  const unmountAnyway = useAction(async () => {
-    setMount(await call('vault:unmount'))
-    setWarning(null)
-  })
-  const setAuto = useAction(async (enabled: boolean) => setMount(await call('vault:setAutoMount', { enabled })))
-  const open = useAction(() => call('vault:openMount'))
-
-  return (
-    <section className="card">
-      <div className="card-head">
-        <h2>내 PC에 드라이브로 연결</h2>
-        {mount && <Badge tone={mount.mounted ? 'ok' : 'neutral'}>{mount.mounted ? '연결됨' : '연결 안 됨'}</Badge>}
-      </div>
-
-      {!mount && !load.error && <Loading>연결 상태를 확인하는 중…</Loading>}
-      {!mount && load.error && (
-        <>
-          <ErrorText>연결 상태를 확인하지 못했습니다: {load.error}</ErrorText>
-          <Button small busy={load.busy} onClick={() => void load.run()}>
-            다시 시도
-          </Button>
-        </>
-      )}
-
-      {mount && (
-        <>
-          <p className="muted">
-            {mount.mounted
-              ? `보관함이 ${mount.mountPoint} 드라이브로 연결되어 있습니다. 파일 탐색기에서 일반 드라이브처럼 열고 저장할 수 있습니다.`
-              : `연결하면 보관함이 파일 탐색기에 ${mount.mountPoint} 드라이브로 나타나, 일반 폴더처럼 쓸 수 있습니다.`}
-          </p>
-
-          {!winfspInstalled && !mount.mounted && (
-            <p className="msg msg-warn">
-              이 기능에는 WinFsp라는 프로그램이 필요한데, 이 PC에 설치되어 있지 않습니다. 설치한 뒤 앱을 다시 켜 주세요.
-              아래의 올리기·내려받기는 WinFsp 없이도 쓸 수 있습니다.
-            </p>
-          )}
-
-          <div className="row">
-            <Button
-              variant={mount.mounted ? 'default' : 'primary'}
-              busy={toggle.busy}
-              disabled={!mount.mounted && !winfspInstalled}
-              onClick={() => void toggle.run()}
-            >
-              {toggle.busy
-                ? mount.mounted
-                  ? '연결을 해제하는 중…'
-                  : '연결하는 중…'
-                : mount.mounted
-                  ? '연결 해제'
-                  : '드라이브로 연결'}
-            </Button>
-            {mount.mounted && (
-              <Button busy={open.busy} onClick={() => void open.run()}>
-                탐색기에서 열기
-              </Button>
-            )}
-          </div>
-          <ErrorText>{toggle.error}</ErrorText>
-          <ErrorText>{open.error}</ErrorText>
-
-          <label className="check">
-            <input
-              type="checkbox"
-              checked={mount.autoMount}
-              disabled={setAuto.busy}
-              onChange={(e) => void setAuto.run(e.target.checked)}
-            />
-            <span>앱을 켤 때 자동으로 연결</span>
-            {setAuto.busy && <Spinner />}
-          </label>
-          <ErrorText>{setAuto.error}</ErrorText>
-        </>
-      )}
-
-      {active && warning && (
-        <Modal
-          title="연결 해제"
-          onClose={() => {
-            if (!unmountAnyway.busy) setWarning(null)
-          }}
-        >
-          {warning.split('\n').map((line) => (
-            <p key={line}>{line}</p>
-          ))}
-          <div className="row">
-            <Button variant="danger" busy={unmountAnyway.busy} onClick={() => void unmountAnyway.run()}>
-              그래도 해제
-            </Button>
-            <Button data-autofocus disabled={unmountAnyway.busy} onClick={() => setWarning(null)}>
-              취소
-            </Button>
-          </div>
-          <ErrorText>{unmountAnyway.error}</ErrorText>
-        </Modal>
-      )}
-    </section>
-  )
-}
-
-// ---------------------------------------------------------------------------
-// Storage usage
-// ---------------------------------------------------------------------------
-
-function UsageCard() {
-  const [usage, setUsage] = useState<Usage | null>(null)
-  const load = useAction(async () => setUsage(await call('vault:usage')))
-  const loadRun = load.run
-  useEffect(() => {
-    void loadRun()
-  }, [loadRun])
-
-  const { total, used, free } = usage ?? {}
-  // Any two of the three numbers are enough to draw the bar.
-  const knownTotal = total ?? (used != null && free != null ? used + free : undefined)
-  const knownUsed = used ?? (total != null && free != null ? total - free : undefined)
-  const knownFree = free ?? (knownTotal != null && knownUsed != null ? knownTotal - knownUsed : undefined)
-  const pct = percent(knownUsed, knownTotal)
-  const nothingKnown = knownTotal == null && knownUsed == null && knownFree == null
-
-  return (
-    <section className="card">
-      <div className="card-head">
-        <h2>Google Drive 저장 공간</h2>
-        <Button small busy={load.busy && usage !== null} onClick={() => void load.run()}>
-          새로 고침
-        </Button>
-      </div>
-
-      {!usage && !load.error && <Loading>저장 공간을 확인하는 중…</Loading>}
-      <ErrorText>{load.error && `저장 공간을 확인하지 못했습니다: ${load.error}`}</ErrorText>
-
-      {usage &&
-        (nothingKnown ? (
-          <Empty>Google Drive가 저장 공간 정보를 알려 주지 않았습니다.</Empty>
-        ) : (
-          <>
-            {knownTotal != null && knownUsed != null && (
-              <ProgressBar value={pct} tone={pct >= 95 ? 'danger' : pct >= 85 ? 'warn' : 'info'} label="저장 공간 사용량" />
-            )}
-            <dl className="stat-grid">
-              <div>
-                <dt>사용 중</dt>
-                <dd>{knownUsed != null ? formatBytes(knownUsed) : '알 수 없음'}</dd>
-              </div>
-              <div>
-                <dt>남은 공간</dt>
-                <dd>{knownFree != null ? formatBytes(knownFree) : '알 수 없음'}</dd>
-              </div>
-              <div>
-                <dt>전체</dt>
-                <dd>{knownTotal != null ? formatBytes(knownTotal) : '알 수 없음'}</dd>
-              </div>
-            </dl>
-            <p className="muted small">보관함만이 아니라 이 Google 계정 전체(Gmail, 사진 포함)의 사용량입니다.</p>
-          </>
-        ))}
-    </section>
   )
 }
 
@@ -888,6 +678,7 @@ function Browser({
   }, [])
 
   const crumbs = path === '' ? [] : path.split('/').filter(Boolean)
+  const hint = uploadHint(folderLabel(path))
   const downloading = download?.phase === 'busy'
   const uploading = upload?.phase === 'busy'
 
@@ -1235,7 +1026,6 @@ function Browser({
         onDrop={(e) => void onDrop(e)}
       >
         <div className="card-head">
-          <h2>보관함 둘러보기</h2>
           <div className="row browser-tools">
             <Button
               small
@@ -1428,8 +1218,9 @@ function Browser({
 
         <div className="browser-foot">
           <p className="drop-hint">
-            파일이나 폴더를 이 상자 안으로 끌어다 놓으면 지금 보고 있는 폴더(<strong>{folderLabel(path)}</strong>)에 암호화되어
-            올라갑니다.
+            {hint.before}
+            <strong>{hint.folder}</strong>
+            {hint.after}
           </p>
 
           {upload?.phase === 'busy' && (

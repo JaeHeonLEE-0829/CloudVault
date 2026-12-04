@@ -249,14 +249,12 @@ export default function App() {
           </div>
         )}
         {visited.has('vault') && (
-          <div className="pane" hidden={screen !== 'vault'}>
+          <div className="pane pane-fill" hidden={screen !== 'vault'}>
             <VaultScreen
               status={status}
               statusError={statusError}
               goSetup={goSetup}
               active={screen === 'vault'}
-              subscription={subscription}
-              backup={backup}
               setTransfers={transfers.set}
               goTransfers={goTransfers}
               transfers={transfers.state}
@@ -271,7 +269,13 @@ export default function App() {
         )}
         {visited.has('settings') && (
           <div className="pane" hidden={screen !== 'settings'}>
-            <SettingsScreen transfers={transfers} active={screen === 'settings'} />
+            <SettingsScreen
+              transfers={transfers}
+              active={screen === 'settings'}
+              status={status}
+              subscription={subscription}
+              backup={backup}
+            />
           </div>
         )}
       </main>

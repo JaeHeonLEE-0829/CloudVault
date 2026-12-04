@@ -301,15 +301,18 @@ export function Screen({
   title,
   lead,
   actions,
+  fill,
   children
 }: {
   title: string
   lead?: ReactNode
   actions?: ReactNode
+  /** The screen fills the height of the window (its one content block takes what the head leaves). */
+  fill?: boolean
   children: ReactNode
 }) {
   return (
-    <div className="screen">
+    <div className={cx('screen', fill && 'screen-fill')}>
       <header className="screen-head">
         <div>
           <h1>{title}</h1>

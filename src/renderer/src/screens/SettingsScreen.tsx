@@ -1,11 +1,14 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import type { TransferState } from '../../../shared/types'
+import type { BackupState, SetupStatus, SubscriptionState, TransferState } from '../../../shared/types'
 import { call } from '../api'
+import { SubscriptionCard } from '../subscription'
 import { setUiPrefs, useUiPrefs } from '../uiPrefs'
 import { useAction } from '../useAction'
 import type { Live } from '../useLive'
 import { Button, Choice, ErrorText, Screen, cx } from '../ui'
 import { AutoShowCheck, LimitField } from './TransfersScreen'
+import DriveSettings from './DriveSettings'
+import UsageCard from './UsageCard'
 import {
   DOWNLOAD_CHOICES,
   ICON_SIZE_CHOICES,
@@ -28,15 +31,22 @@ type Props = {
   transfers: Live<TransferState>
   /** True while this screen is the one on display. */
   active: boolean
+  /** The setup status (null until read): the connection group and the two cards need a vault. */
+  status: SetupStatus | null
+  subscription: Live<SubscriptionState>
+  backup: Live<BackupState>
 }
 
-export default function SettingsScreen({ transfers, active }: Props) {
+export default function SettingsScreen({ transfers, active, status, subscription, backup }: Props) {
   const prefs = useUiPrefs()
   const save = useAction(async (patch: Parameters<typeof setUiPrefs>[0]) => void (await setUiPrefs(patch)))
+  const hasVault = status?.hasVault === true
 
   return (
     <Screen title="설정" lead={SETTINGS_LEAD}>
       <ErrorText>{save.error}</ErrorText>
+
+      {status?.hasVault === true && <DriveSettings winfspInstalled={status.winfspInstalled} active={active} />}
 
       <section className="card">
         <h2>화면</h2>
@@ -112,6 +122,13 @@ export default function SettingsScreen({ transfers, active }: Props) {
         <LimitsRow transfers={transfers} />
         <AutoShowCheck active={active} />
       </section>
+
+      {hasVault && (
+        <>
+          <UsageCard />
+          <SubscriptionCard sub={subscription} backup={backup} />
+        </>
+      )}
     </Screen>
   )
 }

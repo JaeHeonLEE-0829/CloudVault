@@ -373,6 +373,12 @@ input {
   scrollbar-gutter: stable;
 }
 
+/* The vault screen fills the window; the pane still scrolls when the monitor is too small for the minimum height. */
+.pane-fill {
+  display: flex;
+  flex-direction: column;
+}
+
 /* ------------------------------------------------------------------ subscription banner */
 
 .banner {
@@ -516,6 +522,66 @@ input {
 
 .screen-actions {
   flex: none;
+}
+
+/* A screen that is one block filling the window height (the vault). */
+.screen-fill {
+  flex: 1 0 auto;
+  max-width: none;
+  width: 100%;
+  padding-bottom: 16px;
+}
+
+.screen-fill .browser:not([hidden]) {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+/* At least six rows of the list, plus its border; the trash view's list too. */
+.screen-fill .browser-body {
+  flex: 1 1 0;
+  height: auto;
+  min-height: calc(6 * 38px + 2px);
+}
+
+/* The drive connection on the title line of the vault screen. */
+.conn-line {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  max-width: 480px;
+  min-width: 0;
+}
+
+.conn-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.conn-drive {
+  white-space: nowrap;
+}
+
+.conn-problem {
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  text-align: right;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.conn-problem.is-open {
+  white-space: normal;
+  overflow: visible;
 }
 
 /* ------------------------------------------------------------------ basics */
@@ -922,6 +988,7 @@ input[type='checkbox'] {
 .vlist {
   overflow-y: auto;
   min-height: 0;
+  overscroll-behavior: contain;
 }
 
 .vlist-inner {

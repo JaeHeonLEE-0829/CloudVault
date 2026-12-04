@@ -50,7 +50,7 @@ describe('settings choices', () => {
   })
 
   it('names the pixel sizes the design gives', () => {
-    expect(SETTINGS_LEAD).toBe('화면과 보관함, 내려받기, 전송을 내 손에 맞게 바꿉니다. 바꾸면 바로 적용됩니다.')
+    expect(SETTINGS_LEAD).toBe('드라이브 연결과 화면, 보관함, 내려받기, 전송을 내 손에 맞게 바꿉니다. 바꾸면 바로 적용됩니다.')
   })
 })
 
@@ -68,5 +68,6 @@ describe('the side menu', () => {
     const last = MAIN_SCREENS[MAIN_SCREENS.length - 1]
     expect(last.id).toBe('settings')
     expect(last.label).toBe('설정')
+    expect(MAIN_SCREENS.at(-1)).toMatchObject({ id: 'settings', label: '설정', hint: '연결 · 화면 · 보관함 · 내려받기 · 전송' })
   })
 })

@@ -4,7 +4,7 @@ import type { IconSize, ListFont, PreviewSize, ThemeChoice, ViewMode } from '../
 
 export type ChoiceItem<T> = { value: T; label: string }
 
-export const SETTINGS_LEAD = '화면과 보관함, 내려받기, 전송을 내 손에 맞게 바꿉니다. 바꾸면 바로 적용됩니다.'
+export const SETTINGS_LEAD = '드라이브 연결과 화면, 보관함, 내려받기, 전송을 내 손에 맞게 바꿉니다. 바꾸면 바로 적용됩니다.'
 
 export const THEME_CHOICES: readonly ChoiceItem<ThemeChoice>[] = [
   { value: 'system', label: 'Windows 설정 따르기' },
