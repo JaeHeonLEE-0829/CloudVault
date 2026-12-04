@@ -15,11 +15,21 @@ import {
 
 // node:fs passes every call through; writes, flushes and renames are logged by the path they act on, so a test
 // can see in which order a save does them (a flush has no other visible effect).
-const fsLog = vi.hoisted(() => ({ calls: [] as string[], fds: new Map<number, string>() }))
+// A test can also make a read, a rename or a write fail: `fail` gets the call ('read' | 'rename' | 'write') and the
+// path it acts on, and what it returns is thrown instead of doing the call.
+const fsLog = vi.hoisted(() => ({
+  calls: [] as string[],
+  fds: new Map<number, string>(),
+  fail: undefined as ((op: 'read' | 'rename' | 'write', path: string) => Error | undefined) | undefined
+}))
 
 vi.mock('node:fs', async (importOriginal) => {
   const real = await importOriginal<typeof import('node:fs')>()
   const target = (t: unknown): string => (typeof t === 'number' ? (fsLog.fds.get(t) ?? `fd ${t}`) : String(t))
+  const failing = (op: 'read' | 'rename' | 'write', path: string): void => {
+    const e = fsLog.fail?.(op, path)
+    if (e) throw e
+  }
   const logged: Record<string, unknown> = {
     ...real,
     openSync: (...args: Parameters<typeof real.openSync>) => {
@@ -27,7 +37,12 @@ vi.mock('node:fs', async (importOriginal) => {
       fsLog.fds.set(fd, String(args[0]))
       return fd
     },
+    readFileSync: (...args: Parameters<typeof real.readFileSync>) => {
+      failing('read', target(args[0]))
+      return (real.readFileSync as (...a: unknown[]) => unknown)(...args)
+    },
     writeFileSync: (...args: Parameters<typeof real.writeFileSync>) => {
+      failing('write', target(args[0]))
       fsLog.calls.push(`write ${target(args[0])}`)
       real.writeFileSync(...args)
     },
@@ -40,6 +55,7 @@ vi.mock('node:fs', async (importOriginal) => {
       real.fsyncSync(fd)
     },
     renameSync: (from: string, to: string) => {
+      failing('rename', from)
       fsLog.calls.push(`rename ${from} -> ${to}`)
       real.renameSync(from, to)
     }
@@ -79,8 +95,19 @@ beforeEach(() => {
   dir = mkdtempSync(path.join(os.tmpdir(), 'cv-transfer-state-'))
 })
 afterEach(() => {
-  rmSync(dir, { recursive: true, force: true })
+  fsLog.fail = undefined
+  rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 })
+
+/** An error as Windows gives it for a file another program holds. */
+const fsError = (code: string): Error => Object.assign(new Error(`${code}: resource busy or locked`), { code })
+
+/** The loaded state; fails the test when the file counted as unreadable. */
+function loaded(file: string): TransferState {
+  const r = loadTransferState(file)
+  if ('unreadable' in r) throw new Error('the state file counted as unreadable')
+  return r.state
+}
 
 describe('transfer state', () => {
   it('saves and loads the same state', () => {
@@ -93,7 +120,7 @@ describe('transfer state', () => {
       limits: { uploadMBps: 5 }
     }
     saveTransferState(file, s)
-    expect(loadTransferState(file)).toEqual(s)
+    expect(loadTransferState(file)).toEqual({ state: s })
   })
 
   it('saving leaves only the state file behind', () => {
@@ -105,11 +132,109 @@ describe('transfer state', () => {
 
   it('a missing or broken file loads as an empty state', () => {
     const file = path.join(dir, 'transfers.json')
-    expect(loadTransferState(file)).toEqual(emptyTransferState())
+    expect(loadTransferState(file)).toEqual({ state: emptyTransferState() })
     // A missing file is the first start, not a broken one: nothing is kept.
     expect(readdirSync(dir)).toEqual([])
     writeFileSync(file, '{ not json')
-    expect(loadTransferState(file)).toEqual(emptyTransferState())
+    expect(loadTransferState(file)).toEqual({ state: emptyTransferState() })
+  })
+
+  it('transfers.json unreadable (EBUSY/EPERM) at start: read again 5 times 200 ms apart, then unreadable, and the file is left alone', () => {
+    const file = path.join(dir, 'transfers.json')
+    saveTransferState(file, stateOf(batch('kept', 'waiting')))
+    const before = readFileSync(file, 'utf8')
+    for (const code of ['EBUSY', 'EPERM', 'EACCES']) {
+      let reads = 0
+      const waits: number[] = []
+      fsLog.fail = (op, p) => (op === 'read' && p === file ? (reads++, fsError(code)) : undefined)
+      fsLog.calls.length = 0
+
+      expect(loadTransferState(file, { wait: (ms) => waits.push(ms) })).toEqual({ unreadable: true })
+
+      expect(reads).toBe(5)
+      expect(waits).toEqual([200, 200, 200, 200])
+      // Nothing was renamed or written: neither the file nor a .bad beside it.
+      expect(fsLog.calls).toEqual([])
+      fsLog.fail = undefined
+      expect(readdirSync(dir)).toEqual(['transfers.json'])
+      expect(readFileSync(file, 'utf8')).toBe(before)
+    }
+  })
+
+  it('a read that fails at first and then works loads the state', () => {
+    const file = path.join(dir, 'transfers.json')
+    saveTransferState(file, stateOf(batch('kept', 'waiting')))
+    let reads = 0
+    fsLog.fail = (op, p) => (op === 'read' && p === file && ++reads <= 4 ? fsError('EBUSY') : undefined)
+
+    const r = loadTransferState(file, { wait: () => undefined })
+
+    expect(reads).toBe(5)
+    expect('state' in r && r.state.batches.map((b) => b.id)).toEqual(['kept'])
+  })
+
+  it('only a missing file (ENOENT) is an empty list at once: it is not read again', () => {
+    const file = path.join(dir, 'transfers.json')
+    let reads = 0
+    fsLog.fail = (op) => (op === 'read' ? (reads++, undefined) : undefined)
+    const waits: number[] = []
+
+    expect(loadTransferState(file, { wait: (ms) => waits.push(ms) })).toEqual({ state: emptyTransferState() })
+
+    expect([reads, waits]).toEqual([1, []])
+  })
+
+  it('waits for real between the tries when no wait is given', () => {
+    const file = path.join(dir, 'transfers.json')
+    writeFileSync(file, '{}')
+    fsLog.fail = (op, p) => (op === 'read' && p === file ? fsError('EBUSY') : undefined)
+    const started = performance.now()
+
+    expect(loadTransferState(file, { tries: 3, waitMs: 50 })).toEqual({ unreadable: true })
+
+    expect(performance.now() - started).toBeGreaterThanOrEqual(90)
+  })
+
+  it('a broken state file that can not be moved to .bad is copied there; the empty state loads', () => {
+    const file = path.join(dir, 'transfers.json')
+    writeFileSync(file, '{ "batches": [ { "id": "a", "sta')
+    fsLog.fail = (op, p) => (op === 'rename' && p === file ? fsError('EPERM') : undefined)
+
+    expect(loadTransferState(file)).toEqual({ state: emptyTransferState() })
+
+    expect(readFileSync(file + '.bad', 'utf8')).toBe('{ "batches": [ { "id": "a", "sta')
+    // The next save may replace the broken file: its content is kept beside it.
+    saveTransferState(file, stateOf(batch('new', 'waiting')))
+    expect(readFileSync(file + '.bad', 'utf8')).toBe('{ "batches": [ { "id": "a", "sta')
+  })
+
+  it('a broken state file that can be neither moved nor copied to .bad counts as unreadable and stays as it is', () => {
+    const file = path.join(dir, 'transfers.json')
+    writeFileSync(file, 'broken')
+    fsLog.fail = (op, p) => ((op === 'rename' && p === file) || (op === 'write' && p === file + '.bad') ? fsError('EPERM') : undefined)
+
+    expect(loadTransferState(file)).toEqual({ unreadable: true })
+
+    fsLog.fail = undefined
+    expect(readdirSync(dir)).toEqual(['transfers.json'])
+    expect(readFileSync(file, 'utf8')).toBe('broken')
+  })
+
+  it('never writes what is kept in memory only: the offline rest, the unreadable mark, a batch that is stopping', () => {
+    const file = path.join(dir, 'transfers.json')
+    const s: TransferState = { ...stateOf({ ...batch('a', 'running'), stopping: true }), offline: { retryAt: 123 }, unreadable: true }
+
+    saveTransferState(file, s)
+
+    const text = readFileSync(file, 'utf8')
+    for (const word of ['offline', 'retryAt', 'unreadable', 'stopping']) expect(text).not.toContain(word)
+    // The file's shape is v11's: exactly these keys.
+    expect(Object.keys(JSON.parse(text))).toEqual(['batches', 'paused', 'blocked', 'limits'])
+    // A file that names them anyway (written by hand) does not bring them back.
+    writeFileSync(file, JSON.stringify({ ...s, batches: s.batches }))
+    const back = loaded(file)
+    expect([back.offline, back.unreadable, back.batches[0].stopping]).toEqual([undefined, undefined, undefined])
+    expect(resetInterrupted(s).batches[0].stopping).toBeUndefined()
   })
 
   it('saving flushes the temporary file to disk before it takes the place of the state file', () => {
@@ -128,11 +253,11 @@ describe('transfer state', () => {
     for (const broken of ['', '\0'.repeat(4096), '{ "batches": [ { "id": "a", "sta', 'null']) {
       writeFileSync(file, broken)
 
-      expect(loadTransferState(file)).toEqual(emptyTransferState())
+      expect(loadTransferState(file)).toEqual({ state: emptyTransferState() })
       saveTransferState(file, stateOf(batch('new', 'waiting')))
 
       expect(readFileSync(file + '.bad', 'utf8')).toBe(broken)
-      expect(loadTransferState(file).batches.map((b) => b.id)).toEqual(['new'])
+      expect(loaded(file).batches.map((b) => b.id)).toEqual(['new'])
     }
   })
 
@@ -141,7 +266,7 @@ describe('transfer state', () => {
     writeFileSync(file + '.bad', 'older')
     writeFileSync(file, 'newer, also broken')
 
-    expect(loadTransferState(file)).toEqual(emptyTransferState())
+    expect(loadTransferState(file)).toEqual({ state: emptyTransferState() })
 
     expect(readFileSync(file + '.bad', 'utf8')).toBe('newer, also broken')
   })

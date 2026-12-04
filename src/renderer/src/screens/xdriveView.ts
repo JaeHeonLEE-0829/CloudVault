@@ -76,7 +76,11 @@ export function xdriveRecentText(r: XDriveRecent): string {
   return `${r.result === 'uploaded' ? '올라감' : '올리기 전에 지워짐'} ${clock(r.at)}`
 }
 
-/** The line about copies that were cut short; null when there are none. Each name carries when it was cut. */
+/**
+ * The line about copies that were cut short; null when there are none. Each name carries when it was cut. It ends by
+ * saying that the half files set aside stay on C: until [목록 지우기] (the same sentence ends the notification,
+ * xdriveNotice.ts).
+ */
 export function interruptedText(list: XDriveInterrupted[]): string | null {
   if (list.length === 0) return null
   const names = list.slice(0, INTERRUPTED_NAMES).map((f) => `${f.path} (${dayAndClock(f.at)})`)
@@ -84,8 +88,16 @@ export function interruptedText(list: XDriveInterrupted[]): string | null {
   return (
     `복사가 끊겨 올리지 않은 파일 ${formatCount(list.length)}개: ${names.join(', ')}` +
     (more > 0 ? ` 외 ${formatCount(more)}개` : '') +
-    ' — 탐색기에서 다시 넣어 주세요.'
+    ' — 탐색기에서 다시 넣어 주세요. 따로 옮겨 둔 파일은 [목록 지우기] 를 누를 때까지 C: 공간을 차지합니다.'
   )
+}
+
+/**
+ * Shown in place of the drive's section when its state could not be read at all (with [다시 시도]). `letter`: the
+ * drive letter as the user knows it ('X:').
+ */
+export function xdriveLoadFailed(letter: string, reason: string): string {
+  return `${letter} 드라이브 상태를 읽지 못했습니다: ${reason}`
 }
 
 /** Shown while the drive is not connected and a previous run left files that were not uploaded. */

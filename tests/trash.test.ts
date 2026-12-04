@@ -196,4 +196,10 @@ it('says why nothing may be restored to a path now', () => {
   expect(restoreRefusal('사진/a.txt', { ...ctx, batches: [uploadBatch({ status: 'done', target: '', sources: ['C:\\pc\\사진'] })] })).toBeNull()
   expect(restoreRefusal('사진/a.txt', { ...ctx, pendingDeletes: [{ id: '1', path: '사진', name: '사진', isDir: true, commitAt: 1 }] })).toBe(RESTORE_REFUSAL.pendingDelete)
   expect(restoreRefusal('사진/a.txt', { ...ctx, restoring: true })).toBe(RESTORE_REFUSAL.running)
+  // While the transfer list could not be read a hidden batch may touch any path: refused right after the busy rule.
+  expect(RESTORE_REFUSAL.transfersUnknown).toBe('전송 목록을 읽지 못해 지금은 할 수 없습니다. 잠시 뒤 다시 해 주세요.')
+  expect(restoreRefusal('사진/a.txt', { ...ctx, transfersUnknown: true })).toBe(RESTORE_REFUSAL.transfersUnknown)
+  expect(restoreRefusal('사진/a.txt', { ...ctx, transfersUnknown: true, restoring: true })).toBe(RESTORE_REFUSAL.transfersUnknown)
+  expect(restoreRefusal('사진/a.txt', { ...ctx, transfersUnknown: true, verifyRunning: true })).toBe(RESTORE_REFUSAL.busy)
+  expect(restoreRefusal('', { ...ctx, transfersUnknown: true })).toBe(RESTORE_REFUSAL.badPath)
 })

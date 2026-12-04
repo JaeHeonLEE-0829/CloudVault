@@ -12,3 +12,12 @@ export function isVaultPath(p: unknown): p is string {
   if (p.includes('\\')) return false
   return p.split('/').every((s) => s !== '' && s !== '.' && s !== '..')
 }
+
+/**
+ * The items of a download request: a list of vault paths below the top (the empty path would be the whole vault,
+ * which no screen asks for), each saying with a boolean whether it is a folder.
+ */
+export function isDownloadItems(items: unknown): items is { path: string; isDir: boolean }[] {
+  if (!Array.isArray(items)) return false
+  return items.every((i) => isVaultPath(i?.path) && i.path !== '' && typeof i.isDir === 'boolean')
+}

@@ -1,5 +1,36 @@
 import { describe, expect, it } from 'vitest'
-import { isVaultPath } from '../src/main/transfer/paths'
+import { isDownloadItems, isVaultPath } from '../src/main/transfer/paths'
+
+describe('isDownloadItems (D19)', () => {
+  it('accepts a list of items below the top of the vault, each with a boolean isDir', () => {
+    expect(isDownloadItems([{ path: 'a.txt', isDir: false }])).toBe(true)
+    expect(isDownloadItems([{ path: '사진/2024 여행', isDir: true }, { path: 'a/b:c.txt', isDir: false }])).toBe(true)
+  })
+
+  it('refuses the empty path: that would be the whole vault, which the screen never asks for', () => {
+    expect(isDownloadItems([{ path: '', isDir: true }])).toBe(false)
+    expect(isDownloadItems([{ path: 'a.txt', isDir: false }, { path: '', isDir: true }])).toBe(false)
+  })
+
+  it('refuses an isDir that is not a boolean', () => {
+    for (const isDir of [undefined, null, 0, 1, 'true', 'false', {}]) {
+      expect(isDownloadItems([{ path: 'a', isDir }]), String(isDir)).toBe(false)
+    }
+  })
+
+  it('refuses bad vault paths, items that are not objects and anything that is not a list', () => {
+    for (const path of ['..', 'a/../b', 'a\\b', '/a', 'a/', 7, undefined, null]) {
+      expect(isDownloadItems([{ path, isDir: false }]), String(path)).toBe(false)
+    }
+    for (const items of [undefined, null, 'a', {}, { path: 'a', isDir: false }, [null], [undefined], ['a'], [7]]) {
+      expect(isDownloadItems(items), JSON.stringify(items)).toBe(false)
+    }
+  })
+
+  it('accepts an empty list (the queue makes no batch from it)', () => {
+    expect(isDownloadItems([])).toBe(true)
+  })
+})
 
 describe('isVaultPath', () => {
   it('accepts the root and plain folder paths', () => {

@@ -10,7 +10,23 @@ export type Send = { g: ScanGroup; f: ScanFile; to?: string; overwrite: boolean 
 /** What a run does with the files of its pre-check (route()). */
 export type Routed = { sends: Send[]; unsent: ScanFile[]; ask: ScanFile[] }
 
-type Item = { Size: number; IsDir: boolean }
+type Item = { Size: number; IsDir: boolean; ModTime?: string }
+
+/** A file at a recorded 'keepBoth' name is the batch's own when its time is within this much of the file to send. */
+const SAME_FILE_MS = 2000
+
+/**
+ * Whether the file at a recorded 'keepBoth' name is the one the batch sent there: its size, and its modification time
+ * within SAME_FILE_MS (a copy keeps the time; another file of the same size seldom has it). A receiving side that
+ * gives no time is judged by the size alone.
+ */
+function sentBefore(item: Item, f: ScanFile): boolean {
+  if (item.IsDir || item.Size !== f.size) return false
+  const there = item.ModTime ? Date.parse(item.ModTime) : Number.NaN
+  const mine = Date.parse(f.modTime)
+  if (Number.isNaN(there) || Number.isNaN(mine)) return true
+  return Math.abs(there - mine) <= SAME_FILE_MS
+}
 
 /** Whether two batch targets name the same folder (by the pairing rule, so a doubt counts as the same). */
 export function sameTarget(a: string, b: string): boolean {
@@ -78,10 +94,10 @@ export async function route(
 
 /**
  * 'keepBoth': each conflicting file goes beside the file it conflicts with, under the first free name
- * "name (n).ext", n = 2, 3 ... Free means that by the pairing rule nothing on the receiving side, no file of
- * this batch and no name the batch chose before has it. A later run uses the recorded names as they are.
- * A file whose recorded name holds a file of its size was sent by an earlier run; one whose recorded name
- * holds anything else is unsent (no third name is made up for it).
+ * "name (n).ext", n = 2, 3 ... Free means that by the pairing rule nothing on the receiving side (no file and no
+ * folder), no file of this batch and no name the batch chose before has it. A later run uses the recorded names as
+ * they are. A file whose recorded name holds a file of its size and time was sent by an earlier run (sentBefore);
+ * one whose recorded name holds anything else is unsent (no third name is made up for it).
  */
 async function keepBoth(
   batch: TransferBatch,
@@ -94,6 +110,8 @@ async function keepBoth(
   const exactly = new Set(scan.existing)
   const existing = new NameSet(scan.existing)
   const taken = new NameSet(scan.existing)
+  // A folder holds its name as a file does: rclone can not write a file where a folder is.
+  for (const dir of scan.existingDirs) taken.add(dir)
   for (const g of scan.groups) for (const f of g.files) taken.add(f.dstRel ?? f.rel)
   // Names recorded by this batch and by every other batch sending into the same folder, sent or not yet:
   // two batches with one name would each count the other's file as their own.
@@ -117,7 +135,7 @@ async function keepBoth(
       // stat reads the vault's plain size, not the encrypted one.
       const item = await o.stat(g.dstFs, name)
       if (item) {
-        if (item.IsDir || item.Size !== f.size) unsent.push(f)
+        if (!sentBefore(item, f)) unsent.push(f)
         continue
       }
     } else if (existing.has(name)) {

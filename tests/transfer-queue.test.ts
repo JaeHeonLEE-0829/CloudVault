@@ -8,8 +8,9 @@ import path from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { RcError, sleep, type RcCaller } from '../src/main/rclone/client'
 import * as setup from '../src/main/setup'
-import { effectiveLimits } from '../src/main/transfer/bwlimit'
-import { TransferQueue, type TransferDeps } from '../src/main/transfer/queue'
+import { applyBwLimit, effectiveLimits } from '../src/main/transfer/bwlimit'
+import type { Reach } from '../src/main/transfer/offline'
+import { STATE_UNREADABLE, TransferQueue, type TransferDeps } from '../src/main/transfer/queue'
 import { cryptcheckChecker, type ContentChecker } from '../src/main/transfer/scan'
 import type { ConflictPolicy, TransferBatch, TransferState } from '../src/shared/types'
 import { FIXED, OLD, openVault, put, settings, type VaultFixture } from './transfer-fixture'
@@ -2986,7 +2987,7 @@ describe('transfer queue', () => {
       ])
       expect(fs.existsSync(blocker)).toBe(true)
     } finally {
-      fs.rmSync(blocker, { recursive: true, force: true })
+      fs.rmSync(blocker, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
     expect(await vaultEntries('up64')).toEqual(['one.txt', 'two.txt'])
   }, 60000)
@@ -3152,14 +3153,14 @@ describe('transfer queue', () => {
     const second = put(path.join(tmp, 'pc-atomic', 'b.txt'), 'beta')
 
     // The state's folder turns into a file: the save fails, as with a state file that can not be written.
-    fs.rmSync(dir, { recursive: true, force: true })
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     fs.writeFileSync(dir, '')
     try {
       expect(() => q.enqueueUpload([second], 'atomic')).toThrow()
       // Exactly what this call added is taken out again; the batch before it stays.
       expect(q.state.batches).toEqual(before)
     } finally {
-      fs.rmSync(dir, { force: true })
+      fs.rmSync(dir, { force: true, maxRetries: 5, retryDelay: 100 })
     }
 
     // Writable again: the next try queues it, once.
@@ -3172,4 +3173,555 @@ describe('transfer queue', () => {
     expect(saved.batches.map((b) => b.id)).toEqual([first.id, again[0].id])
     expect(await vaultEntries('atomic')).toEqual(['a.txt', 'b.txt'])
   }, 60000)
+
+  it('a start() whose save fails with a batch already waiting: the lanes still run, and the batch is not left unfinished (D36)', async () => {
+    const file = put(path.join(tmp, 'pc-d36', 'a.txt'), 'alpha')
+    const statePath = path.join(tmp, 'q-d36.json')
+    const waiting: TransferBatch = { ...savedBatch('d36', 'waiting'), sources: [file], target: 'up-d36', name: 'a.txt' }
+    fs.writeFileSync(statePath, JSON.stringify({ batches: [waiting], paused: false, limits: {}, blocked: {} }))
+    const { q, notified } = newQueue('q-d36')
+    // Every save fails while start() runs: a folder sits where the temporary copy goes. The batch that waited before
+    // the start is taken up inside start(), so its first status change can not be saved either.
+    const blocker = `${statePath}.tmp`
+    fs.mkdirSync(blocker)
+    try {
+      expect(() => q.start()).not.toThrow()
+    } finally {
+      fs.rmdirSync(blocker)
+    }
+
+    // The run that could not save its start ends as a failure the user is told about, not as a batch stuck in
+    // 'scanning'; nothing of it was sent.
+    const first = await settled(q, 'd36', 20000)
+    expect(first.status).toBe('failed')
+    expect(first.error).toBeTruthy()
+    expect(notified.map((b) => [b.id, b.status])).toEqual([['d36', 'failed']])
+    await expect(vaultEntries('up-d36')).rejects.toThrow('directory not found')
+
+    // The lanes run: [다시 시도] sends it, and a new batch is sent too.
+    q.retry('d36')
+    const end = await waitFor(q, 'd36', (b) => b.status === 'done' || (b.status === 'failed' && b.finishedAt !== first.finishedAt), 20000)
+    expect([end.status, end.doneFiles, end.error]).toEqual(['done', 1, undefined])
+    const [next] = q.enqueueUpload([put(path.join(tmp, 'pc-d36', 'b.txt'), 'beta')], 'up-d36')
+    expect((await settled(q, next.id, 20000)).status).toBe('done')
+    expect(await vaultEntries('up-d36')).toEqual(['a.txt', 'b.txt'])
+  }, 60000)
+})
+
+// ---------------------------------------------------------------------------
+// v12: a lost connection (spec 3.1 D7), [취소] shown at once (D30), the shown reason (D27 + D91), a state file that can
+// not be read (D8)
+// ---------------------------------------------------------------------------
+
+/** Picks the copy jobs of uploads. */
+const uploads = (params: Record<string, unknown>): boolean => String(params.dstFs).startsWith('gcrypt:')
+
+/** What rclone says when the PC has no connection. */
+const NO_HOST =
+  'Post "https://www.googleapis.com/upload/drive/v3/files?alt=json&uploadType=resumable": dial tcp: lookup www.googleapis.com: no such host'
+/** The same when it could not renew its token: it reads like an expired sign-in, but the network is what is missing. */
+const TOKEN_NO_HOST =
+  'couldn\'t list directory: couldn\'t fetch token: Post "https://oauth2.googleapis.com/token": dial tcp: lookup oauth2.googleapis.com: no such host'
+const SIGN_IN_EXPIRED =
+  'couldn\'t fetch token: invalid_grant: maybe token expired? - try refreshing with "rclone config reconnect gdrive:"'
+
+const OFFLINE_BEGAN = '인터넷 연결이 끊김: 전송을 쉽니다'
+const OFFLINE_OVER = '인터넷 연결이 돌아옴: 전송을 이어 갑니다'
+
+/** A `reachable` that answers `answer.now`, which the test changes; `asked` holds the time of every question. */
+function probe(first: Reach): { reachable: () => Promise<Reach>; asked: number[]; answer: { now: Reach } } {
+  const asked: number[] = []
+  const answer = { now: first }
+  return {
+    reachable: async () => {
+      asked.push(Date.now())
+      return answer.now
+    },
+    asked,
+    answer
+  }
+}
+
+const statusOf = (q: TransferQueue, id: string): TransferBatch['status'] | undefined => q.state.batches.find((b) => b.id === id)?.status
+
+describe('transfer queue: a lost connection (D7)', () => {
+  it('a network error with Google Drive out of reach puts the batch back to waiting and rests both lanes; once Drive answers, the batches run', async () => {
+    const WAIT = 1500
+    const file = put(path.join(tmp, 'pc-off1', 'photo.jpg'), 'photo')
+    await fx.inVault('dl-off1/doc.txt', 'doc')
+    const out = path.join(tmp, 'pc-off1-out')
+    const { rc, starts } = failingJobRc(uploads, { error: NO_HOST })
+    const p = probe('no')
+    const logs: string[] = []
+    const { q, notified } = newQueue('q-off1', { rc: () => rc, reachable: p.reachable, offlineWaitMs: WAIT, log: (l) => logs.push(l) })
+    q.start()
+    const [up] = q.enqueueUpload([file], 'up-off1')
+    // What the upload batch shows in every update that tells of a resting queue.
+    const whileResting = new Set<string>()
+    q.on('update', (s: TransferState) => {
+      if (s.offline) whileResting.add(s.batches.find((b) => b.id === up.id)!.status)
+    })
+
+    await until(() => q.state.offline !== undefined, 'the rest to begin', 20000)
+
+    // One question after the error; the batch waits again without a failure and nobody is told it ended.
+    expect(p.asked).toHaveLength(1)
+    expect(starts).toHaveLength(1)
+    const resting = q.state.batches.find((b) => b.id === up.id)!
+    expect([resting.status, resting.error, resting.failed]).toEqual(['waiting', undefined, 0])
+    expect(notified).toEqual([])
+    expect(q.state.blocked).toEqual({})
+    const firstRetryAt = q.state.offline!.retryAt
+    expect(firstRetryAt - p.asked[0]).toBeGreaterThanOrEqual(WAIT)
+    expect(firstRetryAt - p.asked[0]).toBeLessThan(WAIT + 1000)
+
+    // Nothing starts in the other lane either.
+    const [down] = q.enqueueDownload([{ path: 'dl-off1/doc.txt', isDir: false }], out)
+    await sleep(500)
+    expect([statusOf(q, up.id), statusOf(q, down.id)]).toEqual(['waiting', 'waiting'])
+    expect(starts).toHaveLength(1)
+    // The rest lives in memory only: the saved file has the shape it always had.
+    const saved = JSON.parse(fs.readFileSync(path.join(tmp, 'q-off1.json'), 'utf8')) as Record<string, unknown>
+    expect(Object.keys(saved).sort()).toEqual(['batches', 'blocked', 'limits', 'paused'])
+    expect(JSON.stringify(saved)).not.toContain('offline')
+    expect((saved.batches as TransferBatch[]).map((b) => b.status)).toEqual(['waiting', 'waiting'])
+
+    // The rest's clock asks again; Drive is still out of reach, so no batch is run to find that out.
+    await until(() => p.asked.length >= 2, 'the second question', 10000)
+    expect(p.asked[1]).toBeGreaterThanOrEqual(firstRetryAt - 50)
+    await until(() => (q.state.offline?.retryAt ?? 0) > firstRetryAt, 'the next time to ask')
+    expect([statusOf(q, up.id), statusOf(q, down.id)]).toEqual(['waiting', 'waiting'])
+    expect(starts).toHaveLength(1)
+    expect([...whileResting]).toEqual(['waiting'])
+
+    // Drive answers the next question: the rest is over and both batches run.
+    p.answer.now = 'yes'
+    const [upEnd, downEnd] = await Promise.all([settled(q, up.id), settled(q, down.id)])
+
+    expect([upEnd.status, upEnd.doneFiles, upEnd.failed, upEnd.error]).toEqual(['done', 1, 0, undefined])
+    expect(downEnd.status).toBe('done')
+    expect(q.state.offline).toBeUndefined()
+    expect(p.asked).toHaveLength(3)
+    expect(starts).toHaveLength(2)
+    expect(logs.filter((l) => l === OFFLINE_BEGAN || l === OFFLINE_OVER)).toEqual([OFFLINE_BEGAN, OFFLINE_OVER])
+    expect(await vaultText('up-off1/photo.jpg')).toBe('photo')
+    expect(fs.readFileSync(path.join(out, 'doc.txt'), 'utf8')).toBe('doc')
+    expect(notified.map((b) => b.status)).toEqual(['done', 'done'])
+  }, 60000)
+
+  it('Review Focus 1: a token that could not be renewed for lack of a network rests the queue, not "login expired" — in the pre-check too', async () => {
+    const file = put(path.join(tmp, 'pc-off2', 'a.txt'), 'alpha')
+    // The upload's first look at the vault fails as rclone does while the PC is offline.
+    let failed = 0
+    const rc = ((p: string, params?: Record<string, unknown>) => {
+      if (failed === 0 && p === 'operations/stat' && params?.remote === 'up-off2') {
+        failed++
+        return Promise.reject(new RcError(TOKEN_NO_HOST, 500, p))
+      }
+      return fx.daemon.rc(p, params)
+    }) as RcCaller
+    const p = probe('no')
+    const { q, notified } = newQueue('q-off2', { rc: () => rc, reachable: p.reachable, offlineWaitMs: 60_000 })
+    q.start()
+    const [up] = q.enqueueUpload([file], 'up-off2')
+
+    await until(() => q.state.offline !== undefined, 'the rest to begin', 20000)
+
+    expect(failed).toBe(1)
+    expect(q.state.blocked).toEqual({})
+    expect(statusOf(q, up.id)).toBe('waiting')
+    expect(notified).toEqual([])
+
+    // [지금 다시 확인] with Drive back: the batch runs at once, long before the rest's clock.
+    p.answer.now = 'yes'
+    q.retryOfflineNow()
+    const end = await settled(q, up.id, 20000)
+    expect([end.status, end.doneFiles]).toEqual(['done', 1])
+    expect(p.asked).toHaveLength(2)
+    expect(q.state.offline).toBeUndefined()
+  }, 60000)
+
+  it('a network error together with a sure sign of an expired sign-in blocks for the sign-in and does not rest', async () => {
+    const file = put(path.join(tmp, 'pc-off3', 'a.txt'), 'alpha')
+    const { rc } = failingJobRc(uploads, { error: `${SIGN_IN_EXPIRED}: dial tcp: i/o timeout` })
+    const p = probe('no')
+    const { q } = newQueue('q-off3', { rc: () => rc, reachable: p.reachable, offlineWaitMs: 60_000 })
+    q.start()
+    const [up] = q.enqueueUpload([file], 'up-off3')
+
+    await until(() => q.state.blocked.up === 'needs-login', 'the sign-in block', 20000)
+
+    expect(q.state.blocked).toEqual({ up: 'needs-login', down: 'needs-login' })
+    expect(q.state.offline).toBeUndefined()
+    // Google Drive was not even asked: the sign-in is what is missing.
+    expect(p.asked).toEqual([])
+    expect(statusOf(q, up.id)).toBe('waiting')
+  }, 60000)
+
+  it('Review Focus 2: Drive reachable but a batch fails with a network phrase — that batch fails as ever, and the lanes do not rest', async () => {
+    const dir = path.join(tmp, 'pc-off4')
+    const bad = put(path.join(dir, 'bad.txt'), 'bad')
+    const good = put(path.join(dir, 'next', 'good.txt'), 'good')
+    const PHRASE = 'failed to copy: Put "https://example.invalid/upload": dial tcp 203.0.113.7:443: i/o timeout'
+    const { rc, starts } = failingJobRc(uploads, { error: PHRASE })
+    const p = probe('yes')
+    const logs: string[] = []
+    const { q, notified } = newQueue('q-off4', { rc: () => rc, reachable: p.reachable, offlineWaitMs: 500, log: (l) => logs.push(l) })
+    const rested: boolean[] = []
+    q.on('update', (s: TransferState) => rested.push(s.offline !== undefined))
+    q.start()
+    const [first] = q.enqueueUpload([bad], 'up-off4')
+    const [second] = q.enqueueUpload([good], 'up-off4')
+
+    const [firstEnd, secondEnd] = await Promise.all([settled(q, first.id, 20000), settled(q, second.id, 20000)])
+
+    // Asked once, answered: the error is the batch's own.
+    expect(p.asked).toHaveLength(1)
+    expect([firstEnd.status, firstEnd.error]).toEqual(['failed', PHRASE])
+    expect(secondEnd.status).toBe('done')
+    expect(rested.includes(true)).toBe(false)
+    expect(q.state.offline).toBeUndefined()
+    expect(logs).not.toContain(OFFLINE_BEGAN)
+    expect(notified.map((b) => [b.id, b.status])).toEqual([
+      [first.id, 'failed'],
+      [second.id, 'done']
+    ])
+    // [다시 시도] is there for it, as for any failed batch.
+    q.retry(first.id)
+    const again = await waitFor(q, first.id, (b) => b.status === 'done', 20000)
+    expect(again.doneFiles).toBe(1)
+    expect(starts).toHaveLength(3)
+    expect(p.asked).toHaveLength(1)
+  }, 60000)
+
+  it('the question itself fails with an expired sign-in: both lanes wait for the sign-in, and nothing rests', async () => {
+    const file = put(path.join(tmp, 'pc-off5', 'a.txt'), 'alpha')
+    const { rc } = failingJobRc(uploads, { error: NO_HOST })
+    const p = probe({ other: SIGN_IN_EXPIRED })
+    const { q } = newQueue('q-off5', { rc: () => rc, reachable: p.reachable })
+    q.start()
+    const [up] = q.enqueueUpload([file], 'up-off5')
+
+    await until(() => q.state.blocked.up === 'needs-login', 'the sign-in block', 20000)
+
+    expect(q.state.blocked).toEqual({ up: 'needs-login', down: 'needs-login' })
+    expect(q.state.offline).toBeUndefined()
+    expect(statusOf(q, up.id)).toBe('waiting')
+    expect(p.asked).toHaveLength(1)
+    q.loginRestored()
+    expect((await settled(q, up.id, 20000)).status).toBe('done')
+  }, 60000)
+
+  it('a batch running in the other lane is not cut by the rest; when it gets through, the rest is over without another question', async () => {
+    await fx.inVault('dl-off6/large.bin', Buffer.alloc(3_000_000, 7))
+    const file = put(path.join(tmp, 'pc-off6', 'photo.jpg'), 'photo')
+    const out = path.join(tmp, 'pc-off6-out')
+    const { rc, starts } = failingJobRc(uploads, { error: NO_HOST })
+    const p = probe('no')
+    const logs: string[] = []
+    const { q } = newQueue('q-off6', { rc: () => rc, reachable: p.reachable, offlineWaitMs: 60_000, log: (l) => logs.push(l) })
+    q.start()
+    await fx.daemon.rc('core/bwlimit', { rate: '300k' })
+    const [down] = q.enqueueDownload([{ path: 'dl-off6/large.bin', isDir: false }], out)
+    await waitFor(q, down.id, (b) => b.status === 'running' && b.doneBytes > 0)
+    // Every status the download shows from here on.
+    const downSeen = new Set<string>()
+    q.on('update', (s: TransferState) => downSeen.add(s.batches.find((b) => b.id === down.id)!.status))
+
+    const [up] = q.enqueueUpload([file], 'up-off6')
+    await until(() => q.state.offline !== undefined, 'the rest to begin', 20000)
+
+    expect(statusOf(q, up.id)).toBe('waiting')
+    const bytes = q.state.batches.find((b) => b.id === down.id)!.doneBytes
+    await waitFor(q, down.id, (b) => b.doneBytes > bytes, 20000)
+    expect(statusOf(q, down.id)).toBe('running')
+    expect(q.state.offline).toBeDefined()
+    expect(statusOf(q, up.id)).toBe('waiting')
+
+    // The download gets through: Google Drive is in reach, so the upload runs without waiting for the rest's clock.
+    await fx.daemon.rc('core/bwlimit', { rate: 'off' })
+    const [downEnd, upEnd] = await Promise.all([settled(q, down.id), settled(q, up.id)])
+
+    expect([downEnd.status, downEnd.doneFiles]).toEqual(['done', 1])
+    expect([upEnd.status, upEnd.doneFiles]).toEqual(['done', 1])
+    expect([...downSeen].sort()).toEqual(['done', 'running'])
+    expect(q.state.offline).toBeUndefined()
+    expect(p.asked).toHaveLength(1)
+    expect(starts).toHaveLength(2)
+    expect(logs.filter((l) => l === OFFLINE_BEGAN || l === OFFLINE_OVER)).toEqual([OFFLINE_BEGAN, OFFLINE_OVER])
+  }, 60000)
+
+  it('a pause wins over the rest: its clock stops, and [계속] simply runs the batches', async () => {
+    const file = put(path.join(tmp, 'pc-off7', 'a.txt'), 'alpha')
+    const { rc, starts } = failingJobRc(uploads, { error: NO_HOST })
+    const p = probe('no')
+    const { q } = newQueue('q-off7', { rc: () => rc, reachable: p.reachable, offlineWaitMs: 400 })
+    q.start()
+    const [up] = q.enqueueUpload([file], 'up-off7')
+    await until(() => q.state.offline !== undefined, 'the rest to begin', 20000)
+
+    q.pause()
+
+    expect(q.state.offline).toBeUndefined()
+    expect(q.state.paused).toBe(true)
+    // The clock is off: no question is asked while paused.
+    await sleep(900)
+    expect(p.asked).toHaveLength(1)
+    expect(statusOf(q, up.id)).toBe('waiting')
+    // [지금 다시 확인] has nothing to ask either.
+    q.retryOfflineNow()
+    await sleep(100)
+    expect(p.asked).toHaveLength(1)
+
+    q.resume()
+
+    const end = await settled(q, up.id, 20000)
+    expect([end.status, end.doneFiles]).toEqual(['done', 1])
+    expect(starts).toHaveLength(2)
+    expect(p.asked).toHaveLength(1)
+  }, 60000)
+
+  it('[지금 다시 확인] asks at once: still out of reach moves the time on, in reach runs the batches', async () => {
+    const WAIT = 60_000
+    const file = put(path.join(tmp, 'pc-off8', 'a.txt'), 'alpha')
+    const { rc, starts } = failingJobRc(uploads, { error: NO_HOST })
+    const p = probe('no')
+    const { q } = newQueue('q-off8', { rc: () => rc, reachable: p.reachable, offlineWaitMs: WAIT })
+    q.start()
+    const [up] = q.enqueueUpload([file], 'up-off8')
+    await until(() => q.state.offline !== undefined, 'the rest to begin', 20000)
+    const firstRetryAt = q.state.offline!.retryAt
+    await sleep(300)
+
+    q.retryOfflineNow()
+
+    await until(() => p.asked.length === 2, 'the question')
+    await until(() => (q.state.offline?.retryAt ?? 0) > firstRetryAt, 'the new time')
+    expect(q.state.offline!.retryAt - p.asked[1]).toBeGreaterThanOrEqual(WAIT)
+    expect(statusOf(q, up.id)).toBe('waiting')
+    expect(starts).toHaveLength(1)
+
+    p.answer.now = 'yes'
+    q.retryOfflineNow()
+
+    const end = await settled(q, up.id, 20000)
+    expect([end.status, end.doneFiles]).toEqual(['done', 1])
+    expect(p.asked).toHaveLength(3)
+    expect(q.state.offline).toBeUndefined()
+  }, 60000)
+
+  it('[취소] of a waiting batch while the queue rests takes it off the list, as ever', async () => {
+    const file = put(path.join(tmp, 'pc-off9', 'a.txt'), 'alpha')
+    const { rc } = failingJobRc(uploads, { error: NO_HOST })
+    const p = probe('no')
+    const { q } = newQueue('q-off9', { rc: () => rc, reachable: p.reachable, offlineWaitMs: 60_000 })
+    q.start()
+    const [up] = q.enqueueUpload([file], 'up-off9')
+    await until(() => q.state.offline !== undefined, 'the rest to begin', 20000)
+
+    q.cancel(up.id)
+
+    expect(q.state.batches).toEqual([])
+    expect(q.state.offline).toBeDefined()
+    await expect(vaultEntries('up-off9')).rejects.toThrow('directory not found')
+  }, 60000)
+
+  it('without a way to ask Google Drive, a network error is the batch\'s own failure', async () => {
+    const file = put(path.join(tmp, 'pc-off10', 'a.txt'), 'alpha')
+    const { rc } = failingJobRc(uploads, { error: NO_HOST })
+    const { q } = newQueue('q-off10', { rc: () => rc })
+    q.start()
+    const [up] = q.enqueueUpload([file], 'up-off10')
+
+    const end = await settled(q, up.id, 20000)
+
+    expect([end.status, end.error]).toEqual(['failed', NO_HOST])
+    expect(q.state.offline).toBeUndefined()
+  }, 60000)
+})
+
+describe('transfer queue: what a batch shows (D30, D27 + D91)', () => {
+  it('[취소] on a running batch is shown at once as stopping, never saved, and ends as cancelled', async () => {
+    const file = put(path.join(tmp, 'pc-d30', 'large.bin'), Buffer.alloc(3_000_000, 7))
+    const statePath = path.join(tmp, 'q-d30.json')
+    const { q } = newQueue('q-d30')
+    q.start()
+    await fx.daemon.rc('core/bwlimit', { rate: '300k' })
+    const [b] = q.enqueueUpload([file], 'up-d30')
+    await waitFor(q, b.id, (x) => x.status === 'running' && x.doneBytes > 0)
+    const shown: [string, true | undefined][] = []
+    q.on('update', (s: TransferState) => {
+      const x = s.batches.find((y) => y.id === b.id)!
+      shown.push([x.status, x.stopping])
+    })
+    /** Whether any save since the press carried the mark. */
+    let savedMark = false
+    q.on('update', () => {
+      if (fs.readFileSync(statePath, 'utf8').includes('stopping')) savedMark = true
+    })
+
+    q.cancel(b.id)
+
+    // Told in the same turn: the job takes a while to stop.
+    expect(shown[0]).toEqual(['running', true])
+    expect(q.state.batches[0].stopping).toBe(true)
+
+    const end = await waitFor(q, b.id, (x) => x.status === 'cancelled', 20000)
+    expect(end.stopping).toBeUndefined()
+    expect(shown[shown.length - 1]).toEqual(['cancelled', undefined])
+    expect(shown.every(([status, mark]) => status === 'cancelled' || mark === true)).toBe(true)
+    expect(savedMark).toBe(false)
+    expect(fs.readFileSync(statePath, 'utf8')).not.toContain('stopping')
+  }, 60000)
+
+  it('the reason of a failed batch is shown without the long-path head and the app\'s own connection-string piece', async () => {
+    const file = put(path.join(tmp, 'pc-d27', 'a.txt'), 'alpha')
+    const RAW =
+      'failed to open source object: open \\\\?\\C:\\pc\\a.txt: The process cannot access the file: gcrypt,remote="gdrive,description=cv-1a2b3c-9z:vault": not found'
+    const { rc } = failingJobRc(uploads, { error: RAW })
+    const { q } = newQueue('q-d27', { rc: () => rc })
+    q.start()
+    const [b] = q.enqueueUpload([file], 'up-d27')
+
+    const end = await settled(q, b.id, 20000)
+
+    expect(end.status).toBe('failed')
+    expect(end.error).toBe(
+      'failed to open source object: open C:\\pc\\a.txt: The process cannot access the file: gcrypt,remote="gdrive:vault": not found'
+    )
+    const saved = JSON.parse(fs.readFileSync(path.join(tmp, 'q-d27.json'), 'utf8')) as TransferState
+    expect(saved.batches[0].error).toBe(end.error)
+  }, 60000)
+})
+
+describe('transfer queue: a state file that can not be read (D8, Review Focus 3)', () => {
+  /** A state file with one waiting upload of a real file, a paused flag off and a saved speed limit. */
+  function savedState(name: string): { statePath: string; text: string; file: string } {
+    const file = put(path.join(tmp, `pc-${name}`, 'a.txt'), 'alpha')
+    const statePath = path.join(tmp, `${name}.json`)
+    const waiting: TransferBatch = { ...savedBatch(`${name}-b`, 'waiting'), sources: [file], target: `up-${name}`, name: 'a.txt' }
+    const text = JSON.stringify({ batches: [waiting], paused: false, limits: { uploadMBps: 5 }, blocked: {} })
+    fs.writeFileSync(statePath, text)
+    return { statePath, text, file }
+  }
+
+  const rate = async (): Promise<number> => (await fx.daemon.rc<{ bytesPerSecondTx: number }>('core/bwlimit')).bytesPerSecondTx
+
+  it('EBUSY at every try: the queue starts unreadable, refuses every change with STATE_UNREADABLE and writes nothing to the file', async () => {
+    const { statePath, text, file } = savedState('q-unread1')
+    const logs: string[] = []
+    let readable = 0
+    const unlock = await lockFile(statePath)
+    let q: TransferQueue
+    try {
+      // Read while another program holds it: the constructor's one read and start()'s five all fail.
+      q = newQueue('q-unread1', { rereadMs: 60_000, log: (l) => logs.push(l), onReadable: () => readable++ }).q
+      const began = Date.now()
+      q.start()
+      // Five tries, 200 ms apart.
+      expect(Date.now() - began).toBeGreaterThanOrEqual(750)
+    } finally {
+      await unlock()
+    }
+    // The file can be read and written again, but the queue has not read it yet (its next read is far off): whatever
+    // it wrote now would land in the file.
+    expect(q.unreadable).toBe(true)
+    expect(q.state.unreadable).toBe(true)
+    expect(q.state.batches).toEqual([])
+    expect(logs).toEqual(['전송 목록 파일을 읽지 못함: 전송을 받지 않고 다시 읽기를 기다립니다'])
+
+    const id = 'q-unread1-b'
+    expect(() => q.enqueueUpload([file], 'up-q-unread1')).toThrow(STATE_UNREADABLE)
+    expect(() => q.enqueueDownload([{ path: 'x.txt', isDir: false }], path.join(tmp, 'q-unread1-out'))).toThrow(STATE_UNREADABLE)
+    expect(() => q.pause()).toThrow(STATE_UNREADABLE)
+    expect(() => q.resume()).toThrow(STATE_UNREADABLE)
+    expect(() => q.clearFinished()).toThrow(STATE_UNREADABLE)
+    expect(() => q.retry(id)).toThrow(STATE_UNREADABLE)
+    expect(() => q.cancel(id)).toThrow(STATE_UNREADABLE)
+    expect(() => q.answer(id, 'skip')).toThrow(STATE_UNREADABLE)
+    expect(() => q.moveToFront(id)).toThrow(STATE_UNREADABLE)
+    await expect(q.setLimits({ uploadMBps: 1 })).rejects.toThrow(STATE_UNREADABLE)
+    await expect(q.setLimits({ on: false })).rejects.toThrow(STATE_UNREADABLE)
+    // Not a change of the user's, but it would save: nothing either.
+    expect(() => q.loginRestored()).not.toThrow()
+    q.retryOfflineNow()
+    await sleep(300)
+
+    // Nothing was changed in memory alone, nothing reached rclone, and the file is byte for byte what it was.
+    expect(q.state.batches).toEqual([])
+    expect(q.state.paused).toBe(false)
+    expect(q.state.limits).toEqual({})
+    expect(await rate()).toBeLessThan(0)
+    expect(fs.readFileSync(statePath, 'utf8')).toBe(text)
+    expect(fs.existsSync(`${statePath}.tmp`)).toBe(false)
+    expect(fs.existsSync(`${statePath}.bad`)).toBe(false)
+    expect(readable).toBe(0)
+    await expect(vaultEntries('up-q-unread1')).rejects.toThrow('directory not found')
+
+    // Closing the app in this state leaves the file alone too.
+    await q.stop()
+    expect(fs.readFileSync(statePath, 'utf8')).toBe(text)
+  }, 60000)
+
+  it('a later read that works restores the batches, runs the waiting one and applies the saved speed limit', async () => {
+    const { statePath } = savedState('q-unread2')
+    const logs: string[] = []
+    let readable = 0
+    const unlock = await lockFile(statePath)
+    let q: TransferQueue
+    let limitApplied: Promise<unknown> | undefined
+    const seen: [boolean, number][] = []
+    try {
+      q = newQueue('q-unread2', {
+        rereadMs: 300,
+        log: (l) => logs.push(l),
+        // As the app does it: the saved limit is applied to rclone.
+        onReadable: () => {
+          readable++
+          limitApplied = applyBwLimit(fx.daemon.rc, effectiveLimits(q.state))
+        }
+      }).q
+      q.on('update', (s: TransferState) => seen.push([s.unreadable === true, s.batches.length]))
+      q.start()
+      expect(q.unreadable).toBe(true)
+      // Read again every 300 ms, still held: it stays unreadable, and the limit is not applied.
+      await sleep(1000)
+      expect(q.unreadable).toBe(true)
+      expect(readable).toBe(0)
+      expect(await rate()).toBeLessThan(0)
+      // The screens were told once, with an empty list.
+      expect(seen).toEqual([[true, 0]])
+    } finally {
+      await unlock()
+    }
+
+    const end = await settled(q, 'q-unread2-b', 20000)
+
+    expect([end.status, end.doneFiles]).toEqual(['done', 1])
+    expect(q.unreadable).toBe(false)
+    expect(q.state.unreadable).toBeUndefined()
+    expect(q.state.limits).toEqual({ uploadMBps: 5 })
+    expect(readable).toBe(1)
+    await limitApplied
+    expect(await rate()).toBe(5 * 1024 * 1024)
+    expect(logs).toEqual([
+      '전송 목록 파일을 읽지 못함: 전송을 받지 않고 다시 읽기를 기다립니다',
+      '전송 목록 파일을 다시 읽음: 전송을 이어 갑니다'
+    ])
+    expect(await vaultText('up-q-unread2/a.txt')).toBe('alpha')
+    // Changes are taken again, and saved.
+    q.pause()
+    const saved = JSON.parse(fs.readFileSync(statePath, 'utf8')) as Record<string, unknown>
+    expect(saved.paused).toBe(true)
+    expect('unreadable' in saved).toBe(false)
+    expect((saved.batches as TransferBatch[]).map((b) => [b.id, b.status])).toEqual([['q-unread2-b', 'done']])
+  }, 60000)
+
+  it('a state file that is simply not there is an empty list, not an unreadable one', async () => {
+    const { q } = newQueue('q-unread3')
+    q.start()
+    expect(q.unreadable).toBe(false)
+    expect(q.state.unreadable).toBeUndefined()
+    expect(() => q.pause()).not.toThrow()
+  })
 })

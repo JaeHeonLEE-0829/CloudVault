@@ -33,6 +33,8 @@ export type ScanResult = {
   conflicts: string[]
   /** Files seen on the receiving side, named as they are there. */
   existing: string[]
+  /** Folders seen on the receiving side, named as they are there ('keepBoth' takes no new name a folder has). */
+  existingDirs: string[]
   /** Picked items (by name) that are no longer on the sending side. Not counted in the totals. */
   missing: string[]
   totalFiles: number
@@ -298,6 +300,7 @@ export async function scanBatch(
     identical: [],
     conflicts: [],
     existing: received.map((f) => f.rel),
+    existingDirs: receivedDirs,
     missing,
     totalFiles: 0,
     totalBytes: 0
@@ -435,7 +438,15 @@ export function cryptcheckChecker(rc: RcCaller, tmpDir: string, opts: { pollMs?:
             throw new Error(STOPPED)
           }
           // A failed read is 'retry' (read again after the next interval); the 5th in a row throws. 'gone' is never tolerated.
-          const read = await readStatus()
+          let read: Awaited<ReturnType<typeof readStatus>>
+          try {
+            read = await readStatus()
+          } catch (e) {
+            // The job may still be reading the disk: it is stopped before the check fails. Whether the stop works or
+            // not, the check fails with the read's error.
+            await stopJob(rc, job, { waitMs: STOP_WAIT_MS, pollMs: 100 }).catch(() => undefined)
+            throw e
+          }
           // rclone was started again: it does not have the job, or numbered it for another process.
           if (read === 'gone') throw new Error(RESTARTED)
           if (read !== 'retry') {

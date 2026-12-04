@@ -1,13 +1,16 @@
 // Time left of a running batch, as the transfer screens show it: what is left of the whole batch over the rate of
-// the last two minutes. The first value shows 5 seconds after sending starts; a shown value then changes at most every
-// 30 seconds while more than 2 minutes are left, and every 5 seconds once the shown or the new value is within 2
-// minutes. rclone's own eta only knows the copy that runs now (one item of the batch) and divides by a 16-second
-// average, so it fell toward 0 at the end of every item and jumped.
+// the last two minutes, not counting what was sent in the first 3 seconds (the start of a send is a burst that made
+// the first values too short). The first value shows 5 seconds after sending starts; a shown value then changes at
+// most every 30 seconds while more than 2 minutes are left, and every 5 seconds once the shown or the new value is
+// within 2 minutes. rclone's own eta only knows the copy that runs now (one item of the batch) and divides by a
+// 16-second average, so it fell toward 0 at the end of every item and jumped.
 
 /** The rate is read over this much of the latest sending. */
 export const ETA_WINDOW_MS = 120_000
 /** Nothing is shown for this long after sending starts. */
 export const ETA_WARMUP_MS = 5_000
+/** What was sent in this long after sending starts is left out of the rate. */
+export const ETA_SKIP_MS = 3_000
 /** A shown value stays at least this long while more than ETA_NEAR_S seconds are left. */
 export const ETA_HOLD_MS = 30_000
 /** Within this many seconds left (the shown value or the new one) the shorter hold applies. */
@@ -54,8 +57,12 @@ export function nextEta(state: EtaState, now: number, doneBytes: number, planned
 function estimate(state: EtaState, now: number, doneBytes: number, plannedBytes: number): number | null {
   const left = Math.max(0, plannedBytes - doneBytes)
   if (left === 0) return 0
-  if (now - (state.since ?? now) < ETA_WARMUP_MS) return null
-  const first = state.samples[0]
+  const since = state.since ?? now
+  if (now - since < ETA_WARMUP_MS) return null
+  // The rate starts at the first reading that is at least ETA_SKIP_MS after the start: what was sent before it does
+  // not count. Later the window's oldest reading is past that point anyway.
+  const first = state.samples.find((s) => s.t >= since + ETA_SKIP_MS)
+  if (!first) return null
   const seconds = (now - first.t) / 1000
   const rate = seconds > 0 ? (doneBytes - first.bytes) / seconds : 0
   return rate > 0 ? left / rate : null

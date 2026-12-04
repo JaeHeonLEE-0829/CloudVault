@@ -76,7 +76,8 @@ export async function openVault(prefix: string): Promise<VaultFixture> {
     inVault: (vaultPath, content, mtime) => toVault(put(path.join(tmp, 'stage', `s${++staged}`), content, mtime), vaultPath),
     close: async () => {
       await daemon.stop()
-      fs.rmSync(tmp, { recursive: true, force: true })
+      // Windows can hold a file for a moment after rclone has gone (antivirus, the indexer).
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
   }
 }

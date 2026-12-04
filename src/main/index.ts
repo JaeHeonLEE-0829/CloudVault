@@ -37,15 +37,17 @@ import { RecentChanges, type VaultChange } from './vault/recentChanges'
 import { IndexService } from './search/indexService'
 import { menuPoint, mergeUiPrefs, uiPrefsOf, type UiPrefs } from '../shared/uiPrefs'
 import { evaluate, LocalBackup, nextMorning, recordQuota, warningText, daysUntil } from './subscription'
-import { TransferQueue } from './transfer/queue'
+import { KeptRecent } from './keepRecent'
+import { STATE_UNREADABLE, TransferQueue } from './transfer/queue'
+import { reachOf } from './transfer/offline'
 import { cryptcheckChecker } from './transfer/scan'
 import { stopLeftoverChecks } from './transfer/leftoverChecks'
 import { applyBwLimit } from './transfer/bwlimit'
 import { stat } from 'node:fs/promises'
 import { effectiveLimits } from './transfer/bwlimit'
 import { downloadChoice } from './transfer/downloadTarget'
-import { loginNotice, needsAwake, newlyNeedsLogin, noticeText } from './transfer/notice'
-import { isVaultPath } from './transfer/paths'
+import { loginNotice, needsAwake, newlyNeedsLogin, newlyOffline, noticeText, offlineNotice } from './transfer/notice'
+import { isDownloadItems, isVaultPath } from './transfer/paths'
 import { checkLocalPaths, QUITTING } from './transfer/batches'
 import { blockerOf } from './transfer/blocks'
 import { launchRequestOf } from './upload/launchArgs'
@@ -314,6 +316,7 @@ async function refreshSubscription(): Promise<SubscriptionState> {
     const { title, body } = warningText(st)
     if (Notification.isSupported()) {
       const n = new Notification({ title, body })
+      keepNotice(n)
       n.on('click', showWindow)
       n.show()
     }
@@ -701,6 +704,8 @@ const deleteContext = (): DeleteContext => ({
   migrationBusy: migrationBusy(),
   verifyRunning: verifier.state.running,
   batches: transferQueue.state.batches,
+  // The state file could not be read: the batches it holds are hidden, so nothing can be checked against them.
+  transfersUnknown: transferQueue.unreadable,
   xdrive: { mounted: xdrive.state.mounted, queued: xdrive.queuedPaths(), leftover: xdrive.leftover() },
   restoring: restorer.runningPath()
 })
@@ -777,6 +782,7 @@ const restoreContext = (): RestoreContext => ({
   migrationBusy: migrationBusy(),
   verifyRunning: verifier.state.running,
   batches: transferQueue.state.batches,
+  transfersUnknown: transferQueue.unreadable,
   pendingDeletes: pendingDeletes.list(),
   restoring: false
 })
@@ -1543,6 +1549,8 @@ function registerIpc(): void {
     if (quitting) throw new Error(QUITTING)
     if (!isVaultPath(a?.vaultFolder)) throw new Error(BAD_VAULT_PATH)
     if (a.kind !== 'files' && a.kind !== 'folders') throw new Error(BAD_VAULT_PATH)
+    // Refused before the dialog opens: the queue would refuse it after the user had picked the files.
+    if (transferQueue.unreadable) throw new Error(STATE_UNREADABLE)
     if (!win) return null
     const files = a.kind === 'files'
     const r = await dialog.showOpenDialog(win, {
@@ -1628,7 +1636,9 @@ function registerIpc(): void {
     return next
   })
   handle('transfer:enqueueDownload', async (a) => {
-    if (!Array.isArray(a?.items) || !a.items.every((i) => isVaultPath(i?.path))) throw new Error(BAD_VAULT_PATH)
+    if (!isDownloadItems(a?.items)) throw new Error(BAD_VAULT_PATH)
+    // Refused before any folder is asked for: the queue would refuse it after the user had picked one.
+    if (transferQueue.unreadable) throw new Error(STATE_UNREADABLE)
     const choice = await downloadChoice(uiPrefs().downloadDir, async (p) => (await stat(p)).isDirectory())
     if (choice.kind === 'direct') {
       transferQueue.enqueueDownload(a.items, choice.dir)
@@ -1671,6 +1681,10 @@ function registerIpc(): void {
   })
   handle('transfer:resume', () => {
     transferQueue.resume()
+    return transferQueue.state
+  })
+  handle('transfer:retryOffline', () => {
+    transferQueue.retryOfflineNow()
     return transferQueue.state
   })
   handle('transfer:setLimits', async (a) => {
@@ -1822,7 +1836,12 @@ function openTransferWindow(o?: { inactive?: boolean }): void {
     ),
     TRANSFER_WINDOW
   )
-  const min = zoomedMin(TRANSFER_WINDOW, uiPrefs().zoom, screen.getDisplayNearestPoint({ x: place.x ?? 0, y: place.y ?? 0 }).workArea)
+  // Without a saved place the window opens on the primary display, the one growPlace grew it against.
+  const shownOn =
+    place.x !== undefined && place.y !== undefined
+      ? screen.getDisplayNearestPoint({ x: place.x, y: place.y })
+      : screen.getPrimaryDisplay()
+  const min = zoomedMin(TRANSFER_WINDOW, uiPrefs().zoom, shownOn.workArea)
   const w = new BrowserWindow({
     ...place,
     minWidth: min.minWidth,
@@ -1979,6 +1998,16 @@ function showScreen(screen: ScreenId): void {
   send('app:navigate', { screen })
 }
 
+/** The notifications on show (the last 20): held so that a click a while later still reaches its handler. */
+const shownNotices = new KeptRecent<Notification>(20)
+
+/** Holds `n` until it is clicked or closed. */
+function keepNotice(n: Notification): void {
+  const drop = shownNotices.keep(n)
+  n.once('click', drop)
+  n.once('close', drop)
+}
+
 /**
  * A notification that opens `target` when clicked: a screen of the main window, or the transfer window. Nothing may
  * throw out of here: the callers are the transfer queue, the X: watcher and their listeners, and a notification
@@ -1990,6 +2019,7 @@ function toast(text: () => { title: string; body: string }, target: ScreenId | '
     const { title, body } = text()
     if (!title) return
     const n = new Notification({ title, body })
+    keepNotice(n)
     n.on('click', () => {
       try {
         if (target === 'transfer-window') openTransferWindow()
@@ -2315,6 +2345,10 @@ async function boot(): Promise<void> {
     // Each batch names its vault folders by strings of its own (spec 2.1).
     folderFs,
     log: appLog,
+    // One question to Google Drive after a network error (spec 3.1): the call that reads its quota.
+    reachable: () => reachOf(() => vault.usage(daemon.rc, settings.driveRemote)),
+    // The state file was read after all: its saved speed limit holds from now on.
+    onReadable: () => applyTransferLimits(),
     notify: (b) => {
       toast(() => noticeText(b), 'transfer-window')
       // X: shows what was uploaded through the app now, not when its directory cache runs out (spec 5.4). A failed
@@ -2374,6 +2408,8 @@ async function boot(): Promise<void> {
   })
   // The lane blocks of the previous update. Starting from none, a state loaded already blocked reminds once.
   let blockedBefore: TransferState['blocked'] = {}
+  // Whether the previous update rested for a lost connection.
+  let offlineBefore = false
   transferQueue.on('update', (state) => {
     try {
       send('transfer:update', state)
@@ -2384,6 +2420,10 @@ async function boot(): Promise<void> {
       // An expired sign-in puts the batch back to waiting without a notify: a hidden window would hear nothing.
       if (newlyNeedsLogin(blockedBefore, state.blocked)) toast(loginNotice, 'setup')
       blockedBefore = { ...state.blocked }
+      // The same for a lost connection: told once when the rest begins.
+      if (newlyOffline(offlineBefore, state)) toast(offlineNotice, 'transfer-window')
+      offlineBefore = state.offline !== undefined
+      keepAwakeForTransfers(needsAwake(state))
       keepAwakeForTransfers(needsAwake(state))
       autoShowTransfers()
     } catch {

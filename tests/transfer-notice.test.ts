@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { loginNotice, needsAwake, newlyNeedsLogin, noticeText } from '../src/main/transfer/notice'
+import { loginNotice, needsAwake, newlyNeedsLogin, newlyOffline, noticeText, offlineNotice } from '../src/main/transfer/notice'
 import { emptyTransferState } from '../src/main/transfer/state'
 import type { TransferBatch, TransferStatus } from '../src/shared/types'
 
@@ -131,5 +131,42 @@ describe('needsAwake', () => {
     expect(needsAwake(stateWith('waiting', 'asking', 'done', 'failed', 'cancelled'))).toBe(false)
     expect(needsAwake(stateWith('done', 'scanning'))).toBe(true)
     expect(needsAwake(stateWith('waiting', 'running'))).toBe(true)
+  })
+})
+
+describe('the rest for a lost internet connection', () => {
+  const stateWith = (...statuses: TransferStatus[]) => ({
+    ...emptyTransferState(),
+    batches: statuses.map((status, i) => batch({ id: `b${i}`, status }))
+  })
+
+  it('offlineNotice says that the transfers rest and go on by themselves', () => {
+    const n = offlineNotice()
+    expect(n).toEqual({ title: '인터넷 연결이 끊겨 전송을 쉬고 있습니다.', body: '연결되면 이어서 보냅니다.' })
+    // Read in one go it is the sentence of the design.
+    expect(`${n.title} ${n.body}`).toBe('인터넷 연결이 끊겨 전송을 쉬고 있습니다. 연결되면 이어서 보냅니다.')
+  })
+
+  it('newlyOffline is true once each time a rest begins, not while it lasts', () => {
+    const resting = { ...stateWith('waiting'), offline: { retryAt: 1 } }
+    expect(newlyOffline(false, resting)).toBe(true)
+    // The next question has a new time: still the same rest.
+    expect(newlyOffline(true, { ...resting, offline: { retryAt: 2 } })).toBe(false)
+    expect(newlyOffline(true, stateWith('waiting'))).toBe(false)
+    expect(newlyOffline(false, stateWith('waiting'))).toBe(false)
+    // Lifted and resting again: told again.
+    expect(newlyOffline(false, { ...resting, offline: { retryAt: 3 } })).toBe(true)
+  })
+
+  it('needsAwake keeps the PC awake while the queue rests with a batch waiting, so it can go on when the connection is back', () => {
+    const rest = { offline: { retryAt: 1 } }
+    expect(needsAwake({ ...stateWith('waiting'), ...rest })).toBe(true)
+    expect(needsAwake({ ...stateWith('done', 'waiting', 'failed'), ...rest })).toBe(true)
+    // Nothing waits: nothing to stay awake for.
+    expect(needsAwake({ ...stateWith(), ...rest })).toBe(false)
+    expect(needsAwake({ ...stateWith('asking', 'done', 'failed', 'cancelled'), ...rest })).toBe(false)
+    // A waiting batch alone (a pause, the daily limit) does not keep the PC awake, as before.
+    expect(needsAwake(stateWith('waiting'))).toBe(false)
+    expect(needsAwake({ ...stateWith('waiting'), blocked: { up: 'waiting-quota' as const }, quotaRetryAt: 5 })).toBe(false)
   })
 })

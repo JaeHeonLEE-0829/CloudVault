@@ -14,7 +14,9 @@ describe('what the X: drive tells the user', () => {
       '파일 2개를 올리지 못하고 있습니다 (3번 시도). 계속 다시 시도합니다.'
     )
     expect(xdriveNoticeText({ kind: 'out-of-space' }).body).toBe('임시 보관 공간(C:)이 부족해 올리기가 멈췄습니다')
-    expect(xdriveNoticeText({ kind: 'interrupted', count: 2 }).body).toBe('복사가 끊긴 파일 2개는 올리지 않았습니다. 다시 넣어 주세요.')
+    expect(xdriveNoticeText({ kind: 'interrupted', count: 2 }).body).toBe(
+      '복사가 끊긴 파일 2개는 올리지 않았습니다. 다시 넣어 주세요. 따로 옮겨 둔 파일은 [목록 지우기] 를 누를 때까지 C: 공간을 차지합니다.'
+    )
     expect(wakeNotice()).toEqual({ title: 'CloudVault', body: '절전에서 돌아왔습니다. 전송을 이어 갑니다.' })
   })
 

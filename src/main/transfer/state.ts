@@ -7,23 +7,54 @@ export function emptyTransferState(): TransferState {
   return { batches: [], paused: false, blocked: {}, limits: {} }
 }
 
+/** How often a state file that is there but does not open is read before it counts as unreadable, and how far apart. */
+export const LOAD_TRIES = 5
+export const LOAD_RETRY_MS = 200
+
+/** What loading gives: the state, or that the file is there and could not be read (nothing may be written over it). */
+export type LoadedState = { state: TransferState } | { unreadable: true }
+
+/** Stops this thread for `ms`: the queue loads its state before anything else can run. */
+function blockFor(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
+/** What is kept in memory only never comes back from a file, whoever wrote it. */
+function withoutUnsaved(s: TransferState): TransferState {
+  const { offline: _offline, unreadable: _unreadable, ...rest } = s
+  return { ...rest, batches: s.batches.map(({ stopping: _stopping, ...b }) => b) }
+}
+
 /**
- * The saved state; an empty one when there is no file yet. A file that does not read as a state (a power cut can
- * leave it empty or zero-filled) is kept as `<file>.bad`, replacing an older one, so the next save does not
- * destroy it; an empty state loads all the same.
+ * The saved state. Only a file that is not there (the first start) is an empty state at once. A file that is there but
+ * does not open (another program holds it) is read again, `tries` times in all (default LOAD_TRIES) `waitMs` apart
+ * (default LOAD_RETRY_MS); when none works the answer is 'unreadable', and the file is left as it is: an empty state
+ * would be saved over the real one.
+ *
+ * A file that opens but does not read as a state (a power cut can leave it empty or zero-filled) is kept as
+ * `<file>.bad`, replacing an older one, so the next save does not destroy it: moved there, or copied when it can not
+ * be moved; an empty state loads then. When it can be neither moved nor copied it counts as unreadable too.
  */
-export function loadTransferState(file: string): TransferState {
+export function loadTransferState(
+  file: string,
+  o: { tries?: number; waitMs?: number; wait?: (ms: number) => void } = {}
+): LoadedState {
+  const tries = o.tries ?? LOAD_TRIES
   let text: string
-  try {
-    text = readFileSync(file, 'utf8')
-  } catch {
-    // Missing (the first start), or not readable at all: there is nothing to keep.
-    return emptyTransferState()
+  for (let tried = 1; ; tried++) {
+    try {
+      text = readFileSync(file, 'utf8')
+      break
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException | null)?.code === 'ENOENT') return { state: emptyTransferState() }
+      if (tried >= tries) return { unreadable: true }
+      ;(o.wait ?? blockFor)(o.waitMs ?? LOAD_RETRY_MS)
+    }
   }
   try {
     const raw = JSON.parse(text) as Partial<TransferState> | null
     if (raw && typeof raw === 'object' && Array.isArray(raw.batches)) {
-      return { ...emptyTransferState(), ...raw, batches: raw.batches }
+      return { state: withoutUnsaved({ ...emptyTransferState(), ...raw, batches: raw.batches }) }
     }
   } catch {
     /* kept below */
@@ -31,23 +62,30 @@ export function loadTransferState(file: string): TransferState {
   try {
     renameSync(file, file + '.bad')
   } catch {
-    /* it stays where it is */
+    try {
+      writeFileSync(file + '.bad', text)
+    } catch {
+      // Neither moved nor copied: the next save would destroy the only copy.
+      return { unreadable: true }
+    }
   }
-  return emptyTransferState()
+  return { state: emptyTransferState() }
 }
 
 /**
  * Atomic save: write `<path>.tmp`, flush it to disk, then swap it in. Without the flush a power cut soon after
- * the swap can leave the state file empty or zero-filled. The files a batch is sending at the moment are not
- * written: they mean nothing once the batch has stopped running.
+ * the swap can leave the state file empty or zero-filled. What means nothing after a restart is not written: the files
+ * a batch is sending at the moment, that it is being cancelled, the rest for a lost connection, the unreadable mark.
+ * The file's shape is the same as before those existed.
  */
 export function saveTransferState(file: string, s: TransferState): void {
   mkdirSync(path.dirname(file), { recursive: true })
   const tmp = file + '.tmp'
   const fd = openSync(tmp, 'w')
-  const batches = s.batches.map(({ current: _current, currentMore: _currentMore, ...b }) => b)
+  const { offline: _offline, unreadable: _unreadable, ...rest } = s
+  const batches = s.batches.map(({ current: _current, currentMore: _currentMore, stopping: _stopping, ...b }) => b)
   try {
-    writeFileSync(fd, JSON.stringify({ ...s, batches }, null, 2))
+    writeFileSync(fd, JSON.stringify({ ...rest, batches }, null, 2))
     fsyncSync(fd)
   } finally {
     closeSync(fd)
@@ -61,7 +99,7 @@ export function resetInterrupted(s: TransferState): TransferState {
     ...s,
     batches: s.batches.map((b) => {
       if (b.status !== 'running' && b.status !== 'scanning') return b
-      const { checking: _checking, current: _current, currentMore: _currentMore, ...rest } = b
+      const { checking: _checking, current: _current, currentMore: _currentMore, stopping: _stopping, ...rest } = b
       return { ...rest, status: 'waiting', speed: 0, eta: null }
     })
   }

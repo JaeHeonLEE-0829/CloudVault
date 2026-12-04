@@ -45,4 +45,16 @@ describe('formatEta', () => {
     expect(formatEta(null, { seconds: true })).toBe('계산 중')
     expect(formatEta(600, { seconds: true })).toBe(formatEta(600))
   })
+
+  it('with { seconds: true }: just over 50 s is already a minute, and a full minute is the minute of every screen (A4)', () => {
+    // 10 s steps are rounded up, so 50.5 s would be '약 60초': it reads '약 1분'.
+    expect(formatEta(50.5, { seconds: true })).toBe('약 1분')
+    expect(formatEta(50.01, { seconds: true })).toBe('약 1분')
+    expect(formatEta(59.9, { seconds: true })).toBe('약 1분')
+    expect(formatEta(60, { seconds: true })).toBe('약 1분')
+    expect(formatEta(60, { seconds: true })).toBe(formatEta(60))
+    // Just under the step: still the step.
+    expect(formatEta(40.5, { seconds: true })).toBe('약 50초')
+    expect(formatEta(10.2, { seconds: true })).toBe('약 20초')
+  })
 })

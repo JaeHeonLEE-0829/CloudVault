@@ -35,6 +35,19 @@ describe('refusal', () => {
     expect(refusal('a', { ...free, migrationBusy: true })).toBe(DELETE_REFUSAL.busy)
     expect(refusal('a', { ...free, verifyRunning: true })).toBe(DELETE_REFUSAL.busy)
   })
+  it('refuses every path while the transfer list could not be read, right after the busy rule', () => {
+    const unknown: DeleteContext = { ...free, transfersUnknown: true }
+    expect(DELETE_REFUSAL.transfersUnknown).toBe('전송 목록을 읽지 못해 지금은 할 수 없습니다. 잠시 뒤 다시 해 주세요.')
+    // A hidden waiting batch may touch any path: nothing is let through.
+    expect(refusal('애니/옛 폴더', unknown)).toBe(DELETE_REFUSAL.transfersUnknown)
+    // The rules before it keep their answers; the ones after it are not reached.
+    expect(refusal('', unknown)).toBe(DELETE_REFUSAL.root)
+    expect(refusal('../x', unknown)).toBe(DELETE_REFUSAL.badPath)
+    expect(refusal('a', { ...unknown, migrationBusy: true })).toBe(DELETE_REFUSAL.busy)
+    expect(refusal('a', { ...unknown, restoring: 'a' })).toBe(DELETE_REFUSAL.transfersUnknown)
+    expect(refusal('a', { ...unknown, xdrive: { mounted: false, queued: [], leftover: 2 } })).toBe(DELETE_REFUSAL.transfersUnknown)
+    expect(refusal('a', { ...free, transfersUnknown: false })).toBeNull()
+  })
   it('refuses what an unfinished transfer touches, and only that', () => {
     const up = batch({ direction: 'up', sources: ['C:\\pc\\여행 사진'], target: '사진', status: 'waiting' })
     const down = batch({ direction: 'down', sources: ['문서/2024'], target: 'D:\\받기', status: 'asking' })

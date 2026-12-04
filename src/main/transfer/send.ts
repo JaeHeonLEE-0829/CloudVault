@@ -1,5 +1,5 @@
-// Sending a routed batch: file-list copies, single-file copies and empty folders, each started as an rclone job
-// and followed until it ends.
+// Sending a routed batch: file-list copies and single-file copies, each started as an rclone job and followed until
+// it ends, then the empty folders, each made by one direct call (no job).
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { buildCopy, buildCopyFile, buildMkdir, type RcCommand } from '../rclone/commands'
 import type { JobStatus, RcCaller } from '../rclone/client'
@@ -202,7 +202,9 @@ async function watch(
           : undefined
       if (!error) return 'ok'
       run.error = String(error)
-      // Every further job would meet an error that blocks too.
+      // Every further job would meet an error that blocks too. That holds for a network error as well ('offline'): with
+      // the connection gone each further job would only run into its timeouts before the queue can rest. Should Google
+      // Drive turn out to be in reach, the batch fails with this job's error and [다시 시도] sends what was not tried.
       run.blocker = blockerOf(batch.direction, st.error, stats.lastError)
       return run.blocker ? 'stopped' : 'failed'
     }

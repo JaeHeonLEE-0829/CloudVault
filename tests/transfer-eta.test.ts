@@ -1,10 +1,11 @@
-// Time left of a running batch: what is left of the whole batch over the rate of the last two minutes; first value
-// after 5 s, held 30 s while more than 2 minutes are left, 5 s within 2 minutes.
+// Time left of a running batch: what is left of the whole batch over the rate of the last two minutes (without what
+// the first 3 s sent); first value after 5 s, held 30 s while more than 2 minutes are left, 5 s within 2 minutes.
 import { describe, expect, it } from 'vitest'
 import {
   ETA_HOLD_MS,
   ETA_NEAR_HOLD_MS,
   ETA_NEAR_S,
+  ETA_SKIP_MS,
   ETA_WARMUP_MS,
   ETA_WINDOW_MS,
   newEta,
@@ -24,13 +25,41 @@ function feed(st: EtaState, from: number, to: number, bytesAt: (s: number) => nu
 describe('eta', () => {
   it('uses the values of the design', () => {
     expect([ETA_WINDOW_MS, ETA_WARMUP_MS, ETA_HOLD_MS, ETA_NEAR_S, ETA_NEAR_HOLD_MS]).toEqual([120_000, 5_000, 30_000, 120, 5_000])
+    expect(ETA_SKIP_MS).toBe(3_000)
   })
 
-  it('shows the first value 5 s after sending starts, at the rate so far', () => {
+  it('shows the first value 5 s after sending starts, at the rate since the first 3 seconds', () => {
     const s = newEta()
     expect(nextEta(s, 0, 0, 1000)).toBeNull()
+    expect(nextEta(s, 3_000, 300, 1000)).toBeNull()
     expect(nextEta(s, 4_999, 400, 1000)).toBeNull()
-    expect(nextEta(s, 5_000, 500, 1000)).toBe(5) // 500 B in 5 s -> 100 B/s, 500 B left
+    expect(nextEta(s, 5_000, 500, 1000)).toBe(5) // 200 B in the 2 s after the first 3 s -> 100 B/s, 500 B left
+  })
+
+  it('R8 ETA_SKIP_MS: what the first 3 seconds sent is left out of the rate, so a fast start does not shorten the first values', () => {
+    // As measured (12-04): 4.2 MB in the first second, then a steady 0.2 MB/s; 60 MB to send.
+    const MB = 1_000_000
+    const bytes = (s: number): number => (s === 0 ? 0 : 4.2 * MB + (s - 1) * 0.2 * MB)
+    const seen = feed(newEta(), 0, 40, bytes, 60 * MB)
+    expect(seen.slice(0, 5).every((v) => v === null)).toBe(true)
+    // At 5 s: 5.0 MB done, 55 MB left. Over all 5 s the rate would read 1 MB/s (55 s left); since 3 s it is 0.2 MB/s.
+    expect(seen[5]).toBeCloseTo(275, 3)
+    // And the value 30 s later is the steady rate's too: nothing of the burst is in it.
+    expect(seen[35]).toBeCloseTo((60 * MB - bytes(35)) / (0.2 * MB), 3)
+  })
+
+  it('R8: the rate starts at the first reading at least 3 s after the start; with none before now, nothing is shown yet', () => {
+    const st = newEta()
+    nextEta(st, 0, 0, 10_000)
+    // Readings at 2.9 s and 5 s only: the one at 5 s is the first that counts, and it has no time behind it yet.
+    expect(nextEta(st, 2_900, 290, 10_000)).toBeNull()
+    expect(nextEta(st, 5_000, 500, 10_000)).toBeNull()
+    expect(nextEta(st, 6_000, 600, 10_000)).toBe(94) // 100 B in 1 s, 9_400 B left
+    // A reading at exactly 3 s counts.
+    const exact = newEta()
+    nextEta(exact, 1_000, 0, 10_000)
+    nextEta(exact, 4_000, 300, 10_000)
+    expect(nextEta(exact, 6_000, 500, 10_000)).toBe(95) // since the reading at 4 s (3 s after the start at 1 s): 100 B/s
   })
 
   it('shows nothing during the first 5 seconds of sending, even at a steady rate', () => {
@@ -60,10 +89,29 @@ describe('eta', () => {
     expect(seen[65]).not.toBe(seen[64])
   })
 
+  it('counts what earlier items sent across the pauses between items: the time left neither drops toward 0 nor vanishes there', () => {
+    // Items of 100 bytes at 10 bytes/s, and 3 s between two items in which nothing moves (rclone starts the next job).
+    const bytes = (s: number): number => Math.floor(s / 13) * 100 + Math.min(100, (s % 13) * 10)
+    const planned = 1000
+    const seen = feed(newEta(), 0, 100, bytes, planned)
+    // At 25 s two items are done and the second pause is nearly over: 170 bytes in the 22 s since the reading at 3 s.
+    expect([bytes(3), bytes(25), bytes(26)]).toEqual([30, 200, 200])
+    expect(seen[25]).toBeCloseTo(800 / (170 / 22), 6)
+    for (let s = 5; s <= 100; s++) {
+      expect(seen[s], `at ${s} s`).not.toBeNull()
+      // Never shorter than what is left would take at full speed, less the hold of a shown value (5 s within 2 minutes).
+      expect(seen[s]!, `at ${s} s`).toBeGreaterThanOrEqual((planned - bytes(s)) / 10 - 0.5)
+    }
+    // The end of an item (10 s, 23 s, 36 s ...) leaves the value where the whole batch is, not near 0.
+    expect(seen[23]!).toBeGreaterThan(70)
+    expect(seen[36]!).toBeGreaterThan(60)
+  })
+
   it('holds a value 30 s while more than 2 minutes are left', () => {
     const st = newEta()
     nextEta(st, 0, 0, 60_500)
-    // Shown 600 at t = 5 s (500 B in 5 s, 100 B/s, 60_000 B left).
+    nextEta(st, 3_000, 300, 60_500)
+    // Shown 600 at t = 5 s (200 B in the 2 s since 3 s, 100 B/s, 60_000 B left).
     expect(nextEta(st, 5_000, 500, 60_500)).toBe(600)
     // A new estimate of 500 s (3_500 B done, 50_000 B left, about 100 B/s) 29.999 s later: still 600; at 30 s: 500.
     expect(nextEta(st, 5_000 + 29_999, 3_500, 53_500)).toBe(600)
@@ -73,7 +121,8 @@ describe('eta', () => {
   it('lets a value within 2 minutes change every 5 s', () => {
     const st = newEta()
     nextEta(st, 0, 0, 10_500)
-    // Shown 100 at t = 5 s: 500 B in 5 s, 100 B/s, 10_000 B left.
+    nextEta(st, 3_000, 300, 10_500)
+    // Shown 100 at t = 5 s: 100 B/s, 10_000 B left.
     expect(nextEta(st, 5_000, 500, 10_500)).toBe(100)
     // A new estimate of 80 (8_000 B left at about the same rate) 4.999 s later: still 100.
     expect(nextEta(st, 9_999, 1_000, 9_000)).toBe(100)
@@ -83,11 +132,48 @@ describe('eta', () => {
   it('lets a far value that falls under 2 minutes change after 5 s', () => {
     const st = newEta()
     nextEta(st, 0, 0, 60_500)
+    nextEta(st, 3_000, 300, 60_500)
     // Shown 600 at t = 5 s (60_000 B left at 100 B/s).
     expect(nextEta(st, 5_000, 500, 60_500)).toBe(600)
     expect(nextEta(st, 9_999, 1_000, 60_500)).toBe(600)
     // At 10 s: 1_000 B done, 100 B/s; planned drops so 110 s is left.
     expect(nextEta(st, 10_000, 1_000, 12_000)).toBe(110)
+  })
+
+  /** A state that shows `shown` seconds at t = 5 s: 100 B/s since the reading at 3 s. */
+  function showing(shown: number): EtaState {
+    const st = newEta()
+    const planned = 500 + shown * 100
+    nextEta(st, 0, 0, planned)
+    nextEta(st, 3_000, 300, planned)
+    expect(nextEta(st, 5_000, 500, planned)).toBe(shown)
+    return st
+  }
+
+  it('lets a shown value within 2 minutes change after 5 s also when the new value is far over 2 minutes', () => {
+    const st = showing(100)
+    // The batch turns out bigger (planned grows): the new estimate is 600 s. 4.999 s later still 100, at 5 s it changes.
+    expect(nextEta(st, 9_999, 1_000, 61_000)).toBe(100)
+    expect(nextEta(st, 10_000, 1_000, 61_000)).toBe(600)
+    // From there on the far hold applies: the next change comes 30 s later, not 5.
+    expect(nextEta(st, 15_000, 1_500, 91_500)).toBe(600)
+    expect(nextEta(st, 39_999, 4_000, 94_000)).toBe(600)
+    expect(nextEta(st, 40_000, 4_000, 94_000)).toBe(900)
+  })
+
+  it('exactly 120 seconds counts as within 2 minutes, for the shown value and for the new one', () => {
+    // Shown exactly 120: the short hold.
+    const shown120 = showing(120)
+    expect(nextEta(shown120, 9_999, 1_000, 61_000)).toBe(120)
+    expect(nextEta(shown120, 10_000, 1_000, 61_000)).toBe(600)
+    // Shown 600, new exactly 120: the short hold.
+    const new120 = showing(600)
+    expect(nextEta(new120, 10_000, 1_000, 13_000)).toBe(120)
+    // Shown 121 and new 121: neither is within 2 minutes, so the value stands for 30 s.
+    const far = showing(121)
+    expect(nextEta(far, 10_000, 1_000, 13_200)).toBe(121) // the new estimate is 122
+    expect(nextEta(far, 34_999, 3_500, 15_700)).toBe(121)
+    expect(nextEta(far, 35_000, 3_500, 15_700)).toBe(122)
   })
 
   it('shows nothing once nothing moved for two minutes, and a value as soon as bytes move again', () => {

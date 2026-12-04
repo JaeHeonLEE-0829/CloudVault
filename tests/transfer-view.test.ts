@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import {
   RETRY_HINT,
+  RETRY_OFFLINE_LABEL,
   actionAriaLabel,
+  actionDisabled,
   batchActions,
   batchPercent,
   conflictPreview,
@@ -15,9 +17,11 @@ import {
   navNote,
   parseLimit,
   queueButtons,
+  showsBar,
   showsProgress,
   statusText,
-  statusTone
+  statusTone,
+  topNotices
 } from '../src/renderer/src/screens/transferView'
 import type { TransferBatch, TransferDirection, TransferState, TransferStatus } from '../src/shared/types'
 
@@ -62,6 +66,52 @@ describe('batchPercent', () => {
 
   it('never goes past 100', () => {
     expect(batchPercent(batch({ plannedBytes: 100, doneBytes: 130 }))).toBe(100)
+  })
+
+  it('counts files when there are no bytes to send (only zero-byte files)', () => {
+    const empty = { plannedBytes: 0, doneBytes: 0, plannedFiles: 5, skipped: 1 }
+    expect(batchPercent(batch({ ...empty, doneFiles: 0 }))).toBe(0)
+    expect(batchPercent(batch({ ...empty, doneFiles: 1 }))).toBe(25)
+    expect(batchPercent(batch({ ...empty, doneFiles: 3 }))).toBe(75)
+    expect(batchPercent(batch({ ...empty, doneFiles: 4 }))).toBe(100)
+    // More counted than planned never goes past 100.
+    expect(batchPercent(batch({ ...empty, doneFiles: 9 }))).toBe(100)
+  })
+
+  it('Review Focus 4: a batch with real bytes whose last file is missing or zero-byte and unsent shows at most 99, never 100% 1/2개', () => {
+    // All the bytes went, one of the two files did not: a picked item that is gone, or an empty file that failed.
+    for (const status of ['failed', 'running', 'waiting', 'cancelled', 'asking', 'scanning', 'done'] as const) {
+      const b = batch({ status, scannedAt: 1, plannedFiles: 2, plannedBytes: 1000, doneBytes: 1000, doneFiles: 1, failed: 1 })
+      expect(batchPercent(b), status).toBe(99)
+      expect(`${Math.floor(batchPercent(b))}% ${filesText(b)}`, status).toBe('99% 1/2개')
+    }
+    // The cap is 99, not a rounding: bytes below it are shown as they are.
+    expect(batchPercent(batch({ plannedFiles: 2, plannedBytes: 1000, doneBytes: 400, doneFiles: 1 }))).toBe(40)
+    expect(batchPercent(batch({ plannedFiles: 2, plannedBytes: 1000, doneBytes: 995, doneFiles: 1 }))).toBe(99)
+    // Skipped files are not files to send: 3 picked, 1 skipped, 2 sent is complete.
+    expect(batchPercent(batch({ plannedFiles: 3, skipped: 1, plannedBytes: 1000, doneBytes: 1000, doneFiles: 2 }))).toBe(100)
+    // Zero bytes to send and a file left: the file count, capped the same way.
+    expect(batchPercent(batch({ plannedFiles: 200, plannedBytes: 0, doneFiles: 199 }))).toBe(99)
+  })
+
+  it('a batch that sent every file shows its bytes as before', () => {
+    expect(batchPercent(batch({ status: 'done', plannedFiles: 2, plannedBytes: 1000, doneBytes: 1000, doneFiles: 2 }))).toBe(100)
+    expect(batchPercent(batch({ status: 'done', plannedFiles: 2, plannedBytes: 0, doneFiles: 2 }))).toBe(100)
+  })
+})
+
+describe('showsBar', () => {
+  it('draws the bar and the numbers once the pre-check has fixed them', () => {
+    expect(showsBar(batch({ status: 'scanning' }))).toBe(false)
+    expect(showsBar(batch({ status: 'running', scannedAt: 5, plannedFiles: 3 }))).toBe(true)
+    expect(showsBar(batch({ status: 'done', scannedAt: 5, plannedFiles: 3, doneFiles: 2, skipped: 1 }))).toBe(true)
+    expect(showsBar(batch({ status: 'failed', scannedAt: 5, plannedFiles: 3, failed: 3 }))).toBe(true)
+  })
+
+  it('draws neither for a finished batch whose files were all skipped (no 100% 0/0개)', () => {
+    expect(showsBar(batch({ status: 'done', scannedAt: 5, plannedFiles: 5, skipped: 5 }))).toBe(false)
+    // An empty finished batch keeps its row as before.
+    expect(showsBar(batch({ status: 'done', scannedAt: 5, plannedFiles: 0 }))).toBe(true)
   })
 })
 
@@ -111,8 +161,33 @@ describe('statusText', () => {
     expect(statusText(batch({ status: 'done', plannedFiles: 5, doneFiles: 4, skipped: 1 }))).toBe('완료')
   })
 
-  it('tells a finished batch that only skipped files as skipped', () => {
-    expect(statusText(batch({ status: 'done', plannedFiles: 5, skipped: 5 }))).toBe('건너뜀 (이미 있음)')
+  it('tells a finished batch that only skipped files as skipped, with their count', () => {
+    expect(statusText(batch({ status: 'done', plannedFiles: 5, skipped: 5 }))).toBe('5개 모두 이미 있어 건너뜀')
+    expect(statusText(batch({ status: 'done', plannedFiles: 1, skipped: 1 }))).toBe('1개 모두 이미 있어 건너뜀')
+    expect(statusText(batch({ status: 'done', plannedFiles: 12000, skipped: 12000 }))).toBe('12,000개 모두 이미 있어 건너뜀')
+  })
+
+  it('says the count once when the only reason is the app\'s own "n개 파일을 보내지 못했습니다."', () => {
+    expect(statusText(batch({ status: 'failed', failed: 3, failedNames: ['a', 'b', 'c'], error: '3개 파일을 보내지 못했습니다.' }))).toBe(
+      '실패: 3개 파일을 보내지 못했습니다.'
+    )
+    expect(statusText(batch({ status: 'failed', failed: 1, error: '1개 파일을 보내지 못했습니다.' }))).toBe('실패: 1개 파일을 보내지 못했습니다.')
+    expect(statusText(batch({ status: 'failed', failed: 1500, error: '1500개 파일을 보내지 못했습니다.' }))).toBe(
+      '실패: 1,500개 파일을 보내지 못했습니다.'
+    )
+    // Any other reason keeps the count before it, as before; so does that sentence inside a longer one.
+    expect(statusText(batch({ status: 'failed', failed: 3, error: '보낼 항목을 찾을 수 없습니다: a' }))).toBe('실패 3개: 보낼 항목을 찾을 수 없습니다: a')
+    expect(statusText(batch({ status: 'failed', failed: 3, error: 'x: 3개 파일을 보내지 못했습니다.' }))).toBe(
+      '실패 3개: x: 3개 파일을 보내지 못했습니다.'
+    )
+  })
+
+  it('says at once that a batch being checked or sent is being cancelled', () => {
+    expect(statusText(batch({ status: 'running', stopping: true }))).toBe('취소하는 중…')
+    expect(statusText(batch({ status: 'scanning', stopping: true, checking: { done: 1, total: 4 } }))).toBe('취소하는 중…')
+    // Only while its job is still stopping: once it has ended, the status speaks.
+    expect(statusText(batch({ status: 'cancelled', stopping: true }))).toBe('취소됨')
+    expect(statusText(batch({ status: 'waiting', stopping: true }))).toBe('대기 중')
   })
 
   it('calls an empty finished batch done, not skipped', () => {
@@ -163,6 +238,19 @@ describe('batchActions', () => {
     expect(batchActions(batch({ status: 'failed' }))).toEqual(['retry'])
     expect(batchActions(batch({ status: 'done' }))).toEqual([])
     expect(batchActions(batch({ status: 'cancelled' }))).toEqual([])
+  })
+
+  it('keeps [취소] in its place but switched off while the batch is being cancelled', () => {
+    const stopping = batch({ status: 'running', stopping: true })
+    expect(batchActions(stopping)).toEqual(['cancel'])
+    expect(actionDisabled(stopping, 'cancel', false)).toBe(true)
+    expect(actionDisabled(batch({ status: 'scanning', stopping: true }), 'cancel', false)).toBe(true)
+    expect(actionDisabled(batch({ status: 'running' }), 'cancel', false)).toBe(false)
+    expect(actionDisabled(batch({ status: 'waiting' }), 'cancel', true)).toBe(false)
+    // [맨 앞으로] has nothing to do for the batch that already runs next.
+    expect(actionDisabled(batch({ status: 'waiting' }), 'moveToFront', true)).toBe(true)
+    expect(actionDisabled(batch({ status: 'waiting' }), 'moveToFront', false)).toBe(false)
+    expect(actionDisabled(batch({ status: 'failed' }), 'retry', false)).toBe(false)
   })
 })
 
@@ -308,6 +396,30 @@ describe('laneNotices', () => {
   })
 })
 
+describe('topNotices', () => {
+  it('is nothing for a queue that runs, is paused or waits for a lane', () => {
+    expect(topNotices(state())).toEqual([])
+    expect(topNotices(state({ paused: true, blocked: { up: 'waiting-quota' } }))).toEqual([])
+  })
+
+  it('says that the transfers rest for a lost connection, when it is asked again, and offers to ask now', () => {
+    const at = new Date(2026, 11, 4, 9, 5).getTime()
+    expect(topNotices(state({ offline: { retryAt: at } }))).toEqual([
+      { tone: 'warn', text: '인터넷 연결이 끊겨 전송을 쉬고 있습니다. 09:05에 다시 확인합니다.', action: 'retryOffline' }
+    ])
+    expect(topNotices(state({ offline: { retryAt: new Date(2026, 11, 4, 23, 59).getTime() } }))[0].text).toBe(
+      '인터넷 연결이 끊겨 전송을 쉬고 있습니다. 23:59에 다시 확인합니다.'
+    )
+    expect(RETRY_OFFLINE_LABEL).toBe('지금 다시 확인')
+  })
+
+  it('says that the transfer list file could not be read', () => {
+    expect(topNotices(state({ unreadable: true }))).toEqual([
+      { tone: 'warn', text: '전송 목록 파일(transfers.json)을 읽지 못했습니다. 다른 프로그램이 쓰고 있을 수 있습니다. 앱을 다시 켜 주세요.' }
+    ])
+  })
+})
+
 describe('queueButtons', () => {
   it('offers pause while the queue runs', () => {
     expect(queueButtons(state())).toEqual({ pause: true, resume: false, clear: false })
@@ -325,6 +437,15 @@ describe('queueButtons', () => {
   it('offers clearing once a batch has finished', () => {
     expect(queueButtons(state({ batches: [of('a', 'running'), of('b', 'cancelled')] })).clear).toBe(true)
     expect(queueButtons(state({ batches: [of('a', 'running'), of('b', 'asking')] })).clear).toBe(false)
+  })
+
+  it('offers nothing while the transfer list could not be read: every change would be refused', () => {
+    expect(queueButtons(state({ unreadable: true }))).toEqual({ pause: false, resume: false, clear: false })
+    expect(queueButtons(state({ unreadable: true, paused: true }))).toEqual({ pause: false, resume: false, clear: false })
+  })
+
+  it('a rest for a lost connection changes none of them: its notice has its own button', () => {
+    expect(queueButtons(state({ offline: { retryAt: 1 } }))).toEqual({ pause: true, resume: false, clear: false })
   })
 })
 
@@ -396,6 +517,17 @@ describe('navNote', () => {
 
   it('tells about the daily limit', () => {
     expect(navNote(state({ blocked: { up: 'waiting-quota' } }))).toEqual({ text: '한도 대기', tone: 'warn' })
+  })
+
+  it('tells that the transfers wait for the connection, in the colour of the daily limit', () => {
+    const resting = { offline: { retryAt: 1 } }
+    expect(navNote(state({ ...resting, batches: [of('a', 'waiting')] }))).toEqual({ text: '연결 대기', tone: 'warn' })
+    // Before the daily limit and failed batches, after what needs the user.
+    expect(navNote(state({ ...resting, blocked: { up: 'waiting-quota' }, batches: [of('a', 'failed'), of('b', 'running')] }))).toEqual({
+      text: '연결 대기',
+      tone: 'warn'
+    })
+    expect(navNote(state({ ...resting, batches: [of('a', 'asking')] }))?.text).toBe('답 필요')
   })
 
   it('tells about failed batches', () => {

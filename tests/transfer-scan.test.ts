@@ -980,6 +980,48 @@ describe('content check', () => {
       expect(fs.readdirSync(tmpDir)).toEqual([])
     }, 60000)
 
+    it('C22: on the 5th failed read in a row the cryptcheck job is stopped before the check fails with that read\'s error', async () => {
+      const { dir, tmpDir } = await setupT('t33')
+      let failed = 0
+      let started: { jobid: number } | undefined
+      const stops: unknown[] = []
+      const afterFailures: string[] = []
+      const rc = (async (p: string, params?: Record<string, unknown>) => {
+        if (p === 'job/status' && failed < 5) {
+          failed++
+          throw new Error(`status read ${failed} failed`)
+        }
+        if (failed >= 5) afterFailures.push(p)
+        if (p === 'job/stop') stops.push(params!.jobid)
+        const r = await daemon.rc(p, params)
+        if (p === 'core/command') started = r
+        // The first read that works shows the job still running, as a long comparison would be.
+        if (p === 'job/status' && afterFailures.filter((x) => x === 'job/status').length === 1) return { ...r, finished: false }
+        return r
+      }) as RcCaller
+
+      await expect(cryptcheckChecker(rc, tmpDir, { pollMs: 20 })(dir, 'gcrypt:t33', pair)).rejects.toThrow('status read 5 failed')
+
+      // Looked at, found running, stopped; and it has ended.
+      expect(afterFailures.slice(0, 2)).toEqual(['job/status', 'job/stop'])
+      expect(stops).toEqual([started!.jobid])
+      expect((await daemon.rc<{ finished: boolean }>('job/status', { jobid: started!.jobid })).finished).toBe(true)
+      expect(fs.readdirSync(tmpDir)).toEqual([])
+    }, 60000)
+
+    it('C22: a stop that fails too leaves the original error', async () => {
+      const { dir, tmpDir } = await setupT('t34')
+      let failed = 0
+      // Every status read fails from the first on, and so does job/stop: rclone does not answer for the job at all.
+      const rc = (async (p: string, params?: Record<string, unknown>) => {
+        if (p === 'job/status') throw new Error(`status read ${++failed} failed`)
+        if (p === 'job/stop') throw new Error('stop failed')
+        return daemon.rc(p, params)
+      }) as RcCaller
+
+      await expect(cryptcheckChecker(rc, tmpDir, { pollMs: 20 })(dir, 'gcrypt:t34', pair)).rejects.toThrow('status read 5 failed')
+    }, 60000)
+
     it('a restarted rclone still ends the check at once', async () => {
       const { dir, tmpDir } = await setupT('t32')
       let reads = 0

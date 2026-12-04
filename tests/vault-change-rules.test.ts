@@ -43,6 +43,20 @@ describe('changeRefusal', () => {
     expect(refusal('a', { ...free, migrationBusy: true })).toBe(DELETE_REFUSAL.busy)
   })
 
+  it('refuses a rename, a move and a many-delete with the same sentence while the transfer list could not be read', () => {
+    const unknown: ChangeContext = { ...free, transfersUnknown: true }
+    const text = '전송 목록을 읽지 못해 지금은 할 수 없습니다. 잠시 뒤 다시 해 주세요.'
+    expect(changeRefusal('a', unknown, 'rename')).toBe(text)
+    expect(changeRefusal('a', unknown, 'move')).toBe(text)
+    expect(manyDeleteProblems([{ path: 'x/a' }, { path: 'x/b' }], unknown)).toEqual([
+      { name: 'a', reason: text },
+      { name: 'b', reason: text }
+    ])
+    expect(moveProblems({ items: [{ path: 'x/a', isDir: false }], target: 'y', targetEntries: [], ctx: unknown })).toEqual([{ name: 'a', reason: text }])
+    // The busy rule still comes first, worded for the verb.
+    expect(changeRefusal('a', { ...unknown, verifyRunning: true }, 'move')).toBe('이전이나 검증이 도는 동안에는 옮길 수 없습니다.')
+  })
+
   it('refuses a pending delete on the item, inside it or above it', () => {
     const ctx = { ...free, pendingDeletes: [{ path: '애니/영상' }] }
     for (const p of ['애니/영상', '애니/영상/01.mkv', '애니']) {

@@ -22,6 +22,8 @@ export const TRASH_ERROR = {
 export const RESTORE_REFUSAL = {
   badPath: '보관함 안의 경로가 올바르지 않습니다.',
   busy: '이전이나 검증이 도는 동안에는 되살릴 수 없습니다.',
+  // As DELETE_REFUSAL.transfersUnknown (remove.ts): transfers.json could not be read.
+  transfersUnknown: '전송 목록을 읽지 못해 지금은 할 수 없습니다. 잠시 뒤 다시 해 주세요.',
   transfer: '전송 중인 항목과 겹칩니다. 전송이 끝난 뒤에 되살려 주세요.',
   pendingDelete: '삭제 예정이거나 지우는 중인 항목과 겹칩니다. 끝난 뒤에 되살려 주세요.',
   running: '다른 것을 되살리는 중입니다. 끝난 뒤에 다시 눌러 주세요.'
@@ -168,12 +170,21 @@ export function restoreName(name: string, taken: Iterable<string>): string {
   }
 }
 
-export type RestoreContext = { migrationBusy: boolean; verifyRunning: boolean; batches: TransferBatch[]; pendingDeletes: PendingDelete[]; restoring: boolean }
+export type RestoreContext = {
+  migrationBusy: boolean
+  verifyRunning: boolean
+  batches: TransferBatch[]
+  /** The transfer list could not be read (the queue's 'unreadable' mode): `batches` is empty without meaning it. */
+  transfersUnknown?: boolean
+  pendingDeletes: PendingDelete[]
+  restoring: boolean
+}
 
 /** Why nothing may be restored to `path` now, or null. Checked in the order of RESTORE_REFUSAL. */
 export function restoreRefusal(path: string, ctx: RestoreContext): string | null {
   if (path === '' || !isVaultPath(path)) return RESTORE_REFUSAL.badPath
   if (ctx.migrationBusy || ctx.verifyRunning) return RESTORE_REFUSAL.busy
+  if (ctx.transfersUnknown) return RESTORE_REFUSAL.transfersUnknown
   if (unfinishedVaultPaths(ctx.batches).some((p) => overlaps(path, p))) return RESTORE_REFUSAL.transfer
   if (ctx.pendingDeletes.some((d) => overlaps(path, d.path))) return RESTORE_REFUSAL.pendingDelete
   if (ctx.restoring) return RESTORE_REFUSAL.running

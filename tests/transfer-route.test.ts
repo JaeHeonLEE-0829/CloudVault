@@ -15,7 +15,7 @@ function batch(over: Partial<TransferBatch> = {}): TransferBatch {
 
 function scanOf(files: ScanFile[], over: Partial<ScanResult> = {}): ScanResult {
   const g: ScanGroup = { srcFs: 'C:/s', dstFs: 'v:/d', files, emptyDirs: [] }
-  return { groups: [g], newFiles: [], identical: [], conflicts: [], existing: [], missing: [], totalFiles: files.length, totalBytes: 0, ...over }
+  return { groups: [g], newFiles: [], identical: [], conflicts: [], existing: [], existingDirs: [], missing: [], totalFiles: files.length, totalBytes: 0, ...over }
 }
 
 const noStat = async (): Promise<null> => null
@@ -59,6 +59,44 @@ describe('route', () => {
     const r = await route(b, scan, { others: () => [b, other, elsewhere], stat: noStat })
     expect(r.sends.map((s) => [s.f.rel, s.to, s.overwrite])).toEqual([['a.txt', 'a (3).txt', false]])
     expect(b.keepBothNames).toEqual({ 'a.txt': 'a (3).txt' })
+  })
+
+  it('D16: keepBoth counts a folder on the receiving side as a taken name, by the pairing rule', async () => {
+    const a = file('a.txt')
+    const b = batch({ policy: 'keepBoth' })
+    // A folder named like the first free name, in another letter case, and a file named like the second.
+    const scan = scanOf([a], { conflicts: ['a.txt'], existing: ['a.txt', 'a (3).txt'], existingDirs: ['A (2).TXT'] })
+    const r = await route(b, scan, alone(b))
+    expect(r.sends.map((s) => [s.f.rel, s.to])).toEqual([['a.txt', 'a (4).txt']])
+    expect(b.keepBothNames).toEqual({ 'a.txt': 'a (4).txt' })
+    // Inside a folder: only a folder beside the file counts.
+    const deep = file('sub/x.bin')
+    const b2 = batch({ policy: 'keepBoth' })
+    const scan2 = scanOf([deep], { conflicts: ['sub/x.bin'], existing: ['sub/x.bin'], existingDirs: ['sub', 'x (2).bin', 'sub/x (2).bin'] })
+    const r2 = await route(b2, scan2, alone(b2))
+    expect(r2.sends.map((s) => s.to)).toEqual(['sub/x (3).bin'])
+  })
+
+  it('D17: a recorded keepBoth name counts as sent only when its file has the size and the time (within 2 s) of the file to send', async () => {
+    const a = file('a.txt', 10) // modTime 2020-01-01T00:00:00Z
+    const scan = scanOf([a], { conflicts: ['a.txt'], existing: ['a.txt', 'a (2).txt'] })
+    const routed = async (ModTime?: string) => {
+      const b = batch({ policy: 'keepBoth', keepBothNames: { 'a.txt': 'a (2).txt' } })
+      const r = await route(b, scan, { others: () => [b], stat: async () => ({ Size: 10, IsDir: false, ...(ModTime === undefined ? {} : { ModTime }) }) })
+      return { sends: r.sends.length, unsent: r.unsent.map((f) => f.rel), names: b.keepBothNames }
+    }
+    const sent = { sends: 0, unsent: [], names: { 'a.txt': 'a (2).txt' } }
+    const notOurs = { sends: 0, unsent: ['a.txt'], names: { 'a.txt': 'a (2).txt' } }
+    expect(await routed('2020-01-01T00:00:00Z')).toEqual(sent)
+    // 2 s either way is the same time (FAT keeps even seconds); more is another file of the same size.
+    expect(await routed('2020-01-01T00:00:02Z')).toEqual(sent)
+    expect(await routed('2019-12-31T23:59:58.000Z')).toEqual(sent)
+    expect(await routed('2020-01-01T00:00:02.001Z')).toEqual(notOurs)
+    expect(await routed('2021-06-01T00:00:00Z')).toEqual(notOurs)
+    // A receiving side that gives no time (or one that does not read as a time) is judged by the size alone, as before.
+    expect(await routed(undefined)).toEqual(sent)
+    expect(await routed('')).toEqual(sent)
+    expect(await routed('not a time')).toEqual(sent)
   })
 
   it('a recorded keepBoth name holding a file of the same size counts as sent (not in sends)', async () => {

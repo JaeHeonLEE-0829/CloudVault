@@ -257,6 +257,11 @@ export type TransferBatch = {
    */
   current?: { name: string; percent: number }[]
   currentMore?: number
+  /**
+   * Never saved: the user pressed [취소] on this batch while it was being checked or sent, and its job has not stopped
+   * yet. The batch ends as 'cancelled' once it has.
+   */
+  stopping?: true
   error?: string
   createdAt: number
   startedAt?: number
@@ -276,6 +281,16 @@ export type TransferState = {
   limits: { uploadMBps?: number; downloadMBps?: number }
   /** Whether `limits` apply; missing = on. Off keeps the numbers. */
   limitsOn?: boolean
+  /**
+   * Never saved: Google Drive could not be reached, so no batch starts until it can be again. `retryAt` (epoch ms) is
+   * when the app asks next.
+   */
+  offline?: { retryAt: number }
+  /**
+   * Never saved: transfers.json is there but could not be read. The list is shown empty, nothing is written to the
+   * file, and every change of the queue is refused until a later read succeeds.
+   */
+  unreadable?: true
 }
 
 /**
@@ -492,6 +507,8 @@ export type Api = {
   'transfer:clearFinished': [void, TransferState]
   'transfer:pause': [void, TransferState]
   'transfer:resume': [void, TransferState]
+  /** [지금 다시 확인] while the transfers rest for a lost internet connection: asks Google Drive at once. */
+  'transfer:retryOffline': [void, TransferState]
   /** MB/s per direction; a missing, zero or negative value means no limit. */
   'transfer:setLimits': [{ uploadMBps?: number | null; downloadMBps?: number | null; on?: boolean }, TransferState]
   'xdrive:get': [void, XDriveState]

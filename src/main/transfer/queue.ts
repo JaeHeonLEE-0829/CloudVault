@@ -9,7 +9,10 @@
 // again and what they sent before still counts as sent. The user can cancel, retry, reorder and pause; an
 // expired Google sign-in or the daily upload limit makes lanes wait (blocks.ts), and a batch whose run was cut off
 // because rclone went away (its job is gone, or another rclone process answers after the run's error) runs again by
-// itself; the MAX_LOST_RUNS-th such run in a row fails it.
+// itself; the MAX_LOST_RUNS-th such run in a row fails it. A run that ends with a network error while Google Drive
+// can not be reached does not fail its batch: the batch waits again and no batch starts until Google Drive answers
+// (offline.ts). A state file that is there but can not be read is never written over: the queue then shows an empty
+// list, refuses every change and reads the file again now and then ('unreadable').
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { rmSync } from 'node:fs'
@@ -20,12 +23,22 @@ import { FULL_MESSAGE, LaneBlocks, blockerOf } from './blocks'
 import { applyBwLimit, effectiveLimits } from './bwlimit'
 import { failedCount, notSending, plan, type Run } from './counting'
 import { formBatches } from './batches'
+import { shownError } from './errorText'
+import { OfflineRest, type Reach } from './offline'
 import { route, statItem, type Routed } from './route'
 import { scanBatch, type ContentChecker, type ScanResult } from './scan'
 import { sendRouted } from './send'
 import { clearOwnTempFiles } from './tempfiles'
 import { Waits } from './waits'
-import { clearFinished, loadTransferState, moveToFront, nextWaiting, resetInterrupted, saveTransferState } from './state'
+import {
+  clearFinished,
+  emptyTransferState,
+  loadTransferState,
+  moveToFront,
+  nextWaiting,
+  resetInterrupted,
+  saveTransferState
+} from './state'
 import type { ConflictPolicy, TransferBatch, TransferDirection, TransferState } from '../../shared/types'
 
 export type TransferDeps = {
@@ -53,10 +66,31 @@ export type TransferDeps = {
    * whether rclone answers (default 2 seconds).
    */
   rcloneWaitMs?: number
+  /**
+   * Whether Google Drive can be reached, asked once when a run ended with a network error and then by the rest's clock
+   * (offline.ts; an answer later than 15 s counts as 'no'). Without it a network error is the batch's own failure, as
+   * any other error.
+   */
+  reachable?: () => Promise<Reach>
+  /** How long the queue rests before it asks again (default 1 minute), and from the 6th rest in a row (default 5 minutes). */
+  offlineWaitMs?: number
+  offlineLongWaitMs?: number
+  /** How often a state file that could not be read is read again (default 30 seconds). */
+  rereadMs?: number
+  /**
+   * The state file was read after all: the queue is as after any start. The saved speed limit, which was not applied
+   * while the file could not be read, is to be applied now.
+   */
+  onReadable?: () => void
 }
+
+/** What every change of the queue is refused with while transfers.json could not be read. */
+export const STATE_UNREADABLE = '전송 목록 파일을 읽지 못해 받을 수 없습니다. 앱을 다시 켜 주세요.'
 
 /** Progress numbers are saved at most this often; status changes are saved at once. */
 const PROGRESS_SAVE_MS = 5000
+/** How often a state file that could not be read is read again. */
+const REREAD_MS = 30_000
 /** As the migration queue: the daily limit is tried again every hour until it has passed. */
 const QUOTA_WAIT_MS = 60 * 60 * 1000
 /**
@@ -100,6 +134,14 @@ export class TransferQueue extends EventEmitter {
   private lostRuns = new Map<string, number>()
   /** The lane blocks and the timer that lifts the daily-limit wait. */
   private blocks: LaneBlocks
+  /** The rest while Google Drive can not be reached, and its clock. Kept in memory only. */
+  private rest: OfflineRest
+  /**
+   * The state file is there but could not be read: `state` is an empty list that is never saved, and every change is
+   * refused, until a later read works (reread()).
+   */
+  private unread = false
+  private rereadTimer?: ReturnType<typeof setTimeout>
   /** When the state file was last written. */
   private savedAt = 0
   /** Every call asks for the current caller: the daemon can be started again. */
@@ -107,7 +149,8 @@ export class TransferQueue extends EventEmitter {
 
   constructor(private deps: TransferDeps) {
     super()
-    this.state = loadTransferState(deps.statePath)
+    // One read here: the screens ask for the state before start(), which reads again with its tries.
+    this.state = this.loaded({ tries: 1 })
     this.blocks = new LaneBlocks({
       state: () => this.state,
       quotaWaitMs: deps.quotaWaitMs ?? QUOTA_WAIT_MS,
@@ -121,20 +164,48 @@ export class TransferQueue extends EventEmitter {
       },
       interrupt: () => this.waits.interrupt()
     })
+    this.rest = new OfflineRest({
+      // Without a way to ask, nothing ever rests (run() does not ask either).
+      reachable: () => (deps.reachable ? deps.reachable() : Promise.resolve<Reach>('yes')),
+      waitMs: deps.offlineWaitMs,
+      longWaitMs: deps.offlineLongWaitMs,
+      onChange: () => this.show(),
+      onReachable: (r) => this.reachableAgain(r)
+    })
+  }
+
+  /** Whether transfers.json is there but could not be read: nothing can be queued or changed until it reads. */
+  get unreadable(): boolean {
+    return this.unread
   }
 
   start(): void {
     if (this.lanes.length) return
     this.stopping = false
-    this.state = resetInterrupted(loadTransferState(this.deps.statePath))
+    this.state = resetInterrupted(this.loaded())
     clearOwnTempFiles(this.deps.tmpDir)
-    try {
-      this.changed()
-    } catch {
-      /* antivirus or the indexer holding the file: the next status change saves it, and the lanes start anyway */
+    if (this.unread) {
+      // Nothing is written: the file holds the real list. It is read again every rereadMs.
+      this.log('전송 목록 파일을 읽지 못함: 전송을 받지 않고 다시 읽기를 기다립니다')
+      this.show()
+      this.armReread()
+    } else {
+      try {
+        this.changed()
+      } catch {
+        /* antivirus or the indexer holding the file: the next status change saves it, and the lanes start anyway */
+      }
     }
     this.blocks.arm()
     this.lanes = DIRECTIONS.map((dir) => this.lane(dir))
+  }
+
+  /**
+   * [지금 다시 확인] while the queue rests for a lost connection: Google Drive is asked at once. When it answers the
+   * waiting batches run; when not, the rest goes on with a new time. Nothing while the queue does not rest.
+   */
+  retryOfflineNow(): void {
+    void this.rest.retry()
   }
 
   enqueueUpload(localPaths: string[], vaultFolder: string): TransferBatch[] {
@@ -156,6 +227,7 @@ export class TransferQueue extends EventEmitter {
    * three choices (it comes over IPC), changes nothing.
    */
   answer(id: string, policy: ConflictPolicy): void {
+    this.refuseUnread()
     const batch = this.state.batches.find((b) => b.id === id)
     if (batch?.status !== 'asking' || !POLICIES.includes(policy)) return
     batch.policy = policy
@@ -170,9 +242,11 @@ export class TransferQueue extends EventEmitter {
 
   /**
    * [취소]. A waiting batch leaves the list. A batch that asks ends as cancelled at once; one that runs ends as
-   * cancelled once its job has stopped, with the numbers of what it sent. Nothing it sent is removed.
+   * cancelled once its job has stopped, with the numbers of what it sent. Until then it is marked `stopping`, which
+   * the screens show at once (stopping a job can take seconds) and which is never saved. Nothing it sent is removed.
    */
   cancel(id: string): void {
+    this.refuseUnread()
     const batch = this.state.batches.find((b) => b.id === id)
     if (!batch) return
     switch (batch.status) {
@@ -186,8 +260,10 @@ export class TransferQueue extends EventEmitter {
         break
       case 'scanning':
       case 'running':
+        batch.stopping = true
         this.cancelling.add(id)
         this.waits.interrupt()
+        this.show()
     }
   }
 
@@ -198,6 +274,7 @@ export class TransferQueue extends EventEmitter {
    * numbers start from zero; the next run counts what earlier runs sent as sent, and sends only the rest.
    */
   retry(id: string): void {
+    this.refuseUnread()
     const batch = this.state.batches.find((b) => b.id === id)
     if (batch?.status !== 'failed') return
     if (batch.policy === 'replace') {
@@ -215,6 +292,7 @@ export class TransferQueue extends EventEmitter {
 
   /** [맨 앞으로]: a waiting batch runs next in its lane. The order is saved, so it holds after a restart. */
   moveToFront(id: string): void {
+    this.refuseUnread()
     const state = moveToFront(this.state, id)
     if (state === this.state) return
     this.state = state
@@ -223,22 +301,29 @@ export class TransferQueue extends EventEmitter {
 
   /** [끝난 항목 지우기]: done, failed and cancelled batches leave the list. Their files stay where they are. */
   clearFinished(): void {
+    this.refuseUnread()
     const state = clearFinished(this.state)
     if (state.batches.length === this.state.batches.length) return
     this.state = state
     this.changed()
   }
 
-  /** [일시정지]: both lanes stop. Running batches stop their jobs and wait again. */
+  /**
+   * [일시정지]: both lanes stop. Running batches stop their jobs and wait again. A rest for a lost connection ends:
+   * the pause is what holds the queue now, and after [계속] the batches simply try.
+   */
   pause(): void {
+    this.refuseUnread()
     if (this.state.paused) return
     this.state.paused = true
+    this.rest.end()
     this.waits.interrupt()
     this.changed()
   }
 
   /** [계속]: lifts the pause and every lane block (sign-in, daily limit), and tries again at once. */
   resume(): void {
+    this.refuseUnread()
     this.state.paused = false
     this.state.blocked = {}
     delete this.state.quotaRetryAt
@@ -249,6 +334,8 @@ export class TransferQueue extends EventEmitter {
 
   /** The Google sign-in works again: the lanes that waited for it go on. A pause or the daily limit stays. */
   loginRestored(): void {
+    // Nothing waits for a sign-in in a list that could not be read (and nothing may be saved).
+    if (this.unread) return
     const { blocked } = this.state
     if (blocked.up !== 'needs-login' && blocked.down !== 'needs-login') return
     for (const dir of DIRECTIONS) if (blocked[dir] === 'needs-login') delete blocked[dir]
@@ -263,6 +350,7 @@ export class TransferQueue extends EventEmitter {
    * undefined); `on: false` keeps them but applies none, and `{ on: true }` alone applies the kept ones again.
    */
   async setLimits(l: { uploadMBps?: number | null; downloadMBps?: number | null; on?: boolean }): Promise<void> {
+    this.refuseUnread()
     const limiting = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0
     if ('uploadMBps' in l || 'downloadMBps' in l) {
       const limits: TransferState['limits'] = {}
@@ -284,6 +372,9 @@ export class TransferQueue extends EventEmitter {
   async stop(): Promise<void> {
     this.stopping = true
     this.blocks.clear()
+    this.rest.end()
+    clearTimeout(this.rereadTimer)
+    this.rereadTimer = undefined
     this.wakeLanes()
     this.waits.interrupt()
     await Promise.all(this.lanes)
@@ -303,6 +394,7 @@ export class TransferQueue extends EventEmitter {
    * so nothing of the call runs and trying again can not queue it twice.
    */
   private enqueue(direction: TransferDirection, sources: string[], target: string, nameOf: (p: string) => string): TransferBatch[] {
+    this.refuseUnread()
     const batches = formBatches(direction, sources, target, nameOf, Date.now(), randomUUID)
     this.state.batches.push(...batches)
     this.changed(() => {
@@ -319,6 +411,102 @@ export class TransferQueue extends EventEmitter {
     for (const wake of [...this.idle]) wake()
   }
 
+  /** Every change of the queue is refused while the state file could not be read: nothing is changed in memory alone. */
+  private refuseUnread(): void {
+    if (this.unread) throw new Error(STATE_UNREADABLE)
+  }
+
+  /**
+   * Reads the state file. Sets `unread` and gives the state to go on with: the saved one, or, when the file is there
+   * but can not be read, an empty list marked unreadable.
+   */
+  private loaded(o?: { tries?: number }): TransferState {
+    const r = loadTransferState(this.deps.statePath, o)
+    this.unread = 'unreadable' in r
+    return 'state' in r ? r.state : { ...emptyTransferState(), unreadable: true }
+  }
+
+  private armReread(): void {
+    clearTimeout(this.rereadTimer)
+    this.rereadTimer = setTimeout(() => this.reread(), this.deps.rereadMs ?? REREAD_MS)
+  }
+
+  /**
+   * The unreadable state file is read once more. When it reads, the queue goes on as after any start: the batches are
+   * back, the waiting ones run, and the saved speed limit is applied (onReadable).
+   */
+  private reread(): void {
+    this.rereadTimer = undefined
+    if (this.stopping || !this.unread) return
+    const state = this.loaded({ tries: 1 })
+    if (this.unread) return this.armReread()
+    this.state = resetInterrupted(state)
+    this.log('전송 목록 파일을 다시 읽음: 전송을 이어 갑니다')
+    try {
+      this.changed()
+    } catch {
+      // The next status change saves it; the screens are told now all the same.
+      this.show()
+    }
+    this.blocks.arm()
+    this.wakeLanes()
+    try {
+      this.deps.onReadable?.()
+    } catch {
+      /* the limit is applied again whenever rclone starts */
+    }
+  }
+
+  /** What is kept in memory only, written into the state the screens get (saveTransferState leaves it out). */
+  private mirror(): void {
+    const retryAt = this.rest.retryAt
+    if (retryAt === undefined) delete this.state.offline
+    else this.state.offline = { retryAt }
+    if (this.unread) this.state.unreadable = true
+    else delete this.state.unreadable
+  }
+
+  /** Shows the state without saving it: for what is never saved. Nothing may throw out of here. */
+  private show(): void {
+    this.mirror()
+    try {
+      this.emit('update', this.state)
+    } catch {
+      /* a listener's failure is not the queue's */
+    }
+  }
+
+  /**
+   * A question of the rest was answered otherwise than 'no' (the rest has ended): the waiting batches run. An answer
+   * that says the sign-in has expired blocks the lanes for it, as the same error from a batch would.
+   */
+  private reachableAgain(r: Exclude<Reach, 'no'>): void {
+    if (this.stopping) return
+    this.log('인터넷 연결이 돌아옴: 전송을 이어 갑니다')
+    if (r !== 'yes' && blockerOf('up', r.other) === 'login') {
+      this.blocks.block('login')
+      try {
+        this.changed()
+        return
+      } catch {
+        /* the next status change saves it; shown below */
+      }
+    }
+    this.wakeLanes()
+    this.show()
+  }
+
+  /**
+   * Google Drive could not be reached after a run's network error: the queue rests, unless a pause or an expired
+   * sign-in already holds it (those win, and the batches simply wait).
+   */
+  private beginRest(): void {
+    const { blocked } = this.state
+    if (this.state.paused || blocked.up === 'needs-login' || blocked.down === 'needs-login') return
+    if (!this.rest.resting) this.log('인터넷 연결이 끊김: 전송을 쉽니다')
+    this.rest.begin()
+  }
+
   /**
    * Whether the run of `batch` has to end now: the app closes, the user cancelled the batch or paused the queue,
    * or the batch's lane is blocked.
@@ -332,13 +520,17 @@ export class TransferQueue extends EventEmitter {
    * when the save fails, before the error goes on (nothing has been shown of the change then).
    */
   private changed(undoUnsaved?: () => void): void {
-    try {
-      saveTransferState(this.deps.statePath, this.state)
-    } catch (e) {
-      undoUnsaved?.()
-      throw e
+    this.mirror()
+    // A state file that could not be read is never written over: only the screens are told.
+    if (!this.unread) {
+      try {
+        saveTransferState(this.deps.statePath, this.state)
+      } catch (e) {
+        undoUnsaved?.()
+        throw e
+      }
+      this.savedAt = Date.now()
     }
-    this.savedAt = Date.now()
     this.emit('update', this.state)
   }
 
@@ -347,8 +539,9 @@ export class TransferQueue extends EventEmitter {
    * holding the file) nor a failing listener stops a transfer; the next save writes the same numbers.
    */
   private progressed(): void {
+    this.mirror()
     try {
-      if (Date.now() - this.savedAt >= PROGRESS_SAVE_MS) {
+      if (!this.unread && Date.now() - this.savedAt >= PROGRESS_SAVE_MS) {
         saveTransferState(this.deps.statePath, this.state)
         this.savedAt = Date.now()
       }
@@ -373,7 +566,10 @@ export class TransferQueue extends EventEmitter {
 
   private async lane(dir: TransferDirection): Promise<void> {
     while (!this.stopping) {
-      const batch = this.state.paused || this.state.blocked[dir] ? undefined : nextWaiting(this.state, dir)
+      // While the queue rests for a lost connection no batch starts, in either lane. One that already runs in the
+      // other lane is not cut: if the connection is gone for it too, it comes here by its own error.
+      const held = this.state.paused || !!this.state.blocked[dir] || this.rest.resting
+      const batch = held ? undefined : nextWaiting(this.state, dir)
       if (batch) {
         try {
           await this.run(batch)
@@ -381,6 +577,7 @@ export class TransferQueue extends EventEmitter {
           this.runFailed(batch, e)
         } finally {
           this.cancelling.delete(batch.id)
+          delete batch.stopping
         }
       } else
         await new Promise<void>((resolve) => {
@@ -403,12 +600,13 @@ export class TransferQueue extends EventEmitter {
       // Its run ended otherwise than by rclone going away: after [다시 시작], a loss counts from 1 again.
       this.lostRuns.delete(batch.id)
       batch.status = 'failed'
-      batch.error = errorText(e)
+      batch.error = shownError(errorText(e))
       batch.failed = failedCount(batch)
       batch.speed = 0
       batch.eta = null
       batch.finishedAt = Date.now()
       delete batch.checking
+      delete batch.stopping
       notSending(batch)
       try {
         this.changed()
@@ -485,6 +683,7 @@ export class TransferQueue extends EventEmitter {
       transfers: 0,
       sendBytes: 0,
       countedBytes: 0,
+      heldBytes: 0,
       failedNames: new Set(),
       listFiles: []
     }
@@ -522,7 +721,10 @@ export class TransferQueue extends EventEmitter {
           // Nothing of the batch is sent until the user answers (answer()).
           ask = scan.conflicts
         } else {
-          const routed = await route(batch, scan, { others: () => this.state.batches, stat: (fs, remote) => statItem(this.rc, fs, remote) })
+          const routed = await route(batch, scan, {
+            others: () => this.state.batches,
+            stat: (fs, remote) => statItem(this.rc, fs, remote)
+          })
           await this.send(batch, scan, run, routed)
           // Everything else has been sent; what the answer does not cover is asked about now.
           ask = routed.ask.map((f) => f.rel)
@@ -575,8 +777,32 @@ export class TransferQueue extends EventEmitter {
     this.lostRuns.delete(batch.id)
     // The next run sends what this one did not.
     if (run.cut) return this.requeue(batch)
+    if (run.blocker === 'offline') {
+      // A network error, and the same rclone still answers: is it the connection, or this batch? Google Drive is asked
+      // once. While the queue already rests it is not asked again: the rest's own clock does that.
+      const reach: Reach = this.rest.resting ? 'no' : this.deps.reachable ? await this.rest.ask() : 'yes'
+      // [취소] pressed during the question stands; the app quitting leaves the batch as it was, as on any stop.
+      if (this.cancelling.has(batch.id)) return this.cancelled(batch, run)
+      if (this.stopping) return
+      if (reach === 'no') {
+        // Not the batch's failure: it waits again, and nothing starts until Google Drive answers. The batch is put back
+        // first, so that no update shows a resting queue with this batch still running; the rest begins even when that
+        // could not be saved.
+        try {
+          return this.requeue(batch)
+        } finally {
+          this.beginRest()
+        }
+      }
+      // Google Drive answers: the error is the batch's own, and it fails with it below. Another failure of the question
+      // (an expired sign-in) is handled by its own rule.
+      const other = reach === 'yes' ? undefined : blockerOf(batch.direction, reach.other)
+      run.blocker = other === 'offline' ? undefined : other
+    }
     if (run.blocker === 'login' || run.blocker === 'quota') {
       this.blocks.block(run.blocker)
+      // An expired sign-in holds both lanes by itself: a rest for the connection ends (its clock stops).
+      if (run.blocker === 'login') this.rest.end()
       return this.requeue(batch)
     }
     if (run.blocker === 'full') run.error = FULL_MESSAGE
@@ -590,7 +816,7 @@ export class TransferQueue extends EventEmitter {
 
   /**
    * The pre-check, with the batch's own vault folder strings when there are any (a failure to get them fails nothing).
-   * Its content comparison stops once `shouldStop` holds.
+   * Once `shouldStop` holds it starts no further group of picked items, and its content comparison stops.
    */
   private async preCheck(
     batch: TransferBatch,
@@ -621,8 +847,14 @@ export class TransferQueue extends EventEmitter {
     batch.failed = failedCount(batch)
     batch.failedNames = [...run.failedNames]
     if (batch.failed && !run.error) run.error = `${batch.failed}개 파일을 보내지 못했습니다.`
-    if (run.error) batch.error = run.error
+    // rclone's text is kept without the long-path head and the app's own connection-string piece (errorText.ts).
+    if (run.error) batch.error = shownError(run.error)
     batch.finishedAt = Date.now()
+    // A batch that got through while the queue rests shows that Google Drive is reachable: the rest is over.
+    if (!run.error && this.rest.end()) {
+      this.log('인터넷 연결이 돌아옴: 전송을 이어 갑니다')
+      this.wakeLanes()
+    }
     this.settle(batch, run.error ? 'failed' : 'done')
   }
 
@@ -640,6 +872,7 @@ export class TransferQueue extends EventEmitter {
     batch.speed = 0
     batch.eta = null
     delete batch.checking
+    delete batch.stopping
     notSending(batch)
     this.changed()
   }
@@ -653,6 +886,7 @@ export class TransferQueue extends EventEmitter {
     batch.speed = 0
     batch.eta = null
     delete batch.checking
+    delete batch.stopping
     notSending(batch)
     try {
       this.changed()

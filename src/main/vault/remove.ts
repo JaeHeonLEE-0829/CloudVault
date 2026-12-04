@@ -11,6 +11,9 @@ export const DELETE_REFUSAL = {
   badPath: '보관함 안의 경로가 올바르지 않습니다.',
   root: '보관함 맨 위 전체는 지울 수 없습니다.',
   busy: '이전이나 검증이 도는 동안에는 지울 수 없습니다.',
+  // transfers.json could not be read: a batch that is not shown may be waiting on any path. The same words for a
+  // delete, a rename and a move (changeRules.ts finds nothing in them to reword).
+  transfersUnknown: '전송 목록을 읽지 못해 지금은 할 수 없습니다. 잠시 뒤 다시 해 주세요.',
   transfer: '전송 중인 항목과 겹칩니다. 전송이 끝난 뒤에 지워 주세요.',
   restoring: '되살리는 중인 항목과 겹칩니다. 끝난 뒤에 지워 주세요.',
   xdrive: 'X: 드라이브에서 올리는 중인 파일이 있습니다. 다 올라간 뒤에 지워 주세요.',
@@ -81,6 +84,8 @@ export type DeleteContext = {
   migrationBusy: boolean
   verifyRunning: boolean
   batches: TransferBatch[]
+  /** The transfer list could not be read (the queue's 'unreadable' mode): `batches` is empty without meaning it. */
+  transfersUnknown?: boolean
   /** `queued`: vault paths in the drive's upload queue. `leftover`: files a previous run left unsent (known only while not mounted). */
   xdrive: { mounted: boolean; queued: string[]; leftover: number }
   /** The vault path a restore from the Drive trash is writing to, or null (none runs). */
@@ -109,6 +114,7 @@ export function refusalReason(path: string, ctx: DeleteContext): RefusalReason |
   if (path === '') return 'root'
   if (!isVaultPath(path)) return 'badPath'
   if (ctx.migrationBusy || ctx.verifyRunning) return 'busy'
+  if (ctx.transfersUnknown) return 'transfersUnknown'
   if (unfinishedVaultPaths(ctx.batches).some((p) => overlaps(path, p))) return 'transfer'
   if (ctx.restoring != null && overlaps(path, ctx.restoring)) return 'restoring'
   if (ctx.xdrive.mounted) {

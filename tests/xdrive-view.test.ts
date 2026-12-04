@@ -8,6 +8,7 @@ import {
   leftoverText,
   showsXDrive,
   xdriveFileStatus,
+  xdriveLoadFailed,
   xdriveRecentText,
   xdriveSummary,
   xdriveWarnings
@@ -79,13 +80,21 @@ describe('interruptedText', () => {
 
   it('names the interrupted files, five at most', () => {
     expect(interruptedText([])).toBeNull()
+    // It ends by saying that the files set aside keep using C: until the list is cleared.
     expect(interruptedText([{ path: '애니/영상09.mkv', size: 1, at }])).toBe(
-      '복사가 끊겨 올리지 않은 파일 1개: 애니/영상09.mkv (12-02 09:57) — 탐색기에서 다시 넣어 주세요.'
+      '복사가 끊겨 올리지 않은 파일 1개: 애니/영상09.mkv (12-02 09:57) — 탐색기에서 다시 넣어 주세요. 따로 옮겨 둔 파일은 [목록 지우기] 를 누를 때까지 C: 공간을 차지합니다.'
     )
     const seven = Array.from({ length: 7 }, (_, i) => ({ path: `f${i}`, size: 1, at: at + i * 60_000 }))
     expect(interruptedText(seven)).toBe(
-      '복사가 끊겨 올리지 않은 파일 7개: f0 (12-02 09:57), f1 (12-02 09:58), f2 (12-02 09:59), f3 (12-02 10:00), f4 (12-02 10:01) 외 2개 — 탐색기에서 다시 넣어 주세요.'
+      '복사가 끊겨 올리지 않은 파일 7개: f0 (12-02 09:57), f1 (12-02 09:58), f2 (12-02 09:59), f3 (12-02 10:00), f4 (12-02 10:01) 외 2개 — 탐색기에서 다시 넣어 주세요. 따로 옮겨 둔 파일은 [목록 지우기] 를 누를 때까지 C: 공간을 차지합니다.'
     )
+  })
+})
+
+describe('xdriveLoadFailed', () => {
+  it('says that the drive\'s state could not be read, with the drive letter and the reason', () => {
+    expect(xdriveLoadFailed('X:', 'rclone 이 응답하지 않습니다')).toBe('X: 드라이브 상태를 읽지 못했습니다: rclone 이 응답하지 않습니다')
+    expect(xdriveLoadFailed('Y:', '알 수 없는 오류가 발생했습니다.')).toBe('Y: 드라이브 상태를 읽지 못했습니다: 알 수 없는 오류가 발생했습니다.')
   })
 })
 

@@ -61,7 +61,25 @@ export function newlyNeedsLogin(before: TransferState['blocked'], now: TransferS
   return (['up', 'down'] as const).some((d) => now?.[d] === 'needs-login' && before?.[d] !== 'needs-login')
 }
 
-/** Whether the PC must not go to sleep: a batch is being checked or sent (hours, for a big upload). */
+/** The notification when the transfers start to rest because Google Drive can not be reached. */
+export function offlineNotice(): { title: string; body: string } {
+  return { title: '인터넷 연결이 끊겨 전송을 쉬고 있습니다.', body: '연결되면 이어서 보냅니다.' }
+}
+
+/**
+ * Whether a rest for a lost connection has begun: `now` rests and the previous update (`before`) did not. One rest is
+ * told once however often it asks again; a rest that was lifted and begins again is told again.
+ */
+export function newlyOffline(before: boolean, now: TransferState): boolean {
+  return !before && now.offline !== undefined
+}
+
+/**
+ * Whether the PC must not go to sleep: a batch is being checked or sent (hours, for a big upload), or the queue rests
+ * for a lost connection with a batch waiting (asleep, it could not go on when the connection is back). A batch that
+ * waits for anything else (a pause, the daily limit) does not keep the PC awake.
+ */
 export function needsAwake(s: TransferState): boolean {
-  return s.batches.some((b) => b.status === 'scanning' || b.status === 'running')
+  if (s.batches.some((b) => b.status === 'scanning' || b.status === 'running')) return true
+  return s.offline !== undefined && s.batches.some((b) => b.status === 'waiting')
 }

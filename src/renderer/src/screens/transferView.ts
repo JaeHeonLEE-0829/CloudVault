@@ -21,15 +21,27 @@ export const RETRY_HINT = '다시 시도해도 같은 파일이 남으면 그 �
 const CONFLICT_NAMES = 10
 const FAILED_NAMES = 5
 
-/** Sent share of the planned bytes, 0..100. A batch with nothing to send is complete. */
+/** The files the batch has to send: what it picked, less what it skipped. */
+function filesToSend(b: TransferBatch): number {
+  return Math.max(0, b.plannedFiles - b.skipped)
+}
+
+/**
+ * How far the batch is, 0..100: the sent share of the planned bytes, or of the files to send when there are no bytes
+ * to send (only empty files). A batch with nothing to send is complete. A batch that still has a file to send never
+ * shows more than 99, whatever its status: its bytes can all be there while a file is not (a picked item that is
+ * gone, an empty file that failed).
+ */
 export function batchPercent(b: TransferBatch): number {
-  if (b.plannedBytes <= 0) return 100
-  return Math.min(100, Math.max(0, (b.doneBytes / b.plannedBytes) * 100))
+  const toSend = filesToSend(b)
+  const share = b.plannedBytes > 0 ? b.doneBytes / b.plannedBytes : toSend > 0 ? b.doneFiles / toSend : 1
+  const percent = Math.min(100, Math.max(0, share * 100))
+  return b.doneFiles < toSend ? Math.min(percent, 99) : percent
 }
 
 /** '120/193개': files sent / files the batch has to send (what it picked, less what it skipped). */
 export function filesText(b: TransferBatch): string {
-  return `${formatCount(b.doneFiles)}/${formatCount(Math.max(0, b.plannedFiles - b.skipped))}개`
+  return `${formatCount(b.doneFiles)}/${formatCount(filesToSend(b))}개`
 }
 
 /** The numbers mean something once the first pre-check has fixed them. */
@@ -42,7 +54,20 @@ function allSkipped(b: TransferBatch): boolean {
   return b.plannedFiles > 0 && b.skipped === b.plannedFiles
 }
 
+/**
+ * Whether the row draws its progress bar, percentage and file count: once the pre-check has fixed the numbers, but not
+ * for a finished batch that skipped every file (its status line says so; '100% 0/0개' would say nothing).
+ */
+export function showsBar(b: TransferBatch): boolean {
+  return showsProgress(b) && !(b.status === 'done' && allSkipped(b))
+}
+
+/** The reason the queue itself gives a batch whose files did not all arrive and that has no other reason. */
+const ONLY_COUNT = /^(\d+)개 파일을 보내지 못했습니다\.$/
+
 export function statusText(b: TransferBatch): string {
+  // [취소] was pressed and the job has not stopped yet: said at once, as stopping can take seconds.
+  if (b.stopping && (b.status === 'scanning' || b.status === 'running')) return '취소하는 중…'
   switch (b.status) {
     case 'waiting':
       return '대기 중'
@@ -53,8 +78,11 @@ export function statusText(b: TransferBatch): string {
     case 'running':
       return '진행 중'
     case 'done':
-      return allSkipped(b) ? '건너뜀 (이미 있음)' : '완료'
+      return allSkipped(b) ? `${formatCount(b.skipped)}개 모두 이미 있어 건너뜀` : '완료'
     case 'failed': {
+      // The queue's own reason already counts the files: the count is said once.
+      const counted = b.error ? ONLY_COUNT.exec(b.error) : null
+      if (counted) return `실패: ${formatCount(Number(counted[1]))}개 파일을 보내지 못했습니다.`
       const head = b.failed > 0 ? `실패 ${formatCount(b.failed)}개` : '실패'
       const why = b.error || b.failedNames[0]
       return why ? `${head}: ${why}` : head
@@ -92,6 +120,15 @@ export function batchActions(b: TransferBatch): BatchAction[] {
     default:
       return []
   }
+}
+
+/**
+ * Whether a row's button is there but switched off: [취소] while the batch is already being cancelled (its job is
+ * stopping), [맨 앞으로] for the batch that runs next in its lane anyway (`isFront`).
+ */
+export function actionDisabled(b: TransferBatch, action: BatchAction, isFront: boolean): boolean {
+  if (action === 'cancel') return b.stopping === true && (b.status === 'scanning' || b.status === 'running')
+  return action === 'moveToFront' && isFront
 }
 
 /** Every row has the same buttons, so each one says whose it is: '‘2024 여행’ 취소'. */
@@ -200,11 +237,39 @@ export function laneNotices(s: TransferState): { tone: Tone; text: string }[] {
   return out
 }
 
+/** The button of the notice about a lost connection. */
+export const RETRY_OFFLINE_LABEL = '지금 다시 확인'
+
+/**
+ * What holds the whole queue, shown at the very top of the transfers screen and the transfer window: the state file
+ * could not be read (nothing can be queued or changed), or the transfers rest because Google Drive can not be reached
+ * (with the time of the next question, and `action` for the button that asks now).
+ */
+export function topNotices(s: TransferState): { tone: Tone; text: string; action?: 'retryOffline' }[] {
+  const out: { tone: Tone; text: string; action?: 'retryOffline' }[] = []
+  if (s.unreadable) {
+    out.push({
+      tone: 'warn',
+      text: '전송 목록 파일(transfers.json)을 읽지 못했습니다. 다른 프로그램이 쓰고 있을 수 있습니다. 앱을 다시 켜 주세요.'
+    })
+  }
+  if (s.offline) {
+    out.push({
+      tone: 'warn',
+      text: `인터넷 연결이 끊겨 전송을 쉬고 있습니다. ${clock(s.offline.retryAt)}에 다시 확인합니다.`,
+      action: 'retryOffline'
+    })
+  }
+  return out
+}
+
 /**
  * The buttons at the top. [계속] lifts a pause and a blocked lane alike (it tries again at once), so it shows
- * for either; [일시정지] shows whenever the queue is not paused.
+ * for either; [일시정지] shows whenever the queue is not paused. None while the state file could not be read: the
+ * queue refuses every change then.
  */
 export function queueButtons(s: TransferState): { pause: boolean; resume: boolean; clear: boolean } {
+  if (s.unreadable) return { pause: false, resume: false, clear: false }
   const finished = s.batches.some((b) => b.status === 'done' || b.status === 'failed' || b.status === 'cancelled')
   return {
     pause: !s.paused,
@@ -239,6 +304,8 @@ export function navNote(s: TransferState | null): { text: string; tone: Exclude<
   const { up, down } = s.blocked
   if (has('asking')) return { text: '답 필요', tone: 'warn' }
   if (up === 'needs-login' || down === 'needs-login') return { text: '로그인 필요', tone: 'warn' }
+  // Both lanes rest until Google Drive can be reached again.
+  if (s.offline) return { text: '연결 대기', tone: 'warn' }
   if (up === 'waiting-quota') return { text: '한도 대기', tone: 'warn' }
   if (has('failed')) return { text: '실패 있음', tone: 'warn' }
   if (s.paused) return { text: '일시정지', tone: 'neutral' }

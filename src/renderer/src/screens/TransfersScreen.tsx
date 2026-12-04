@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import type {
   ConflictPolicy,
   TransferBatch,
@@ -28,7 +28,9 @@ import {
 import {
   ACTION_LABEL,
   RETRY_HINT,
+  RETRY_OFFLINE_LABEL,
   actionAriaLabel,
+  actionDisabled,
   batchActions,
   batchPercent,
   conflictPreview,
@@ -42,9 +44,10 @@ import {
   limitText,
   parseLimit,
   queueButtons,
-  showsProgress,
+  showsBar,
   statusText,
   statusTone,
+  topNotices,
   type LimitInput
 } from './transferView'
 import {
@@ -55,6 +58,7 @@ import {
   leftoverText,
   showsXDrive,
   xdriveFileStatus,
+  xdriveLoadFailed,
   xdriveRecentText,
   xdriveSummary,
   xdriveWarnings
@@ -83,13 +87,27 @@ export default function TransfersScreen({ live, xdrive, active, standalone }: Pr
   const pause = useAction(async () => set(await call('transfer:pause')))
   const resume = useAction(async () => set(await call('transfer:resume')))
   const clear = useAction(async () => set(await call('transfer:clearFinished')))
+  const retryOffline = useAction(async () => set(await call('transfer:retryOffline')))
   const openWindow = useAction(() => call('window:openTransfers'))
+  const listRef = useRef<HTMLUListElement>(null)
 
   // The dialog shows the batch as it is now; once the batch no longer asks (answered, cancelled), it closes.
   const asking = state?.batches.find((b) => b.id === choosing && b.status === 'asking')
   useEffect(() => {
     if (choosing !== null && state && !asking) setChoosing(null)
   }, [choosing, state, asking])
+
+  /**
+   * Where the focus goes when the conflict dialog of batch `id` closes: nowhere special while the row still has its
+   * [선택하기] (the dialog's opener gets it back), else the batch's row, else the list.
+   */
+  const afterDialog = (id: string): HTMLElement | null => {
+    const list = listRef.current
+    if (!list) return null
+    const row = Array.from(list.querySelectorAll<HTMLElement>('li[data-batch]')).find((li) => li.dataset.batch === id)
+    if (row?.querySelector('[data-choose]')) return null
+    return row ?? list
+  }
 
   const buttons = state ? queueButtons(state) : null
   const limit = state ? limitText(state.limits, state.limitsOn !== false) : null
@@ -98,7 +116,11 @@ export default function TransfersScreen({ live, xdrive, active, standalone }: Pr
   // The speed limit holds for X: and the app alike, so it sits at the top.
   const actions = (
     <div className="row row-tight">
-      {state && <Button onClick={() => setEditingLimits(true)}>속도 제한…</Button>}
+      {state && (
+        <Button disabled={state.unreadable} onClick={() => setEditingLimits(true)}>
+          속도 제한…
+        </Button>
+      )}
       {!standalone && (
         <Button busy={openWindow.busy} onClick={() => void openWindow.run()}>
           전송 창으로 보기
@@ -133,6 +155,24 @@ export default function TransfersScreen({ live, xdrive, active, standalone }: Pr
       actions={actions}
     >
       <ErrorText>{openWindow.error}</ErrorText>
+      {/* What holds the whole queue comes before everything else, in both windows. */}
+      {state &&
+        topNotices(state).map((n) => (
+          <Notice
+            key={n.action ?? 'unreadable'}
+            tone={n.tone}
+            action={
+              n.action === 'retryOffline' && (
+                <Button small busy={retryOffline.busy} onClick={() => void retryOffline.run()}>
+                  {RETRY_OFFLINE_LABEL}
+                </Button>
+              )
+            }
+          >
+            <p>{n.text}</p>
+          </Notice>
+        ))}
+      <ErrorText>{retryOffline.error}</ErrorText>
       {limit && (
         <div className="row">
           <Badge tone="warn">{limit}</Badge>
@@ -181,9 +221,12 @@ export default function TransfersScreen({ live, xdrive, active, standalone }: Pr
             ))}
 
             {state.batches.length === 0 ? (
-              <Empty>전송한 것이 없습니다. ‘보관함’ 화면에 파일을 끌어다 놓거나 [내려받기]를 눌러 보세요.</Empty>
+              // The list of a state file that could not be read is unknown, not empty: the notice at the top says so.
+              !state.unreadable && (
+                <Empty>전송한 것이 없습니다. ‘보관함’ 화면에 파일을 끌어다 놓거나 [내려받기]를 눌러 보세요.</Empty>
+              )
             ) : (
-              <ul className="tr-list">
+              <ul className="tr-list" ref={listRef} tabIndex={-1}>
                 {state.batches.map((b) => (
                   <BatchRow
                     key={b.id}
@@ -202,10 +245,21 @@ export default function TransfersScreen({ live, xdrive, active, standalone }: Pr
       <AutoShowCheck active={active} />
 
       {state && active && asking && (
-        <ConflictDialog key={asking.id} batch={asking} onApplied={set} onClose={() => setChoosing(null)} />
+        <ConflictDialog
+          key={asking.id}
+          batch={asking}
+          returnFocus={() => afterDialog(asking.id)}
+          onApplied={set}
+          onClose={() => setChoosing(null)}
+        />
       )}
       {state && active && editingLimits && (
-        <LimitsDialog limits={state.limits} limitsOn={state.limitsOn !== false} onApplied={set} onClose={() => setEditingLimits(false)} />
+        <LimitsDialog
+          limits={state.limits}
+          limitsOn={state.limitsOn !== false}
+          onApplied={set}
+          onClose={() => setEditingLimits(false)}
+        />
       )}
     </Screen>
   )
@@ -222,7 +276,28 @@ function XDriveSection({ live }: { live: Live<XDriveState> }) {
   const { state: s, set } = live
   const clearList = useAction(async () => set(await call('xdrive:clearInterrupted')))
   const connect = useAction(() => call('vault:mount'))
+  const retryLoad = useAction(live.reload)
 
+  // The first read failed: the section says so in its place, instead of just not being there.
+  if (!s && live.error) {
+    return (
+      <section className="card">
+        <div className="xd-head">
+          <h2>X: 드라이브</h2>
+        </div>
+        <Notice
+          tone="danger"
+          action={
+            <Button small busy={retryLoad.busy} onClick={() => void retryLoad.run()}>
+              다시 시도
+            </Button>
+          }
+        >
+          <p>{xdriveLoadFailed('X:', live.error)}</p>
+        </Notice>
+      </section>
+    )
+  }
   if (!s || !showsXDrive(s)) return null
 
   const warnings = xdriveWarnings(s)
@@ -342,10 +417,17 @@ function XDriveFileRow({ file: f }: { file: XDriveFile }) {
 /** The setting is shown in both windows; each reads it again when it comes into view or gets the focus. */
 export function AutoShowCheck({ active }: { active: boolean }) {
   const [enabled, setEnabled] = useState<boolean | null>(null)
-  const load = useAction(async () => setEnabled((await call('window:autoShow', {})).enabled))
-  const change = useAction(async (next: boolean) =>
+  // Counts the user's changes: the answer of a read that was asked before one is older than what the box shows.
+  const changes = useRef(0)
+  const load = useAction(async () => {
+    const seen = changes.current
+    const answer = await call('window:autoShow', {})
+    if (changes.current === seen) setEnabled(answer.enabled)
+  })
+  const change = useAction(async (next: boolean) => {
+    changes.current++
     setEnabled((await call('window:autoShow', { enabled: next })).enabled)
-  )
+  })
   const loadRun = load.run
 
   useEffect(() => {
@@ -406,7 +488,8 @@ function BatchRow({
   const current = running ? currentFilesText(batch) : null
 
   return (
-    <li className="tr-row">
+    // Focusable by script only: the focus lands here when the row's conflict dialog was answered (see afterDialog).
+    <li className="tr-row" data-batch={id} tabIndex={-1}>
       <span className={cx('tr-dir', `is-${batch.direction}`)} role="img" aria-label={DIRECTION[batch.direction]}>
         {ARROW[batch.direction]}
       </span>
@@ -417,7 +500,7 @@ function BatchRow({
         </span>
         <div className="tr-info">
           <span className={cx('tr-status', `tone-${tone}`)}>{statusText(batch)}</span>
-          {showsProgress(batch) && (
+          {showsBar(batch) && (
             <>
               <span className="tr-bar">
                 <ProgressBar
@@ -452,7 +535,14 @@ function BatchRow({
       <div className="tr-actions">
         {batchActions(batch).map((action) =>
           action === 'choose' ? (
-            <Button key={action} small variant="primary" aria-label={actionAriaLabel(batch, action)} onClick={onChoose}>
+            <Button
+              key={action}
+              small
+              variant="primary"
+              data-choose
+              aria-label={actionAriaLabel(batch, action)}
+              onClick={onChoose}
+            >
               {ACTION_LABEL[action]}
             </Button>
           ) : (
@@ -460,7 +550,7 @@ function BatchRow({
               key={action}
               small
               busy={run[action].busy}
-              disabled={action === 'moveToFront' && isFront}
+              disabled={actionDisabled(batch, action, isFront)}
               aria-label={actionAriaLabel(batch, action)}
               onClick={() => void run[action].run()}
             >
@@ -479,10 +569,13 @@ function BatchRow({
 
 function ConflictDialog({
   batch,
+  returnFocus,
   onApplied,
   onClose
 }: {
   batch: TransferBatch
+  /** Where the focus goes when the dialog closes; null for what opened it (see Modal). */
+  returnFocus: () => HTMLElement | null
   onApplied: (s: TransferState) => void
   onClose: () => void
 }) {
@@ -502,7 +595,7 @@ function ConflictDialog({
   ]
 
   return (
-    <Modal title={`‘${batch.name}’ — 같은 이름 파일 ${formatCount(count)}개`} onClose={onClose}>
+    <Modal title={`‘${batch.name}’ — 같은 이름 파일 ${formatCount(count)}개`} returnFocus={returnFocus} onClose={onClose}>
       <p className="muted">
         크기와 날짜가 같거나 내용이 같은 파일은 이미 건너뛰었습니다. 아래 파일은 이름은 같지만 내용이 다릅니다.
       </p>
@@ -538,13 +631,11 @@ export function LimitField({
   label,
   value,
   input,
-  autoFocus,
   onChange
 }: {
   label: string
   value: string
   input: LimitInput
-  autoFocus?: boolean
   onChange: (v: string) => void
 }) {
   const hintId = useId()
@@ -559,7 +650,6 @@ export function LimitField({
         spellCheck={false}
         aria-invalid={!input.ok || undefined}
         aria-describedby={hintId}
-        data-autofocus={autoFocus || undefined}
         onChange={(e) => onChange(e.target.value)}
       />
       <span id={hintId} className={cx('field-hint', !input.ok && 'field-hint-error')}>

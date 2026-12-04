@@ -32,6 +32,11 @@ export type Run = {
   /** Bytes of the files this run sends, as they are and as rclone counts them (encrypted, for uploads). */
   sendBytes: number
   countedBytes: number
+  /**
+   * Bytes of the files this run holds back (a conflict it asks about, a 'keepBoth' file whose name was taken): they
+   * stay in the batch's plannedBytes, but this run does not send them, so they are not part of its time left.
+   */
+  heldBytes: number
   failedNames: Set<string>
   error?: string
   /** An error that reaches beyond this run (blocks.ts). */
@@ -89,6 +94,7 @@ export function beginSend(batch: TransferBatch, scan: ScanResult, run: Run, { se
   const heldBytes = held.reduce((n, f) => n + f.size, 0)
   run.sendBytes = bytes
   run.countedBytes = counted
+  run.heldBytes = heldBytes
   // What is neither skipped, missing, still to send nor held back was sent by an earlier run: it is
   // identical now, or, for 'keepBoth', on the receiving side under its recorded name.
   run.baseFiles = Math.max(0, batch.plannedFiles - batch.skipped - scan.missing.length - sends.length - held.length)
@@ -112,7 +118,8 @@ export function applyProgress(batch: TransferBatch, run: Run, stats: RcStats, no
   batch.doneBytes = Math.min(batch.plannedBytes, run.baseBytes + Math.floor(share * run.sendBytes))
   batch.speed = stats.speed ?? 0
   run.eta ??= newEta()
-  batch.eta = nextEta(run.eta, now, batch.doneBytes, batch.plannedBytes)
+  // What this run holds back is not on its way: the time left is that of what the run sends.
+  batch.eta = nextEta(run.eta, now, batch.doneBytes, Math.max(0, batch.plannedBytes - run.heldBytes))
   // rclone names a file by its path below the group's sending folder ('folder/file.bin'); the file's own
   // name is shown.
   const moving = transferringOf(stats)

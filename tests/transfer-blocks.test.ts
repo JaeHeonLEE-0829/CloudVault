@@ -42,6 +42,51 @@ describe('blockerOf', () => {
     expect(blockerOf('down', DAILY_LIMIT)).toBeUndefined()
     expect(blockerOf('down', 'failed to copy 1 file', DAILY_LIMIT)).toBeUndefined()
   })
+
+  const NO_HOST = 'Post "https://www.googleapis.com/upload/drive/v3/files": dial tcp: lookup www.googleapis.com: no such host'
+  /** What rclone says when the token could not be renewed because the network is down. */
+  const TOKEN_OFFLINE =
+    'couldn\'t list directory: couldn\'t fetch token: Post "https://oauth2.googleapis.com/token": dial tcp: lookup oauth2.googleapis.com: no such host'
+
+  it('a network error is offline, in both directions and from either text', () => {
+    expect(blockerOf('up', NO_HOST)).toBe('offline')
+    expect(blockerOf('down', NO_HOST)).toBe('offline')
+    expect(blockerOf('up', 'failed to copy 2 files', NO_HOST)).toBe('offline')
+    expect(blockerOf('down', 'read tcp 10.0.0.2:5000->142.250.76.138:443: i/o timeout', 'failed to copy')).toBe('offline')
+  })
+
+  it("Review Focus 1: a network error text that also matches the token pattern (couldn't fetch token: … no such host) rests as offline, not login expired", () => {
+    expect(blockerOf('up', TOKEN_OFFLINE)).toBe('offline')
+    expect(blockerOf('down', TOKEN_OFFLINE)).toBe('offline')
+    expect(blockerOf('up', 'failed to copy 1 file', TOKEN_OFFLINE)).toBe('offline')
+  })
+
+  it('Review Focus 1: a text with invalid_grant and a network marker is login', () => {
+    const both = 'couldn\'t fetch token: invalid_grant: maybe token expired? (dial tcp: lookup oauth2.googleapis.com: no such host)'
+    expect(blockerOf('up', both)).toBe('login')
+    expect(blockerOf('down', both)).toBe('login')
+    for (const sure of ['unauthorized_client', 'invalid_client', 'Token has been expired or revoked']) {
+      expect(blockerOf('up', `couldn't fetch token: ${sure}: dial tcp 1.2.3.4:443: i/o timeout`), sure).toBe('login')
+    }
+    // A sure sign in one text wins over a network marker in the other.
+    expect(blockerOf('up', NO_HOST, EXPIRED)).toBe('login')
+    expect(blockerOf('up', EXPIRED, NO_HOST)).toBe('login')
+  })
+
+  it('a full drive and the daily limit come before the network, as before', () => {
+    expect(blockerOf('up', `${FULL} (dial tcp)`)).toBe('full')
+    expect(blockerOf('up', `${DAILY_LIMIT} (connection reset by peer)`)).toBe('quota')
+    expect(blockerOf('up', NO_HOST, FULL)).toBe('full')
+    expect(blockerOf('up', FULL, NO_HOST)).toBe('full')
+    expect(blockerOf('up', NO_HOST, DAILY_LIMIT)).toBe('quota')
+    // The daily limit of a download is still nothing; with a network marker beside it, it is the network.
+    expect(blockerOf('down', `${DAILY_LIMIT} (connection reset by peer)`)).toBe('offline')
+  })
+
+  it("the app's own rclone not answering is not the network", () => {
+    expect(blockerOf('up', 'connect ECONNREFUSED 127.0.0.1:9')).toBeUndefined()
+    expect(blockerOf('up', 'fetch failed')).toBeUndefined()
+  })
 })
 
 describe('LaneBlocks', () => {

@@ -12,12 +12,12 @@ const UNC_ROOT = /^\\\\[^\\/]+[\\/][^\\/]+[\\/]*$/
 const DRIVE_ABS = /^[A-Za-z]:[\\/]/
 const UNC_ABS = /^\\\\[^\\/]+[\\/][^\\/]+[\\/]/
 
-/** 'F:\', 'F:/', 'F:' or '\server\share' (with or without a trailing slash). Pure string check. */
+/** 'F:\', 'F:/', 'F:' or '\\server\share' (with or without a trailing slash). Pure string check. */
 export function isDriveRoot(p: string): boolean {
   return DRIVE_ROOT.test(p) || UNC_ROOT.test(p)
 }
 
-/** 'C:\...' (or 'C:/...') or '\server\share\...', no NUL. Pure string check. */
+/** 'C:\...' (or 'C:/...') or '\\server\share\...', no NUL. Pure string check. */
 export function isAbsoluteWindowsPath(p: string): boolean {
   return !p.includes('\0') && (DRIVE_ABS.test(p) || UNC_ABS.test(p))
 }
