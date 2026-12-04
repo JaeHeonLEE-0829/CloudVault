@@ -10,9 +10,11 @@ type Props = {
   loading: boolean
   error: string | null
   reload: () => Promise<SetupStatus | null>
+  /** Opens the MEGA login screen (the read-only account is registered there). */
+  goMega: () => void
 }
 
-export default function SetupScreen({ status, loading, error, reload }: Props) {
+export default function SetupScreen({ status, loading, error, reload, goMega }: Props) {
   return (
     <Screen
       title="연결 설정"
@@ -62,7 +64,7 @@ export default function SetupScreen({ status, loading, error, reload }: Props) {
               <RecoveryKitStep done={status.recoveryKitSaved} vaultReady={status.hasVault} reload={reload} />
             </li>
           </ol>
-          <SystemInfo status={status} />
+          <SystemInfo status={status} goMega={goMega} />
         </>
       )}
     </Screen>
@@ -463,7 +465,7 @@ const ACCOUNT_KIND: Record<string, string> = {
   crypt: '암호화 보관함'
 }
 
-function SystemInfo({ status }: { status: SetupStatus }) {
+function SystemInfo({ status, goMega }: { status: SetupStatus; goMega: () => void }) {
   const kindOf = (name: string): string | undefined => {
     const type = status.remotes.find((r) => r.name === name)?.type
     return type ? (ACCOUNT_KIND[type] ?? type) : undefined
@@ -525,7 +527,12 @@ function SystemInfo({ status }: { status: SetupStatus }) {
                 MEGA 계정이 쓰기 금지 목록에 없습니다. 이전을 시작하지 말고 왼쪽 아래 ‘로그 열기’로 기록을 확인해 주세요.
               </span>
             ) : (
-              <span className="muted">아직 없음 — MEGA에 로그인하면 자동으로 등록됩니다.</span>
+              <>
+                <span className="muted">아직 없음 — MEGA에 로그인하면 자동으로 등록됩니다.</span>{' '}
+                <Button small variant="link" onClick={goMega}>
+                  MEGA 로그인 화면으로
+                </Button>
+              </>
             )}
           </dd>
         </div>

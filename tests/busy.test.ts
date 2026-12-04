@@ -20,9 +20,10 @@ describe('work under way when the app is quit, the PC shuts down or sleeps', () 
   })
 
   it('says what happens to each thing when the app is quit', () => {
-    expect(quitLines(none)).toEqual([])
+    expect(quitLines(none, 'X:')).toEqual([])
+    // With the letter X: the sentences are those of v11, character for character.
     expect(
-      quitLines({ transfers: 2, xdrivePending: 3, xdriveCopying: 1, migrating: true, verifying: true, backingUp: true, restoring: false, pendingDeletes: 1 })
+      quitLines({ transfers: 2, xdrivePending: 3, xdriveCopying: 1, migrating: true, verifying: true, backingUp: true, restoring: false, pendingDeletes: 1 }, 'X:')
     ).toEqual([
       '전송 2개가 끝나지 않았습니다. 다음에 앱을 켜면 이어서 합니다.',
       'X: 드라이브에 넣은 파일 3개가 아직 올라가지 않았습니다. 다음에 앱을 켤 때 이어서 올라갑니다.',
@@ -32,13 +33,20 @@ describe('work under way when the app is quit, the PC shuts down or sleeps', () 
       '이 PC에 저장하는 중입니다. 멈추며, 같은 폴더를 다시 고르면 이어서 받습니다.',
       '삭제 예정 1개는 취소됩니다 (지워지지 않습니다).'
     ])
-    expect(quitLines({ ...none, xdriveCopying: 2 })).toHaveLength(1)
+    expect(quitLines({ ...none, xdriveCopying: 2 }, 'X:')).toHaveLength(1)
+  })
+
+  it('names the drive by the configured letter', () => {
+    expect(quitLines({ ...none, xdrivePending: 3, xdriveCopying: 1 }, 'Y:')).toEqual([
+      'Y: 드라이브에 넣은 파일 3개가 아직 올라가지 않았습니다. 다음에 앱을 켤 때 이어서 올라갑니다.',
+      '탐색기가 아직 Y: 에 복사하고 있는 파일이 1개 있습니다. 그 복사는 실패하고, 그 파일은 올라가지 않습니다. 나중에 다시 넣어야 합니다.'
+    ])
   })
 
   it('counts a restore from the trash as work under way', () => {
     expect(isBusy({ ...none, restoring: true })).toBe(true)
-    expect(quitLines({ ...none, restoring: true })).toEqual(['되살리는 중입니다. 멈추며, 다시 되살리면 이어서 합니다.'])
-    const all = quitLines({ transfers: 2, xdrivePending: 3, xdriveCopying: 1, migrating: true, verifying: true, backingUp: true, restoring: true, pendingDeletes: 1 })
+    expect(quitLines({ ...none, restoring: true }, 'X:')).toEqual(['되살리는 중입니다. 멈추며, 다시 되살리면 이어서 합니다.'])
+    const all = quitLines({ transfers: 2, xdrivePending: 3, xdriveCopying: 1, migrating: true, verifying: true, backingUp: true, restoring: true, pendingDeletes: 1 }, 'X:')
     expect(all.slice(-3)).toEqual(['이 PC에 저장하는 중입니다. 멈추며, 같은 폴더를 다시 고르면 이어서 받습니다.', '되살리는 중입니다. 멈추며, 다시 되살리면 이어서 합니다.', '삭제 예정 1개는 취소됩니다 (지워지지 않습니다).'])
   })
 

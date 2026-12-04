@@ -48,6 +48,8 @@ export async function saveIndex(dir: string, head: Omit<IndexHead, 'version' | '
   let count = 0
   for (const [folder, items] of index.folders()) {
     const rows = [...items]
+    // A folder without names has no line.
+    if (rows.length === 0) continue
     count += rows.length
     snapshot.push([folder, rows])
   }

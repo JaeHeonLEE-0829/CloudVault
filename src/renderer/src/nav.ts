@@ -50,8 +50,37 @@ export function migrationFinishedOn(m: MigrationState | null): string | null {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
 }
 
+/**
+ * Whether the migration group starts open when the user never chose: open unless the migration is finished. Folded
+ * while the migration's state is not known yet (null), so that a finished one does not open and fold again at start.
+ */
 export function groupOpenByDefault(m: MigrationState | null): boolean {
+  if (m === null) return false
   return migrationBadge(m)?.text !== '끝남'
+}
+
+/** The id of the group's list of screens, for the head button's `aria-controls`. */
+export const MIGRATION_GROUP_ID = 'nav-migration-group'
+export const GROUP_LOCKED_TITLE = '이 묶음의 화면을 보고 있어 접을 수 없습니다'
+
+/**
+ * How the group's head button shows. Standing on one of the group's screens keeps the group open whatever was chosen,
+ * and the button then shows as one that cannot be pressed (`locked`, with a tooltip saying why). `controls` names the
+ * list only while it is drawn: a folded group has no element with that id.
+ */
+export function groupHead(o: { inGroup: boolean; choice: boolean | null; migration: MigrationState | null }): {
+  open: boolean
+  locked: boolean
+  title?: string
+  controls?: string
+} {
+  const open = o.inGroup || (o.choice ?? groupOpenByDefault(o.migration))
+  return {
+    open,
+    locked: o.inGroup,
+    ...(o.inGroup ? { title: GROUP_LOCKED_TITLE } : {}),
+    ...(open ? { controls: MIGRATION_GROUP_ID } : {})
+  }
 }
 
 /** Google login / vault / recovery kit. MEGA is not part of the everyday setup. */

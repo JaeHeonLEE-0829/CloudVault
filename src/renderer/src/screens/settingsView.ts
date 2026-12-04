@@ -53,7 +53,8 @@ export const DOWNLOAD_CHOICES: readonly ChoiceItem<DownloadMode>[] = [
   { value: 'folder', label: '정해 둔 폴더로 바로 받기' }
 ]
 
-export const LIMIT_HELP = '비워 두면 그 방향은 제한하지 않습니다. X: 복사·이전·검증에도 적용됩니다.'
+/** `letter`: the vault's drive as the user knows it ('X:'). */
+export const limitHelp = (letter: string): string => `비워 두면 그 방향은 제한하지 않습니다. ${letter} 복사·이전·검증에도 적용됩니다.`
 
 /** The folder line under 받을 곳. */
 export function downloadLine(dir: string | null): string {

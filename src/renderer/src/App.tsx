@@ -16,9 +16,10 @@ import { navNote as transfersNote } from './screens/transferView'
 import {
   MAIN_SCREENS,
   MIGRATION_GROUP,
+  MIGRATION_GROUP_ID,
   MIGRATION_SCREENS,
   dailySetupSteps,
-  groupOpenByDefault,
+  groupHead,
   migrationBadge,
   migrationFinishedOn,
   openingScreen,
@@ -137,11 +138,13 @@ export default function App() {
   const goTransfers = useCallback(() => navigate('transfers'), [navigate])
 
   const inGroup = MIGRATION_SCREENS.some((m) => m.id === screen)
-  // Standing inside the group keeps it open, whatever was chosen.
-  const groupOpen = inGroup || (groupChoice ?? groupOpenByDefault(migration.state))
+  // Standing inside the group keeps it open, whatever was chosen; its head then shows as not pressable.
+  const head = groupHead({ inGroup, choice: groupChoice, migration: migration.state })
+  const groupOpen = head.open
   const badge = migrationBadge(migration.state)
   const finishedOn = migrationFinishedOn(migration.state)
   const toggleGroup = () => {
+    if (head.locked) return
     const next = !groupOpen
     setGroupChoice(next)
     try {
@@ -189,7 +192,9 @@ export default function App() {
             type="button"
             className="nav-group-head"
             aria-expanded={groupOpen}
-            aria-controls="nav-migration-group"
+            aria-controls={head.controls}
+            aria-disabled={head.locked || undefined}
+            title={head.title}
             onClick={toggleGroup}
           >
             <ChevronIcon open={groupOpen} />
@@ -197,7 +202,7 @@ export default function App() {
             {badge && <span className={cx('nav-note', `tone-${badge.tone}`)}>{badge.text}</span>}
           </button>
           {groupOpen && (
-            <div id="nav-migration-group" className="nav-group">
+            <div id={MIGRATION_GROUP_ID} className="nav-group">
               <p className="nav-group-lead">
                 {MIGRATION_GROUP.lead}
                 {finishedOn && ` ${finishedOn} 에 끝났습니다.`}
@@ -221,7 +226,7 @@ export default function App() {
 
         {visited.has('setup') && (
           <div className="pane" hidden={screen !== 'setup'}>
-            <SetupScreen status={status} loading={statusLoading} error={statusError} reload={reloadStatus} />
+            <SetupScreen status={status} loading={statusLoading} error={statusError} reload={reloadStatus} goMega={goMega} />
           </div>
         )}
         {visited.has('mega') && (

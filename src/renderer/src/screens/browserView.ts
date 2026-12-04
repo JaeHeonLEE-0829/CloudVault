@@ -1,5 +1,6 @@
 // Texts and small pure helpers of the vault screen's new-folder, rename and move dialogs.
 import type { DirEntry, MoveResult, ThumbItem, ThumbResult } from '../../../shared/types'
+import { withRo } from '../../../shared/josa'
 import { showsOnX, thumbKind, THUMB_LARGE_CSS, THUMB_SMALL_CSS } from '../../../shared/vaultNames'
 import { formatBytes, formatCount } from '../format'
 
@@ -13,28 +14,8 @@ export function stemRange(name: string, isDir: boolean): [number, number] {
   return [0, dot > 0 ? dot : name.length]
 }
 
-/** Digits whose Korean reading ends in a final consonant other than ㄹ (영, 삼, 육): they take 으로. */
-const DIGITS_WITH_FINAL = new Set(['0', '3', '6'])
-
-/**
- * '‘<name>’' plus the right 로 form for its last character: no final or ㄹ final -> 로, other final -> 으로; a last digit
- * is read aloud (0, 3, 6 -> 으로); any other last character -> (으)로. An empty name is the vault's top: '‘보관함’으로'.
- */
-export function withRo(name: string): string {
-  if (name === '') return '‘보관함’으로'
-  const last = [...name].pop() as string
-  const code = last.codePointAt(0) as number
-  let particle: string
-  if (code >= 0xac00 && code <= 0xd7a3) {
-    const final = (code - 0xac00) % 28
-    particle = final === 0 || final === 8 ? '로' : '으로'
-  } else if (last >= '0' && last <= '9') {
-    particle = DIGITS_WITH_FINAL.has(last) ? '으로' : '로'
-  } else {
-    particle = '(으)로'
-  }
-  return `‘${name}’${particle}`
-}
+// The particle rule lives in src/shared/josa.ts (the trash view and the main process use it too).
+export { withRo }
 
 /** '‘<folder>’로 n개를 옮깁니다.' (with the particle that fits the folder; the top is '‘보관함’으로'). */
 export function moveLine(folder: string, count: number): string {

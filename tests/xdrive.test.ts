@@ -286,6 +286,77 @@ describe('XDriveWatcher edges', () => {
     await x.poll(); await x.poll()
     expect(notices).toEqual([{ kind: 'all-uploaded', count: 1 }])
   })
+  // v12 (D49): refusing a delete, a rename or a move needs every path being copied in, not the twenty the screen shows.
+  it('gives every path being copied in as the last look saw it, and none once the drive is gone', async () => {
+    const w = world()
+    let writing = Array.from({ length: 23 }, (_, i) => ({ rel: `애니/영상${i}.mkv`, size: 1 }))
+    const x = new XDriveWatcher({ rc: () => fakeRc(w), vaultRemote: 'gcrypt', mountPoint: () => 'X:', statePath: tmpState(), copying: () => writing, copyingMs: 0 })
+    expect(x.copyingPaths()).toEqual([])
+    await x.poll()
+    expect(x.state.copying).toHaveLength(20)
+    expect(x.copyingPaths()).toHaveLength(23)
+    expect(x.copyingPaths()[22]).toBe('애니/영상22.mkv')
+    // It is the last look's answer: asking for it looks at nothing.
+    const asked = w.calls.length
+    writing = []
+    expect(x.copyingPaths()).toHaveLength(23)
+    expect(w.calls).toHaveLength(asked)
+    await x.poll()
+    expect(x.copyingPaths()).toEqual([])
+    writing = [{ rel: 'a', size: 1 }]
+    await x.poll()
+    expect(x.copyingPaths()).toEqual(['a'])
+    // What the caller does with the list does not reach the watcher's own.
+    x.copyingPaths().push('b')
+    expect(x.copyingPaths()).toEqual(['a'])
+    w.vfses = []
+    await x.poll()
+    expect(x.copyingPaths()).toEqual([])
+  })
+
+  // v12 (D67): a list of interrupted copies that could not be written is logged once (no names) and written later.
+  it('logs once that the interrupted list was not saved, without a name or a path, and saves it at a later look', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), TMP_PREFIX))
+    // The folder of the state file is a file, so nothing can be written there.
+    const blocker = path.join(dir, 'blocker')
+    fs.writeFileSync(blocker, 'x')
+    const statePath = path.join(blocker, 'sub', 'xdrive.json')
+    const lines: string[] = []
+    const w = world()
+    const x = new XDriveWatcher({ rc: () => fakeRc(w), vaultRemote: 'gcrypt', mountPoint: () => 'X:', statePath, log: (l) => lines.push(l) })
+    const cut = { path: '애니/비밀 영상.mkv', size: 5, at: 1 }
+    expect(() => x.addInterrupted([cut])).not.toThrow()
+    expect(x.state.interrupted).toEqual([cut])
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toMatch(/^끊긴 복사 목록을 저장하지 못함 \(다음 살핌 때 다시 저장\): [A-Z_]+$/)
+    for (const secret of ['비밀', 'xdrive.json', 'blocker', dir]) expect(lines[0]).not.toContain(secret)
+    // It keeps failing: tried again at each look, said only once.
+    await x.poll()
+    await x.poll()
+    expect(lines).toHaveLength(1)
+    expect(fs.existsSync(statePath)).toBe(false)
+    // The way is free: the next look writes the list, although nothing else changed.
+    fs.rmSync(blocker)
+    await x.poll()
+    expect(JSON.parse(fs.readFileSync(statePath, 'utf8')).interrupted).toEqual([cut])
+    expect(lines).toHaveLength(1)
+    // A later failure is a new one: it gets its line.
+    fs.rmSync(blocker, { recursive: true })
+    fs.writeFileSync(blocker, 'x')
+    x.clearInterrupted()
+    expect(lines).toHaveLength(2)
+  })
+
+  it('goes on without a log, and when the log itself throws', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), TMP_PREFIX))
+    const blocker = path.join(dir, 'blocker')
+    fs.writeFileSync(blocker, 'x')
+    const statePath = path.join(blocker, 'sub', 'xdrive.json')
+    const make = (log?: (l: string) => void) => new XDriveWatcher({ rc: () => fakeRc(world()), vaultRemote: 'gcrypt', mountPoint: () => 'X:', statePath, log })
+    expect(() => make().addInterrupted([{ path: 'a', size: 1, at: 1 }])).not.toThrow()
+    expect(() => make(() => { throw new Error('no log') }).addInterrupted([{ path: 'a', size: 1, at: 1 }])).not.toThrow()
+  })
+
   it('takes an unreadable state file for an empty one', () => {
     const statePath = tmpState()
     fs.writeFileSync(statePath, '\0\0\0')

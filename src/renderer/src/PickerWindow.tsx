@@ -262,6 +262,9 @@ export default function PickerWindow() {
               <Button
                 small
                 onClick={() => {
+                  // Opening the box is the user's choice of where the new folder goes: the walk down to the folder
+                  // used last time, when it ends later, leaves this place chosen.
+                  pick(selected)
                   setNote(null)
                   setCreating(true)
                 }}

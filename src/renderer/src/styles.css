@@ -349,6 +349,19 @@ input {
   background: var(--hover);
 }
 
+/* On one of the group's screens the group cannot be folded: the head shows as a button that cannot be pressed. */
+.nav-group-head[aria-disabled='true'] {
+  cursor: default;
+}
+
+.nav-group-head[aria-disabled='true']:hover {
+  background: transparent;
+}
+
+.nav-group-head[aria-disabled='true'] .icon-chevron {
+  opacity: 0.35;
+}
+
 .nav-group-head .nav-label {
   flex: 1;
   min-width: 0;
@@ -2654,8 +2667,9 @@ body:has(> #root > .pw) {
   cursor: pointer;
 }
 
+/* A pale ground under the pointer; the chosen one keeps the accent colours, so the two can be told apart. */
 .choice-btn:hover:not(:disabled):not(.is-on) {
-  background: var(--accent-bg);
+  background: var(--btn-hover);
 }
 
 .choice-btn.is-on {

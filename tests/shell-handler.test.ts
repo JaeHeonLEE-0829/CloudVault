@@ -144,7 +144,7 @@ it.skipIf(noCsc)(
 
 it.skipIf(noCsc)('CommandLine quotes the exe and the list file', () => {
   const exe = 'C:\\Program Files\\CV\\CloudVault.exe'
-  // Each run prints CommandLine, then Arguments (what Process.Start gets besides the exe).
+  // Each run prints CommandLine (the whole line CreateProcessW is given), then Arguments (its part after the exe).
   expect(shell('command-line', exe, '', 'C:\\a b\\l.txt').split('\n')).toEqual([
     '"C:\\Program Files\\CV\\CloudVault.exe" --upload-list "C:\\a b\\l.txt"',
     '--upload-list "C:\\a b\\l.txt"'
@@ -211,7 +211,7 @@ it.skipIf(noCsc)('a failure is logged in the logs folder beside the inbox, or un
 })
 
 it.skipIf(noCsc)(
-  'Drop reads every CF_HDROP path of a 3,000-item selection in order, longer than MAX_PATH too',
+  'ReadPaths reads every CF_HDROP path of a 3,000-item selection in order, longer than MAX_PATH too',
   () => {
     const paths = Array.from({ length: 2999 }, (_, i) => `C:\\사진\\${'여름휴가'.repeat(48)}\\${i}.jpg`)
     paths.push(`\\\\서버\\공유\\${'아주긴이름'.repeat(60)}`)

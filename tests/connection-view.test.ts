@@ -9,8 +9,24 @@ import {
   toggleLabel,
   toggleShort,
   uploadHint,
-  uploadHintText
+  uploadHintText,
+  winfspMissingText
 } from '../src/renderer/src/screens/connectionView'
+
+// v12 (A6 + A5): one sentence for both places; only the words saying where uploading still works differ.
+describe('winfspMissingText', () => {
+  it('keeps the vault screen text as it was', () => {
+    expect(winfspMissingText('vault')).toBe(
+      '이 기능에는 WinFsp라는 프로그램이 필요한데, 이 PC에 설치되어 있지 않습니다. 설치한 뒤 앱을 다시 켜 주세요. 아래의 올리기·내려받기는 WinFsp 없이도 쓸 수 있습니다.'
+    )
+  })
+  it('names the vault screen in the settings, where nothing below it uploads', () => {
+    expect(winfspMissingText('settings')).toBe(
+      '이 기능에는 WinFsp라는 프로그램이 필요한데, 이 PC에 설치되어 있지 않습니다. 설치한 뒤 앱을 다시 켜 주세요. ‘보관함’ 화면의 올리기·내려받기는 WinFsp 없이도 쓸 수 있습니다.'
+    )
+    expect(winfspMissingText('settings')).not.toContain('아래의')
+  })
+})
 
 describe('connection line texts', () => {
   it('names the two states', () => {

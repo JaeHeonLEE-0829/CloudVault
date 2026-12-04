@@ -17,7 +17,7 @@ afterAll(async () => {
   await v?.close()
 })
 
-const ctx: ChangeContext = { migrationBusy: false, verifyRunning: false, batches: [], xdrive: { mounted: true, queued: [], leftover: 0 }, pendingDeletes: [] }
+const ctx: ChangeContext = { migrationBusy: false, verifyRunning: false, batches: [], xdrive: { mounted: true, letter: 'X:', queued: [], copying: [], leftover: 0 }, pendingDeletes: [] }
 let n = 0
 type Call = { path: string; params: Record<string, any> }
 /** A recording rc; `fake` may answer (or throw) for a path instead of rclone. */
@@ -428,6 +428,60 @@ describe('reasons that reach the user', () => {
       expect((e as Error).message).toContain('file … not found')
       expect((e as Error).message).not.toContain(id)
     }
+  })
+
+  // v12 (B22): what was sent to rclone may have gone half way; the remembered listings are dropped after a failure too.
+  describe('tidying after a failure', () => {
+    const forgets = (calls: Call[]): string[] => calls.filter((c) => c.path === 'vfs/forget').map((c) => c.params.dir as string)
+    const failingDirMove = (p: string): Promise<unknown> | undefined =>
+      p === 'sync/move' ? Promise.resolve({ jobid: 7 }) : p === 'job/status' ? Promise.resolve({ finished: true, success: false, error: 'quota exceeded' }) : undefined
+
+    it('a folder rename that fails still forgets its folder and clears the Fs memory, and the reason is the rename\'s', async () => {
+      await v.inVault('t1/F/a.txt', 'a')
+      const { rc, calls } = recorder(failingDirMove)
+      await expect(renameVaultItem({ ...deps(rc), path: 't1/F', isDir: true, newName: 'F2', ctx })).rejects.toThrow('이름을 바꾸지 못했습니다: quota exceeded')
+      expect(forgets(calls)).toEqual(['t1'])
+      expect(count(calls, 'fscache/clear')).toBe(1)
+    })
+
+    it('a file rename that fails forgets its folder and leaves the Fs memory alone', async () => {
+      await v.inVault('t2/a.txt', 'a')
+      const { rc, calls } = recorder((p) => (p === 'operations/movefile' ? Promise.reject(new Error('boom')) : undefined))
+      await expect(renameVaultItem({ ...deps(rc), path: 't2/a.txt', isDir: false, newName: 'b.txt', ctx })).rejects.toThrow('이름을 바꾸지 못했습니다: boom')
+      expect(forgets(calls)).toEqual(['t2'])
+      expect(count(calls, 'fscache/clear')).toBe(0)
+    })
+
+    it('a move whose very first item fails forgets both folders (a folder: the Fs memory too)', async () => {
+      await v.inVault('t3/src/F/a.txt', 'a')
+      await v.inVault('t3/dst/k.txt', 'k')
+      const { rc, calls } = recorder(failingDirMove)
+      const r = await moveVaultItems({ ...deps(rc), paths: ['t3/src/F'], target: 't3/dst', ctx })
+      expect(r).toEqual({ moved: 0, total: 1, failed: { name: 'F', error: 'quota exceeded' } })
+      expect(forgets(calls)).toEqual(['t3/src', 't3/dst'])
+      expect(count(calls, 'fscache/clear')).toBe(1)
+    })
+
+    it('a move that fails at its second item, a folder, after one file went: both folders forgotten, the Fs memory cleared', async () => {
+      await v.inVault('t4/src/a.txt', 'a')
+      await v.inVault('t4/src/G/g.txt', 'g')
+      await v.inVault('t4/dst/k.txt', 'k')
+      const { rc, calls } = recorder(failingDirMove)
+      const d = deps(rc)
+      const r = await moveVaultItems({ ...d, paths: ['t4/src/a.txt', 't4/src/G'], target: 't4/dst', ctx })
+      expect(r).toEqual({ moved: 1, total: 2, failed: { name: 'G', error: 'quota exceeded' } })
+      expect(forgets(calls)).toEqual(['t4/src', 't4/dst'])
+      expect(count(calls, 'fscache/clear')).toBe(1)
+      expect(await names(rc, d, 't4/dst')).toEqual(['a.txt', 'k.txt'])
+    })
+
+    it('nothing is forgotten when nothing was sent (a refusal before any move)', async () => {
+      await v.inVault('t5/src/a.txt', 'a')
+      const { rc, calls } = recorder()
+      await expect(moveVaultItems({ ...deps(rc), paths: ['t5/src/a.txt'], target: 't5/none', ctx })).rejects.toThrow(MOVE_TEXT.targetGone)
+      expect(forgets(calls)).toEqual([])
+      expect(count(calls, 'fscache/clear')).toBe(0)
+    })
   })
 
   it('a folder move that fails without a reason says so in Korean', async () => {

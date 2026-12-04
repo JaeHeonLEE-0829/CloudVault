@@ -19,7 +19,10 @@ type NameTexts = { empty: string; bad: string; long: string }
 function check(name: unknown, t: NameTexts): string {
   const n = typeof name === 'string' ? name.trim() : ''
   if (!n) throw new Error(t.empty)
-  if (/[\\/]/.test(n) || n === '.' || n === '..') throw new Error(t.bad)
+  // A control character (U+0000-U+001F, U+007F) inside a name cannot be typed on purpose; it is refused with the
+  // same text as the other names that cannot be used.
+  // eslint-disable-next-line no-control-regex
+  if (/[\\/\u0000-\u001f\u007f]/.test(n) || n === '.' || n === '..') throw new Error(t.bad)
   if ([...n].length > 200) throw new Error(t.long)
   return n
 }

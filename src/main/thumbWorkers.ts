@@ -143,6 +143,8 @@ export function createThumbWorkers(o: { preload: string; idleMs?: number }): Thu
               win.webContents.send(THUMB_MAKE, job)
             } catch (err) {
               s.pending.delete(id)
+              // make() stopped the idle clock for this job; with nothing else waiting the window is idle again.
+              if (s.pending.size === 0) armIdle(s)
               reject(err instanceof Error ? err : new Error(String(err)))
             }
           },

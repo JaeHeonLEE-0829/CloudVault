@@ -583,12 +583,57 @@ describe('index service', () => {
     const fake2 = new FakeVault()
     const r2 = rig(fake2, r1.dir)
     const started = r2.svc.start()
-    expect(r2.svc.rebuild().state).not.toBe('building')
+    // The daily check that falls into the reading starts nothing.
     await r2.svc.tick()
     await started
     expect(r2.svc.status().state).toBe('ready')
     expect(fake2.calls.filter((c) => c.path === 'operations/list')).toHaveLength(0)
     await r2.svc.stop()
+  })
+
+  // v12 (A43): [색인 새로 고침] pressed while the saved index is being read is remembered, not dropped.
+  it('a rebuild asked for while the saved index is being read begins when the reading ends', async () => {
+    const r1 = await built()
+    await r1.svc.stop()
+    const fake2 = new FakeVault()
+    fake2.tree['새로 생긴.txt'] = { isDir: false, size: 1 }
+    const r2 = rig(fake2, r1.dir)
+    const started = r2.svc.start()
+    // The settings line says at once that the index is being made; no list has been asked for yet.
+    expect(r2.svc.rebuild()).toEqual({ state: 'building', count: 0, has: null })
+    expect(r2.updates.at(-1)).toEqual({ state: 'building', count: 0, has: null })
+    expect(fake2.calls.filter((c) => c.path === 'operations/list')).toHaveLength(0)
+    // Pressing again changes nothing (one update, one build).
+    const heard = r2.updates.length
+    r2.svc.rebuild()
+    expect(r2.updates).toHaveLength(heard)
+    await started
+    // The reading is over: the build runs on the loaded index (the old names stay searchable) and then replaces it.
+    expect(r2.svc.status().state).toBe('building')
+    expect(r2.svc.search('바다').total).toBe(1)
+    await until(isState(r2, 'ready'))
+    expect(r2.svc.search('새로 생긴').total).toBe(1)
+    expect(fake2.calls.filter((c) => c.path === 'operations/list' && c.params.remote === '')).toHaveLength(1)
+    await r2.svc.stop()
+  })
+
+  it('a rebuild asked for while the reading fails is forgotten: the failure shows and the button works again', async () => {
+    const fake = new FakeVault()
+    const r = rig(fake)
+    const real = fake.rc
+    let fail = true
+    fake.rc = (async (p: string, params?: any) => {
+      if (fail && p === 'config/dump') throw new Error('rclone 이 응답하지 않습니다')
+      return real(p, params)
+    }) as RcCaller
+    const started = r.svc.start()
+    expect(r.svc.rebuild().state).toBe('building')
+    await started
+    expect(r.svc.status()).toEqual({ state: 'failed', reason: 'rclone 이 응답하지 않습니다', has: null })
+    fail = false
+    expect(r.svc.rebuild().state).toBe('building')
+    await until(isState(r, 'ready'))
+    await r.svc.stop()
   })
 
   it('a large folder listing is put across several turns', async () => {

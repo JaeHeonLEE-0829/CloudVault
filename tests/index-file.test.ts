@@ -44,6 +44,38 @@ describe('index file', () => {
     }
   })
 
+  // v12 (A21): a folder without names has no line in the file.
+  it('writes no line for a folder that was emptied, nor for an empty one an index might still hold', async () => {
+    const lines = (dir: string): unknown[] =>
+      fs
+        .readFileSync(path.join(dir, INDEX_FILE), 'utf8')
+        .split('\n')
+        .filter((l) => l !== '')
+        .map((l) => JSON.parse(l))
+    const dir = tmp()
+    const ix = sample()
+    ix.remove('docs/sub')
+    ix.remove('사진/Beach 바다.JPG')
+    ix.remove('사진/a "q" \\ b.png')
+    await saveIndex(dir, { identity: 'id-1', builtAt: 1 }, ix)
+    expect(lines(dir)).toEqual([
+      { version: 1, identity: 'id-1', builtAt: 1, count: 2 },
+      [
+        '',
+        [
+          ['top.txt', 0, 5, 't'],
+          ['사진', 1, 0, '']
+        ]
+      ]
+    ])
+    // saveIndex itself leaves an empty folder out, whatever it is handed.
+    const other = tmp()
+    const one = new Map([['a.txt', { name: 'a.txt', isDir: false, size: 1, modTime: '' }]])
+    const holdsEmpty = { folders: () => [['빈', new Map()], ['찬', one], ['', new Map()]] } as unknown as NameIndex
+    await saveIndex(other, { identity: 'id-1', builtAt: 1 }, holdsEmpty)
+    expect(lines(other)).toEqual([{ version: 1, identity: 'id-1', builtAt: 1, count: 1 }, ['찬', [['a.txt', 0, 1, '']]]])
+  })
+
   it('writes a consistent file even when the index changes during the save', async () => {
     const dir = tmp()
     const ix = new NameIndex()

@@ -53,6 +53,14 @@ export function rowsWithRoot(nodes: ReadonlyMap<string, NodeState>, expanded: Re
   return out
 }
 
+/**
+ * What a folder's node holds while the folder is read: a listing that is already there stays (reading it again, as
+ * after a new folder was made in it, does not blank the rows on display); anything else becomes 'loading'.
+ */
+export function whileReading(prev: NodeState | undefined): NodeState {
+  return prev?.status === 'loaded' ? prev : { status: 'loading' }
+}
+
 export type FolderTree = {
   nodes: ReadonlyMap<string, NodeState>
   expanded: ReadonlySet<string>
@@ -87,7 +95,9 @@ export function useFolderTree(list: (path: string) => Promise<DirEntry[]>): Fold
     async (path: string) => {
       if (inFlight.current.has(path)) return
       inFlight.current.add(path)
-      put(path, { status: 'loading' })
+      const before = nodesRef.current.get(path)
+      const reading = whileReading(before)
+      if (reading !== before) put(path, reading)
       try {
         const entries = (await listRef.current(path)).filter((e) => e.isDir).sort((a, b) => collator.compare(a.name, b.name))
         put(path, { status: 'loaded', entries })

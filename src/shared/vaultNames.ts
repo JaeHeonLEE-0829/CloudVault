@@ -46,6 +46,15 @@ export function showsOnX(vaultPath: string): boolean {
   return vaultPath.split('/').every((segment) => segment !== '' && !changesOnX(segment))
 }
 
+/**
+ * A drive letter as the user knows it: 'x', 'x:' and 'X:\' all become 'X:'. Anything else loses only its trailing
+ * separators. Every text that names the vault's drive is built with this letter (never a fixed 'X:').
+ */
+export function driveLetter(mountPoint: string): string {
+  const p = mountPoint.trim().replace(/[\\/]+$/, '')
+  return /^[a-z]:?$/i.test(p) ? `${p[0].toUpperCase()}:` : p
+}
+
 /** '<letter>:\' + the path with '/' → '\'; null when !showsOnX or mountPoint is no drive letter ('x', 'x:', 'X:\' → 'X:'). */
 export function xPathOf(mountPoint: string, vaultPath: string): string | null {
   const drive = /^([A-Za-z]):?\\?$/.exec(mountPoint)

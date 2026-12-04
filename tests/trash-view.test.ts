@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { formatCount, formatDateTime } from '../src/renderer/src/format'
 import {
-  RECENT_NOTE,
   RECENT_TITLE,
   TRASH_BACK,
   TRASH_BUTTON,
@@ -16,6 +15,7 @@ import {
   liveReturnPath,
   markerText,
   recentLine,
+  recentNote,
   recentShown,
   resultText,
   runningText,
@@ -76,8 +76,37 @@ describe('trash view', () => {
     )
   })
 
+  it('never counts more restored files than the total it shows (D88)', () => {
+    expect(runningText({ id: 'i', name: '폴더', isDir: true, done: 15, total: 12 })).toBe('‘폴더’ 폴더 되살리는 중… 파일 12개 / 총 12개')
+    expect(runningText({ id: 'i', name: '폴더', isDir: true, done: 15 })).toBe('‘폴더’ 폴더 되살리는 중… 파일 15개')
+  })
+
+  it('reads a partial result that brought back all it knew of as done (D88)', () => {
+    expect(resultText({ result: 'partial', path: '폴더', done: 12, total: 12 }, { name: '폴더', isDir: true })).toBe('‘폴더’ 폴더를 되살렸습니다 (파일 12개).')
+    expect(resultText({ result: 'partial', path: '폴더', done: 14, total: 12 }, { name: '폴더', isDir: true })).toBe('‘폴더’ 폴더를 되살렸습니다 (파일 12개).')
+    expect(resultText({ result: 'partial', path: '폴더', done: 11, total: 12 }, { name: '폴더', isDir: true })).toBe(
+      '‘폴더’ 폴더를 일부만 되살렸습니다: 파일 12개 중 11개.'
+    )
+  })
+
+  it('picks 을 or 를 by the name (D89)', () => {
+    const file = (name: string): string => resultText({ result: 'restored', path: name, name }, { name, isDir: false })
+    expect([file('메모'), file('사진'), file('a.txt'), file('표2')]).toEqual([
+      '‘메모’를 되살렸습니다.',
+      '‘사진’을 되살렸습니다.',
+      '‘a.txt’을(를) 되살렸습니다.',
+      '‘표2’를 되살렸습니다.'
+    ])
+    expect([failedText('메모', '사유'), failedText('사진', '사유')]).toEqual(['‘메모’를 되살리지 못했습니다: 사유', '‘사진’을 되살리지 못했습니다: 사유'])
+  })
+
+  it('names the drive the user has in the note about Explorer', () => {
+    expect(recentNote('X:')).toBe('탐색기(X:)에서 지운 것은 여기 나오지 않습니다. 있던 폴더로 가서 찾아 주세요.')
+    expect(recentNote('Y:')).toBe('탐색기(Y:)에서 지운 것은 여기 나오지 않습니다. 있던 폴더로 가서 찾아 주세요.')
+  })
+
   it('says how a restore ended', () => {
-    expect(resultText({ result: 'restored', path: '사진/a.txt', name: 'a.txt' }, { name: 'a.txt', isDir: false })).toBe('‘a.txt’을 되살렸습니다.')
+    expect(resultText({ result: 'restored', path: '사진/a.txt', name: 'a.txt' }, { name: 'a.txt', isDir: false })).toBe('‘a.txt’을(를) 되살렸습니다.')
     expect(resultText({ result: 'restored', path: '사진/a (되살림).txt', name: 'a (되살림).txt' }, { name: 'a.txt', isDir: false })).toBe(
       '‘a (되살림).txt’ 이름으로 되살렸습니다.'
     )
@@ -88,7 +117,7 @@ describe('trash view', () => {
       '‘폴더’ 폴더를 일부만 되살렸습니다: 파일 12개 중 3개.'
     )
     expect(failedText('a.txt', '휴지통에서 찾지 못했습니다 (30일이 지났거나 이미 비워졌습니다).')).toBe(
-      '‘a.txt’을 되살리지 못했습니다: 휴지통에서 찾지 못했습니다 (30일이 지났거나 이미 비워졌습니다).'
+      '‘a.txt’을(를) 되살리지 못했습니다: 휴지통에서 찾지 못했습니다 (30일이 지났거나 이미 비워졌습니다).'
     )
   })
 
@@ -106,7 +135,7 @@ describe('trash view', () => {
       TRASH_EMPTY,
       TRASH_NO_DROP,
       RECENT_TITLE,
-      RECENT_NOTE,
+      recentNote('X:'),
       markerText({ id: 'i', path: '폴더', name: '폴더', at: 1 }),
       trashLoadError('사유')
     ]).toEqual([

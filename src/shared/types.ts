@@ -478,6 +478,8 @@ export type Api = {
   'verify:run': [{ kind: VerifyKind; path: string }, VerifyState]
   'verify:stop': [void, VerifyState]
   'vault:mountState': [void, MountState]
+  /** The configured drive as the user knows it ('X:'), connected or not. No rclone call. */
+  'vault:driveLetter': [void, string]
   'vault:mount': [void, MountState]
   'vault:unmount': [void, MountState]
   'vault:setAutoMount': [{ enabled: boolean }, MountState]

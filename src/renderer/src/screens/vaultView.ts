@@ -1,6 +1,7 @@
 // What the vault screen says about deleting (the question, the undo lines and their small print), which entries it
 // hides while their delete is pending, and when it reads the folder on display again. Pure functions, so they can be
 // tested without a window; VaultScreen.tsx draws them.
+import { withEul } from '../../../shared/josa'
 import type { PendingDelete, TransferState, TransferStatus, XDriveState } from '../../../shared/types'
 import { formatBytes, formatCount } from '../format'
 
@@ -49,7 +50,7 @@ export function deleteDialog(
   const { name } = entry
   const notes = info ? deleteNotes(info.trash, megaConnected) : megaConnected ? [MEGA_NOTE] : []
   if (!entry.isDir) {
-    return { title: `‘${name}’을 지울까요?`, lines: [`크기 ${formatBytes(entry.size)}.`, ...notes] }
+    return { title: `${withEul(name)} 지울까요?`, lines: [`크기 ${formatBytes(entry.size)}.`, ...notes] }
   }
   const what =
     info?.files !== undefined
@@ -123,7 +124,7 @@ export function isTextTarget(t: TextTargetLike | null): boolean {
 
 /** The undo toast: what was deleted. */
 export function deletedToastText(names: string[]): string {
-  return names.length === 1 ? `‘${names[0]}’을(를) 지웠습니다.` : `${formatCount(names.length)}개 항목을 지웠습니다.`
+  return names.length === 1 ? `${withEul(names[0])} 지웠습니다.` : `${formatCount(names.length)}개 항목을 지웠습니다.`
 }
 
 export function undoCountdown(seconds: number): string {
@@ -137,7 +138,7 @@ export function undoneText(total: number, undone: number): string {
 }
 
 export function deleteFailedText(o: { name: string; error?: string }): string {
-  return o.error ? `‘${o.name}’을 지우지 못했습니다: ${o.error}` : `‘${o.name}’을 지우지 못했습니다.`
+  return o.error ? `${withEul(o.name)} 지우지 못했습니다: ${o.error}` : `${withEul(o.name)} 지우지 못했습니다.`
 }
 
 /**

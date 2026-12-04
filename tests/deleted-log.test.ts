@@ -100,6 +100,21 @@ it('remembers the folder restore that was cut short across a restart', () => {
   expect(new DeletedLog(file, clock().now).recent().restoring).toBeNull()
 })
 
+// v12 (D85): the marker of a restore that was cut short has the same thirty days as the deleted items.
+it('drops the marker of a restore cut short more than thirty days ago when it loads the record', () => {
+  const at = 10 * DAY
+  const m = { id: 'DIRDIR01', path: 'a/폴더', name: '폴더', at }
+  new DeletedLog(file, () => at).setRestoring(m)
+  // Thirty days to the millisecond: still there. One millisecond more: gone.
+  expect(new DeletedLog(file, () => at + DELETED_KEEP_MS).recent().restoring).toEqual(m)
+  const late = new DeletedLog(file, () => at + DELETED_KEEP_MS + 1)
+  expect(late.recent().restoring).toBeNull()
+  // The next save writes it down as gone; the items are untouched by it.
+  late.add(item(1))
+  expect(JSON.parse(readFileSync(file, 'utf8')).restoring).toBeNull()
+  expect(late.recent().items.map((i) => i.name)).toEqual(['1'])
+})
+
 it('forgets everything when the vault is made anew, on disk too, and tells its listeners', () => {
   const log = new DeletedLog(file, clock().now)
   log.add(item(1))

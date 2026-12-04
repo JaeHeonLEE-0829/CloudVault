@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import net from 'node:net'
 import path from 'node:path'
-import { createClient, sleep, type RcCaller } from './client'
+import { atMost, createClient, sleep, type RcCaller } from './client'
 
 export function findRclone(): string {
   const candidates = [
@@ -36,6 +36,24 @@ function freePort(): Promise<number> {
 /** Ports tried in all when rcd exits right after starting (see start()). */
 const START_ATTEMPTS = 3
 
+/** How long stop() waits for rclone's answer to `core/quit` before it goes on to wait for the exit and to kill. */
+export const QUIT_CALL_MS = 5000
+
+/** How much of the end of rclone's stderr is kept, for the log, in case it ends before it has answered. */
+export const STDERR_KEEP = 4000
+
+/**
+ * What of rclone's stderr may be written to app.log: its lines without the empty ones and without any line that
+ * names a secret (`client_secret`, `token`, `pass`). '' when nothing is left.
+ */
+export function stderrForLog(tail: string): string {
+  return tail
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim() !== '' && !/client_secret|token|pass/i.test(line))
+    .join('\n')
+}
+
 export type DaemonOptions = {
   rclonePath?: string
   /** rclone.conf to use. Default: rclone's own default location. */
@@ -45,6 +63,11 @@ export type DaemonOptions = {
   onExit?: (code: number | null) => void
   /** Port of the first start attempt; tests use it to hand rclone a port that is already taken. Default: a free one. */
   firstPort?: number
+  /**
+   * A line for app.log: the end of rclone's stderr when it ended before it answered (it never got to its own log).
+   * Not for the screen: it may name files or folders.
+   */
+  log?: (line: string) => void
 }
 
 export class RcloneDaemon {
@@ -53,6 +76,8 @@ export class RcloneDaemon {
   url = ''
   private child?: ChildProcess
   private stopping = false
+  /** The stderr of an rclone that never answered was logged, and none has come up since (see logStderr). */
+  private stderrLogged = false
 
   constructor(private opts: DaemonOptions = {}) {
     this.rclonePath = opts.rclonePath ?? findRclone()
@@ -93,7 +118,10 @@ export class RcloneDaemon {
     }
   }
 
-  /** Starts rcd on `port` and waits until it answers. False when it exited before answering. */
+  /**
+   * Starts rcd on `port` and waits until it answers. False when it exited before answering (the end of what it wrote
+   * to stderr then goes to the log). Throws when rclone could not be run at all: another port would not help.
+   */
   private async launch(port: number): Promise<boolean> {
     const user = 'cv'
     const pass = randomBytes(24).toString('hex')
@@ -103,9 +131,10 @@ export class RcloneDaemon {
     if (this.opts.logFile) {
       args.push('--log-file', this.opts.logFile, '--log-file-max-size', '20M', '--log-file-max-backups', '5')
     }
-    this.child = spawn(this.rclonePath, args, {
+    const child = spawn(this.rclonePath, args, {
       windowsHide: true,
-      stdio: 'ignore',
+      // stderr is read (and always drained): an rclone that dies at once says why only there.
+      stdio: ['ignore', 'ignore', 'pipe'],
       env: {
         ...process.env,
         // Credentials go through the environment so they do not show up in the process list.
@@ -122,8 +151,22 @@ export class RcloneDaemon {
         ...this.opts.env
       }
     })
+    this.child = child
     let waiting = true
-    this.child.on('exit', (code) => {
+    let tail = ''
+    child.stderr?.setEncoding('utf8')
+    child.stderr?.on('data', (chunk: string) => {
+      tail = (tail + chunk).slice(-STDERR_KEEP)
+    })
+    child.stderr?.on('error', () => undefined)
+    // Without a listener a failed spawn (the file is gone, no permission) would be an uncaught exception.
+    const failed: { error: NodeJS.ErrnoException | null } = { error: null }
+    child.on('error', (e: NodeJS.ErrnoException) => {
+      failed.error ??= e
+    })
+    // 'close' comes once stderr has been read to its end.
+    const closed = new Promise<void>((resolve) => child.once('close', () => resolve()))
+    child.on('exit', (code) => {
       // An exit while start() still waits for the first answer is start()'s to handle: it tries another port.
       if (!waiting && !this.stopping) this.opts.onExit?.(code)
     })
@@ -134,8 +177,20 @@ export class RcloneDaemon {
       for (;;) {
         try {
           await this.rc('core/version')
+          this.stderrLogged = false
           return true
         } catch {
+          if (failed.error !== null) {
+            if (this.child === child) this.child = undefined
+            // The code only: the error's text names the path.
+            const code = failed.error.code
+            throw new Error(`rclone 을 실행하지 못했습니다: ${typeof code === 'string' ? code : '알 수 없는 오류'}`)
+          }
+          if (child.exitCode !== null) {
+            await Promise.race([closed, sleep(500)])
+            this.logStderr(tail)
+            return false
+          }
           if (!this.running) return false
           if (Date.now() > deadline) throw new Error('rclone rcd 응답 대기 시간이 초과되었습니다.')
           await sleep(150)
@@ -146,6 +201,23 @@ export class RcloneDaemon {
     }
   }
 
+  /**
+   * The end of what an rclone that never answered wrote to stderr, for app.log; lines naming a secret are left out.
+   * Once only until an rclone has come up again: keepStarting() tries every few seconds for as long as it takes, and
+   * app.log is never cut short.
+   */
+  private logStderr(tail: string): void {
+    if (this.stderrLogged) return
+    const text = stderrForLog(tail)
+    if (text === '') return
+    this.stderrLogged = true
+    try {
+      this.opts.log?.(`rclone 이 시작 확인 전에 끝남. 오류 출력의 끝:\n${text}`)
+    } catch {
+      /* the log is not there: starting goes on as it would */
+    }
+  }
+
   async stop(): Promise<void> {
     // Also seen by a start() that has not launched rclone yet.
     this.stopping = true
@@ -153,7 +225,8 @@ export class RcloneDaemon {
     const child = this.child
     this.child = undefined
     if (child.exitCode !== null) return
-    await this.rc('core/quit').catch(() => undefined)
+    // An rclone that hangs does not answer this either: 5 s at most, then the wait below and, in the end, the kill.
+    await atMost(this.rc('core/quit'), QUIT_CALL_MS)
     const deadline = Date.now() + 5000
     while (child.exitCode === null && Date.now() < deadline) await sleep(100)
     if (child.exitCode === null) child.kill()

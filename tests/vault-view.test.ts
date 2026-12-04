@@ -119,7 +119,18 @@ describe('deleting', () => {
   it('words the question for a file that would be gone for good', () => {
     expect(
       deleteDialog({ name: '메모.txt', isDir: false, size: 1016 }, { files: 1, bytes: 1016, trash: false }, false)
-    ).toEqual({ title: '‘메모.txt’을 지울까요?', lines: [`크기 ${formatBytes(1016)}.`, NO_TRASH_NOTE] })
+    ).toEqual({ title: '‘메모.txt’을(를) 지울까요?', lines: [`크기 ${formatBytes(1016)}.`, NO_TRASH_NOTE] })
+  })
+
+  // v12 (D89): 을/를 follows the last sound of the name, in every delete text.
+  it('picks 을 or 를 by the name', () => {
+    const title = (name: string): string => deleteDialog({ name, isDir: false, size: 1 }, null, false).title
+    expect([title('메모'), title('사진'), title('표2'), title('표3')]).toEqual(['‘메모’를 지울까요?', '‘사진’을 지울까요?', '‘표2’를 지울까요?', '‘표3’을 지울까요?'])
+    expect([deletedToastText(['메모']), deletedToastText(['사진'])]).toEqual(['‘메모’를 지웠습니다.', '‘사진’을 지웠습니다.'])
+    expect([deleteFailedText({ name: '메모' }), deleteFailedText({ name: '사진', error: '사유' })]).toEqual([
+      '‘메모’를 지우지 못했습니다.',
+      '‘사진’을 지우지 못했습니다: 사유'
+    ])
   })
 
   it('prints where deleted things go under the undo lines', () => {
@@ -192,8 +203,8 @@ describe('deleting', () => {
   it('says why a delete did not happen', () => {
     expect(
       deleteFailedText({ name: 'a.txt', error: '전송 중인 항목과 겹칩니다. 전송이 끝난 뒤에 지워 주세요.' })
-    ).toBe('‘a.txt’을 지우지 못했습니다: 전송 중인 항목과 겹칩니다. 전송이 끝난 뒤에 지워 주세요.')
-    expect(deleteFailedText({ name: 'a.txt' })).toBe('‘a.txt’을 지우지 못했습니다.')
+    ).toBe('‘a.txt’을(를) 지우지 못했습니다: 전송 중인 항목과 겹칩니다. 전송이 끝난 뒤에 지워 주세요.')
+    expect(deleteFailedText({ name: 'a.txt' })).toBe('‘a.txt’을(를) 지우지 못했습니다.')
   })
 
   it('hides what is about to be deleted, and what lies inside it', () => {

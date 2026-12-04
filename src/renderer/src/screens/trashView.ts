@@ -2,6 +2,7 @@
 // file of the same name) and where its crumbs lead. Pure functions, so they can be tested without a window;
 // TrashBrowser.tsx draws them.
 import type { DeletedItem, RestoreMarker, RestoreResult, TrashCrumb, TrashEntry, TrashRunning } from '../../../shared/types'
+import { withEul } from '../../../shared/josa'
 import { formatCount, formatDateTime } from '../format'
 
 export const TRASH_BUTTON = '휴지통 보기'
@@ -18,7 +19,8 @@ export const TRASH_NOTES = [
   '되살리면 원래 자리에 사본이 생깁니다. 휴지통의 것은 30일이 될 때까지 남아 저장 공간을 차지합니다.'
 ] as const
 export const RECENT_TITLE = '최근에 앱에서 지운 것'
-export const RECENT_NOTE = '탐색기(X:)에서 지운 것은 여기 나오지 않습니다. 있던 폴더로 가서 찾아 주세요.'
+/** `letter`: the vault's drive as the user knows it ('X:'). */
+export const recentNote = (letter: string): string => `탐색기(${letter})에서 지운 것은 여기 나오지 않습니다. 있던 폴더로 가서 찾아 주세요.`
 /** How many lines of what the app deleted lately are shown before [더 보기]. */
 export const RECENT_FIRST = 10
 
@@ -71,22 +73,30 @@ export function recentShown(items: DeletedItem[], all: boolean): { shown: Delete
   return { shown: items.slice(0, RECENT_FIRST), more: items.length - RECENT_FIRST }
 }
 
+/** While a folder is restored the count never shows more than the total (the trash can still name new files meanwhile). */
 export function runningText(r: TrashRunning): string {
   if (!r.isDir) return `‘${r.name}’ 되살리는 중…`
-  const done = `‘${r.name}’ 폴더 되살리는 중… 파일 ${formatCount(r.done ?? 0)}개`
+  const count = r.total !== undefined ? Math.min(r.done ?? 0, r.total) : (r.done ?? 0)
+  const done = `‘${r.name}’ 폴더 되살리는 중… 파일 ${formatCount(count)}개`
   return r.total !== undefined ? `${done} / 총 ${formatCount(r.total)}개` : done
 }
 
-/** How a restore ended. `o`: what was asked to be restored. `exists` is asked about in a dialog, so it has no line. */
+/**
+ * How a restore ended. `o`: what was asked to be restored. `exists` is asked about in a dialog, so it has no line. A
+ * 'partial' result that brought back every file it knew of (n of n) reads as done, not as '일부만'.
+ */
 export function resultText(r: RestoreResult, o: { name: string; isDir: boolean }): string {
   if (r.result === 'exists') return ''
-  if (r.result === 'partial') return `‘${o.name}’ 폴더를 일부만 되살렸습니다: 파일 ${formatCount(r.total)}개 중 ${formatCount(r.done)}개.`
+  if (r.result === 'partial') {
+    if (r.done >= r.total) return `‘${o.name}’ 폴더를 되살렸습니다 (파일 ${formatCount(r.total)}개).`
+    return `‘${o.name}’ 폴더를 일부만 되살렸습니다: 파일 ${formatCount(r.total)}개 중 ${formatCount(r.done)}개.`
+  }
   if (o.isDir) return `‘${o.name}’ 폴더를 되살렸습니다 (파일 ${formatCount(r.files)}개).`
-  return r.name === o.name ? `‘${o.name}’을 되살렸습니다.` : `‘${r.name}’ 이름으로 되살렸습니다.`
+  return r.name === o.name ? `${withEul(o.name)} 되살렸습니다.` : `‘${r.name}’ 이름으로 되살렸습니다.`
 }
 
 export function failedText(name: string, reason: string): string {
-  return `‘${name}’을 되살리지 못했습니다: ${reason}`
+  return `${withEul(name)} 되살리지 못했습니다: ${reason}`
 }
 
 export function existsDialog(name: string, suggested: string): { title: string; body: string } {

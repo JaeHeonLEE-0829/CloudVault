@@ -94,12 +94,97 @@ describe('NameIndex', () => {
     expect(ix.size).toBe(0)
   })
 
-  it('move carries the children of a folder that has no entry of its own', () => {
+  // v12 (A27): the folder had no entry of its own; where it is moved to it gets one, so its name is found there.
+  it('move carries the children of a folder that has no entry of its own, and gives the folder an entry there', () => {
     const ix = new NameIndex()
     ix.put('a/x.txt', f('x.txt'), 1) // 'a' itself was never put (filled by fitFolder before its parent)
-    expect(ix.move('a', 'b', 2)).toBe(true)
-    expect(paths(ix.search('x.txt', never))).toEqual(['b/x.txt'])
-    expect(ix.size).toBe(1)
+    expect(ix.move('a', 'top/b', 2)).toBe(true)
+    expect(paths(ix.search('x.txt', never))).toEqual(['top/b/x.txt'])
+    expect(ix.search('b', never).hits).toEqual([{ name: 'b', path: 'top/b', isDir: true, size: 0, modTime: '', folder: 'top' }])
+    expect(ix.size).toBe(2)
+    // The same through apply, as the app's own move tells it.
+    ix.put('c/y.txt', f('y.txt'), 3)
+    ix.apply({ kind: 'move', from: 'c', to: 'renamed', isDir: true }, 4)
+    expect(paths(ix.search('renamed', never))).toEqual(['renamed'])
+    expect(paths(ix.search('y.txt', never))).toEqual(['renamed/y.txt'])
+  })
+
+  it('keeps a folder entry a listing already put at the destination of such a move', () => {
+    const ix = new NameIndex()
+    ix.put('a/x.txt', f('x.txt'), 1)
+    ix.put('b', { name: 'b', isDir: true, size: 0, modTime: '2026-05-05T00:00:00Z' }, 2)
+    expect(ix.move('a', 'b', 3)).toBe(true)
+    expect(ix.search('b', never).hits[0]).toMatchObject({ path: 'b', isDir: true, modTime: '2026-05-05T00:00:00Z' })
+    expect(ix.size).toBe(2)
+    // A file at the destination is not a folder entry: it is replaced by the folder's.
+    const iy = new NameIndex()
+    iy.put('a/x.txt', f('x.txt'), 1)
+    iy.put('b', f('b', 7), 2)
+    iy.move('a', 'b', 3)
+    expect(iy.search('b', never).hits[0]).toMatchObject({ path: 'b', isDir: true, size: 0 })
+  })
+
+  // v12 (A24): a moved item keeps its size and date; a stub never replaces an entry a listing already put there.
+  it('a moved item takes its size and date along, and a stub does not overwrite what a listing put at the destination', () => {
+    const ix = new NameIndex()
+    ix.put('p/n.txt', { name: 'n.txt', isDir: false, size: 77, modTime: '2026-03-03T00:00:00Z' }, 1)
+    ix.apply({ kind: 'move', from: 'p/n.txt', to: 'q/m.txt', isDir: false }, 2)
+    expect(ix.search('m.txt', never).hits[0]).toMatchObject({ path: 'q/m.txt', size: 77, modTime: '2026-03-03T00:00:00Z' })
+
+    // The listing of the destination came first (and the one of the source took the old entry away): the move the
+    // index knows nothing of at `from` leaves the listed entry alone.
+    const iy = new NameIndex()
+    iy.put('q/m.txt', { name: 'm.txt', isDir: false, size: 77, modTime: '2026-03-03T00:00:00Z' }, 1)
+    iy.apply({ kind: 'move', from: 'p/n.txt', to: 'q/m.txt', isDir: false }, 2)
+    expect(iy.search('m.txt', never).hits).toEqual([
+      { name: 'm.txt', path: 'q/m.txt', isDir: false, size: 77, modTime: '2026-03-03T00:00:00Z', folder: 'q' }
+    ])
+    expect(iy.size).toBe(1)
+    // An entry of the other kind at the destination is not the moved thing: the stub replaces it.
+    iy.apply({ kind: 'move', from: 'p/dir', to: 'q/m.txt', isDir: true }, 3)
+    expect(iy.search('m.txt', never).hits[0]).toMatchObject({ isDir: true, size: 0, modTime: '' })
+  })
+
+  // v12 (A20): a path that changes from a folder to a file loses what the index held inside the folder.
+  it('put of a file over a folder drops what was under the folder', () => {
+    const ix = new NameIndex()
+    ix.put('a', d('a'), 1)
+    ix.put('a/x.txt', f('x.txt'), 1)
+    ix.put('a/sub/y.txt', f('y.txt'), 1)
+    ix.put('other/a/z.txt', f('z.txt'), 1)
+    ix.put('a', f('a', 5), 2)
+    expect(ix.search('x.txt', never).total).toBe(0)
+    expect(ix.search('y.txt', never).total).toBe(0)
+    expect(paths(ix.search('z.txt', never))).toEqual(['other/a/z.txt'])
+    expect(ix.search('a', never).hits.filter((h) => h.path === 'a')).toEqual([{ name: 'a', path: 'a', isDir: false, size: 5, modTime: '2026-01-01T00:00:00Z', folder: '' }])
+    expect(ix.size).toBe(2)
+    // A folder put again over a folder, or over a file, keeps what is under it.
+    const iy = new NameIndex()
+    iy.put('a', d('a'), 1)
+    iy.put('a/x.txt', f('x.txt'), 1)
+    iy.put('a', d('a'), 2)
+    expect(iy.size).toBe(2)
+  })
+
+  // v12 (A21): a folder left without names has no Map, so no empty line reaches the file.
+  it('keeps no empty folder after a remove, a move or a listing that emptied it', () => {
+    const dirs = (ix: NameIndex): string[] => [...ix.folders()].map(([dir]) => dir).sort()
+    const ix = new NameIndex()
+    ix.put('a/x.txt', f('x.txt'), 1)
+    ix.put('b/y.txt', f('y.txt'), 1)
+    ix.put('c/z.txt', f('z.txt'), 1)
+    expect(dirs(ix)).toEqual(['a', 'b', 'c'])
+    ix.remove('a/x.txt')
+    expect(dirs(ix)).toEqual(['b', 'c'])
+    ix.move('b/y.txt', 'c/y.txt', 2)
+    expect(dirs(ix)).toEqual(['c'])
+    ix.fitFolder('c', [], 10, 11, never)
+    expect(dirs(ix)).toEqual([])
+    expect(ix.size).toBe(0)
+    // A rename inside one folder leaves that folder with its one name.
+    ix.put('d/one.txt', f('one.txt'), 20)
+    ix.move('d/one.txt', 'd/two.txt', 21)
+    expect([...ix.folders()].map(([dir, items]) => [dir, [...items].map(([n]) => n)])).toEqual([['d', ['two.txt']]])
   })
 
   it('apply of a move the index knew nothing about puts a stub at the destination', () => {

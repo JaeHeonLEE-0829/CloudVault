@@ -1,22 +1,29 @@
 // What the main process tells the user about the vault drive (X:): the text of its notifications, the question
-// before it is disconnected, and the notice after the PC wakes up with work under way (spec 5.1, 5.8).
+// before it is disconnected, and the notice after the PC wakes up with work under way (spec 5.1, 5.8). Every builder
+// takes the drive letter as the user knows it (driveLetter(mountPoint)): none has a fixed 'X:'.
+import { withEul } from '../../shared/josa'
+import { driveLetter } from '../../shared/vaultNames'
 import type { XDriveNotice } from './xdrive'
 
-const TITLE = 'X: 드라이브'
+export { driveLetter }
 
-export function xdriveNoticeText(n: XDriveNotice): { title: string; body: string } {
+/** The title of the drive's notifications: 'X: 드라이브'. */
+export const driveTitle = (letter: string): string => `${letter} 드라이브`
+
+export function xdriveNoticeText(n: XDriveNotice, letter: string): { title: string; body: string } {
+  const title = driveTitle(letter)
   switch (n.kind) {
     case 'all-uploaded':
-      return { title: TITLE, body: `파일 ${n.count}개가 모두 올라갔습니다` }
+      return { title, body: `파일 ${n.count}개가 모두 올라갔습니다` }
     case 'failing': {
-      const what = n.names.length === 1 ? `‘${n.names[0]}’을` : `파일 ${n.names.length}개를`
-      return { title: TITLE, body: `${what} 올리지 못하고 있습니다 (${n.tries}번 시도). 계속 다시 시도합니다.` }
+      const what = n.names.length === 1 ? withEul(n.names[0]) : `파일 ${n.names.length}개를`
+      return { title, body: `${what} 올리지 못하고 있습니다 (${n.tries}번 시도). 계속 다시 시도합니다.` }
     }
     case 'out-of-space':
-      return { title: TITLE, body: '임시 보관 공간(C:)이 부족해 올리기가 멈췄습니다' }
+      return { title, body: '임시 보관 공간(C:)이 부족해 올리기가 멈췄습니다' }
     case 'interrupted':
       return {
-        title: TITLE,
+        title,
         body:
           `복사가 끊긴 파일 ${n.count}개는 올리지 않았습니다. 다시 넣어 주세요. ` +
           '따로 옮겨 둔 파일은 [목록 지우기] 를 누를 때까지 C: 공간을 차지합니다.'
@@ -28,24 +35,26 @@ export function xdriveNoticeText(n: XDriveNotice): { title: string; body: string
  * What disconnecting the drive now would delay (`pending`: files waiting or uploading) or lose (`writing`: files
  * Explorer is still copying in), one sentence each; null when nothing.
  */
-export function unmountWarning(o: { pending: number; writing: number }): string | null {
+export function unmountWarning(o: { pending: number; writing: number }, letter: string): string | null {
   const lines: string[] = []
   if (o.pending > 0) {
-    lines.push(`X: 드라이브에 넣은 파일 ${o.pending}개가 아직 올라가지 않았습니다. 지금 해제하면 다음에 X: 를 연결할 때 이어서 올라갑니다.`)
+    lines.push(
+      `${letter} 드라이브에 넣은 파일 ${o.pending}개가 아직 올라가지 않았습니다. 지금 해제하면 다음에 ${letter} 를 연결할 때 이어서 올라갑니다.`
+    )
   }
   if (o.writing > 0) {
     lines.push(
-      `탐색기가 아직 X: 에 복사하고 있는 파일이 ${o.writing}개 있습니다. 지금 해제하면 그 복사는 실패하고, 그 파일은 올라가지 않습니다. 나중에 다시 넣어야 합니다.`
+      `탐색기가 아직 ${letter} 에 복사하고 있는 파일이 ${o.writing}개 있습니다. 지금 해제하면 그 복사는 실패하고, 그 파일은 올라가지 않습니다. 나중에 다시 넣어야 합니다.`
     )
   }
   return lines.length ? lines.join('\n') : null
 }
 
-/** A drive letter as the user knows it: 'x', 'x:' and 'X:\' all become 'X:'. Anything else loses only its trailing separators. */
-export function driveLetter(mountPoint: string): string {
-  const p = mountPoint.trim().replace(/[\\/]+$/, '')
-  return /^[a-z]:?$/i.test(p) ? `${p[0].toUpperCase()}:` : p
-}
+/** Why the app did not connect the drive: its look at the drive's cache, or setting the cut-off copies aside, failed. */
+export const CONNECT_REFUSED = {
+  cacheUnread: (letter: string, why: string): string => `${letter} 임시 보관을 확인하지 못해 연결하지 않았습니다: ${why}`,
+  notSetAside: (letter: string, why: string): string => `복사가 끊긴 파일을 따로 옮기지 못해 ${letter} 를 연결하지 않았습니다: ${why}`
+} as const
 
 /**
  * Why the drive was not connected: its letter is there although this app's rclone has no mount on it (an rclone

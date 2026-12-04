@@ -7,9 +7,11 @@ import type {
   XDrivePhase,
   XDriveState
 } from '../../../shared/types'
+import { driveLetter } from '../../../shared/vaultNames'
 import { call } from '../api'
 import { formatCount, formatEta, formatSpeed } from '../format'
 import { useAction } from '../useAction'
+import { useDriveLetter } from '../useDriveLetter'
 import type { Live } from '../useLive'
 import {
   Badge,
@@ -53,14 +55,17 @@ import {
 import {
   AUTO_SHOW_LABEL,
   XDRIVE_COPYING,
-  XDRIVE_HINT,
   interruptedText,
   leftoverText,
+  limitAlsoNote,
   showsXDrive,
+  xdriveConnectLabel,
   xdriveFileStatus,
+  xdriveHint,
   xdriveLoadFailed,
   xdriveRecentText,
   xdriveSummary,
+  xdriveTitle,
   xdriveWarnings
 } from './xdriveView'
 
@@ -277,13 +282,17 @@ function XDriveSection({ live }: { live: Live<XDriveState> }) {
   const clearList = useAction(async () => set(await call('xdrive:clearInterrupted')))
   const connect = useAction(() => call('vault:mount'))
   const retryLoad = useAction(live.reload)
+  // The drive's own state names its letter; without a state (the first read failed) the letter is asked for.
+  const asked = useDriveLetter()
+  const letter = s ? driveLetter(s.mountPoint) : asked
 
   // The first read failed: the section says so in its place, instead of just not being there.
   if (!s && live.error) {
+    if (letter === null) return null
     return (
       <section className="card">
         <div className="xd-head">
-          <h2>X: 드라이브</h2>
+          <h2>{xdriveTitle(letter)}</h2>
         </div>
         <Notice
           tone="danger"
@@ -293,12 +302,12 @@ function XDriveSection({ live }: { live: Live<XDriveState> }) {
             </Button>
           }
         >
-          <p>{xdriveLoadFailed('X:', live.error)}</p>
+          <p>{xdriveLoadFailed(letter, live.error)}</p>
         </Notice>
       </section>
     )
   }
-  if (!s || !showsXDrive(s)) return null
+  if (!s || letter === null || !showsXDrive(s)) return null
 
   const warnings = xdriveWarnings(s)
   const interrupted = interruptedText(s.interrupted)
@@ -308,7 +317,7 @@ function XDriveSection({ live }: { live: Live<XDriveState> }) {
   return (
     <section className="card">
       <div className="xd-head">
-        <h2>X: 드라이브</h2>
+        <h2>{xdriveTitle(letter)}</h2>
         {/* Nothing is counted while the drive is not connected. */}
         {s.mounted && <span className="muted">{xdriveSummary(s)}</span>}
         {warnings.map((w) => (
@@ -337,11 +346,11 @@ function XDriveSection({ live }: { live: Live<XDriveState> }) {
           tone="warn"
           action={
             <Button small variant="primary" busy={connect.busy} onClick={() => void connect.run()}>
-              X: 연결
+              {xdriveConnectLabel(letter)}
             </Button>
           }
         >
-          <p>{leftoverText(leftover)}</p>
+          <p>{leftoverText(letter, leftover)}</p>
         </Notice>
       )}
       <ErrorText>{connect.error}</ErrorText>
@@ -369,7 +378,7 @@ function XDriveSection({ live }: { live: Live<XDriveState> }) {
         </ul>
       )}
 
-      <p className="muted small">{XDRIVE_HINT}</p>
+      <p className="muted small">{xdriveHint(letter)}</p>
     </section>
   )
 }
@@ -670,6 +679,7 @@ function LimitsDialog({
   onApplied: (s: TransferState) => void
   onClose: () => void
 }) {
+  const letter = useDriveLetter()
   const [on, setOn] = useState(limitsOn)
   const [up, setUp] = useState(limits.uploadMBps ? String(limits.uploadMBps) : '')
   const [down, setDown] = useState(limits.downloadMBps ? String(limits.downloadMBps) : '')
@@ -700,7 +710,7 @@ function LimitsDialog({
           <LimitField label="올리기 (MB/s)" value={up} input={upInput} onChange={setUp} />
           <LimitField label="내려받기 (MB/s)" value={down} input={downInput} onChange={setDown} />
         </div>
-        <p className="muted small">이 제한은 X: 드라이브·새 파일 다시 확인·검증에도 함께 걸립니다.</p>
+        {letter !== null && <p className="muted small">{limitAlsoNote(letter)}</p>}
         <div className="row">
           <Button type="submit" variant="primary" busy={apply.busy} disabled={!valid}>
             적용

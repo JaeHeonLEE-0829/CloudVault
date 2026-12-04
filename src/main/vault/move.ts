@@ -129,9 +129,12 @@ export async function renameVaultItem(o: MoveDeps & { path: string; isDir: boole
     await moveOne(o, o.path, newPath, item.isDir)
   } catch (e) {
     throw new Error(renameFailed(messageOf(e)))
+  } finally {
+    // Once it was sent, the folder's remembered listing is dropped whether the rename went through or broke off part
+    // way (a folder may be half renamed then). Neither call throws, so the reason of a failure is not lost.
+    await forget(o.rc, o.vaultRemote, parent)
+    if (item.isDir) await clearFsCache(o.rc)
   }
-  await forget(o.rc, o.vaultRemote, parent)
-  if (item.isDir) await clearFsCache(o.rc)
   return { path: newPath }
 }
 
@@ -159,29 +162,37 @@ export async function moveVaultItems(
   const problems = moveProblems({ items, target: o.target, targetEntries: targetList, ctx: o.ctx })
   if (problems.length > 0) throw new Error(notMovedText(problems, items.length))
   let moved = 0
-  let movedDir = false
+  // What was handed to rclone (or X:), the item that failed included: a folder that failed part way has moved some of
+  // what is in it.
+  let sent = 0
+  let sentDir = false
   let failed: MoveResult['failed']
-  for (const item of items) {
-    try {
-      await moveOne(o, item.path, join(o.target, lastName(item.path)), item.isDir === true)
-    } catch (e) {
-      failed = { name: lastName(item.path), error: withoutIds(messageOf(e)) }
-      break
-    }
-    moved++
-    if (item.isDir) movedDir = true
-    if (items.length >= 2) {
+  try {
+    for (const item of items) {
+      sent++
+      if (item.isDir === true) sentDir = true
       try {
-        o.onProgress?.(moved, items.length)
-      } catch {
-        /* the one who asked is gone; the move goes on */
+        await moveOne(o, item.path, join(o.target, lastName(item.path)), item.isDir === true)
+      } catch (e) {
+        failed = { name: lastName(item.path), error: withoutIds(messageOf(e)) }
+        break
+      }
+      moved++
+      if (items.length >= 2) {
+        try {
+          o.onProgress?.(moved, items.length)
+        } catch {
+          /* the one who asked is gone; the move goes on */
+        }
       }
     }
-  }
-  if (moved > 0) {
-    await forget(o.rc, o.vaultRemote, from)
-    await forget(o.rc, o.vaultRemote, o.target)
-    if (movedDir) await clearFsCache(o.rc)
+  } finally {
+    // The same tidying after a failure as after a success: both folders' remembered listings go.
+    if (sent > 0) {
+      await forget(o.rc, o.vaultRemote, from)
+      await forget(o.rc, o.vaultRemote, o.target)
+      if (sentDir) await clearFsCache(o.rc)
+    }
   }
   return failed ? { moved, total: items.length, failed } : { moved: items.length, total: items.length }
 }

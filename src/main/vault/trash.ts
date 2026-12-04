@@ -89,7 +89,7 @@ export async function itemAt(rc: RcCaller, fs: string, remote: string): Promise<
 let nonces = 0
 
 /**
- * A value for an fs string rclone has not seen before (freshVaultFs and the restore builders, spec 2.1): the time and a
+ * A value for an fs string rclone has not seen before (freshVaultFs, freshVaultTopFs and the restore builders, spec 2.1): the time and a
  * count, in the rule's alphabet, never the same twice in one process. It is 21 characters long, so restoreReason hides it
  * like an id wherever rclone's text quotes it.
  */

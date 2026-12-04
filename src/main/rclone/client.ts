@@ -83,6 +83,22 @@ export type JobStatus = {
 
 export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
+/**
+ * Waits for `work`, but `ms` at most, and never rejects: an rc call has no time limit of its own, and a step of
+ * quitting must not wait on one for ever. True when the work ended in time (well or not), false when the time ran out
+ * (the work is then left to itself). No timer stays behind once the work has ended.
+ */
+export function atMost(work: PromiseLike<unknown> | undefined, ms: number): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => resolve(false), ms)
+    const done = (): void => {
+      clearTimeout(timer)
+      resolve(true)
+    }
+    Promise.resolve(work).then(done, done)
+  })
+}
+
 /** Polls an async job until it finishes. `shouldStop` lets the caller cancel the job. */
 export async function waitJob(
   rc: RcCaller,

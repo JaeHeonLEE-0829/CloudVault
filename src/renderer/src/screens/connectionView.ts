@@ -26,6 +26,16 @@ export function mountExplain(m: { mounted: boolean; mountPoint: string }): strin
     : `연결하면 보관함이 파일 탐색기에 ${m.mountPoint} 드라이브로 나타나, 일반 폴더처럼 쓸 수 있습니다.`
 }
 
+/**
+ * Shown where the drive cannot be connected because WinFsp is missing. One sentence for both places; only the words
+ * that say where uploading still works differ: on the vault screen it is right below the line, in the settings it is
+ * on another screen.
+ */
+export function winfspMissingText(place: 'vault' | 'settings'): string {
+  const where = place === 'vault' ? '아래의' : '‘보관함’ 화면의'
+  return `이 기능에는 WinFsp라는 프로그램이 필요한데, 이 PC에 설치되어 있지 않습니다. 설치한 뒤 앱을 다시 켜 주세요. ${where} 올리기·내려받기는 WinFsp 없이도 쓸 수 있습니다.`
+}
+
 /** The upload hint in full, split so that the folder name can be told apart. */
 export function uploadHint(folderLabel: string): { before: string; folder: string; after: string } {
   return {

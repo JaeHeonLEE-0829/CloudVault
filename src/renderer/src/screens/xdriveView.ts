@@ -4,8 +4,21 @@
 import type { XDriveFile, XDriveInterrupted, XDriveRecent, XDriveState } from '../../../shared/types'
 import { formatBytes, formatCount } from '../format'
 
-export const XDRIVE_HINT =
-  '탐색기로 X: 에 넣은 파일입니다. 같은 이름이 있으면 탐색기가 묻고, 바꾸면 통째로 다시 올립니다. ‘같으면 건너뛰기’와 내용 비교는 보관함 화면에 끌어다 놓을 때만 됩니다. X: 올리기는 일시정지할 수 없습니다 (속도 제한은 함께 걸립니다).'
+// Every text that names the drive takes its letter as the user knows it ('X:', from `driveLetter(mountPoint)`); there is
+// no default, so that a caller cannot forget it.
+
+/** The section's heading. */
+export const xdriveTitle = (letter: string): string => `${letter} 드라이브`
+
+/** The button that connects the drive again. */
+export const xdriveConnectLabel = (letter: string): string => `${letter} 연결`
+
+export const xdriveHint = (letter: string): string =>
+  `탐색기로 ${letter} 에 넣은 파일입니다. 같은 이름이 있으면 탐색기가 묻고, 바꾸면 통째로 다시 올립니다. ‘같으면 건너뛰기’와 내용 비교는 보관함 화면에 끌어다 놓을 때만 됩니다. ${letter} 올리기는 일시정지할 수 없습니다 (속도 제한은 함께 걸립니다).`
+
+/** Under the speed limit boxes of the transfers screen: what else the limit holds for. */
+export const limitAlsoNote = (letter: string): string => `이 제한은 ${letter} 드라이브·새 파일 다시 확인·검증에도 함께 걸립니다.`
+
 export const XDRIVE_COPYING = '탐색기에서 복사 중'
 export const AUTO_SHOW_LABEL = '전송이 시작되면 전송 창 띄우기'
 
@@ -101,6 +114,6 @@ export function xdriveLoadFailed(letter: string, reason: string): string {
 }
 
 /** Shown while the drive is not connected and a previous run left files that were not uploaded. */
-export function leftoverText(n: number): string {
-  return `X: 가 연결되어 있지 않습니다. 지난번에 넣은 파일 ${formatCount(n)}개가 아직 올라가지 않았습니다.`
+export function leftoverText(letter: string, n: number): string {
+  return `${letter} 가 연결되어 있지 않습니다. 지난번에 넣은 파일 ${formatCount(n)}개가 아직 올라가지 않았습니다.`
 }

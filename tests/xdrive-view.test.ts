@@ -3,14 +3,17 @@ import { formatBytes } from '../src/renderer/src/format'
 import {
   AUTO_SHOW_LABEL,
   XDRIVE_COPYING,
-  XDRIVE_HINT,
   interruptedText,
   leftoverText,
+  limitAlsoNote,
   showsXDrive,
+  xdriveConnectLabel,
   xdriveFileStatus,
+  xdriveHint,
   xdriveLoadFailed,
   xdriveRecentText,
   xdriveSummary,
+  xdriveTitle,
   xdriveWarnings
 } from '../src/renderer/src/screens/xdriveView'
 import type { XDriveFile, XDriveState } from '../src/shared/types'
@@ -100,7 +103,8 @@ describe('xdriveLoadFailed', () => {
 
 describe('leftoverText and xdriveRecentText', () => {
   it('words what a previous run left and what happened to a finished file', () => {
-    expect(leftoverText(3)).toBe('X: 가 연결되어 있지 않습니다. 지난번에 넣은 파일 3개가 아직 올라가지 않았습니다.')
+    expect(leftoverText('X:', 3)).toBe('X: 가 연결되어 있지 않습니다. 지난번에 넣은 파일 3개가 아직 올라가지 않았습니다.')
+    expect(leftoverText('Y:', 3)).toBe('Y: 가 연결되어 있지 않습니다. 지난번에 넣은 파일 3개가 아직 올라가지 않았습니다.')
     const at = new Date(2026, 11, 2, 9, 21).getTime()
     expect(xdriveRecentText({ path: 'a', size: 1, at, result: 'uploaded' })).toBe('올라감 09:21')
     expect(xdriveRecentText({ path: 'a', size: 1, at, result: 'removed' })).toBe('올리기 전에 지워짐 09:21')
@@ -109,10 +113,33 @@ describe('leftoverText and xdriveRecentText', () => {
 
 describe('fixed texts', () => {
   it('keeps the words of spec 5.2', () => {
-    expect(XDRIVE_HINT).toBe(
+    expect(xdriveHint('X:')).toBe(
       '탐색기로 X: 에 넣은 파일입니다. 같은 이름이 있으면 탐색기가 묻고, 바꾸면 통째로 다시 올립니다. ‘같으면 건너뛰기’와 내용 비교는 보관함 화면에 끌어다 놓을 때만 됩니다. X: 올리기는 일시정지할 수 없습니다 (속도 제한은 함께 걸립니다).'
     )
     expect(XDRIVE_COPYING).toBe('탐색기에서 복사 중')
     expect(AUTO_SHOW_LABEL).toBe('전송이 시작되면 전송 창 띄우기')
+  })
+})
+
+// v12 (A46 + D50): the section's texts name the drive the user has. With X: they are the v11 texts, letter for letter.
+describe('the drive letter in the section', () => {
+  it('heads the section, labels the button and words the notes with X: as before', () => {
+    expect([xdriveTitle('X:'), xdriveConnectLabel('X:'), limitAlsoNote('X:')]).toEqual([
+      'X: 드라이브',
+      'X: 연결',
+      '이 제한은 X: 드라이브·새 파일 다시 확인·검증에도 함께 걸립니다.'
+    ])
+  })
+
+  it('follows another letter everywhere', () => {
+    expect([xdriveTitle('Y:'), xdriveConnectLabel('Y:'), limitAlsoNote('Y:')]).toEqual([
+      'Y: 드라이브',
+      'Y: 연결',
+      '이 제한은 Y: 드라이브·새 파일 다시 확인·검증에도 함께 걸립니다.'
+    ])
+    expect(xdriveHint('Y:')).toBe(
+      '탐색기로 Y: 에 넣은 파일입니다. 같은 이름이 있으면 탐색기가 묻고, 바꾸면 통째로 다시 올립니다. ‘같으면 건너뛰기’와 내용 비교는 보관함 화면에 끌어다 놓을 때만 됩니다. Y: 올리기는 일시정지할 수 없습니다 (속도 제한은 함께 걸립니다).'
+    )
+    expect(xdriveHint('Y:')).not.toContain('X:')
   })
 })

@@ -10,7 +10,8 @@ import {
   UNDO_TIME_CHOICES,
   VIEW_CHOICES,
   ZOOM_TEXT_CHOICES,
-  downloadLine
+  downloadLine,
+  limitHelp
 } from '../src/renderer/src/screens/settingsView'
 import { DEFAULT_UI_PREFS } from '../src/shared/uiPrefs'
 
@@ -51,6 +52,14 @@ describe('settings choices', () => {
 
   it('names the pixel sizes the design gives', () => {
     expect(SETTINGS_LEAD).toBe('드라이브 연결과 화면, 보관함, 내려받기, 전송을 내 손에 맞게 바꿉니다. 바꾸면 바로 적용됩니다.')
+  })
+})
+
+// v12 (A46 + D50): the help under the speed limit names the drive the user has; with X: it is the v11 text.
+describe('limitHelp', () => {
+  it('names the drive letter it is given', () => {
+    expect(limitHelp('X:')).toBe('비워 두면 그 방향은 제한하지 않습니다. X: 복사·이전·검증에도 적용됩니다.')
+    expect(limitHelp('Y:')).toBe('비워 두면 그 방향은 제한하지 않습니다. Y: 복사·이전·검증에도 적용됩니다.')
   })
 })
 

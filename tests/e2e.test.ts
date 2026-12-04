@@ -107,8 +107,17 @@ describe('daemon', () => {
     const version = await daemon.rc<{ version: string }>('core/version')
     expect(version.version).toMatch(/^v1\./)
     expect(daemon.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
-    const anonymous = await fetch(`${daemon.url}/core/version`, { method: 'POST' })
-    expect(anonymous.status).toBe(401)
+    // By node:http, as the app's own client: the global fetch refuses some ports outright ("bad port"), and the
+    // port is a random free one.
+    const anonymous = await new Promise<number>((resolve, reject) => {
+      const req = http.request(`${daemon.url}/core/version`, { method: 'POST', agent: false }, (res) => {
+        res.resume()
+        resolve(res.statusCode ?? 0)
+      })
+      req.on('error', reject)
+      req.end()
+    })
+    expect(anonymous).toBe(401)
     const wrong = createClient({ url: daemon.url, user: 'cv', pass: 'wrong' })
     await expect(wrong('core/version')).rejects.toThrow()
   })

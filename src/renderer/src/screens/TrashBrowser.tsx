@@ -17,11 +17,11 @@ import { formatBytes } from '../format'
 import { Icon } from '../icons'
 import { useUiPrefs } from '../uiPrefs'
 import { errorMessage, useAction } from '../useAction'
+import { useDriveLetter } from '../useDriveLetter'
 import { Badge, Button, Empty, ErrorText, FileIcon, FolderIcon, IconButton, Loading, Modal, Spinner, VirtualList } from '../ui'
 import { rowHeightFor } from './browserView'
 import { BarSep, CrumbTrail, ListHeader, type CrumbPart } from './VaultBars'
 import {
-  RECENT_NOTE,
   RECENT_TITLE,
   RESTORED_MARK,
   RESTORE_BUTTON,
@@ -41,6 +41,7 @@ import {
   markerText,
   parentOf,
   recentLine,
+  recentNote,
   recentShown,
   resultText,
   runningText,
@@ -188,6 +189,8 @@ export default function TrashBrowser({ startPath, active, onClose, restores }: P
   const [recentError, setRecentError] = useState<string | null>(null)
   const [allRecent, setAllRecent] = useState(false)
   const recentVersion = useRef(0)
+  // For the note about what Explorer deleted: it names the drive.
+  const letter = useDriveLetter(active)
 
   // The restore the main process runs now (from this view or an earlier opening of it).
   const [running, setRunning] = useState<TrashRunning | null>(null)
@@ -486,7 +489,7 @@ export default function TrashBrowser({ startPath, active, onClose, restores }: P
               )}
             </>
           )}
-          <p className="muted small">{RECENT_NOTE}</p>
+          {letter !== null && <p className="muted small">{recentNote(letter)}</p>}
           <ErrorText>{recentError}</ErrorText>
           <ErrorText>{openError}</ErrorText>
         </div>

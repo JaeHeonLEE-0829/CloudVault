@@ -353,6 +353,17 @@ describe('vault moves', () => {
     expect(() => vaultTopFs('gcrypt', { ...fresh, nonce: 'bad nonce"' })).toThrow(ProtectedRemoteError)
   })
 
+  it('vaultTopFs: refuses a fresh top whose Drive remote or vault folder is no plain name (B18)', () => {
+    for (const driveRemote of ['', 'C', 'g:x', 'g,x', 'g"x', 'g/x', 'g\\x', 'gdrive ', 'gcrypt']) {
+      expect(() => vaultTopFs('gcrypt', { ...fresh, driveRemote }), JSON.stringify(driveRemote)).toThrow(ProtectedRemoteError)
+    }
+    for (const vaultFolder of ['', '..', '../x', 'a/../b', 'a\\b', 'va"ult']) {
+      expect(() => vaultTopFs('gcrypt', { ...fresh, vaultFolder }), JSON.stringify(vaultFolder)).toThrow(ProtectedRemoteError)
+    }
+    // A folder below the top of the Drive is a vault folder like any other.
+    expect(vaultTopFs('gcrypt', { ...fresh, vaultFolder: 'backup/vault' })).toBe('gcrypt,remote="gdrive,description=cv-1:backup/vault":')
+  })
+
   it('buildVaultMoveFile: one top for both sides, plain and fresh', () => {
     expect(buildVaultMoveFile({ ...base, from: 'a/x.txt', to: 'b/x.txt' })).toEqual({
       path: 'operations/movefile',
@@ -386,6 +397,15 @@ describe('vault moves', () => {
       expect(bad({ to: 'a' })).toThrow(ProtectedRemoteError)
       expect(bad({ from: 'a', to: 'a/b' })).toThrow(ProtectedRemoteError)
       expect(bad({ from: 'a/b', to: 'a' })).toThrow(ProtectedRemoteError)
+      // The same two rules further down (B17): onto a folder above it, into a folder below it.
+      expect(bad({ from: 'a/b/c', to: 'a/b' })).toThrow(ProtectedRemoteError)
+      expect(bad({ from: 'a/b/c', to: 'a' })).toThrow(ProtectedRemoteError)
+      expect(bad({ from: 'a', to: 'a/b/c' })).toThrow(ProtectedRemoteError)
+      expect(bad({ from: 'a/b', to: 'a/b/c/d' })).toThrow(ProtectedRemoteError)
+      // Beside it, at any depth, is a move like any other.
+      expect(bad({ from: 'a/b/c', to: 'a/b/d' })).not.toThrow()
+      expect(bad({ from: 'a/b/c', to: 'a/c' })).not.toThrow()
+      expect(bad({ from: 'a/b/c', to: 'c' })).not.toThrow()
       expect(bad({ vaultRemote: 'mega', protectedRemotes: ['gcrypt', 'mega'] })).toThrow(ProtectedRemoteError)
       expect(bad({ protectedRemotes: ['gcrypt'] })).toThrow(ProtectedRemoteError)
       expect(bad({ vaultRemote: 'C' })).toThrow(ProtectedRemoteError)

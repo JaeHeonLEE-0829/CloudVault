@@ -49,6 +49,12 @@ const KINDS: { kind: VerifyKind; title: string; speed: string; description: stri
   }
 ]
 
+/**
+ * The accessible name of a card's [검사 시작]: three buttons with the same text are told apart by their card
+ * ('개수·용량 검사 시작', '파일별 존재·크기 검사 시작', '내용 전수 검사 시작').
+ */
+const startLabel = (title: string): string => `${title.replace(/ 비교$/, '')} 검사 시작`
+
 const KIND_TITLE: Record<VerifyKind, string> = {
   size: '개수·용량 비교',
   quick: '파일별 존재·크기 비교',
@@ -168,6 +174,7 @@ function VerifyBody() {
                 variant={k.kind === 'download' ? 'default' : 'primary'}
                 disabled={disabled || (k.kind === 'download' && confirmDownload)}
                 busy={run.busy && pending === k.kind && k.kind !== 'download'}
+                aria-label={startLabel(k.title)}
                 onClick={() => (k.kind === 'download' ? setConfirmDownload(true) : void run.run(k.kind))}
               >
                 검사 시작

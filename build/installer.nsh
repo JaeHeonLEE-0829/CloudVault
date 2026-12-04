@@ -82,7 +82,7 @@ FunctionEnd
 
 !endif
 
-; Per-user installs only: the inbox contract ($APPDATAcloudvaultinbox) needs the user profile, not ProgramData.
+; Per-user installs only: the inbox contract ($APPDATA\cloudvault\inbox) needs the user profile, not ProgramData.
 !macro customInstallMode
   StrCpy $isForceCurrentInstall "1"
 !macroend

@@ -3,7 +3,7 @@ import type { MountState } from '../../../shared/types'
 import { call } from '../api'
 import { useAction } from '../useAction'
 import { Button, ErrorText, Modal, cx } from '../ui'
-import { connectionText, toggleLabel, toggleShort } from './connectionView'
+import { connectionText, toggleLabel, toggleShort, winfspMissingText } from './connectionView'
 
 /**
  * The drive-letter connection of the vault screen, in the three places it shows: `line` at the right end of the command
@@ -49,10 +49,7 @@ export function useConnection({ winfspInstalled, active }: { winfspInstalled: bo
   let problem: string | null = null
   if (!mount && load.error) problem = `연결 상태를 확인하지 못했습니다: ${load.error}`
   else if (toggle.error) problem = toggle.error
-  else if (mount && !mount.mounted && !winfspInstalled) {
-    problem =
-      '이 기능에는 WinFsp라는 프로그램이 필요한데, 이 PC에 설치되어 있지 않습니다. 설치한 뒤 앱을 다시 켜 주세요. 아래의 올리기·내려받기는 WinFsp 없이도 쓸 수 있습니다.'
-  }
+  else if (mount && !mount.mounted && !winfspInstalled) problem = winfspMissingText('vault')
 
   // A new problem starts folded.
   useEffect(() => {

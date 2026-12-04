@@ -19,7 +19,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, statfsSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { RcloneDaemon } from './rclone/daemon'
-import { sleep } from './rclone/client'
+import { atMost, sleep } from './rclone/client'
 import { freshVaultFs, freshVaultTopFs, joinFs, vaultTopFs, type FreshVault } from './rclone/commands'
 import { classifyError, isTransient, MigrationQueue, type FastRunner } from './migration/queue'
 import { BIG_FILE_MIN, runFast } from './migration/fast'
@@ -42,10 +42,9 @@ import { STATE_UNREADABLE, TransferQueue } from './transfer/queue'
 import { reachOf } from './transfer/offline'
 import { cryptcheckChecker } from './transfer/scan'
 import { stopLeftoverChecks } from './transfer/leftoverChecks'
-import { applyBwLimit } from './transfer/bwlimit'
+import { applyBwLimit, effectiveLimits } from './transfer/bwlimit'
 import { stat } from 'node:fs/promises'
-import { effectiveLimits } from './transfer/bwlimit'
-import { downloadChoice } from './transfer/downloadTarget'
+import { downloadChoice, INSIDE_MOUNT, insideMount } from './transfer/downloadTarget'
 import { loginNotice, needsAwake, newlyNeedsLogin, newlyOffline, noticeText, offlineNotice } from './transfer/notice'
 import { isDownloadItems, isVaultPath } from './transfer/paths'
 import { checkLocalPaths, QUITTING } from './transfer/batches'
@@ -54,7 +53,7 @@ import { launchRequestOf } from './upload/launchArgs'
 import { clearStaleInbox, LIST_TOO_BIG, LIST_UNREADABLE, readUploadList } from './upload/listFile'
 import { preparedNote, prepareUploadPaths } from './upload/uploadPaths'
 import { UploadRequests, type UploadRequest } from './upload/requests'
-import { listFailed, mkdirFailed } from './upload/pickerErrors'
+import { listFailed, mkdirFailed, withoutIds } from './upload/pickerErrors'
 import { XDriveWatcher } from './vault/xdrive'
 import { ThumbnailService, previewCssOk, tileCssOk } from './vault/thumbnails'
 import { createThumbWorkers } from './thumbWorkers'
@@ -84,7 +83,7 @@ import {
   type RestoreContext
 } from './vault/trash'
 import { RESTORE_ERROR, screenError, TrashError, TrashRestorer } from './vault/restore'
-import { driveLetter, driveTakenText, unmountWarning, wakeNotice, xdriveNoticeText } from './vault/xdriveNotice'
+import { CONNECT_REFUSED, driveLetter, driveTakenText, driveTitle, unmountWarning, wakeNotice, xdriveNoticeText } from './vault/xdriveNotice'
 import { stageFs } from './stagefs'
 import { isBusy, quitLines, shouldAutoShow, type Work } from './busy'
 import { placeTransferWindow, TRANSFER_WINDOW, type Bounds } from './transferWindow'
@@ -576,7 +575,7 @@ async function connectDriveOnce(): Promise<void> {
   try {
     scan = scanCache(dirs)
   } catch (e) {
-    throw new Error(`X: 임시 보관을 확인하지 못해 연결하지 않았습니다: ${cacheFailure(e)}`)
+    throw new Error(CONNECT_REFUSED.cacheUnread(driveLetter(settings.mountPoint), cacheFailure(e)))
   }
   // One line with the count, no file names.
   if (scan.unknown.length) appLog(`X: 임시 보관의 기록을 읽지 못함 (판단하지 않음): ${scan.unknown.length}개`)
@@ -586,7 +585,7 @@ async function connectDriveOnce(): Promise<void> {
     } catch (e) {
       // What was moved before the failure is still told; nothing half-copied is left to be uploaded: no mount.
       if (e instanceof QuarantineError && e.moved.length) xdrive.addInterrupted(e.moved)
-      throw new Error(`복사가 끊긴 파일을 따로 옮기지 못해 X: 를 연결하지 않았습니다: ${cacheFailure(e)}`)
+      throw new Error(CONNECT_REFUSED.notSetAside(driveLetter(settings.mountPoint), cacheFailure(e)))
     }
   }
   await vault.mount(daemon.rc, settings.vaultRemote, settings.mountPoint)
@@ -706,7 +705,14 @@ const deleteContext = (): DeleteContext => ({
   batches: transferQueue.state.batches,
   // The state file could not be read: the batches it holds are hidden, so nothing can be checked against them.
   transfersUnknown: transferQueue.unreadable,
-  xdrive: { mounted: xdrive.state.mounted, queued: xdrive.queuedPaths(), leftover: xdrive.leftover() },
+  // `copying` is the watcher's last look (spec 3.1 D49): no fresh look at the cache before a refusal.
+  xdrive: {
+    mounted: xdrive.state.mounted,
+    letter: driveLetter(settings.mountPoint),
+    queued: xdrive.queuedPaths(),
+    copying: xdrive.copyingPaths(),
+    leftover: xdrive.leftover()
+  },
   restoring: restorer.runningPath()
 })
 
@@ -968,13 +974,16 @@ function registerUploadIpc(): void {
       startFolder: isVaultPath(settings.lastUploadFolder) ? settings.lastUploadFolder : ''
     }
     if (req.note !== undefined) view.note = req.note
-    if (booted) {
+    // A request with nothing left to upload (all of it was on the drive) only says why: the window shows its note
+    // and [닫기] at once, so the settings and the Google connection are not read for it.
+    if (booted && req.paths.length > 0) {
       try {
         const problem = await uploadProblem(picker)
         if (problem) view.problem = problem
       } catch (e: any) {
-        // The window still shows the request; its folder listing then shows what is wrong.
-        appLog(`우클릭 창 설정 확인 실패: ${String(e?.message ?? e)}`)
+        // The window still shows the request; its folder listing then shows what is wrong. rclone's reason goes to
+        // the log as the window's other failures do: without Drive ids or encrypted names.
+        appLog(`우클릭 창 설정 확인 실패: ${withoutIds(String(e?.message ?? e))}`)
       }
     }
     return view
@@ -1275,6 +1284,8 @@ function registerIpc(): void {
   handle('verify:stop', () => verifier.stop())
 
   handle('vault:mountState', mountState)
+  // The letter the texts of the windows name (spec 2.5): from the settings, whether the drive is connected or not.
+  handle('vault:driveLetter', () => driveLetter(settings.mountPoint))
   handle('vault:mount', async () => {
     await connectDrive()
     return mountState()
@@ -1295,7 +1306,7 @@ function registerIpc(): void {
     if (!(await vault.isMounted(daemon.rc, settings.mountPoint))) return { warning: null }
     // A file closed a moment ago is counted as waiting.
     await lookAtDriveNow()
-    return { warning: unmountWarning({ pending: xdrive.pending(), writing: copyingNow() }) }
+    return { warning: unmountWarning({ pending: xdrive.pending(), writing: copyingNow() }, driveLetter(settings.mountPoint)) }
   })
   handle('xdrive:get', () => xdrive.state)
   handle('xdrive:clearInterrupted', async () => {
@@ -1392,11 +1403,23 @@ function registerIpc(): void {
     if (!booted) throw new Error(PREPARING)
     if (typeof a?.dialog !== 'string' || a.dialog === '' || a.dialog.length > 64) throw new Error(BAD_VAULT_PATH)
     if (!isVaultPath(a?.path)) throw new Error(BAD_VAULT_PATH)
-    if (browserDialog?.id !== a.dialog) {
-      browserDialog = { id: a.dialog, top: freshVault().then((f) => vaultTopFs(settings.vaultRemote, f)) }
+    let dialog = browserDialog
+    if (dialog?.id !== a.dialog) {
+      const opened: { id: string; top: Promise<string> } = {
+        id: a.dialog,
+        top: freshVault().then((f) => {
+          // Only a fresh string is kept, as in the picker window (pickerFs): the plain one (rclone restarting, the
+          // configuration not readable just then) serves this call, and the next call tries for a fresh one again.
+          if (f === null && browserDialog === opened) browserDialog = undefined
+          return vaultTopFs(settings.vaultRemote, f)
+        })
+      }
+      // Set at once, so that calls made meanwhile share the one string.
+      browserDialog = opened
+      dialog = opened
     }
     try {
-      const list = await vault.listFs(daemon.rc, await browserDialog.top, a.path, true)
+      const list = await vault.listFs(daemon.rc, await dialog.top, a.path, true)
       try {
         return recent.apply(a.path, list, true)
       } catch (e: any) {
@@ -1487,6 +1510,7 @@ function registerIpc(): void {
       properties: ['openDirectory', 'createDirectory']
     })
     if (r.canceled || !r.filePaths[0]) return { saved: false }
+    if (insideMount(r.filePaths[0], settings.mountPoint)) throw new Error(INSIDE_MOUNT(driveLetter(settings.mountPoint)))
     const target = await vault.download(
       daemon.rc,
       settings.vaultRemote,
@@ -1629,6 +1653,10 @@ function registerIpc(): void {
     }
     const r = win && !win.isDestroyed() ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts)
     if (r.canceled || !r.filePaths[0]) return null
+    // A folder on the vault's own drive is not saved (spec 3.1 A90): the setting stays as it was.
+    if (insideMount(r.filePaths[0], settings.mountPoint)) throw new Error(INSIDE_MOUNT(driveLetter(settings.mountPoint)))
+    // Not through mergeUiPrefs (as ui:set goes): that takes what a window sends and checks its shape; this value is
+    // a folder the system's own dialog just returned, put beside prefs that uiPrefs() has already made whole.
     settings.ui = { ...cur, downloadDir: r.filePaths[0] }
     saveSettings()
     const next = uiPrefs()
@@ -1639,17 +1667,21 @@ function registerIpc(): void {
     if (!isDownloadItems(a?.items)) throw new Error(BAD_VAULT_PATH)
     // Refused before any folder is asked for: the queue would refuse it after the user had picked one.
     if (transferQueue.unreadable) throw new Error(STATE_UNREADABLE)
-    const choice = await downloadChoice(uiPrefs().downloadDir, async (p) => (await stat(p)).isDirectory())
+    // A saved folder on the vault's own drive asks, like one that is gone (spec 3.1 A90).
+    const choice = await downloadChoice(uiPrefs().downloadDir, async (p) => (await stat(p)).isDirectory(), settings.mountPoint)
     if (choice.kind === 'direct') {
       transferQueue.enqueueDownload(a.items, choice.dir)
       return transferQueue.state
     }
+    const last = settings.lastDownloadFolder
     const r = await dialog.showOpenDialog(win!, {
       title: '내려받을 위치 선택',
       properties: ['openDirectory', 'createDirectory'],
-      ...(settings.lastDownloadFolder ? { defaultPath: settings.lastDownloadFolder } : {})
+      ...(last && !insideMount(last, settings.mountPoint) ? { defaultPath: last } : {})
     })
     if (r.canceled || !r.filePaths[0]) return null
+    // A folder on the vault's own drive: no batch is made and the folder is not remembered.
+    if (insideMount(r.filePaths[0], settings.mountPoint)) throw new Error(INSIDE_MOUNT(driveLetter(settings.mountPoint)))
     settings.lastDownloadFolder = r.filePaths[0]
     saveSettings()
     transferQueue.enqueueDownload(a.items, r.filePaths[0])
@@ -2041,7 +2073,7 @@ function toast(text: () => { title: string; body: string }, target: ScreenId | '
 function connectFailed(what: string, e: unknown): void {
   const reason = String((e as { message?: unknown } | null | undefined)?.message ?? e)
   appLog(`${what}: ${reason}`)
-  toast(() => ({ title: 'X: 드라이브', body: reason }), 'transfer-window')
+  toast(() => ({ title: driveTitle(driveLetter(settings.mountPoint)), body: reason }), 'transfer-window')
 }
 
 /**
@@ -2093,7 +2125,7 @@ async function askToQuit(): Promise<void> {
         type: 'warning',
         title: 'CloudVault 종료',
         message: '아직 진행 중인 일이 있습니다.',
-        detail: quitLines(w).join('\n'),
+        detail: quitLines(w, driveLetter(settings.mountPoint)).join('\n'),
         // Ordinary buttons in the spec's order; Enter and Esc both mean '취소'.
         buttons: ['그래도 끄기', '취소'],
         defaultId: 1,
@@ -2130,6 +2162,9 @@ function applyTransferLimits(retry = true): void {
   })
 }
 
+/** The longest one step of quitting waits on an rc call that has no time limit of its own. */
+const SHUTDOWN_STEP_MS = 5000
+
 async function shutdown(): Promise<void> {
   thumbs?.dropAll()
   thumbWorkers?.closeAll()
@@ -2157,12 +2192,14 @@ async function shutdown(): Promise<void> {
   // A build of the name index is stopped (its list job too) and a changed index is saved: 3 s at most. After the deletes
   // above, so that a delete that ends meanwhile is in the saved index.
   await Promise.race([indexService?.stop(), sleep(3000)]).catch(() => undefined)
-  await queue?.pause().catch(() => undefined)
+  // Pausing the migration waits on rc calls, which have no time limit: 5 s at most, then the next step.
+  await atMost(queue?.pause(), SHUTDOWN_STEP_MS)
   // An rc call has no time limit, and one the transfer queue waits on must not keep the app from closing.
   await Promise.race([transferQueue?.stop(), sleep(5000)]).catch(() => undefined)
   // Downloads queued in MEGA's client would otherwise keep filling the staging folder after we are gone.
   if (settings.fastMode) await megacmd.cancelAll().catch(() => undefined)
-  await daemon?.rc?.('mount/unmountall').catch(() => undefined)
+  // A hung rclone answers neither this nor core/quit: each waits 5 s at most, and daemon.stop() kills what is left.
+  await atMost(daemon?.rc?.('mount/unmountall'), SHUTDOWN_STEP_MS)
   await daemon?.stop().catch(() => undefined)
   app.exit(0)
 }
@@ -2183,6 +2220,8 @@ async function boot(): Promise<void> {
   for (const file of waitingLists.splice(0)) receiveUploadList(file)
   daemon = new RcloneDaemon({
     logFile: logPath(),
+    // The end of the stderr of an rclone that ended before it answered (it never reached its own log).
+    log: appLog,
     onExit: () => {
       if (!quitting) {
         void daemon.keepStarting(() => quitting).then((up) => {
@@ -2202,7 +2241,8 @@ async function boot(): Promise<void> {
     mountPoint: () => settings.mountPoint,
     statePath: path.join(userData(), 'xdrive.json'),
     copying: copyingLooker(),
-    notify: (n) => toast(() => xdriveNoticeText(n), 'transfer-window')
+    log: appLog,
+    notify: (n) => toast(() => xdriveNoticeText(n, driveLetter(settings.mountPoint)), 'transfer-window')
   })
   xdrive.on('update', (s) => {
     send('xdrive:update', s)
@@ -2423,7 +2463,6 @@ async function boot(): Promise<void> {
       // The same for a lost connection: told once when the rest begins.
       if (newlyOffline(offlineBefore, state)) toast(offlineNotice, 'transfer-window')
       offlineBefore = state.offline !== undefined
-      keepAwakeForTransfers(needsAwake(state))
       keepAwakeForTransfers(needsAwake(state))
       autoShowTransfers()
     } catch {

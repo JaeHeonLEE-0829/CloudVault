@@ -90,6 +90,8 @@ export type XDriveDeps = {
   copying?: () => { rel: string; size: number }[]
   /** Ask `copying` at most this often (default 2000). */
   copyingMs?: number
+  /** A line for app.log. What is logged here carries no file name (only an error code). */
+  log?: (line: string) => void
 }
 
 /** The part of xdrive.json about the queue: how many files were waiting or uploading, and since when. */
@@ -152,6 +154,10 @@ export class XDriveWatcher extends EventEmitter {
   /** Files judged 'uploaded' since the last 'all-uploaded' notice. */
   private uploadedCount = 0
   private copyingAskedAt = -Infinity
+  /** Every file being copied in as `copying` last answered (the state shows at most MAX_COPYING of them). */
+  private copyingAll: string[] = []
+  /** The interrupted list in memory is newer than the file: its save failed and is tried again at each look. */
+  private interruptedUnsaved = false
   private looking?: Promise<void>
   private running = false
   /** Tells a loop started before stop() from one started after a later start(). */
@@ -216,6 +222,14 @@ export class XDriveWatcher extends EventEmitter {
     return this.queue.map((q) => q.name)
   }
 
+  /**
+   * Every path Explorer was still copying into the drive at the watcher's last look (not capped, unlike the state's
+   * list); empty while the drive is not connected. No fresh look is taken for it.
+   */
+  copyingPaths(): string[] {
+    return [...this.copyingAll]
+  }
+
   /** How many files xdrive.json says were left waiting to be uploaded; 0 when none. */
   leftover(): number {
     return this.saved.pending > 0 ? this.saved.pending : 0
@@ -236,6 +250,8 @@ export class XDriveWatcher extends EventEmitter {
   }
 
   private async look(): Promise<void> {
+    // A list of interrupted copies that could not be written is written now, whatever this look finds.
+    if (this.interruptedUnsaved) this.saveQuietly()
     const rc = this.deps.rc()
     const fs = `${this.deps.vaultRemote}:`
     let view: View
@@ -301,6 +317,7 @@ export class XDriveWatcher extends EventEmitter {
         const all = this.deps.copying()
         copying = all.slice(0, MAX_COPYING).map((c) => ({ path: c.rel, size: c.size }))
         copyingMore = all.length - copying.length
+        this.copyingAll = all.map((c) => c.rel)
       } catch {
         /* the last answer stays */
       }
@@ -397,6 +414,7 @@ export class XDriveWatcher extends EventEmitter {
     this.quietSince = null
     this.uploadedCount = 0
     this.copyingAskedAt = -Infinity
+    this.copyingAll = []
     this.set(this.unmountedState(this.state.recent))
   }
 
@@ -426,17 +444,30 @@ export class XDriveWatcher extends EventEmitter {
     try {
       writeSaved(this.deps.statePath, { ...next, interrupted: this.interrupted })
       this.saved = next
+      this.interruptedUnsaved = false
     } catch {
       /* tried again later */
     }
   }
 
-  /** The interrupted list lives in memory either way; any later save writes it as well. */
+  /**
+   * The interrupted list lives in memory either way. A save that fails is written down in app.log once (the error's
+   * code only: its text names the file) and tried again at every look until it goes through.
+   */
   private saveQuietly(): void {
     try {
       writeSaved(this.deps.statePath, { ...this.saved, interrupted: this.interrupted })
-    } catch {
-      /* written with the next save */
+      this.interruptedUnsaved = false
+    } catch (e) {
+      if (!this.interruptedUnsaved) {
+        const code = (e as { code?: unknown } | null)?.code
+        try {
+          this.deps.log?.(`끊긴 복사 목록을 저장하지 못함 (다음 살핌 때 다시 저장): ${typeof code === 'string' ? code : '알 수 없는 오류'}`)
+        } catch {
+          /* the log is not there: the save is tried again all the same */
+        }
+      }
+      this.interruptedUnsaved = true
     }
   }
 

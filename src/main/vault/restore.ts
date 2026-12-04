@@ -143,6 +143,8 @@ type Run = {
   /** This attempt's nonces: for the looks at the destination before the copy, for the copy, for the looks after it. */
   nonces: { before: string; copy: string; after: string }
   jobid?: number
+  /** The stats group a folder restore counts its files in; deleted when the restore has ended. */
+  group?: string
   stopping: boolean
   /** Ends a pause at once (stop() was asked). */
   wake?: () => void
@@ -224,6 +226,9 @@ export class TrashRestorer extends EventEmitter {
         this.current = null
         ended()
         this.update()
+        // The folder restore's stats group is of no use once it has ended, however it ended (done, failed, stopped):
+        // rclone would keep it until it quits. Not waited for, and a failure is ignored.
+        if (run.group !== undefined) void run.rc('core/stats-delete', { group: run.group }).catch(() => undefined)
       }
     }
   }
@@ -323,6 +328,7 @@ export class TrashRestorer extends EventEmitter {
     const protectedRemotes = await this.deps.protectedRemotes()
     const encPath = await this.encode(ask, src.vaultRemote, dest)
     const group = `trash-restore-${++folderRuns}`
+    run.group = group
     // Every round of this attempt sends the same copy: the destination this attempt resolved, and one stats group, so
     // that the count goes on.
     const cmd = buildTrashRestoreDir({ ...src, dirId: id, encPath, nonce: nonces.copy, protectedRemotes, group })

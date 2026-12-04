@@ -1,6 +1,15 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { openVault, type VaultFixture } from './transfer-fixture'
-import { checkFolderName, FOLDER_NAME_BAD, FOLDER_NAME_EMPTY, FOLDER_NAME_LONG, makeBrowserFolder, makeVaultFolder } from '../src/main/vault/mkdir'
+import {
+  checkFolderName,
+  checkName,
+  FOLDER_NAME_BAD,
+  FOLDER_NAME_EMPTY,
+  FOLDER_NAME_LONG,
+  makeBrowserFolder,
+  makeVaultFolder,
+  NAME_BAD
+} from '../src/main/vault/mkdir'
 import { listFs } from '../src/main/vault/mount'
 
 let v: VaultFixture
@@ -51,6 +60,20 @@ describe('checkFolderName', () => {
     expect(() => checkFolderName('..')).toThrow(FOLDER_NAME_BAD)
     expect(() => checkFolderName('a'.repeat(201))).toThrow(FOLDER_NAME_LONG)
     expect(checkFolderName('a'.repeat(200))).toHaveLength(200)
+  })
+
+  // v12 (C56): a control character inside the name (U+0000-U+001F, U+007F) is refused with the 'cannot be used' text,
+  // for a new folder and for a rename (a file's name has its own text).
+  it('refuses a name with a control character in it', () => {
+    for (const c of ['\u0000', '\u0001', '\u0007', '\t', '\n', '\r', '\u001f', '\u007f']) {
+      expect(() => checkFolderName(`새${c}폴더`)).toThrow(FOLDER_NAME_BAD)
+      expect(() => checkName(`a${c}b.txt`, true)).toThrow(FOLDER_NAME_BAD)
+      expect(() => checkName(`a${c}b.txt`, false)).toThrow(NAME_BAD)
+    }
+    // The characters next to the range are ordinary ones.
+    expect(checkFolderName('a b')).toBe('a b')
+    expect(checkFolderName('a\u0080b')).toBe('a\u0080b')
+    expect(checkName('a~b.txt', false)).toBe('a~b.txt')
   })
 })
 

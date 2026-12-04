@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import type { MigrationItem, MigrationState, SetupStatus } from '../src/shared/types'
 import {
+  GROUP_LOCKED_TITLE,
   MAIN_SCREENS,
   MIGRATION_GROUP,
+  MIGRATION_GROUP_ID,
   MIGRATION_SCREENS,
   dailySetupSteps,
+  groupHead,
   groupOpenByDefault,
   migrationBadge,
   migrationFinishedOn,
@@ -62,11 +65,32 @@ describe('side menu grouping', () => {
     ])
     expect(migrationFinishedOn(done)).toBe('2026-11-30')
     expect(migrationFinishedOn(mig('paused', [item('done', 5), item('pending')]))).toBeNull()
+    // v12 (D56): before the migration's state is known the group is folded, so a finished one never opens and folds.
     expect([groupOpenByDefault(done), groupOpenByDefault(mig('idle', [])), groupOpenByDefault(null)]).toEqual([
       false,
       true,
-      true
+      false
     ])
+  })
+  // v12 (D57, D58): on a screen of the group its head shows as not pressable; `aria-controls` only names a drawn list.
+  it('shows the head of the group as locked while one of its screens is on display', () => {
+    const done = mig('finished', [item('done', 1)])
+    expect(groupHead({ inGroup: true, choice: false, migration: done })).toEqual({
+      open: true,
+      locked: true,
+      title: '이 묶음의 화면을 보고 있어 접을 수 없습니다',
+      controls: 'nav-migration-group'
+    })
+    expect(GROUP_LOCKED_TITLE).toBe('이 묶음의 화면을 보고 있어 접을 수 없습니다')
+    expect(MIGRATION_GROUP_ID).toBe('nav-migration-group')
+  })
+  it('names the list it controls only while the group is open', () => {
+    const done = mig('finished', [item('done', 1)])
+    expect(groupHead({ inGroup: false, choice: null, migration: done })).toEqual({ open: false, locked: false })
+    expect(groupHead({ inGroup: false, choice: null, migration: null })).toEqual({ open: false, locked: false })
+    expect(groupHead({ inGroup: false, choice: true, migration: done })).toEqual({ open: true, locked: false, controls: 'nav-migration-group' })
+    expect(groupHead({ inGroup: false, choice: null, migration: mig('idle', []) })).toEqual({ open: true, locked: false, controls: 'nav-migration-group' })
+    expect(groupHead({ inGroup: false, choice: false, migration: mig('idle', []) })).toEqual({ open: false, locked: false })
   })
   it('counts three everyday steps and opens on the screen that needs attention', () => {
     expect(dailySetupSteps(status({ hasSource: false }))).toEqual([true, true, true])

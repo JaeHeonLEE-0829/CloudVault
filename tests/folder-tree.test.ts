@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { DirEntry } from '../src/shared/types'
-import { flattenTree, rowsWithRoot, type NodeState } from '../src/renderer/src/folderTree'
+import { flattenTree, rowsWithRoot, whileReading, type NodeState } from '../src/renderer/src/folderTree'
 
 const dir = (path: string): DirEntry => ({
   name: path.split('/').pop() ?? path,
@@ -70,6 +70,29 @@ describe('flattenTree', () => {
     ])
     const rows = flattenTree(nodes, new Set(['a']), '')
     expect(rows[1]).toEqual({ kind: 'error', key: 'error:a', depth: 1, path: 'a', message: '실패' })
+  })
+})
+
+// v12 (C60): reading a folder again keeps the listing on display; only a folder without one shows '불러오는 중…'.
+describe('whileReading', () => {
+  it('keeps a loaded listing as it is (the very same object)', () => {
+    const had = loaded('a', 'b')
+    expect(whileReading(had)).toBe(had)
+  })
+
+  it('reads as loading when there was nothing, an error or a read under way', () => {
+    expect(whileReading(undefined)).toEqual({ status: 'loading' })
+    expect(whileReading({ status: 'error', message: '실패' })).toEqual({ status: 'loading' })
+    expect(whileReading({ status: 'loading' })).toEqual({ status: 'loading' })
+  })
+
+  it('so the rows under a folder that is read again stay the rows they were', () => {
+    const nodes = new Map<string, NodeState>([
+      ['', loaded('a')],
+      ['a', loaded('a/x', 'a/y')]
+    ])
+    const again = new Map(nodes).set('a', whileReading(nodes.get('a')))
+    expect(flattenTree(again, new Set(['a']), '').map((r) => r.key)).toEqual(['dir:a', 'dir:a/x', 'dir:a/y'])
   })
 })
 

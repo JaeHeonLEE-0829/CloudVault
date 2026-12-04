@@ -79,10 +79,25 @@ export async function replaceRemote(
   }
 }
 
+/**
+ * Why a command (rclone) failed, as the user may read it: what it wrote to stderr when it wrote anything; otherwise
+ * a sentence made here. Never `err.message`: execFile puts the whole command line into it, and that line can hold a
+ * client secret or an obscured password.
+ */
+export function commandFailure(err: { code?: unknown; killed?: boolean }, stderr: unknown): string {
+  const text = typeof stderr === 'string' || Buffer.isBuffer(stderr) ? String(stderr).trim() : ''
+  if (text) return text
+  // A string code is the system's (ENOENT, EACCES): the program did not run at all.
+  if (typeof err.code === 'string') return `rclone 을 실행하지 못했습니다 (${err.code})`
+  // Killed by execFile's own time limit.
+  if (err.killed) return '시간이 초과되었습니다'
+  return `rclone 이 사유 없이 끝났습니다 (종료 코드 ${typeof err.code === 'number' ? err.code : '없음'})`
+}
+
 function run(file: string, args: string[], timeoutMs: number): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(file, args, { timeout: timeoutMs, windowsHide: true }, (err, stdout, stderr) => {
-      if (err) reject(new Error((stderr || err.message).trim()))
+      if (err) reject(new Error(commandFailure(err, stderr)))
       else resolve(stdout)
     })
   })
@@ -137,7 +152,7 @@ export async function createDrive(
       driveLogin = execFile(rclonePath, args, { timeout: 30 * 60 * 1000, windowsHide: true }, (err, _out, stderr) => {
         driveLogin = undefined
         if (driveLoginCancelled) reject(new Error('Google 로그인을 취소했습니다. 기존 연결은 그대로입니다.'))
-        else if (err) reject(new Error(`Google 로그인이 완료되지 않았습니다: ${(stderr || err.message).trim()}`))
+        else if (err) reject(new Error(`Google 로그인이 완료되지 않았습니다: ${commandFailure(err, stderr)}`))
         else resolve()
       })
     })

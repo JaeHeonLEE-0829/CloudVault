@@ -38,6 +38,11 @@ describe('menuFor', () => {
     expect(labels(m)).toEqual(['새 폴더', '파일 올리기…', '폴더 올리기…'])
   })
 
+  it('no picked rows at all is the empty-space menu too (B8)', () => {
+    expect(menuFor([])).toEqual(menuFor(null))
+    expect(menuFor([]).every((e) => e.enabled)).toBe(true)
+  })
+
   it('uploadMenu lists files and folders', () => {
     const m = uploadMenu()
     expect(ids(m)).toEqual(['uploadFiles', 'uploadFolders'])
@@ -67,6 +72,21 @@ describe('keyAction', () => {
     expect(keyAction(key('A', { ctrlKey: true, shiftKey: true }), 0)).toBeNull()
     expect(keyAction(key('a', { ctrlKey: true, shiftKey: true }), 3)).toBeNull()
     expect(keyAction(key('a', { ctrlKey: true, shiftKey: false }), 3)).toBe('selectAll')
+  })
+  it('the Meta key counts as Ctrl (B5)', () => {
+    expect(keyAction(key('a', { metaKey: true }), 0)).toBe('selectAll')
+    expect(keyAction(key('A', { metaKey: true }), 2)).toBe('selectAll')
+    expect(keyAction(key('a', { metaKey: true, shiftKey: true }), 0)).toBeNull()
+    expect(keyAction(key('a', { metaKey: false }), 0)).toBeNull()
+  })
+  it('Ctrl or Meta with any other key does nothing, not even what the key does alone (B5)', () => {
+    for (const mod of [{ ctrlKey: true }, { metaKey: true }]) {
+      expect(keyAction(key('Enter', mod), 1)).toBeNull()
+      expect(keyAction(key('F2', mod), 1)).toBeNull()
+      expect(keyAction(key('Delete', mod), 3)).toBeNull()
+      expect(keyAction(key('Escape', mod), 0)).toBeNull()
+      expect(keyAction(key('c', mod), 1)).toBeNull()
+    }
   })
   it('Escape clears', () => {
     expect(keyAction(key('Escape'), 0)).toBe('clear')

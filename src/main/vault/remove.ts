@@ -16,8 +16,13 @@ export const DELETE_REFUSAL = {
   transfersUnknown: '전송 목록을 읽지 못해 지금은 할 수 없습니다. 잠시 뒤 다시 해 주세요.',
   transfer: '전송 중인 항목과 겹칩니다. 전송이 끝난 뒤에 지워 주세요.',
   restoring: '되살리는 중인 항목과 겹칩니다. 끝난 뒤에 지워 주세요.',
-  xdrive: 'X: 드라이브에서 올리는 중인 파일이 있습니다. 다 올라간 뒤에 지워 주세요.',
-  leftover: 'X: 드라이브에 아직 올라가지 않은 파일이 있습니다. X: 를 연결해 다 올린 뒤에 지워 주세요.'
+  // The three about the vault's drive name it by its letter as the user knows it ('X:').
+  xdrive: (letter: string): string => `${letter} 드라이브에서 올리는 중인 파일이 있습니다. 다 올라간 뒤에 지워 주세요.`,
+  // Explorer is still copying a file into the drive at or under the path (spec 3.1 D49). The same words for a delete,
+  // a rename and a move (changeRules.ts finds nothing in them to reword).
+  copying: (letter: string): string => `탐색기가 ${letter} 드라이브로 아직 복사하고 있는 파일이 있습니다. 복사가 끝난 뒤에 해 주세요.`,
+  leftover: (letter: string): string =>
+    `${letter} 드라이브에 아직 올라가지 않은 파일이 있습니다. ${letter} 를 연결해 다 올린 뒤에 지워 주세요.`
 } as const
 
 /** Why a delete, or the question before it, could not be carried out (not a refusal of the path). */
@@ -86,8 +91,12 @@ export type DeleteContext = {
   batches: TransferBatch[]
   /** The transfer list could not be read (the queue's 'unreadable' mode): `batches` is empty without meaning it. */
   transfersUnknown?: boolean
-  /** `queued`: vault paths in the drive's upload queue. `leftover`: files a previous run left unsent (known only while not mounted). */
-  xdrive: { mounted: boolean; queued: string[]; leftover: number }
+  /**
+   * `letter`: the drive as the user knows it ('X:'), for the texts. `queued`: vault paths in the drive's upload queue.
+   * `copying`: vault paths of the files Explorer is still copying into the drive, as the watcher last saw them (not
+   * capped). `leftover`: files a previous run left unsent (known only while not mounted).
+   */
+  xdrive: { mounted: boolean; letter: string; queued: string[]; copying: string[]; leftover: number }
   /** The vault path a restore from the Drive trash is writing to, or null (none runs). */
   restoring?: string | null
 }
@@ -119,16 +128,23 @@ export function refusalReason(path: string, ctx: DeleteContext): RefusalReason |
   if (ctx.restoring != null && overlaps(path, ctx.restoring)) return 'restoring'
   if (ctx.xdrive.mounted) {
     if (ctx.xdrive.queued.some((p) => overlaps(path, p))) return 'xdrive'
+    if (ctx.xdrive.copying.some((p) => overlaps(path, p))) return 'copying'
   } else if (ctx.xdrive.leftover > 0) {
     return 'leftover'
   }
   return null
 }
 
+/** The sentence of a reason; `letter` goes into the ones about the vault's drive. */
+export function refusalText(reason: RefusalReason, letter: string): string {
+  const text = DELETE_REFUSAL[reason]
+  return typeof text === 'function' ? text(letter) : text
+}
+
 /** Why `path` may not be deleted now, or null. */
 export function refusal(path: string, ctx: DeleteContext): string | null {
   const reason = refusalReason(path, ctx)
-  return reason === null ? null : DELETE_REFUSAL[reason]
+  return reason === null ? null : refusalText(reason, ctx.xdrive.letter)
 }
 
 /** `p`'s answer, or undefined when it fails or has not come within `ms`. Leaves no timer and no unhandled rejection. */

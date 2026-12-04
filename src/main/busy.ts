@@ -30,16 +30,16 @@ export function isBusy(w: Work): boolean {
   )
 }
 
-/** One sentence for each thing under way, in the order of spec 5.8. */
-export function quitLines(w: Work): string[] {
+/** One sentence for each thing under way, in the order of spec 5.8. `letter`: the vault drive as the user knows it ('X:'). */
+export function quitLines(w: Work, letter: string): string[] {
   const lines: string[] = []
   if (w.transfers > 0) lines.push(`전송 ${w.transfers}개가 끝나지 않았습니다. 다음에 앱을 켜면 이어서 합니다.`)
   if (w.xdrivePending > 0) {
-    lines.push(`X: 드라이브에 넣은 파일 ${w.xdrivePending}개가 아직 올라가지 않았습니다. 다음에 앱을 켤 때 이어서 올라갑니다.`)
+    lines.push(`${letter} 드라이브에 넣은 파일 ${w.xdrivePending}개가 아직 올라가지 않았습니다. 다음에 앱을 켤 때 이어서 올라갑니다.`)
   }
   if (w.xdriveCopying > 0) {
     lines.push(
-      `탐색기가 아직 X: 에 복사하고 있는 파일이 ${w.xdriveCopying}개 있습니다. 그 복사는 실패하고, 그 파일은 올라가지 않습니다. 나중에 다시 넣어야 합니다.`
+      `탐색기가 아직 ${letter} 에 복사하고 있는 파일이 ${w.xdriveCopying}개 있습니다. 그 복사는 실패하고, 그 파일은 올라가지 않습니다. 나중에 다시 넣어야 합니다.`
     )
   }
   if (w.migrating) lines.push('MEGA에서 옮기는 중입니다. 멈추고, 다음에 앱을 켜면 이어서 합니다.')

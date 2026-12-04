@@ -53,6 +53,60 @@ describe('selection', () => {
     expect(s.anchor).toBe('c')
   })
 
+  // B7: the branches of clickSelect no other test reaches.
+  it('Ctrl+Shift+click without a listed anchor acts as Ctrl+click: the row is added and becomes the anchor', () => {
+    const none = { picked: set('a', 'b'), anchor: null }
+    const s = clickSelect(none, order, 'd', both)
+    expect(s.picked).toEqual(set('a', 'b', 'd'))
+    expect(s.anchor).toBe('d')
+    // An anchor that is no longer listed is the same case; a picked row is taken away.
+    const lost = { picked: set('a', 'd'), anchor: 'gone' }
+    const t = clickSelect(lost, order, 'd', both)
+    expect(t.picked).toEqual(set('a'))
+    expect(t.anchor).toBe('d')
+  })
+
+  it('Shift+click on a row that is not listed picks only that row', () => {
+    const s = clickSelect(pickOnly('b'), order, 'zz', shift)
+    expect(s.picked).toEqual(set('zz'))
+    expect(s.anchor).toBe('zz')
+    // With Ctrl as well, it is added to what was picked.
+    const t = clickSelect(pickOnly('b'), order, 'zz', both)
+    expect(t.picked).toEqual(set('b', 'zz'))
+    expect(t.anchor).toBe('zz')
+  })
+
+  it('Shift+click on the anchor row picks that row alone and keeps the anchor', () => {
+    const wide = clickSelect(pickOnly('b'), order, 'd', shift)
+    const s = clickSelect(wide, order, 'b', shift)
+    expect(s.picked).toEqual(set('b'))
+    expect(s.anchor).toBe('b')
+    // Ctrl+Shift on the anchor row leaves what was picked as it is.
+    const t = clickSelect(wide, order, 'b', both)
+    expect(t.picked).toEqual(set('b', 'c', 'd'))
+    expect(t.anchor).toBe('b')
+  })
+
+  it('never changes the selection or the list it was given', () => {
+    const picked = set('a', 'c')
+    const sel = { picked, anchor: 'a' }
+    const rows = [...order]
+    for (const mods of [plain, ctrl, shift, both]) {
+      for (const row of ['a', 'c', 'e', 'zz']) {
+        const next = clickSelect(sel, rows, row, mods)
+        expect(next).not.toBe(sel)
+        expect(next.picked).not.toBe(picked)
+      }
+    }
+    selectAll(sel, rows)
+    keepListed(sel, ['a'])
+    contextSelect(sel, 'e')
+    expect(picked).toEqual(set('a', 'c'))
+    expect(sel).toEqual({ picked: set('a', 'c'), anchor: 'a' })
+    expect(rows).toEqual(order)
+    expect(NO_SELECTION).toEqual({ picked: set(), anchor: null })
+  })
+
   it('contextSelect keeps a selection that holds the row, else picks only the row', () => {
     const s = clickSelect(pickOnly('a'), order, 'c', ctrl)
     expect(contextSelect(s, 'c')).toBe(s)

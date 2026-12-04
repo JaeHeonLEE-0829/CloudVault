@@ -113,6 +113,8 @@ export class IndexService extends EventEmitter {
   private failedAt = 0
   /** True from `start` until the saved index is loaded (or the first build takes over): no build may begin meanwhile. */
   private loading = false
+  /** [색인 새로 고침] was pressed while the saved index was being read: the build begins when the reading ends. */
+  private rebuildWanted = false
 
   private started: Promise<void> | null = null
   /** Counted up by `forget`: a step that began before it must not touch the state afterwards. */
@@ -139,6 +141,8 @@ export class IndexService extends EventEmitter {
   status(): IndexStatus {
     const has = this.active ? { count: this.active.size, builtAt: this.builtAt } : null
     if (this.building) return { state: 'building', count: this.buildCount, has }
+    // A rebuild that waits for the saved index to be read already shows as one that runs.
+    if (this.rebuildWanted) return { state: 'building', count: 0, has }
     if (this.failure !== null) return { state: 'failed', reason: this.failure, has }
     if (this.active) return { state: 'ready', count: this.active.size, builtAt: this.builtAt }
     return { state: 'none' }
@@ -160,6 +164,8 @@ export class IndexService extends EventEmitter {
       this.queued = []
       this.started = this.load().catch((e: any) => {
         this.loading = false
+        // The failure is shown instead; the button works again from here.
+        this.rebuildWanted = false
         if (!this.building) {
           this.queueing = false
           this.queued = []
@@ -198,14 +204,20 @@ export class IndexService extends EventEmitter {
       this.queued = []
       this.queueing = false
       this.loading = false
-      this.emitUpdate()
+      // A rebuild asked for meanwhile begins now (its own update tells the windows); otherwise the index is ready.
+      if (this.rebuildWanted) {
+        this.rebuildWanted = false
+        this.startBuild()
+      } else this.emitUpdate()
       return
     }
     // Absent, another vault's, or broken: whatever is there goes.
     await this.deleteFiles()
     if (gen !== this.generation || this.stopRequested) return
-    // The first build takes over the queue: its journal replays what changed so far.
+    // The first build takes over the queue: its journal replays what changed so far. It is also the rebuild that may
+    // have been asked for meanwhile.
     this.loading = false
+    this.rebuildWanted = false
     this.startBuild()
   }
 
@@ -214,8 +226,14 @@ export class IndexService extends EventEmitter {
     for (const f of [file, file + '.tmp']) await fs.promises.rm(f, { recursive: true, force: true }).catch(() => undefined)
   }
 
+  /** [색인 새로 고침]. While the saved index is still being read it is remembered and begins when the reading ends. */
   rebuild(): IndexStatus {
-    this.startBuild()
+    if (this.loading && !this.building) {
+      if (!this.rebuildWanted) {
+        this.rebuildWanted = true
+        this.emitUpdate()
+      }
+    } else this.startBuild()
     return this.status()
   }
 
@@ -524,6 +542,7 @@ export class IndexService extends EventEmitter {
     this.dirty = false
     this.building = false
     this.loading = false
+    this.rebuildWanted = false
     this.queueing = false
     this.queued = []
     this.failure = null

@@ -79,7 +79,10 @@ export class DeletedLog extends EventEmitter {
     super()
     const saved = load(file)
     this.items = saved.items
-    this.restoring = saved.restoring
+    // A restore cut short more than 30 days ago can not be taken up again (Google has emptied that trash by now):
+    // its marker is dropped when the record is loaded, as the deleted items of that age are left out.
+    const m = saved.restoring
+    this.restoring = m !== null && m.at >= this.now() - DELETED_KEEP_MS ? m : null
   }
 
   /** Items of the last 30 days, newest first. */

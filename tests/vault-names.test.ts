@@ -66,6 +66,13 @@ describe('vault names', () => {
     expect(showsOnX('끝 /c.jpg')).toBe(false)
   })
 
+  it('an empty segment is no path X: can show (B1)', () => {
+    for (const p of ['a//b', 'a/', 'a/b/', '/a', '/', '//']) expect(showsOnX(p), JSON.stringify(p)).toBe(false)
+    for (const p of ['a//b', 'a/', '/a']) expect(xPathOf('X:', p), JSON.stringify(p)).toBeNull()
+    // The same names without the empty segment do show.
+    for (const p of ['a/b', 'a']) expect(showsOnX(p), p).toBe(true)
+  })
+
   it('maps a vault path to the X: drive', () => {
     expect(xPathOf('X:', '사진/2024/a.jpg')).toBe('X:\\사진\\2024\\a.jpg')
     expect(xPathOf('y:\\', 'a.jpg')).toBe('Y:\\a.jpg')

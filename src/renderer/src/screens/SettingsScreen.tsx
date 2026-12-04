@@ -4,6 +4,7 @@ import { call } from '../api'
 import { SubscriptionCard } from '../subscription'
 import { setUiPrefs, useUiPrefs } from '../uiPrefs'
 import { useAction } from '../useAction'
+import { useDriveLetter } from '../useDriveLetter'
 import type { Live } from '../useLive'
 import { Button, Choice, ErrorText, Screen, cx } from '../ui'
 import { AutoShowCheck, LimitField } from './TransfersScreen'
@@ -12,7 +13,6 @@ import UsageCard from './UsageCard'
 import {
   DOWNLOAD_CHOICES,
   ICON_SIZE_CHOICES,
-  LIMIT_HELP,
   LIST_FONT_CHOICES,
   PREVIEW_CHOICES,
   SETTINGS_LEAD,
@@ -22,6 +22,7 @@ import {
   ZOOM_HELP,
   ZOOM_TEXT_CHOICES,
   downloadLine,
+  limitHelp,
   type DownloadMode
 } from './settingsView'
 import { limitText, parseLimit } from './transferView'
@@ -43,6 +44,7 @@ export default function SettingsScreen({ transfers, active, status, subscription
   const prefs = useUiPrefs()
   const save = useAction(async (patch: Parameters<typeof setUiPrefs>[0]) => void (await setUiPrefs(patch)))
   const hasVault = status?.hasVault === true
+  const letter = useDriveLetter(active)
 
   return (
     <Screen title="설정" lead={SETTINGS_LEAD}>
@@ -122,7 +124,7 @@ export default function SettingsScreen({ transfers, active, status, subscription
 
       <section className="card">
         <h2>전송</h2>
-        <LimitsRow transfers={transfers} />
+        <LimitsRow transfers={transfers} letter={letter} />
         <AutoShowCheck active={active} />
       </section>
 
@@ -208,7 +210,8 @@ function DownloadRow({ downloadDir }: { downloadDir: string | null }) {
 // 속도 제한
 // ---------------------------------------------------------------------------
 
-function LimitsRow({ transfers }: { transfers: Live<TransferState> }) {
+/** `letter`: the vault's drive ('X:') for the help line; null until it is known. */
+function LimitsRow({ transfers, letter }: { transfers: Live<TransferState>; letter: string | null }) {
   const { state, set } = transfers
   const upMBps = state?.limits.uploadMBps
   const downMBps = state?.limits.downloadMBps
@@ -249,7 +252,7 @@ function LimitsRow({ transfers }: { transfers: Live<TransferState> }) {
         <LimitField label="올리기 (MB/s)" value={up} input={upInput} onChange={setUp} />
         <LimitField label="내려받기 (MB/s)" value={down} input={downInput} onChange={setDown} />
       </div>
-      <p className="muted small">{LIMIT_HELP}</p>
+      {letter !== null && <p className="muted small">{limitHelp(letter)}</p>}
       {current && <p className="muted small">{current}</p>}
       <div className="row">
         <Button variant="primary" busy={apply.busy} disabled={!state || !valid} onClick={() => void apply.run()}>

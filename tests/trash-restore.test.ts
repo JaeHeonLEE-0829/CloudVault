@@ -141,6 +141,8 @@ function make(answers: Record<string, Answer>, deps: Partial<RestorerDeps> = {})
 }
 
 const paths = (calls: Call[]) => calls.map(([p]) => p)
+/** The calls of the restore itself: without the tidying of a folder restore's stats group, which always comes last (D86). */
+const work = (calls: Call[]) => calls.filter(([p]) => p !== 'core/stats-delete')
 const commandArgs = (calls: Call[], command: string) => calls.find(([p, q]) => p === 'backend/command' && q?.command === command)?.[1]?.arg
 const copyidArgs = (calls: Call[]) => commandArgs(calls, 'copyid')
 const syncCopyParams = (calls: Call[]) => calls.find(([p]) => p === 'sync/copy')?.[1]
@@ -510,7 +512,10 @@ it('restores a folder: marker first, copy, then every file is looked for', async
   expect(log.recent().restoring).toBeNull()
   expect(syncCopyParams(t.calls)).toMatchObject({ srcFs: `gdrive,trashed_only,server_side_across_configs,root_folder_id=${DIR}:`, dstFs: 'gdrive,server_side_across_configs,description=n2:vault/ENC', _config: { IgnoreExisting: true } })
   // The look, the folder's live view (settled), the trash, the copy, the trash once more (nothing new), the vault.
-  expect(paths(t.calls)).toEqual(['operations/stat', 'operations/list', 'operations/list', 'backend/command', 'sync/copy', 'job/status', 'core/stats', 'operations/list', 'operations/list'])
+  expect(paths(work(t.calls))).toEqual(['operations/stat', 'operations/list', 'operations/list', 'backend/command', 'sync/copy', 'job/status', 'core/stats', 'operations/list', 'operations/list'])
+  // Then, last of all, the stats group the copy counted in is deleted.
+  expect(t.calls.at(-1)).toEqual(['core/stats-delete', { group: syncCopyParams(t.calls)?._group }])
+  expect(t.calls).toHaveLength(work(t.calls).length + 1)
   // The folder is at the top of the vault: it is looked for there by the plain string.
   expect(t.calls[0]).toEqual(['operations/stat', { fs: 'gcrypt:', remote: '폴더' }])
   expect(t.calls[1]).toEqual(['operations/list', { fs: liveViewFs(DIR), remote: '' }])
@@ -518,7 +523,7 @@ it('restores a folder: marker first, copy, then every file is looked for', async
   expect(t.calls[7]).toEqual(['operations/list', { fs: trashedFs(DIR), remote: '', opt: RECURSIVE }])
   expect(commandArgs(t.calls, 'encode')).toEqual(['폴더'])
   // Afterwards the folder itself is read, by a string of its own: each Path is relative to it.
-  expect(t.calls.at(-1)).toEqual(['operations/list', { fs: 'gcrypt,remote="gdrive,description=n3:vault":폴더', remote: '', opt: RECURSIVE }])
+  expect(work(t.calls).at(-1)).toEqual(['operations/list', { fs: 'gcrypt,remote="gdrive,description=n3:vault":폴더', remote: '', opt: RECURSIVE }])
   expect([t.forgot, t.logged]).toEqual([[''], ['보관함 되살림: 폴더 (폴더)']])
   expect(recentIds()).toEqual([FILE])
 })
@@ -603,7 +608,7 @@ it('restores an empty folder', async () => {
   const empty: Answer = withLive(settled, (p) => (p.fs === trashedFs(DIR) ? { list: [] } : new Error('unexpected fs ' + p.fs)))
   const t = make(dirRun({ 'operations/list': empty, 'operations/stat': inTurn(nothing, statItem('폴더', { isDir: true })), 'core/stats': () => stats(0) }))
   expect(await t.r.restore(dirReq)).toEqual({ result: 'restored', path: '폴더', name: '폴더', files: 0 })
-  expect(paths(t.calls)).toEqual(['operations/stat', 'operations/list', 'operations/list', 'backend/command', 'sync/copy', 'job/status', 'core/stats', 'operations/list', 'operations/stat'])
+  expect(paths(work(t.calls))).toEqual(['operations/stat', 'operations/list', 'operations/list', 'backend/command', 'sync/copy', 'job/status', 'core/stats', 'operations/list', 'operations/stat'])
   expect(syncCopyParams(t.calls)?.createEmptySrcDirs).toBe(true)
   expect(log.recent().restoring).toBeNull()
   // Not there afterwards: not called restored.
@@ -666,6 +671,8 @@ it('stops the job when the app quits, and the marker stays', async () => {
   // Neither the trash nor the vault is read again after a stopped copy.
   expect(t.calls.filter(([p]) => p === 'operations/list').map(([, q]) => q?.fs)).toEqual([liveViewFs(DIR), trashedFs(DIR)])
   expect(t.updates.at(-1)).toEqual({ running: null })
+  // A stopped folder restore deletes its stats group as well; a file restore has none to delete.
+  await vi.waitFor(() => expect(t.calls.at(-1)).toEqual(['core/stats-delete', { group: syncCopyParams(t.calls)?._group }]))
   // With nothing running, stop() does nothing.
   const asked = t.calls.length
   await t.r.stop()
@@ -797,8 +804,10 @@ it('stops as well when asked twice, or while the copy is being sent', async () =
 it('stops the job when its end can no longer be followed', async () => {
   const t = make(dirRun({ 'job/status': () => new Error(`connection refused while polling ${DIR}`), 'job/stop': () => ({}) }))
   expect((await failure(t.r.restore(dirReq))).message).toBe('connection refused while polling …')
-  expect(paths(t.calls).slice(-2)).toEqual(['job/status', 'job/stop'])
-  expect(t.calls.at(-1)).toEqual(['job/stop', { jobid: 9 }])
+  expect(paths(work(t.calls)).slice(-2)).toEqual(['job/status', 'job/stop'])
+  expect(work(t.calls).at(-1)).toEqual(['job/stop', { jobid: 9 }])
+  // A failed folder restore leaves no stats group behind either.
+  expect(t.calls.at(-1)).toEqual(['core/stats-delete', { group: syncCopyParams(t.calls)?._group }])
   expect(t.r.running()).toBeNull()
   // The stop failing as well changes nothing about the answer.
   const u = make(fileRun({ 'job/status': () => new Error('connection refused'), 'job/stop': () => new Error('connection refused') }))
@@ -940,7 +949,7 @@ it('offers the plain free name when the folder can not be listed because it is n
 it('says it could not check a folder restore when the folder is not in the vault afterwards, and keeps the marker', async () => {
   const t = make(dirRun({ 'operations/list': withLive(settled, (p) => (p.fs === trashedFs(DIR) ? listed('b.txt') : dirNotFound())) }))
   await expect(t.r.restore(dirReq)).rejects.toThrow(new Error(RESTORE_ERROR.notVerified))
-  expect(t.calls.at(-1)).toEqual(['operations/list', { fs: fresh('폴더', 'n3'), remote: '', opt: RECURSIVE }])
+  expect(work(t.calls).at(-1)).toEqual(['operations/list', { fs: fresh('폴더', 'n3'), remote: '', opt: RECURSIVE }])
   expect(log.recent().restoring).toEqual({ id: DIR, path: '폴더', name: '폴더', at: 1000 })
   expect([t.logged, recentIds()]).toEqual([[], [DIR, FILE]])
   expect(t.updates.at(-1)).toEqual({ running: null })
@@ -1078,7 +1087,7 @@ it('reads the trash again after the copy, copies again what came since, and chec
     })
   )
   expect(await t.r.restore(dirReq)).toEqual({ result: 'restored', path: '폴더', name: '폴더', files: 3 })
-  expect(paths(t.calls)).toEqual([
+  expect(paths(work(t.calls))).toEqual([
     'operations/stat',
     'operations/list', // the live view
     'operations/list', // the trash: 2 files

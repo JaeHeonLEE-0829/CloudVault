@@ -3,12 +3,14 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { RcCaller } from '../src/main/rclone/client'
 import { ProtectedRemoteError } from '../src/main/rclone/commands'
-import { DELETE_ERROR, DELETE_REFUSAL, deleteInfo, deleteVaultPath, overlaps, refusal, type DeleteContext } from '../src/main/vault/remove'
+import { DELETE_ERROR, DELETE_REFUSAL, deleteInfo, deleteVaultPath, overlaps, refusal, refusalReason, refusalText, type DeleteContext } from '../src/main/vault/remove'
 import type { TransferBatch } from '../src/shared/types'
 import { openVault, type VaultFixture } from './transfer-fixture'
 
 const batch = (o: Partial<TransferBatch>): TransferBatch => ({ id: 'b', direction: 'up', sources: [], target: '', name: 'n', status: 'running', plannedFiles: 0, plannedBytes: 0, doneFiles: 0, doneBytes: 0, skipped: 0, failed: 0, failedNames: [], speed: 0, eta: null, createdAt: 0, ...o })
-const free: DeleteContext = { migrationBusy: false, verifyRunning: false, batches: [], xdrive: { mounted: true, queued: [], leftover: 0 } }
+/** The drive's part of the context: connected as X:, nothing queued, nothing being copied in, nothing left over. */
+const xd = (o: Partial<DeleteContext['xdrive']> = {}): DeleteContext['xdrive'] => ({ mounted: true, letter: 'X:', queued: [], copying: [], leftover: 0, ...o })
+const free: DeleteContext = { migrationBusy: false, verifyRunning: false, batches: [], xdrive: xd() }
 
 describe('overlaps', () => {
   it('is true for the same path, a parent and a child, whatever the spelling', () => {
@@ -45,7 +47,7 @@ describe('refusal', () => {
     expect(refusal('../x', unknown)).toBe(DELETE_REFUSAL.badPath)
     expect(refusal('a', { ...unknown, migrationBusy: true })).toBe(DELETE_REFUSAL.busy)
     expect(refusal('a', { ...unknown, restoring: 'a' })).toBe(DELETE_REFUSAL.transfersUnknown)
-    expect(refusal('a', { ...unknown, xdrive: { mounted: false, queued: [], leftover: 2 } })).toBe(DELETE_REFUSAL.transfersUnknown)
+    expect(refusal('a', { ...unknown, xdrive: xd({ mounted: false, leftover: 2 }) })).toBe(DELETE_REFUSAL.transfersUnknown)
     expect(refusal('a', { ...free, transfersUnknown: false })).toBeNull()
   })
   it('refuses what an unfinished transfer touches, and only that', () => {
@@ -59,12 +61,46 @@ describe('refusal', () => {
     expect(refusal('끝난것', ctx)).toBeNull()
   })
   it('refuses what the drive is still uploading, and everything while unknown files are left', () => {
-    expect(refusal('애니', { ...free, xdrive: { mounted: true, queued: ['애니/영상01.mkv'], leftover: 0 } })).toBe(DELETE_REFUSAL.xdrive)
-    expect(refusal('문서', { ...free, xdrive: { mounted: true, queued: ['애니/영상01.mkv'], leftover: 0 } })).toBeNull()
-    expect(refusal('문서', { ...free, xdrive: { mounted: false, queued: [], leftover: 2 } })).toBe(DELETE_REFUSAL.leftover)
+    expect(refusal('애니', { ...free, xdrive: xd({ queued: ['애니/영상01.mkv'] }) })).toBe(DELETE_REFUSAL.xdrive('X:'))
+    expect(refusal('문서', { ...free, xdrive: xd({ queued: ['애니/영상01.mkv'] }) })).toBeNull()
+    expect(refusal('문서', { ...free, xdrive: xd({ mounted: false, leftover: 2 }) })).toBe(DELETE_REFUSAL.leftover('X:'))
+  })
+  it('names the drive by the configured letter; with X: the sentences are those of v11 (spec 2.5 A46)', () => {
+    expect(DELETE_REFUSAL.xdrive('X:')).toBe('X: 드라이브에서 올리는 중인 파일이 있습니다. 다 올라간 뒤에 지워 주세요.')
+    expect(DELETE_REFUSAL.leftover('X:')).toBe('X: 드라이브에 아직 올라가지 않은 파일이 있습니다. X: 를 연결해 다 올린 뒤에 지워 주세요.')
+    expect(refusal('애니', { ...free, xdrive: xd({ letter: 'Y:', queued: ['애니/a'] }) })).toBe('Y: 드라이브에서 올리는 중인 파일이 있습니다. 다 올라간 뒤에 지워 주세요.')
+    expect(refusal('문서', { ...free, xdrive: xd({ letter: 'Y:', mounted: false, leftover: 1 }) })).toBe(
+      'Y: 드라이브에 아직 올라가지 않은 파일이 있습니다. Y: 를 연결해 다 올린 뒤에 지워 주세요.'
+    )
+    expect(refusalText('transfer', 'Y:')).toBe(DELETE_REFUSAL.transfer)
+    expect(refusalText('copying', 'Y:')).toBe(DELETE_REFUSAL.copying('Y:'))
+  })
+  it('will not delete what Explorer is still copying into the drive, nor a folder above it (spec 3.1 D49)', () => {
+    const text = '탐색기가 X: 드라이브로 아직 복사하고 있는 파일이 있습니다. 복사가 끝난 뒤에 해 주세요.'
+    expect(DELETE_REFUSAL.copying('X:')).toBe(text)
+    const ctx: DeleteContext = { ...free, xdrive: xd({ copying: ['애니/새 폴더/영상01.mkv', '문서/큰 파일.zip'] }) }
+    expect(refusal('애니/새 폴더/영상01.mkv', ctx)).toBe(text)
+    expect(refusal('애니/새 폴더', ctx)).toBe(text)
+    expect(refusal('애니', ctx)).toBe(text)
+    expect(refusal('문서/큰 파일.zip', ctx)).toBe(text)
+    // Compared like the queued paths: by segments, in any case and Unicode form.
+    expect(refusal('애니/새 폴더'.normalize('NFD'), ctx)).toBe(text)
+    expect(refusal('애니/새 폴더 2', ctx)).toBeNull()
+    expect(refusal('문서/다른 파일.zip', ctx)).toBeNull()
+    // Checked beside the queued uploads, after them; the rules before both keep their answers.
+    expect(refusalReason('애니', { ...free, xdrive: xd({ queued: ['애니/b'], copying: ['애니/a'] }) })).toBe('xdrive')
+    expect(refusalReason('애니', { ...free, xdrive: xd({ queued: ['문서/b'], copying: ['애니/a'] }) })).toBe('copying')
+    expect(refusalReason('애니', { ...ctx, restoring: '애니/x' })).toBe('restoring')
+    expect(refusalReason('애니', { ...ctx, migrationBusy: true })).toBe('busy')
+    // The list is the watcher's last look while connected: with the drive away it says nothing.
+    expect(refusal('애니', { ...free, xdrive: xd({ mounted: false, copying: ['애니/a'] }) })).toBeNull()
+    expect(refusalReason('애니', { ...free, xdrive: xd({ mounted: false, copying: ['애니/a'], leftover: 1 }) })).toBe('leftover')
+    expect(refusal('애니', { ...free, xdrive: xd({ letter: 'Y:', copying: ['애니/a'] }) })).toBe(
+      '탐색기가 Y: 드라이브로 아직 복사하고 있는 파일이 있습니다. 복사가 끝난 뒤에 해 주세요.'
+    )
   })
   it('will not delete what is being restored, nor a folder above or below it', () => {
-    const ctx = { migrationBusy: false, verifyRunning: false, batches: [], xdrive: { mounted: true, queued: [], leftover: 0 }, restoring: '사진/여행' }
+    const ctx = { migrationBusy: false, verifyRunning: false, batches: [], xdrive: xd(), restoring: '사진/여행' }
     expect([refusal('사진/여행', ctx), refusal('사진', ctx), refusal('사진/여행/a.jpg', ctx)]).toEqual([DELETE_REFUSAL.restoring, DELETE_REFUSAL.restoring, DELETE_REFUSAL.restoring])
     expect(refusal('사진/다른것', ctx)).toBeNull()
     expect(refusal('사진/여행', { ...ctx, restoring: null })).toBeNull()

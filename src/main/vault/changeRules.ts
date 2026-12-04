@@ -2,7 +2,7 @@
 // for it (pure). Built on delete's rules (remove.ts); names are compared by the pairing rule (pairKey).
 import { pairKey } from '../transfer/names'
 import { isVaultPath } from '../transfer/paths'
-import { DELETE_REFUSAL, overlapsAny, pendingIndex, refusal, refusalReason, type DeleteContext, type PendingIndex } from './remove'
+import { DELETE_REFUSAL, overlapsAny, pendingIndex, refusal, refusalReason, refusalText, type DeleteContext, type PendingIndex } from './remove'
 import { ALREADY_PENDING } from './pendingDeletes'
 import type { VaultItem } from '../../shared/types'
 
@@ -47,7 +47,7 @@ function insideAny(index: PendingIndex, inner: string): boolean {
 export function changeRefusal(path: string, ctx: ChangeContext, verb: 'rename' | 'move', pending?: PendingIndex): string | null {
   const reason = refusalReason(path, ctx)
   if (reason !== null) {
-    const text = DELETE_REFUSAL[reason]
+    const text = refusalText(reason, ctx.xdrive.letter)
     return verb === 'rename' ? text.replace('지울', '바꿀').replace('지워', '바꿔') : text.replace('지울', '옮길').replace('지워', '옮겨')
   }
   if (overlapsAny(pending ?? pendingIndex(ctx.pendingDeletes.map((d) => d.path)), path)) {

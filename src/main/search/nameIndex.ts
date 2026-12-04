@@ -26,7 +26,7 @@ const parentOf = (p: string): string => {
 }
 /** True when `to` is `from` itself or lies under it. */
 const isInside = (from: string, to: string): boolean => to === from || to.startsWith(from + '/')
-const join =(dir: string, name: string): string => (dir === '' ? name : `${dir}/${name}`)
+const join = (dir: string, name: string): string => (dir === '' ? name : `${dir}/${name}`)
 
 const collator = new Intl.Collator('ko', { numeric: true })
 
@@ -77,9 +77,12 @@ export class NameIndex {
       m = new Map()
       this.dirs.set(dir, m)
     }
-    if (!m.has(name)) this.count++
+    const old = m.get(name)
+    if (!old) this.count++
     const k = nameKey(name)
     m.set(name, { e, key: k !== name ? k : undefined, at: now })
+    // A folder that became a file: what the index held inside it is no longer there.
+    if (old?.e.isDir && !e.isDir) this.dropTree(path)
   }
 
   /** Removes the item; a folder takes everything under it. */
@@ -91,18 +94,22 @@ export class NameIndex {
     if (node) {
       m!.delete(name)
       this.count--
+      // A folder left without a name keeps no empty Map (and so no empty line in the file).
+      if (m!.size === 0) this.dirs.delete(dir)
     }
     // Scanning every folder is only worth it for a folder.
     if (node === undefined || node.e.isDir) this.dropTree(path)
   }
 
   /**
-   * Moves the item; a folder takes everything under it, even when its own entry is missing. Returns false (and does
-   * nothing) when the index knows nothing at `from`, or when `to` is `from` or inside it.
+   * Moves the item; a folder takes everything under it, even when its own entry is missing (the folder then gets an
+   * entry at `to`, so that it is found by its name there). Returns false (and does nothing) when the index knows
+   * nothing at `from`, or when `to` is `from` or inside it.
    */
   move(from: string, to: string, now: number): boolean {
     if (isInside(from, to)) return false
-    const fromMap = this.dirs.get(parentOf(from))
+    const fromDir = parentOf(from)
+    const fromMap = this.dirs.get(fromDir)
     const node = fromMap?.get(lastPiece(from))
     // Collect what lies under a folder before anything changes (`to` may sit inside `from`'s parent chain).
     const moved: [string, Map<string, Node>][] = []
@@ -118,10 +125,14 @@ export class NameIndex {
     if (node) {
       fromMap!.delete(lastPiece(from))
       this.count--
+      if (fromMap!.size === 0) this.dirs.delete(fromDir)
     }
-    // Whatever was at the target is replaced.
+    // Whatever was at the target is replaced. A folder entry already there (a listing put it) stands in for the entry
+    // the moved folder never had.
+    const there = this.get(to)
     this.remove(to)
     if (node) this.put(to, { ...node.e, name: lastPiece(to) }, now)
+    else this.put(to, there?.e.isDir ? there.e : { name: lastPiece(to), isDir: true, size: 0, modTime: '' }, now)
     for (const [dir, m] of moved) {
       this.dirs.set(to + dir.slice(from.length), m)
       this.count += m.size
@@ -136,9 +147,15 @@ export class NameIndex {
     } else if (c.kind === 'remove') {
       this.remove(c.path)
     } else if (!isInside(c.from, c.to) && !this.move(c.from, c.to, now)) {
-      // The index knew nothing at `from`: show the destination anyway, with what the change tells.
+      // The index knew nothing at `from`: show the destination anyway, with what the change tells. An entry of that
+      // kind already at `to` (a listing read after the move put it, with its size and date) is the better one: it stays.
+      if (this.get(c.to)?.e.isDir === c.isDir) return
       this.put(c.to, { name: lastPiece(c.to), isDir: c.isDir, size: 0, modTime: '' }, now)
     }
+  }
+
+  private get(path: string): Node | undefined {
+    return this.dirs.get(parentOf(path))?.get(lastPiece(path))
   }
 
   /**

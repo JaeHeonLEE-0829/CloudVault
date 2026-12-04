@@ -20,7 +20,9 @@ import {
 import type { TransferBatch } from '../src/shared/types'
 
 const batch = (o: Partial<TransferBatch>): TransferBatch => ({ id: 'b', direction: 'up', sources: [], target: '', name: 'n', status: 'running', plannedFiles: 0, plannedBytes: 0, doneFiles: 0, doneBytes: 0, skipped: 0, failed: 0, failedNames: [], speed: 0, eta: null, createdAt: 0, ...o })
-const free: ChangeContext = { migrationBusy: false, verifyRunning: false, batches: [], xdrive: { mounted: true, queued: [], leftover: 0 }, pendingDeletes: [] }
+/** The drive's part of the context: connected as X:, nothing queued, nothing being copied in, nothing left over. */
+const xd = (o: Partial<DeleteContext['xdrive']> = {}): DeleteContext['xdrive'] => ({ mounted: true, letter: 'X:', queued: [], copying: [], leftover: 0, ...o })
+const free: ChangeContext = { migrationBusy: false, verifyRunning: false, batches: [], xdrive: xd(), pendingDeletes: [] }
 
 describe('changeRefusal', () => {
   it('words each of delete\'s reasons for renaming and for moving', () => {
@@ -31,8 +33,12 @@ describe('changeRefusal', () => {
       ['a', { ...free, migrationBusy: true }, '이전이나 검증이 도는 동안에는 바꿀 수 없습니다.', '이전이나 검증이 도는 동안에는 옮길 수 없습니다.'],
       ['a', { ...free, batches: [upload] }, '전송 중인 항목과 겹칩니다. 전송이 끝난 뒤에 바꿔 주세요.', '전송 중인 항목과 겹칩니다. 전송이 끝난 뒤에 옮겨 주세요.'],
       ['a', { ...free, restoring: 'a/b' }, '되살리는 중인 항목과 겹칩니다. 끝난 뒤에 바꿔 주세요.', '되살리는 중인 항목과 겹칩니다. 끝난 뒤에 옮겨 주세요.'],
-      ['a', { ...free, xdrive: { mounted: true, queued: ['a/x'], leftover: 0 } }, 'X: 드라이브에서 올리는 중인 파일이 있습니다. 다 올라간 뒤에 바꿔 주세요.', 'X: 드라이브에서 올리는 중인 파일이 있습니다. 다 올라간 뒤에 옮겨 주세요.'],
-      ['a', { ...free, xdrive: { mounted: false, queued: [], leftover: 2 } }, 'X: 드라이브에 아직 올라가지 않은 파일이 있습니다. X: 를 연결해 다 올린 뒤에 바꿔 주세요.', 'X: 드라이브에 아직 올라가지 않은 파일이 있습니다. X: 를 연결해 다 올린 뒤에 옮겨 주세요.']
+      // With the letter X: these are the sentences of v11, character for character.
+      ['a', { ...free, xdrive: xd({ queued: ['a/x'] }) }, 'X: 드라이브에서 올리는 중인 파일이 있습니다. 다 올라간 뒤에 바꿔 주세요.', 'X: 드라이브에서 올리는 중인 파일이 있습니다. 다 올라간 뒤에 옮겨 주세요.'],
+      ['a', { ...free, xdrive: xd({ mounted: false, leftover: 2 }) }, 'X: 드라이브에 아직 올라가지 않은 파일이 있습니다. X: 를 연결해 다 올린 뒤에 바꿔 주세요.', 'X: 드라이브에 아직 올라가지 않은 파일이 있습니다. X: 를 연결해 다 올린 뒤에 옮겨 주세요.'],
+      // The configured letter goes into both.
+      ['a', { ...free, xdrive: xd({ letter: 'Y:', queued: ['a/x'] }) }, 'Y: 드라이브에서 올리는 중인 파일이 있습니다. 다 올라간 뒤에 바꿔 주세요.', 'Y: 드라이브에서 올리는 중인 파일이 있습니다. 다 올라간 뒤에 옮겨 주세요.'],
+      ['a', { ...free, xdrive: xd({ letter: 'Y:', mounted: false, leftover: 2 }) }, 'Y: 드라이브에 아직 올라가지 않은 파일이 있습니다. Y: 를 연결해 다 올린 뒤에 바꿔 주세요.', 'Y: 드라이브에 아직 올라가지 않은 파일이 있습니다. Y: 를 연결해 다 올린 뒤에 옮겨 주세요.']
     ]
     for (const [path, ctx, rename, move] of cases) {
       expect(changeRefusal(path, ctx, 'rename')).toBe(rename)
@@ -55,6 +61,43 @@ describe('changeRefusal', () => {
     expect(moveProblems({ items: [{ path: 'x/a', isDir: false }], target: 'y', targetEntries: [], ctx: unknown })).toEqual([{ name: 'a', reason: text }])
     // The busy rule still comes first, worded for the verb.
     expect(changeRefusal('a', { ...unknown, verifyRunning: true }, 'move')).toBe('이전이나 검증이 도는 동안에는 옮길 수 없습니다.')
+  })
+
+  it('refuses a rename and a move of what Explorer is still copying into the drive, with one sentence (spec 3.1 D49)', () => {
+    const text = '탐색기가 X: 드라이브로 아직 복사하고 있는 파일이 있습니다. 복사가 끝난 뒤에 해 주세요.'
+    const ctx: ChangeContext = { ...free, xdrive: xd({ copying: ['애니/새 폴더/영상01.mkv'] }) }
+    // The file itself and every folder above it.
+    for (const p of ['애니/새 폴더/영상01.mkv', '애니/새 폴더', '애니']) {
+      expect(changeRefusal(p, ctx, 'rename')).toBe(text)
+      expect(changeRefusal(p, ctx, 'move')).toBe(text)
+    }
+    expect(changeRefusal('애니/다른 폴더', ctx, 'rename')).toBeNull()
+    expect(changeRefusal('문서', ctx, 'move')).toBeNull()
+    // The configured letter.
+    expect(changeRefusal('애니', { ...free, xdrive: xd({ letter: 'Y:', copying: ['애니/a'] }) }, 'move')).toBe(
+      '탐색기가 Y: 드라이브로 아직 복사하고 있는 파일이 있습니다. 복사가 끝난 뒤에 해 주세요.'
+    )
+    // In delete's order: a queued upload on the same path is named first; nothing is copied into a drive that is away.
+    expect(changeRefusal('애니', { ...free, xdrive: xd({ queued: ['애니/b'], copying: ['애니/a'] }) }, 'move')).toBe(
+      'X: 드라이브에서 올리는 중인 파일이 있습니다. 다 올라간 뒤에 옮겨 주세요.'
+    )
+    expect(changeRefusal('애니', { ...free, xdrive: xd({ mounted: false, copying: ['애니/a'] }) }, 'move')).toBeNull()
+    // Each item of a move and of a many-delete is checked the same way.
+    expect(moveProblems({ items: [{ path: '애니/새 폴더', isDir: true }, { path: '애니/x', isDir: false }], target: 'y', targetEntries: [], ctx })).toEqual([
+      { name: '새 폴더', reason: text }
+    ])
+    expect(manyDeleteProblems([{ path: '애니/새 폴더' }, { path: '애니/x' }], ctx)).toEqual([{ name: '새 폴더', reason: text }])
+  })
+
+  it("names delete's reason, not the pending delete, when both hold for one item (B14)", () => {
+    const upload = batch({ direction: 'up', sources: ['C:\\pc\\a'], target: '', status: 'running' })
+    const ctx: ChangeContext = { ...free, batches: [upload], pendingDeletes: [{ path: 'a' }] }
+    expect(changeRefusal('a', ctx, 'rename')).toBe('전송 중인 항목과 겹칩니다. 전송이 끝난 뒤에 바꿔 주세요.')
+    expect(changeRefusal('a', ctx, 'move')).toBe('전송 중인 항목과 겹칩니다. 전송이 끝난 뒤에 옮겨 주세요.')
+    expect(manyDeleteProblems([{ path: 'a' }], ctx)).toEqual([{ name: 'a', reason: DELETE_REFUSAL.transfer }])
+    // Without the transfer the pending delete is what is named.
+    expect(changeRefusal('a', { ...ctx, batches: [] }, 'move')).toBe('삭제 예정이거나 지우는 중인 항목과 겹칩니다. 끝난 뒤에 옮겨 주세요.')
+    expect(manyDeleteProblems([{ path: 'a' }], { ...ctx, batches: [] })).toEqual([{ name: 'a', reason: ALREADY_PENDING }])
   })
 
   it('refuses a pending delete on the item, inside it or above it', () => {
@@ -182,10 +225,24 @@ describe('moveProblems', () => {
     expect(run([{ path: 'x/a', isDir: true }, { path: 'x/b', isDir: false }], 'y', [], { ...free, restoring: 'x/a/q' })).toEqual([
       { name: 'a', reason: '되살리는 중인 항목과 겹칩니다. 끝난 뒤에 옮겨 주세요.' }
     ])
-    expect(run([{ path: 'x/a', isDir: false }, { path: 'x/b', isDir: false }], 'y', [], { ...free, xdrive: { mounted: true, queued: ['x/b'], leftover: 0 } })).toEqual([
+    expect(run([{ path: 'x/a', isDir: false }, { path: 'x/b', isDir: false }], 'y', [], { ...free, xdrive: xd({ queued: ['x/b'] }) })).toEqual([
       { name: 'b', reason: 'X: 드라이브에서 올리는 중인 파일이 있습니다. 다 올라간 뒤에 옮겨 주세요.' }
     ])
     expect(run([{ path: 'x/gone', isDir: null }], 'y')).toEqual([{ name: 'gone', reason: MOVE_TEXT.itemGone }])
+  })
+
+  it("into the top of the vault ('') a folder is never 'into itself'; the top's names still clash (B15)", () => {
+    expect(run([{ path: 'x/a', isDir: true }], '')).toEqual([])
+    expect(run([{ path: 'x/y/a', isDir: true }, { path: 'x/y/b', isDir: false }], '')).toEqual([])
+    expect(run([{ path: 'x/a', isDir: true }], '', [{ name: 'A' }])).toEqual([{ name: 'a', reason: MOVE_TEXT.sameName('A') }])
+  })
+
+  it('an item that is not found and lies under a pending delete is refused for the pending delete (B16)', () => {
+    const ctx: ChangeContext = { ...free, pendingDeletes: [{ path: 'x/gone' }] }
+    expect(run([{ path: 'x/gone', isDir: null }, { path: 'x/other', isDir: null }], 'y', [], ctx)).toEqual([
+      { name: 'gone', reason: '삭제 예정이거나 지우는 중인 항목과 겹칩니다. 끝난 뒤에 옮겨 주세요.' },
+      { name: 'other', reason: MOVE_TEXT.itemGone }
+    ])
   })
 })
 

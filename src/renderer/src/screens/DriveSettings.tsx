@@ -3,7 +3,7 @@ import type { MountState } from '../../../shared/types'
 import { call } from '../api'
 import { useAction } from '../useAction'
 import { Button, ErrorText, Loading, Notice, Spinner } from '../ui'
-import { mountExplain } from './connectionView'
+import { mountExplain, winfspMissingText } from './connectionView'
 
 /** The `연결` group of the settings: what the connection line leaves out. */
 export default function DriveSettings({ winfspInstalled, active }: { winfspInstalled: boolean; active: boolean }) {
@@ -43,12 +43,7 @@ export default function DriveSettings({ winfspInstalled, active }: { winfspInsta
         <>
           <p className="muted">{mountExplain(mount)}</p>
 
-          {!winfspInstalled && !mount.mounted && (
-            <p className="msg msg-warn">
-              이 기능에는 WinFsp라는 프로그램이 필요한데, 이 PC에 설치되어 있지 않습니다. 설치한 뒤 앱을 다시 켜 주세요.
-              아래의 올리기·내려받기는 WinFsp 없이도 쓸 수 있습니다.
-            </p>
-          )}
+          {!winfspInstalled && !mount.mounted && <p className="msg msg-warn">{winfspMissingText('settings')}</p>}
 
           {mount.mounted && (
             <div className="row">
