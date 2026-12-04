@@ -32,7 +32,8 @@ export function indexLine(s: IndexStatus | null): string {
     case 'ready':
       return `색인 ${formatCount(s.count)}개 · ${formatDateTime(s.builtAt)}`
     case 'building':
-      return `색인을 만드는 중… (${formatCount(s.count)}개)`
+      // A rebuild that is only waiting has counted nothing yet.
+      return s.count > 0 ? `색인을 만드는 중… (${formatCount(s.count)}개)` : '색인을 만드는 중…'
     case 'failed':
       return `색인을 만들지 못했습니다: ${s.reason}`
     case 'none':

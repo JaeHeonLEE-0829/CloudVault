@@ -3394,6 +3394,48 @@ describe('transfer queue: a lost connection (D7)', () => {
     expect(p.asked).toHaveLength(1)
   }, 60000)
 
+  it('T1: one batch of two single-file jobs, the first ends with a network phrase and Drive is reachable — the second file is still sent, the batch fails with 1, Drive was asked once', async () => {
+    const dir = path.join(tmp, 'pc-t1a')
+    // The vault spells the subfolder in another case: both files go by a single-file copy each, under the vault's spelling.
+    put(path.join(dir, 'Top', 'Sub', 'a-bad.txt'), 'bad')
+    put(path.join(dir, 'Top', 'Sub', 'b-good.txt'), 'good')
+    await fx.inVault('up-t1a/Top/sub/x.txt', 'x')
+    const { rc, starts } = failingJobRc(uploads, { error: NO_HOST })
+    const p = probe('yes')
+    const { q } = newQueue('q-t1a', { rc: () => rc, reachable: p.reachable, offlineWaitMs: 60_000 })
+    q.start()
+    const batches = q.enqueueUpload([path.join(dir, 'Top')], 'up-t1a')
+    expect(batches).toHaveLength(1)
+
+    const end = await settled(q, batches[0].id, 20000)
+
+    expect([end.status, end.failed]).toEqual(['failed', 1])
+    expect(starts).toHaveLength(2)
+    expect(await vaultText('up-t1a/Top/sub/b-good.txt')).toBe('good')
+    expect(p.asked).toHaveLength(1)
+    expect(q.state.offline).toBeUndefined()
+  }, 60000)
+
+  it('T1: the same batch with Drive out of reach — one question, the batch waits again, the rest begins and the second job was not started', async () => {
+    const dir = path.join(tmp, 'pc-t1b')
+    // The vault spells the subfolder in another case: both files go by a single-file copy each, under the vault's spelling.
+    put(path.join(dir, 'Top', 'Sub', 'a-bad.txt'), 'bad')
+    put(path.join(dir, 'Top', 'Sub', 'b-good.txt'), 'good')
+    await fx.inVault('up-t1b/Top/sub/x.txt', 'x')
+    const { rc, starts } = failingJobRc(uploads, { error: NO_HOST })
+    const p = probe('no')
+    const { q, notified } = newQueue('q-t1b', { rc: () => rc, reachable: p.reachable, offlineWaitMs: 60_000 })
+    q.start()
+    const [up] = q.enqueueUpload([path.join(dir, 'Top')], 'up-t1b')
+
+    await until(() => q.state.offline !== undefined, 'the rest to begin', 20000)
+
+    expect(p.asked).toHaveLength(1)
+    expect(starts).toHaveLength(1)
+    expect(statusOf(q, up.id)).toBe('waiting')
+    expect(notified).toEqual([])
+  }, 60000)
+
   it('the question itself fails with an expired sign-in: both lanes wait for the sign-in, and nothing rests', async () => {
     const file = put(path.join(tmp, 'pc-off5', 'a.txt'), 'alpha')
     const { rc } = failingJobRc(uploads, { error: NO_HOST })
@@ -3715,6 +3757,32 @@ describe('transfer queue: a state file that can not be read (D8, Review Focus 3)
     expect(saved.paused).toBe(true)
     expect('unreadable' in saved).toBe(false)
     expect((saved.batches as TransferBatch[]).map((b) => [b.id, b.status])).toEqual([['q-unread2-b', 'done']])
+  }, 60000)
+
+  it('T2: with the state unread, a failing re-read, a status change and a progress tick leave the file byte for byte as it was (the guard in changed() and progressed() on its own)', async () => {
+    const { statePath, text } = savedState('q-unread4')
+    const unlock = await lockFile(statePath)
+    let q: TransferQueue
+    // Held while the queue starts, and (below) while its re-read fails; far-off timer, so no read but ours happens.
+    try {
+      q = newQueue('q-unread4', { rereadMs: 60_000 }).q
+      q.start()
+      expect(q.unreadable).toBe(true)
+      ;(q as unknown as { reread: () => void }).reread()
+      expect(q.unreadable).toBe(true)
+    } finally {
+      await unlock()
+    }
+    // The file can be written now, and it is long past the time of the last save: only the guard is left to stop a write.
+    const internals = q as unknown as { changed: () => void; progressed: () => void }
+    expect(() => internals.changed()).not.toThrow()
+    internals.progressed()
+    expect(q.unreadable).toBe(true)
+    expect(fs.readFileSync(statePath, 'utf8')).toBe(text)
+    expect(fs.existsSync(`${statePath}.tmp`)).toBe(false)
+    expect(fs.existsSync(`${statePath}.bad`)).toBe(false)
+    await q.stop()
+    expect(fs.readFileSync(statePath, 'utf8')).toBe(text)
   }, 60000)
 
   it('a state file that is simply not there is an empty list, not an unreadable one', async () => {

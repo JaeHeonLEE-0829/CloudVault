@@ -165,7 +165,7 @@ const VIEWS: readonly { value: ViewMode; label: string; icon: IconName }[] = [
 /** [목록|큰 아이콘] as one joined control; the chosen one is shown pressed. */
 export function ViewSwitch({ view, onChange }: { view: ViewMode; onChange: (view: ViewMode) => void }) {
   return (
-    <div className="seg" role="radiogroup" aria-label="보기 방식">
+    <div className="seg" role="group" aria-label="보기 방식">
       {VIEWS.map((v) => (
         <button
           key={v.value}

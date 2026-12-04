@@ -36,6 +36,15 @@ describe('stderrForLog', () => {
     expect(stderrForLog(tail)).not.toMatch(/MADE-UP/)
   })
 
+  it('V2: a tail that was cut loses its first, partial line (its key word may be gone); an uncut tail keeps it', () => {
+    // The cut fell inside a line: what is left of it names no secret word, but it is the end of a secret value.
+    const tail = ['ABCDEF-MADE-UP-SECRET-VALUE-TAIL"}', 'Fatal error: made-up last line'].join('\n')
+    expect(stderrForLog(tail, true)).toBe('Fatal error: made-up last line')
+    expect(stderrForLog(tail, true)).not.toMatch(/MADE-UP/)
+    expect(stderrForLog(tail)).toBe(tail)
+    expect(stderrForLog(tail, false)).toBe(tail)
+  })
+
   it('is empty when nothing is left', () => {
     expect(stderrForLog('')).toBe('')
     expect(stderrForLog('\n\n  \n')).toBe('')
@@ -55,6 +64,23 @@ describe('RcloneDaemon start', () => {
     expect((e as Error).message).not.toContain('no-such-folder')
     // No other port is tried, nothing is left running, and nothing was written to the log.
     expect(Date.now() - started).toBeLessThan(5000)
+    expect(d.running).toBe(false)
+    expect(lines).toEqual([])
+    await expect(d.stop()).resolves.toBeUndefined()
+  }, 20_000)
+
+  it('F7: a file that is not a program (spawn throws at once) is reported as the error event is, by its code only', async () => {
+    const notExe = path.join(tmp, 'not-a-program-folder')
+    fs.mkdirSync(notExe)
+    const file = path.join(notExe, 'rclone.exe')
+    fs.writeFileSync(file, 'this is text, not a program')
+    const lines: string[] = []
+    const d = new RcloneDaemon({ rclonePath: file, log: (l) => lines.push(l) })
+    const e = await d.start().catch((x: Error) => x)
+    expect(e).toBeInstanceOf(Error)
+    expect((e as Error).message).toMatch(/^rclone 을 실행하지 못했습니다: /)
+    expect((e as Error).message).not.toContain(notExe)
+    expect((e as Error).message).not.toContain('rclone.exe')
     expect(d.running).toBe(false)
     expect(lines).toEqual([])
     await expect(d.stop()).resolves.toBeUndefined()

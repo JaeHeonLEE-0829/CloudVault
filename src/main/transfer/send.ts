@@ -8,6 +8,7 @@ import { blockerOf } from './blocks'
 import { addFailedName, applyProgress, beginSend, type RcStats, type Run } from './counting'
 import type { Routed } from './route'
 import type { ScanResult } from './scan'
+import type { Reach } from './offline'
 import { listFilePath } from './tempfiles'
 import type { TransferBatch } from '../../shared/types'
 
@@ -28,6 +29,8 @@ export type SendContext = {
   nap: (ms: number) => Promise<void>
   changed: () => void
   progressed: () => void
+  /** Is Google Drive in reach? Asked by a job that ended with a network error (may take up to 15 s). */
+  reach: () => Promise<Reach>
 }
 
 export async function sendRouted(
@@ -202,10 +205,15 @@ async function watch(
           : undefined
       if (!error) return 'ok'
       run.error = String(error)
-      // Every further job would meet an error that blocks too. That holds for a network error as well ('offline'): with
-      // the connection gone each further job would only run into its timeouts before the queue can rest. Should Google
-      // Drive turn out to be in reach, the batch fails with this job's error and [다시 시도] sends what was not tried.
+      // Every further job would meet an error that blocks too. For a network error ('offline') Google Drive is asked
+      // here, once: with the connection gone each further job would only run into its timeouts, so the run stops and
+      // the queue uses the answer (run.reach) to rest. Should Google Drive be in reach, the error is this job's own:
+      // the blocker is dropped and the run goes on with its next job, as before the rest existed.
       run.blocker = blockerOf(batch.direction, st.error, stats.lastError)
+      if (run.blocker === 'offline') {
+        run.reach = await ctx.reach()
+        if (run.reach === 'yes') run.blocker = undefined
+      }
       return run.blocker ? 'stopped' : 'failed'
     }
     await ctx.nap(ctx.pollMs)

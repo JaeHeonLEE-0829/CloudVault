@@ -33,6 +33,11 @@ function freePort(): Promise<number> {
   })
 }
 
+/** The sentence for an rclone that could not be run: the code only, as the error's text names the path. */
+function notRunMessage(e: NodeJS.ErrnoException): string {
+  return `rclone 을 실행하지 못했습니다: ${typeof e.code === 'string' ? e.code : '알 수 없는 오류'}`
+}
+
 /** Ports tried in all when rcd exits right after starting (see start()). */
 const START_ATTEMPTS = 3
 
@@ -44,11 +49,11 @@ export const STDERR_KEEP = 4000
 
 /**
  * What of rclone's stderr may be written to app.log: its lines without the empty ones and without any line that
- * names a secret (`client_secret`, `token`, `pass`). '' when nothing is left.
+ * names a secret (`client_secret`, `token`, `pass`). '' when nothing is left. A `cut` tail starts inside a line, whose
+ * key word may be gone with the cut part: that first line is dropped whole, as the filter could not judge it.
  */
-export function stderrForLog(tail: string): string {
-  return tail
-    .split(/\r?\n/)
+export function stderrForLog(tail: string, cut = false): string {
+  return (cut ? tail.split(/\r?\n/).slice(1) : tail.split(/\r?\n/))
     .map((line) => line.trimEnd())
     .filter((line) => line.trim() !== '' && !/client_secret|token|pass/i.test(line))
     .join('\n')
@@ -131,32 +136,42 @@ export class RcloneDaemon {
     if (this.opts.logFile) {
       args.push('--log-file', this.opts.logFile, '--log-file-max-size', '20M', '--log-file-max-backups', '5')
     }
-    const child = spawn(this.rclonePath, args, {
-      windowsHide: true,
-      // stderr is read (and always drained): an rclone that dies at once says why only there.
-      stdio: ['ignore', 'ignore', 'pipe'],
-      env: {
-        ...process.env,
-        // Credentials go through the environment so they do not show up in the process list.
-        RCLONE_RC_USER: user,
-        RCLONE_RC_PASS: pass,
-        RCLONE_DRIVE_CHUNK_SIZE: '128M',
-        RCLONE_DRIVE_STOP_ON_UPLOAD_LIMIT: 'true',
-        // Keep logged-in backends alive while idle: a MEGA account with 2FA can
-        // not log in again without a fresh one-time code.
-        RCLONE_FS_CACHE_EXPIRE_DURATION: '720h',
-        // rclone processes the daemon starts itself (core/command) do not inherit --config; without this they
-        // would read rclone's default config, which may be the user's real one, while the daemon runs on another.
-        ...(this.opts.configPath ? { RCLONE_CONFIG: this.opts.configPath } : {}),
-        ...this.opts.env
-      }
-    })
+    let child: ChildProcess
+    try {
+      child = spawn(this.rclonePath, args, {
+        windowsHide: true,
+        // stderr is read (and always drained): an rclone that dies at once says why only there.
+        stdio: ['ignore', 'ignore', 'pipe'],
+        env: {
+          ...process.env,
+          // Credentials go through the environment so they do not show up in the process list.
+          RCLONE_RC_USER: user,
+          RCLONE_RC_PASS: pass,
+          RCLONE_DRIVE_CHUNK_SIZE: '128M',
+          RCLONE_DRIVE_STOP_ON_UPLOAD_LIMIT: 'true',
+          // Keep logged-in backends alive while idle: a MEGA account with 2FA can
+          // not log in again without a fresh one-time code.
+          RCLONE_FS_CACHE_EXPIRE_DURATION: '720h',
+          // rclone processes the daemon starts itself (core/command) do not inherit --config; without this they
+          // would read rclone's default config, which may be the user's real one, while the daemon runs on another.
+          ...(this.opts.configPath ? { RCLONE_CONFIG: this.opts.configPath } : {}),
+          ...this.opts.env
+        }
+      })
+    } catch (e) {
+      // A file that is not a program makes spawn() throw at once (Windows: "spawn UNKNOWN") instead of raising 'error'.
+      throw new Error(notRunMessage(e as NodeJS.ErrnoException))
+    }
     this.child = child
     let waiting = true
     let tail = ''
+    // The kept tail started inside a line (see stderrForLog).
+    let cut = false
     child.stderr?.setEncoding('utf8')
     child.stderr?.on('data', (chunk: string) => {
-      tail = (tail + chunk).slice(-STDERR_KEEP)
+      const all = tail + chunk
+      if (all.length > STDERR_KEEP) cut = true
+      tail = all.slice(-STDERR_KEEP)
     })
     child.stderr?.on('error', () => undefined)
     // Without a listener a failed spawn (the file is gone, no permission) would be an uncaught exception.
@@ -182,13 +197,11 @@ export class RcloneDaemon {
         } catch {
           if (failed.error !== null) {
             if (this.child === child) this.child = undefined
-            // The code only: the error's text names the path.
-            const code = failed.error.code
-            throw new Error(`rclone 을 실행하지 못했습니다: ${typeof code === 'string' ? code : '알 수 없는 오류'}`)
+            throw new Error(notRunMessage(failed.error))
           }
           if (child.exitCode !== null) {
             await Promise.race([closed, sleep(500)])
-            this.logStderr(tail)
+            this.logStderr(tail, cut)
             return false
           }
           if (!this.running) return false
@@ -206,9 +219,9 @@ export class RcloneDaemon {
    * Once only until an rclone has come up again: keepStarting() tries every few seconds for as long as it takes, and
    * app.log is never cut short.
    */
-  private logStderr(tail: string): void {
+  private logStderr(tail: string, cut: boolean): void {
     if (this.stderrLogged) return
-    const text = stderrForLog(tail)
+    const text = stderrForLog(tail, cut)
     if (text === '') return
     this.stderrLogged = true
     try {

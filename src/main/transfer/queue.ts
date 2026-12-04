@@ -780,7 +780,8 @@ export class TransferQueue extends EventEmitter {
     if (run.blocker === 'offline') {
       // A network error, and the same rclone still answers: is it the connection, or this batch? Google Drive is asked
       // once. While the queue already rests it is not asked again: the rest's own clock does that.
-      const reach: Reach = this.rest.resting ? 'no' : this.deps.reachable ? await this.rest.ask() : 'yes'
+      // A job that met the error has asked already (send.ts): its answer is used.
+      const reach: Reach = run.reach ?? (this.rest.resting ? 'no' : this.deps.reachable ? await this.rest.ask() : 'yes')
       // [취소] pressed during the question stands; the app quitting leaves the batch as it was, as on any stop.
       if (this.cancelling.has(batch.id)) return this.cancelled(batch, run)
       if (this.stopping) return
@@ -837,7 +838,8 @@ export class TransferQueue extends EventEmitter {
       stopping: () => this.stopping,
       nap: (ms) => this.nap(ms, batch),
       changed: () => this.changed(),
-      progressed: () => this.progressed()
+      progressed: () => this.progressed(),
+      reach: () => (this.rest.resting ? Promise.resolve<Reach>('no') : this.deps.reachable ? this.rest.ask() : Promise.resolve<Reach>('yes'))
     })
   }
 

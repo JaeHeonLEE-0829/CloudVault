@@ -4,6 +4,7 @@ import path from 'node:path'
 import { transferringOf } from '../rclone/stats'
 import type { Blocker } from './blocks'
 import { newEta, nextEta, type EtaState } from './eta'
+import type { Reach } from './offline'
 import type { Routed } from './route'
 import type { ScanResult } from './scan'
 import type { TransferBatch } from '../../shared/types'
@@ -41,6 +42,8 @@ export type Run = {
   error?: string
   /** An error that reaches beyond this run (blocks.ts). */
   blocker?: Blocker
+  /** Google Drive's answer to the question a job asked when it ended with a network error; the queue does not ask again. */
+  reach?: Reach
   /** The run ended before its batch did: the batch was cancelled, the queue paused or the lane blocked. */
   cut?: boolean
   /**

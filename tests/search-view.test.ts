@@ -67,6 +67,8 @@ describe('search texts', () => {
     const t = Date.UTC(2026, 11, 4, 3, 0, 0)
     expect(indexLine({ state: 'ready', count: 260000, builtAt: t })).toBe(`색인 260,000개 · ${formatDateTime(t)}`)
     expect(indexLine({ state: 'building', count: 1500, has: null })).toBe('색인을 만드는 중… (1,500개)')
+    // A rebuild that waits has counted nothing yet: no "(0개)".
+    expect(indexLine({ state: 'building', count: 0, has: null })).toBe('색인을 만드는 중…')
     expect(indexLine({ state: 'failed', reason: '연결 끊김', has: null })).toBe('색인을 만들지 못했습니다: 연결 끊김')
     expect(indexLine({ state: 'none' })).toBe('색인이 아직 없습니다.')
     expect(indexLine(null)).toBe('')

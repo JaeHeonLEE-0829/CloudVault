@@ -1478,6 +1478,8 @@ function Browser({
           {/* What the last actions left to say; it takes room only while there is something. */}
           <Notes>
             <ErrorText>{saveView.error}</ErrorText>
+            {/* Why the trash view cannot be opened: a disabled button has no focus, so its title alone is hard to find. */}
+            {trashStatus !== null && !trashStatus.available && <p className="muted small">{trashStatus.reason}</p>}
             {pending.list.length > 0 && (
               <PendingDeletes pending={pending} undoing={undoing} notes={deleteNotes(trash !== false, megaConnected)} onUndo={(p) => void undo(p)} />
             )}
