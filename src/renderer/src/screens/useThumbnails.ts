@@ -22,6 +22,8 @@ export function useThumbnails(o: {
   const epoch = useRef(0)
   // Whether the main process's list of waiting requests is empty as far as we know (true after a reset).
   const mainEmpty = useRef(true)
+  // Counts the wants sent, so that an answer knows whether it is still the latest.
+  const sends = useRef(0)
 
   // The tile size asked for now: a result made for another size is never taken.
   const tileNow = useRef(tile)
@@ -67,9 +69,14 @@ export function useThumbnails(o: {
       const items = thumbWants(visible, known.current, thumbCss(tile))
       // Always replace what the main process still waits for with the rows in view now, "none" included.
       if (!shouldSendWants(items, mainEmpty.current)) return
-      mainEmpty.current = items.length === 0
+      // A send that names rows makes the main list non-empty at once. A "none" counts as sent only once it was taken
+      // (and nothing was sent after it): one that failed is sent again with the next rows in view.
+      const sent = ++sends.current
+      const none = items.length === 0
+      if (!none) mainEmpty.current = false
       call('vault:wantThumbnails', { folder, scale: scaleNow(), items, ...(tile === undefined ? {} : { tile }) }).then(
         (results) => {
+          if (none && sends.current === sent && epoch.current === mine) mainEmpty.current = true
           if (epoch.current === mine) put(results.filter((r) => r.folder === folder))
         },
         () => undefined

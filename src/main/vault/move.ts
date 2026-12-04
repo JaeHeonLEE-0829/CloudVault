@@ -135,8 +135,14 @@ export async function renameVaultItem(o: MoveDeps & { path: string; isDir: boole
   return { path: newPath }
 }
 
-/** Moves the items (all in one folder) into `target`: nothing moves unless every one can; stops at the first failure. */
-export async function moveVaultItems(o: MoveDeps & { paths: string[]; target: string; ctx: ChangeContext }): Promise<MoveResult> {
+/**
+ * Moves the items (all in one folder) into `target`: nothing moves unless every one can; stops at the first failure.
+ * `onProgress` is told after each item that went, when there are two or more (one item, a folder too, goes in one step);
+ * what it throws is ignored.
+ */
+export async function moveVaultItems(
+  o: MoveDeps & { paths: string[]; target: string; ctx: ChangeContext; onProgress?: (done: number, total: number) => void }
+): Promise<MoveResult> {
   const refused = moveTargetRefusal(o.paths, o.target, o.ctx)
   if (refused !== null) throw new Error(refused)
   const top = await checkedTop(o, moveFailed)
@@ -164,6 +170,13 @@ export async function moveVaultItems(o: MoveDeps & { paths: string[]; target: st
     }
     moved++
     if (item.isDir) movedDir = true
+    if (items.length >= 2) {
+      try {
+        o.onProgress?.(moved, items.length)
+      } catch {
+        /* the one who asked is gone; the move goes on */
+      }
+    }
   }
   if (moved > 0) {
     await forget(o.rc, o.vaultRemote, from)

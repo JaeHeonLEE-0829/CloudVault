@@ -31,14 +31,17 @@ export function uploadMenu(): MenuEntry[] {
 
 export type KeyAction = 'open' | 'rename' | 'delete' | 'selectAll' | 'clear'
 
-/** spec 2: Enter (one picked) open, F2 (one) rename, Delete (any) delete, Ctrl+A select all, Escape clear; Alt and others null. */
+/**
+ * spec 2: Enter (one picked) open, F2 (one) rename, Delete (any) delete, Ctrl+A select all (not with Shift), Escape clear;
+ * Alt and others null.
+ */
 export function keyAction(
-  e: { key: string; ctrlKey: boolean; metaKey?: boolean; altKey?: boolean },
+  e: { key: string; ctrlKey: boolean; metaKey?: boolean; altKey?: boolean; shiftKey?: boolean },
   pickedCount: number
 ): KeyAction | null {
   if (e.altKey) return null
   const mod = e.ctrlKey || e.metaKey === true
-  if (mod) return e.key.toLowerCase() === 'a' ? 'selectAll' : null
+  if (mod) return e.key.toLowerCase() === 'a' && e.shiftKey !== true ? 'selectAll' : null
   switch (e.key) {
     case 'Enter':
       return pickedCount === 1 ? 'open' : null

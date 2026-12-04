@@ -1,6 +1,6 @@
 // What the vault screen's search says and does, as pure functions (the screen draws them).
 import type { DirEntry, IndexStatus, SearchHit, SearchResult } from '../../../shared/types'
-import { matchesWords, nameKey, queryWords } from '../../../shared/searchText'
+import { matchRank, matchesWords, nameKey, queryWords } from '../../../shared/searchText'
 import { formatCount, formatDateTime } from '../format'
 import { replaceHere, visit, type History } from './folderHistory'
 
@@ -40,11 +40,27 @@ export function indexLine(s: IndexStatus | null): string {
   }
 }
 
-/** The entries of one folder whose names hold every word of the query; each gets the folder it is in. */
+// The index's order (nameIndex.ts): the same collator, folders first.
+const collator = new Intl.Collator('ko', { numeric: true })
+
+/**
+ * The entries of one folder whose names hold every word of the query; each gets the folder it is in. In the order the
+ * index gives its answers: the exact name, then names starting with the first word, then the rest; folders first in each.
+ */
 export function filterFolder(entries: readonly DirEntry[], folder: string, query: string): SearchHit[] {
   const words = queryWords(query)
   if (words.length === 0) return []
-  return entries.filter((e) => matchesWords(nameKey(e.name), words)).map((e) => ({ ...e, folder }))
+  const ranks: DirEntry[][] = [[], [], []]
+  for (const e of entries) {
+    const key = nameKey(e.name)
+    if (matchesWords(key, words)) ranks[matchRank(key, words)].push(e)
+  }
+  const out: SearchHit[] = []
+  for (const rank of ranks) {
+    rank.sort((a, b) => (a.isDir !== b.isDir ? (a.isDir ? -1 : 1) : collator.compare(a.name, b.name)))
+    for (const e of rank) out.push({ ...e, folder })
+  }
+  return out
 }
 
 /** Where a result leads: a folder is entered; a file shows in its folder and is picked there. */
@@ -52,9 +68,12 @@ export function resultTarget(hit: SearchHit): { folder: string; pick: string | n
   return hit.isDir ? { folder: hit.path, pick: null } : { folder: hit.folder, pick: hit.path }
 }
 
-/** The text of the search box changed: the first letter starts a search, later ones replace it, an empty box ends it. */
+/**
+ * The text of the search box changed: the first letter starts a search, later ones replace it, an empty box ends it.
+ * White space alone is an empty box (no search place, no step to go back to).
+ */
 export function typeInSearch(h: History, text: string): History {
-  if (text === '') return leaveSearch(h)
+  if (text.trim() === '') return leaveSearch(h)
   if (h.here.kind === 'folder') return visit(h, { kind: 'search', query: text, from: h.here.path })
   return replaceHere(h, { kind: 'search', query: text, from: h.here.from })
 }
@@ -62,6 +81,53 @@ export function typeInSearch(h: History, text: string): History {
 /** Back to the folder view of the folder the search started from (Esc, an empty box); a folder place stays as it is. */
 export function leaveSearch(h: History): History {
   return h.here.kind === 'search' ? replaceHere(h, { kind: 'folder', path: h.here.from }) : h
+}
+
+/**
+ * What an Escape key in the search box does. While the IME composes a syllable (`isComposing`, or the key arrives as
+ * `Process`) the key belongs to the IME: 'swallow' also stops the box's own Esc (it would empty the box, and an empty
+ * box ends the search). Otherwise Esc leaves a search ('leave'); over a folder, and for every other key, 'ignore'.
+ */
+export function searchEscape(e: { key: string; code: string; isComposing: boolean }, searching: boolean): 'leave' | 'swallow' | 'ignore' {
+  const byIme = e.key === 'Process'
+  if (e.key !== 'Escape' && !(byIme && e.code === 'Escape')) return 'ignore'
+  if (e.isComposing || byIme) return 'swallow'
+  return searching ? 'leave' : 'ignore'
+}
+
+/** Shown in place of the results, and of their count, until the answer to a new query comes. */
+export const SEARCHING = '찾는 중…'
+
+/** An answer of the index, with the query it was asked for. */
+export type Answer = { query: string; result: SearchResult }
+
+/**
+ * The answer to show for the query on display: only one made for that very query. A changed query shows nothing of
+ * the old one; the same query asked again (after a rename, move or delete) keeps its answer until the new one comes.
+ */
+export function answerFor(answer: Answer | null, query: string): SearchResult | null {
+  return answer !== null && answer.query === query ? answer.result : null
+}
+
+/**
+ * A result was opened: its folder is shown and, once that folder is read, the item is picked. `armed` once that read
+ * has started (until then the list on display is still the old folder's).
+ */
+export type WantPick = { folder: string; pick: string; armed: boolean }
+
+/**
+ * One look at the wish after a render: `pick` is the path to pick now (the wish is used up). The wish is dropped
+ * without picking when the folder could not be read, or the screen is somewhere else by now (another folder, or a
+ * search again): opening that folder later must not pick the old item.
+ */
+export function wantPickStep(
+  want: WantPick | null,
+  at: { searching: boolean; status: 'loading' | 'loaded' | 'error'; path: string }
+): { want: WantPick | null; pick: string | null } {
+  if (want === null) return { want: null, pick: null }
+  if (at.searching || at.path !== want.folder || at.status === 'error') return { want: null, pick: null }
+  if (at.status === 'loading') return { want: want.armed ? want : { ...want, armed: true }, pick: null }
+  return want.armed ? { want: null, pick: want.pick } : { want, pick: null }
 }
 
 export type ShownResults = { hits: SearchHit[]; total: number; folderOnly: boolean }

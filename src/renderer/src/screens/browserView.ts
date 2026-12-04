@@ -1,7 +1,7 @@
 // Texts and small pure helpers of the vault screen's new-folder, rename and move dialogs.
 import type { DirEntry, MoveResult, ThumbItem, ThumbResult } from '../../../shared/types'
 import { showsOnX, thumbKind, THUMB_LARGE_CSS, THUMB_SMALL_CSS } from '../../../shared/vaultNames'
-import { formatCount } from '../format'
+import { formatBytes, formatCount } from '../format'
 
 export const RENAME_TITLE = '이름 바꾸기'
 export const MOVE_TITLE = '옮길 곳 고르기'
@@ -49,6 +49,30 @@ export function itemsLabel(names: readonly string[]): string {
 /** 'n개 고름'. */
 export function pickedLine(count: number): string {
   return `${formatCount(count)}개 고름`
+}
+
+/**
+ * The status line while rows are picked: 'n개 고름 · <their sizes added>'. The size is left out when a folder is picked
+ * (what it holds is not counted here) or a size is not known.
+ */
+export function selectionSummary(items: readonly { isDir: boolean; size: number }[]): string {
+  const count = pickedLine(items.length)
+  let bytes = 0
+  for (const i of items) {
+    if (i.isDir || !Number.isFinite(i.size) || i.size < 0) return count
+    bytes += i.size
+  }
+  return `${count} · ${formatBytes(bytes)}`
+}
+
+/** Beside the move dialog's button while two or more items go one by one: how many are done (never above the total). */
+export function movingText(done: number, total: number): string {
+  return `옮기는 중… ${formatCount(Math.min(done, total))} / 총 ${formatCount(total)}개`
+}
+
+/** The height of one row of the lists (the folder's, the results' and the trash view's) for a list font size, in px. */
+export function rowHeightFor(listFontPx: 13 | 14 | 16): 34 | 38 {
+  return listFontPx >= 16 ? 38 : 34
 }
 
 /** spec 9: shown under the list when a move did not take everything. */
@@ -146,13 +170,13 @@ export function listFocusAction(p: {
   return p.focusOnNothing ? 'focus' : 'forget'
 }
 
-/** One row of the list, in px (the row height the list is drawn with). */
+/** One row of the list at the largest list font, in px: what a page scroll keeps in view when no row height is given. */
 export const LIST_ROW_PX = 38
 
 /**
- * Where Space / Shift+Space scroll the focused list box to (scrollTop): a page (the visible height minus one row) down
- * or up, clamped to the content; null for any other key and for Ctrl, Alt or Meta. The arrow, Home / End and page keys
- * select instead (arrowTarget).
+ * Where Space / Shift+Space scroll the focused list box to (scrollTop): a page (the visible height minus one row of
+ * `rowHeight`) down or up, clamped to the content; null for any other key and for Ctrl, Alt or Meta. The arrow,
+ * Home / End and page keys select instead (arrowTarget).
  */
 export function listScrollTarget(k: {
   key: string
@@ -163,11 +187,13 @@ export function listScrollTarget(k: {
   scrollTop: number
   viewHeight: number
   contentHeight: number
+  rowHeight?: number
 }): number | null {
   if (k.ctrlKey || k.altKey || k.metaKey) return null
   if (k.key !== ' ') return null
   const max = Math.max(0, k.contentHeight - k.viewHeight)
-  const page = Math.max(LIST_ROW_PX, k.viewHeight - LIST_ROW_PX)
+  const row = k.rowHeight ?? LIST_ROW_PX
+  const page = Math.max(row, k.viewHeight - row)
   const to = k.shiftKey ? k.scrollTop - page : k.scrollTop + page
   return Math.min(max, Math.max(0, to))
 }

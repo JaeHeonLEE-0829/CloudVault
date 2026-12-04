@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
-import { THUMB_MAP_MAX, arrowTarget, capThumbs, itemsLabel, listFocusAction, listScrollTarget, moveLine, partialMoveLine, pickedLine, previewPlace, scrollToShow, shouldSendWants, thumbCss, takesThumb, stemRange, thumbKey, thumbWants, withRo } from '../src/renderer/src/screens/browserView'
+import { THUMB_MAP_MAX, arrowTarget, capThumbs, itemsLabel, listFocusAction, listScrollTarget, moveLine, movingText, partialMoveLine, pickedLine, previewPlace, rowHeightFor, scrollToShow, selectionSummary, shouldSendWants, thumbCss, takesThumb, stemRange, thumbKey, thumbWants, withRo } from '../src/renderer/src/screens/browserView'
+import { LIST_FONT_PX } from '../src/shared/uiPrefs'
 
 describe('stemRange', () => {
   it('selects a file name up to its last dot', () => {
@@ -48,6 +49,44 @@ describe('itemsLabel', () => {
 describe('pickedLine', () => {
   it('counts the picked rows', () => {
     expect(pickedLine(1200)).toBe('1,200개 고름')
+  })
+})
+
+describe('selectionSummary', () => {
+  const f = (size: number) => ({ isDir: false, size })
+  it('counts the picked files and adds their sizes', () => {
+    expect(selectionSummary([f(1024)])).toBe('1개 고름 · 1.00 KB')
+    expect(selectionSummary([f(1024), f(2048), f(0)])).toBe('3개 고름 · 3.00 KB')
+    expect(selectionSummary(Array.from({ length: 1200 }, () => f(1)))).toBe('1,200개 고름 · 1.17 KB')
+  })
+  it('leaves the size out when a folder is picked (its size is not known)', () => {
+    expect(selectionSummary([{ isDir: true, size: 0 }])).toBe('1개 고름')
+    expect(selectionSummary([f(10), { isDir: true, size: -1 }, f(20)])).toBe('3개 고름')
+  })
+  it('leaves the size out when a file has no known size', () => {
+    expect(selectionSummary([f(10), f(-1)])).toBe('2개 고름')
+  })
+})
+
+describe('movingText', () => {
+  it('says how many of the picked items are moved', () => {
+    expect(movingText(0, 3)).toBe('옮기는 중… 0 / 총 3개')
+    expect(movingText(2, 3)).toBe('옮기는 중… 2 / 총 3개')
+    expect(movingText(1200, 3400)).toBe('옮기는 중… 1,200 / 총 3,400개')
+  })
+  it('never shows more than the total', () => {
+    expect(movingText(5, 3)).toBe('옮기는 중… 3 / 총 3개')
+  })
+})
+
+describe('rowHeightFor', () => {
+  it('is 34 px for the 13 and 14 px list fonts and 38 px for 16 px', () => {
+    expect(rowHeightFor(13)).toBe(34)
+    expect(rowHeightFor(14)).toBe(34)
+    expect(rowHeightFor(16)).toBe(38)
+  })
+  it('covers every list font of the settings', () => {
+    expect(Object.values(LIST_FONT_PX).map((px) => rowHeightFor(px as 13 | 14 | 16))).toEqual([34, 34, 38])
   })
 })
 
@@ -176,6 +215,10 @@ describe('listScrollTarget', () => {
   it('moves a page (the view minus one row) for Space and Shift+Space', () => {
     expect(at(' ', 100)).toBe(442)
     expect(at(' ', 500, { shiftKey: true })).toBe(158)
+  })
+  it('takes the row height the list is drawn with', () => {
+    expect(at(' ', 100, { rowHeight: 34 })).toBe(446)
+    expect(at(' ', 500, { shiftKey: true, rowHeight: 34 })).toBe(154)
   })
   it('stays inside the content at both ends', () => {
     expect(at(' ', 10, { shiftKey: true })).toBe(0)

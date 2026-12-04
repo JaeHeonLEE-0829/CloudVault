@@ -11,7 +11,8 @@ import {
   powerSaveBlocker,
   screen,
   shell,
-  Tray
+  Tray,
+  type WebContents
 } from 'electron'
 import appIcon from '../../build/icon.ico?asset'
 import { createHash, randomUUID } from 'node:crypto'
@@ -484,14 +485,15 @@ function thumbItemOk(it: unknown): it is ThumbItem {
   )
 }
 
-function handle<K extends keyof Api>(channel: K, fn: (arg: Api[K][0]) => Promise<Api[K][1]> | Api[K][1]): void {
+/** `sender` is the window contents that asked (for a handler that reports back to that window alone). */
+function handle<K extends keyof Api>(channel: K, fn: (arg: Api[K][0], sender: WebContents) => Promise<Api[K][1]> | Api[K][1]): void {
   // Polled or trivial reads would drown the log.
   const quiet = /:(get|status|mountState|usage)$/.test(channel) || QUIET_CHANNELS.includes(channel)
-  ipcMain.handle(channel, async (_e, arg): Promise<Result<Api[K][1]>> => {
+  ipcMain.handle(channel, async (e, arg): Promise<Result<Api[K][1]>> => {
     const started = Date.now()
     if (!quiet) appLog(`${channel} 시작`)
     try {
-      const value = await fn(arg)
+      const value = await fn(arg, e.sender)
       if (!quiet) appLog(`${channel} 완료 (${Date.now() - started}ms)`)
       return { ok: true, value }
     } catch (e: any) {
@@ -1362,14 +1364,18 @@ function registerIpc(): void {
     vaultChanged({ kind: 'move', from: a.path, to: r.path, isDir: a.isDir === true })
     return r
   })
-  handle('vault:move', async (a) => {
+  handle('vault:move', async (a, sender) => {
     if (quitting) throw new Error(QUITTING)
     const items = vaultItemsOf(a?.items)
     if (!isVaultPath(a?.target)) throw new Error(BAD_VAULT_PATH)
     const deps = await moveDeps().catch((e) => {
       throw new Error(moveFailed(String(e?.message ?? e)))
     })
-    const r = await moveVaultItems({ ...deps, paths: items.map((i) => i.path), target: a.target, ctx: changeContext() })
+    // The count after each item goes only to the window whose move dialog is waiting.
+    const onProgress = (done: number, total: number): void => {
+      if (!sender.isDestroyed()) sender.send('vault:moveProgress', { done, total } satisfies Events['vault:moveProgress'])
+    }
+    const r = await moveVaultItems({ ...deps, paths: items.map((i) => i.path), target: a.target, ctx: changeContext(), onProgress })
     appLog(`보관함 옮김: ${r.moved}개 → ${a.target === '' ? '(맨 위)' : a.target}${r.moved < r.total ? `, ${r.total - r.moved}개에서 멈춤` : ''}`)
     for (const it of items.slice(0, r.moved)) {
       vaultChanged({ kind: 'move', from: it.path, to: joinVault(a.target, lastPiece(it.path)), isDir: it.isDir })

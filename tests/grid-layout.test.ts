@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { GRID_PAD_X, gridColumns, gridRows, itemRange, tileBox } from '../src/renderer/src/screens/gridLayout'
+import { GRID_PAD_X, GRID_PAD_Y, TILE_GAP, TILE_PAD, gridColumns, gridRows, itemRange, tileBox } from '../src/renderer/src/screens/gridLayout'
 
 describe('gridLayout', () => {
   it('fits as many whole tiles as the width holds, at least one', () => {
@@ -32,5 +32,18 @@ describe('gridLayout', () => {
     const box = tileBox(128)
     expect(box.width).toBeGreaterThan(128)
     expect(box.height).toBeGreaterThan(128)
+  })
+
+  // v12 (spec 2.0): 8 px inside a tile, 4 px between tiles.
+  it('a cell is the icon, 8 px of padding on every side, two lines of name, and the 4 px between tiles', () => {
+    expect(TILE_PAD).toBe(8)
+    expect(TILE_GAP).toBe(4)
+    expect(tileBox(96)).toEqual({ width: 96 + 16 + 4, height: 96 + 16 + 38 + 4 })
+    expect(tileBox(192)).toEqual({ width: 192 + 16 + 4, height: 192 + 16 + 38 + 4 })
+  })
+
+  it('the first and last tiles stand 8 px from the edges of the list', () => {
+    expect(GRID_PAD_X + TILE_GAP / 2).toBe(8)
+    expect(GRID_PAD_Y + TILE_GAP / 2).toBe(8)
   })
 })

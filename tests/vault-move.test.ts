@@ -235,6 +235,79 @@ describe('moveVaultItems', () => {
     expect(await names(rc, d, 'm5/dst')).toEqual(['a.txt', 'k.txt'])
   })
 
+  // B87: the move dialog counts the items as they go.
+  it('reports each finished item of three: (1,3), (2,3), (3,3)', async () => {
+    for (const f of ['a.txt', 'b.txt', 'c.txt']) await v.inVault(`p1/src/${f}`, f)
+    await v.inVault('p1/dst/k.txt', 'k')
+    const { rc } = recorder()
+    const seen: [number, number][] = []
+    const r = await moveVaultItems({
+      ...deps(rc),
+      paths: ['p1/src/a.txt', 'p1/src/b.txt', 'p1/src/c.txt'],
+      target: 'p1/dst',
+      ctx,
+      onProgress: (done, total) => seen.push([done, total])
+    })
+    expect(r).toEqual({ moved: 3, total: 3 })
+    expect(seen).toEqual([
+      [1, 3],
+      [2, 3],
+      [3, 3]
+    ])
+  })
+
+  it('reports nothing for one item (a file, and a folder that moves in one step)', async () => {
+    await v.inVault('p2/src/a.txt', 'a')
+    await v.inVault('p2/src/Dir/x.txt', 'x')
+    await v.inVault('p2/src/Dir/y.txt', 'y')
+    await v.inVault('p2/dst/k.txt', 'k')
+    const { rc } = recorder()
+    const seen: [number, number][] = []
+    const onProgress = (done: number, total: number): void => void seen.push([done, total])
+    expect(await moveVaultItems({ ...deps(rc), paths: ['p2/src/a.txt'], target: 'p2/dst', ctx, onProgress })).toEqual({ moved: 1, total: 1 })
+    expect(await moveVaultItems({ ...deps(rc), paths: ['p2/src/Dir'], target: 'p2/dst', ctx, onProgress })).toEqual({ moved: 1, total: 1 })
+    expect(seen).toEqual([])
+  })
+
+  it('a failure at the second of three leaves (1,3) as the last report', async () => {
+    for (const f of ['a.txt', 'b.txt', 'c.txt']) await v.inVault(`p3/src/${f}`, f)
+    await v.inVault('p3/dst/k.txt', 'k')
+    let moves = 0
+    const { rc } = recorder((p) => {
+      if (p === 'operations/movefile' && ++moves === 2) return Promise.reject(new Error('boom from rclone'))
+      return undefined
+    })
+    const seen: [number, number][] = []
+    const r = await moveVaultItems({
+      ...deps(rc),
+      paths: ['p3/src/a.txt', 'p3/src/b.txt', 'p3/src/c.txt'],
+      target: 'p3/dst',
+      ctx,
+      onProgress: (done, total) => seen.push([done, total])
+    })
+    expect(r.moved).toBe(1)
+    expect(r.failed?.name).toBe('b.txt')
+    expect(seen).toEqual([[1, 3]])
+  })
+
+  it('a report that throws does not stop the move', async () => {
+    for (const f of ['a.txt', 'b.txt']) await v.inVault(`p4/src/${f}`, f)
+    await v.inVault('p4/dst/k.txt', 'k')
+    const { rc } = recorder()
+    const d = deps(rc)
+    const r = await moveVaultItems({
+      ...d,
+      paths: ['p4/src/a.txt', 'p4/src/b.txt'],
+      target: 'p4/dst',
+      ctx,
+      onProgress: () => {
+        throw new Error('the window is gone')
+      }
+    })
+    expect(r).toEqual({ moved: 2, total: 2 })
+    expect(await names(rc, d, 'p4/dst')).toEqual(['a.txt', 'b.txt', 'k.txt'])
+  })
+
   it('refuses a target folder that is gone (targetGone) and an item that is gone (itemGone)', async () => {
     await v.inVault('m6/s/a.txt', 'a')
     await v.inVault('m6/t/k.txt', 'k')

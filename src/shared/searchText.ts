@@ -12,6 +12,15 @@ export function queryWords(q: string): string[] {
     .filter((w) => w !== '')
 }
 
+/**
+ * How well a matching (already folded) key fits the words, lower first: 0 the key is the whole query, 1 it starts with
+ * the first word, 2 the rest. One rule for the index and for the search of one folder.
+ */
+export function matchRank(key: string, words: readonly string[]): 0 | 1 | 2 {
+  if (key === words.join(' ')) return 0
+  return key.startsWith(words[0] ?? '') ? 1 : 2
+}
+
 /** True when every word is somewhere in the (already folded) key. */
 export function matchesWords(key: string, words: readonly string[]): boolean {
   for (const w of words) if (!key.includes(w)) return false

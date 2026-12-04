@@ -8,6 +8,7 @@ import {
   type ButtonHTMLAttributes,
   type ReactNode
 } from 'react'
+import { Icon, type IconName } from './icons'
 import { visibleRange } from './listRange'
 
 export function cx(...parts: (string | false | null | undefined)[]): string {
@@ -96,6 +97,44 @@ export function Button({ variant = 'default', small, busy, disabled, className, 
   )
 }
 
+/**
+ * A square button that shows only an icon; `label` is its accessible name and its tooltip. `quiet`: no border and no
+ * background until the mouse is on it (the buttons of a list row, back / forward / up).
+ */
+export function IconButton({
+  icon,
+  label,
+  small,
+  quiet,
+  danger,
+  busy,
+  disabled,
+  className,
+  title,
+  ...rest
+}: Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'children' | 'aria-label'> & {
+  icon: IconName
+  label: string
+  small?: boolean
+  quiet?: boolean
+  danger?: boolean
+  busy?: boolean
+}) {
+  return (
+    <button
+      type="button"
+      className={cx(quiet ? 'icon-btn' : 'btn btn-default btn-icon', small && (quiet ? 'icon-btn-small' : 'btn-small'), danger && 'is-danger', className)}
+      title={title ?? label}
+      aria-label={label}
+      disabled={disabled || busy}
+      aria-busy={busy || undefined}
+      {...rest}
+    >
+      {busy ? <Spinner /> : <Icon name={icon} />}
+    </button>
+  )
+}
+
 /** A group of buttons of which one is chosen (shown by colour and aria-pressed). */
 export function Choice<T extends string | number>({
   label,
@@ -162,12 +201,26 @@ export function ProgressBar({
  * modal dialog inside a hidden screen would be invisible yet keep the whole window inert. It is never closed
  * by a call here (a close event queued by a StrictMode re-run would close it again); unmounting takes it out
  * of the window, and a close the browser does by itself (Escape) is reported through onClose.
+ * When it goes, the focus returns to what opened it; `returnFocus` names another place (the list a delete was asked
+ * for: its keys must go on working whichever button, menu or key opened the question).
  */
-export function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+export function Modal({
+  title,
+  onClose,
+  returnFocus,
+  children
+}: {
+  title: string
+  onClose: () => void
+  returnFocus?: () => HTMLElement | null
+  children: ReactNode
+}) {
   const ref = useRef<HTMLDialogElement>(null)
   const opener = useRef<Element | null>(null)
   if (opener.current === null) opener.current = document.activeElement
   const titleId = useId()
+  const back = useRef(returnFocus)
+  back.current = returnFocus
 
   useEffect(() => {
     const d = ref.current
@@ -175,8 +228,11 @@ export function Modal({ title, onClose, children }: { title: string; onClose: ()
     if (!d.open) d.showModal()
     d.querySelector<HTMLElement>('[data-autofocus]')?.focus()
     return () => {
-      // A real unmount (not a StrictMode re-run): give the focus back to what opened the dialog.
-      if (!d.isConnected && opener.current instanceof HTMLElement) opener.current.focus()
+      // A real unmount (not a StrictMode re-run): give the focus back.
+      if (d.isConnected) return
+      const to = back.current?.() ?? null
+      if (to !== null && to.isConnected) to.focus({ preventScroll: true })
+      else if (opener.current instanceof HTMLElement) opener.current.focus()
     }
   }, [])
 
@@ -241,6 +297,7 @@ export function VirtualList<T>({
   renderRow,
   className,
   overscan = 10,
+  pad = 0,
   onRangeChange
 }: {
   items: readonly T[]
@@ -249,6 +306,8 @@ export function VirtualList<T>({
   renderRow: (item: T, index: number) => ReactNode
   className?: string
   overscan?: number
+  /** Empty space above the first and below the last row, in px (it scrolls with the rows). */
+  pad?: number
   /** Called when the rows in view (without overscan) change: [first, last). */
   onRangeChange?: (first: number, last: number) => void
 }) {
@@ -267,7 +326,9 @@ export function VirtualList<T>({
 
   const rangeCb = useRef(onRangeChange)
   rangeCb.current = onRangeChange
-  const [seenFirst, seenLast] = visibleRange(scrollTop, viewHeight, rowHeight, items.length)
+  // The rows start `pad` below the top of what scrolls.
+  const rowsTop = Math.max(0, scrollTop - pad)
+  const [seenFirst, seenLast] = visibleRange(rowsTop, viewHeight, rowHeight, items.length)
   const lastRange = useRef('')
   useEffect(() => {
     const key = `${seenFirst}:${seenLast}`
@@ -276,43 +337,41 @@ export function VirtualList<T>({
     rangeCb.current?.(seenFirst, seenLast)
   }, [seenFirst, seenLast])
 
-  const first = Math.max(0, Math.floor(scrollTop / rowHeight) - overscan)
-  const last = Math.min(items.length, Math.ceil((scrollTop + viewHeight) / rowHeight) + overscan)
+  const first = Math.max(0, Math.floor(rowsTop / rowHeight) - overscan)
+  const last = Math.min(items.length, Math.ceil((rowsTop + viewHeight) / rowHeight) + overscan)
   const rows: ReactNode[] = []
   for (let i = first; i < last; i++) {
+    // The boxes around a row are layout only: the row itself (an option, a tree item) belongs to the list around them.
     rows.push(
-      <div key={getKey(items[i], i)} className="vrow" style={{ top: i * rowHeight, height: rowHeight }}>
+      <div key={getKey(items[i], i)} className="vrow" role="presentation" style={{ top: pad + i * rowHeight, height: rowHeight }}>
         {renderRow(items[i], i)}
       </div>
     )
   }
 
   return (
-    <div ref={ref} className={cx('vlist', className)} onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}>
-      <div className="vlist-inner" style={{ height: items.length * rowHeight }}>
+    <div ref={ref} className={cx('vlist', className)} role="presentation" onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}>
+      <div className="vlist-inner" role="presentation" style={{ height: items.length * rowHeight + 2 * pad }}>
         {rows}
       </div>
     </div>
   )
 }
 
-/** Page frame shared by the four screens. */
+/** Page frame shared by the screens (the vault screen with a vault draws its own: it fills the window). */
 export function Screen({
   title,
   lead,
   actions,
-  fill,
   children
 }: {
   title: string
   lead?: ReactNode
   actions?: ReactNode
-  /** The screen fills the height of the window (its one content block takes what the head leaves). */
-  fill?: boolean
   children: ReactNode
 }) {
   return (
-    <div className={cx('screen', fill && 'screen-fill')}>
+    <div className="screen">
       <header className="screen-head">
         <div>
           <h1>{title}</h1>

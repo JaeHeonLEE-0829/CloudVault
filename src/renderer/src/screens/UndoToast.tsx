@@ -20,13 +20,15 @@ export default function UndoToast({ text, commitAt, receivedAt, result, busy, on
   const tick = useNow(result === null, 1000)
   const now = Math.max(tick, receivedAt)
   const seconds = Math.max(0, Math.ceil((commitAt - now) / 1000))
+  // Only the sentence is a live region: it is read once when it appears or changes. The countdown beside it changes
+  // every second and stays outside, so a screen reader does not read every second out.
   return (
-    <div className="undo-toast" role="status">
-      {result !== null ? (
-        <span>{result}</span>
-      ) : (
+    <div className="undo-toast">
+      <span className="undo-toast-text" role="status">
+        {result ?? text}
+      </span>
+      {result === null && (
         <>
-          <span className="undo-toast-text">{text}</span>
           <span className="muted small">{undoCountdown(seconds)}</span>
           <Button small busy={busy} onClick={onUndo}>
             되돌리기

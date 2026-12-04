@@ -16,6 +16,8 @@ export function FolderTreeView(p: {
   label: string
   className?: string
   rowHeight?: number
+  /** Nothing in the tree can be pressed or reached with the keyboard (while what it chose is being used). */
+  disabled?: boolean
 }) {
   const { tree, selected, onPick } = p
   const rowHeight = p.rowHeight ?? 30
@@ -128,7 +130,9 @@ export function FolderTreeView(p: {
       ref={treeRef}
       role="tree"
       aria-label={p.label}
-      className={p.className ? `tree-view ${p.className}` : 'tree-view'}
+      aria-disabled={p.disabled || undefined}
+      inert={p.disabled}
+      className={['tree-view', p.className, p.disabled && 'is-disabled'].filter(Boolean).join(' ')}
       onKeyDown={onTreeKey}
     >
       <VirtualList

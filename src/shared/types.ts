@@ -583,6 +583,11 @@ export type Events = {
   'upload:changed': { id: string }
   /** A small thumbnail made for the folder on display. Only to the main window. */
   'vault:thumbnail': ThumbResult
+  /**
+   * How far a 'vault:move' of two or more items is: sent after each item that went (`done` of `total` picked items),
+   * only to the window that asked for the move.
+   */
+  'vault:moveProgress': { done: number; total: number }
   /** The UI preferences changed. To the main and the transfer window. */
   'ui:changed': UiPrefs
 }

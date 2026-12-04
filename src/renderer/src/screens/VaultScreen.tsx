@@ -1,32 +1,56 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react'
-import type { DirEntry, PendingDelete, SearchHit, SearchResult, SetupStatus, TransferState, TrashStatus, XDriveState } from '../../../shared/types'
+import type { DirEntry, PendingDelete, SearchHit, SetupStatus, TransferState, TrashStatus, XDriveState } from '../../../shared/types'
 import { call, pathForFile, subscribe } from '../api'
 import { formatBytes, formatCount, formatDateTime } from '../format'
 import { errorMessage, useAction } from '../useAction'
 import {
   Button,
-  Choice,
   Empty,
   ErrorText,
   FileIcon,
   FolderIcon,
+  IconButton,
   Loading,
-  Modal,
   Screen,
   SetupRequired,
   Spinner,
   StatusUnavailable,
   VirtualList,
-  cx,
-  useNow
+  cx
 } from '../ui'
-import { ManyDeleteDialog, NewFolderBox, MoveDialog, RenameDialog } from './BrowserDialogs'
-import { HOVER_MS, itemsLabel, listFocusAction, listScrollTarget, partialMoveLine, pickedLine, previewPlace, scrollToShow, thumbCss, thumbKey } from './browserView'
+import { Icon } from '../icons'
+import { DeleteDialog, ManyDeleteDialog, NewFolderBox, MoveDialog, RenameDialog } from './BrowserDialogs'
+import {
+  HOVER_MS,
+  itemsLabel,
+  listFocusAction,
+  listScrollTarget,
+  partialMoveLine,
+  previewPlace,
+  rowHeightFor,
+  scrollToShow,
+  selectionSummary,
+  thumbCss,
+  thumbKey
+} from './browserView'
 import { useThumbnails } from './useThumbnails'
 import { setUiPrefs, useUiPrefs } from '../uiPrefs'
 import { BrowserGrid, GridTile } from './BrowserGrid'
-import { tileBox } from './gridLayout'
-import { ICON_SIZE_PX, LIST_FONT_PX, PREVIEW_PX } from '../../../shared/uiPrefs'
+import { GRID_PAD_Y, tileBox } from './gridLayout'
+import { ICON_SIZE_PX, LIST_FONT_PX, PREVIEW_PX, type ViewMode } from '../../../shared/uiPrefs'
+import {
+  BarSep,
+  CommandButton,
+  Crumbs,
+  ListHeader,
+  NavButtons,
+  Notes,
+  PendingDeletes,
+  SearchField,
+  StatusLine,
+  ViewSwitch,
+  type Pending
+} from './VaultBars'
 import { menuFor, keyAction, uploadMenu, type MenuAction } from './browserMenu'
 import {
   NO_SELECTION,
@@ -45,13 +69,11 @@ import {
   addedPending,
   changedFolders,
   isTextTarget,
-  deleteDialog,
   deleteFailedText,
   deleteNotes,
   deletedToastText,
   needsConfirm,
   shouldReload,
-  undoLine,
   undoTooLateText,
   undoableIds,
   undoneText,
@@ -63,7 +85,6 @@ import UndoToast from './UndoToast'
 import TrashBrowser, { useTrashRestores } from './TrashBrowser'
 import { TRASH_BUTTON } from './trashView'
 import {
-  NAV_TITLES,
   dropGone,
   goBack,
   goForward,
@@ -82,19 +103,23 @@ import {
 } from './folderHistory'
 import {
   NOTHING_FOUND,
+  SEARCHING,
   SEARCH_DELAY_MS,
-  SEARCH_PLACEHOLDER,
+  answerFor,
   folderOnlyLine,
   foundLine,
   leaveSearch,
   resultTarget,
   shownResults,
   tooManyLine,
-  typeInSearch
+  typeInSearch,
+  wantPickStep,
+  type Answer,
+  type WantPick
 } from './searchView'
 import { useSearchStatus } from '../searchStatus'
-import ConnectionLine from './ConnectionLine'
-import { uploadHint } from './connectionView'
+import { useConnection } from './ConnectionLine'
+import { UPLOAD_HINT_SHORT, dropText, uploadHintText } from './connectionView'
 
 type Props = {
   status: SetupStatus | null
@@ -208,6 +233,7 @@ export default function VaultScreen({
           goTransfers={goTransfers}
           active={active && !trashOpen}
           megaConnected={status.hasSource}
+          winfspInstalled={status.winfspInstalled}
           transfers={transfers}
           xdrive={xdrive}
         />
@@ -228,20 +254,24 @@ export default function VaultScreen({
     )
   }
 
-  // The list font for both lists (the vault's and the trash's); the wrapper takes no box of its own.
-  const listBody = <div style={{ display: 'contents', '--list-font': `${LIST_FONT_PX[listFont]}px` } as CSSProperties}>{body}</div>
-
-  // With a vault the screen is the folder area alone, filling the window; the connection sits on the title line.
+  // With a vault the screen is the folder area alone, filling the window: no title (the menu and the path say where
+  // this is), no card around it. The list font and the row height it gives are for both lists (the vault's and the
+  // trash view's).
   if (status?.hasVault === true) {
+    const fontPx = LIST_FONT_PX[listFont]
+    const rowPx = rowHeightFor(fontPx as 13 | 14 | 16)
     return (
-      <Screen title="보관함" fill actions={<ConnectionLine winfspInstalled={status.winfspInstalled} active={active} />}>
-        {listBody}
-      </Screen>
+      <div
+        className="vault-screen"
+        style={{ '--list-font': `${fontPx}px`, '--row-h': `${rowPx}px`, '--row-icon': `${rowPx - 10}px` } as CSSProperties}
+      >
+        {body}
+      </div>
     )
   }
   return (
     <Screen title="보관함" lead="Google Drive에 있는 암호화 보관함을 열어 보고, 파일을 올리거나 내려받습니다.">
-      {listBody}
+      {body}
     </Screen>
   )
 }
@@ -260,7 +290,6 @@ type DownloadNote = { name: string; path: string; phase: 'busy' | 'queued' | 'ca
 type UploadNote = { phase: 'busy' | 'queued' | 'error'; count: number; dest: string; detail?: string }
 
 const collator = new Intl.Collator('ko', { numeric: true, sensitivity: 'base' })
-const ROW_HEIGHT = 38
 /** `preparing` while several items are checked for deletion (no single path). */
 const MANY_DELETE = '\0many'
 
@@ -271,9 +300,6 @@ const hasFiles = (e: DragEvent): boolean => Array.from(e.dataTransfer.types).inc
 /** Why the folder on display may have to be read again, gathered until the next read. */
 type Reasons = { changed: string[]; becameActive: boolean; focusRegained: boolean }
 const NO_REASONS: Reasons = { changed: [], becameActive: false, focusRegained: false }
-
-/** The pending deletes as last received from the main process, and when (epoch ms) they were received. */
-type Pending = { list: PendingDelete[]; at: number }
 
 /** The latest delete the user asked for (the ids that one call added), and the answer to its undo while that shows. */
 type LastDelete = { ids: string[]; names: string[]; result: string | null }
@@ -310,6 +336,8 @@ type BrowserProps = {
   active: boolean
   /** MEGA is connected: what is deleted here may come back with the next recheck of new files. */
   megaConnected: boolean
+  /** Without WinFsp the drive letter can not be connected (the connection on the command row says so). */
+  winfspInstalled: boolean
   transfers: TransferState | null
   xdrive: XDriveState | null
 }
@@ -325,6 +353,7 @@ function Browser({
   goTransfers,
   active,
   megaConnected,
+  winfspInstalled,
   transfers,
   xdrive
 }: BrowserProps) {
@@ -333,7 +362,11 @@ function Browser({
   const [upload, setUpload] = useState<UploadNote | null>(null)
   const [dragging, setDragging] = useState(false)
   const request = useRef(0)
+  // The read whose answer is awaited: `auto` when the screen started it by itself (see load).
+  const reading = useRef<{ id: number; auto: boolean } | null>(null)
   const dragDepth = useRef(0)
+  // The drive-letter connection: its line sits at the right end of the command row.
+  const connection = useConnection({ winfspInstalled, active })
 
   const [pending, setPending] = useState<Pending>({ list: [], at: 0 })
   // The file whose delete is being looked at (`vault:deleteInfo`) before it is scheduled.
@@ -387,16 +420,22 @@ function Browser({
   const reasons = useRef<Reasons>(NO_REASONS)
   const recheck = useRef<ReturnType<typeof setTimeout> | null>(null)
 
-  /** `quiet`: a read the screen starts by itself; the list on display stays until the answer replaces it. */
-  const load = useCallback(async (target: string, quiet = false) => {
+  /**
+   * `quiet`: the list on display stays until the answer replaces it (a read the screen starts by itself, or the one
+   * after a new folder, rename or move). `auto`: nobody is waiting for this read (see `consider`).
+   */
+  const load = useCallback(async (target: string, quiet = false, auto = false) => {
     // Only the answer to the most recent request may update the list.
     const mine = ++request.current
+    reading.current = { id: mine, auto }
     // A read covers every reason gathered before it.
     lastLoadedAt.current = Date.now()
     reasons.current = NO_REASONS
     if (!quiet) setListing({ status: 'loading' })
     try {
-      const list = await call('fs:list', { remote: 'vault', path: target })
+      const list = await call('fs:list', { remote: 'vault', path: target }).finally(() => {
+        if (reading.current?.id === mine) reading.current = null
+      })
       if (mine !== request.current) return
       const entries = [...list].sort((a, b) =>
         a.isDir === b.isDir ? collator.compare(a.name, b.name) : a.isDir ? -1 : 1
@@ -449,7 +488,7 @@ function Browser({
     const gathered = reasons.current
     reasons.current = NO_REASONS
     const folder = shown.current.path
-    if (shouldReload({ path: folder, ...gathered, lastLoadedAt: lastLoadedAt.current, now })) void load(folder, true)
+    if (shouldReload({ path: folder, ...gathered, lastLoadedAt: lastLoadedAt.current, now })) void load(folder, true, true)
   }, [load])
 
   const want = useCallback(
@@ -521,10 +560,19 @@ function Browser({
       const done = outcomes.filter((o) => o.ok)
       for (const o of outcomes) if (!o.ok) addDeleteError(deleteFailedText(o))
       if (done.length === 0) return
+      // A read the screen started by itself before these deletes ended may still list them: its answer is dropped
+      // (it would bring the deleted rows back until the next read), and the folder is asked for again below. A read
+      // somebody is waiting for (the user's, or the one after a new folder, rename or move) is left alone.
+      const stale = reading.current?.auto === true
+      if (stale) {
+        request.current++
+        reading.current = null
+      }
       // The pending list no longer hides them: take them out of the list on display until the new read replaces it.
       setListing((l) => (l.status === 'loaded' ? { ...l, entries: withoutPending(l.entries, done.map((o) => ({ path: o.path, isDir: false }))) } : l))
-      // The deleted paths themselves: the folder on display changed if it holds one or lies inside it.
-      want({ changed: done.map((o) => o.path) })
+      // The deleted paths themselves: the folder on display changed if it holds one or lies inside it. A dropped read
+      // is owed in any case.
+      want({ changed: stale ? [...done.map((o) => o.path), shown.current.path] : done.map((o) => o.path) })
       // A search asks again: what was deleted is no longer in the index.
       setAgain((n) => n + 1)
     })
@@ -550,14 +598,15 @@ function Browser({
   const query = nav.here.kind === 'search' ? nav.here.query : ''
   const index = useSearchStatus().state
   const indexStamp = index === null ? '' : `${index.state}:${index.state === 'ready' ? index.builtAt : ''}`
-  const [answer, setAnswer] = useState<SearchResult | null>(null)
+  const [answer, setAnswer] = useState<Answer | null>(null)
   const [searchError, setSearchError] = useState<string | null>(null)
   const [again, setAgain] = useState(0)
   const searchRequest = useRef(0)
   useEffect(() => {
     const mine = ++searchRequest.current
     setSearchError(null)
-    // The answer before stays on display until the next one comes; an empty query or leaving the search forgets it.
+    // An answer is kept with its query: it shows only while that query is on display (the same query asked again
+    // keeps it until the new answer comes). An empty query or leaving the search forgets it.
     if (!searching || query.trim() === '') {
       setAnswer(null)
       return
@@ -565,7 +614,7 @@ function Browser({
     const timer = setTimeout(() => {
       call('search:query', { query }).then(
         (r) => {
-          if (mine === searchRequest.current) setAnswer(r)
+          if (mine === searchRequest.current) setAnswer({ query, result: r })
         },
         (e: unknown) => {
           if (mine === searchRequest.current) setSearchError(errorMessage(e))
@@ -575,9 +624,13 @@ function Browser({
     return () => clearTimeout(timer)
   }, [searching, query, again, indexStamp])
   const found = useMemo(
-    () => (searching ? shownResults(answer, listing.status === 'loaded' ? entries : null, path, query) : null),
+    () => (searching ? shownResults(answerFor(answer, query), listing.status === 'loaded' ? entries : null, path, query) : null),
     [searching, answer, listing.status, entries, path, query]
   )
+  // The answer to the query on display has not come yet (and has not failed): the list and the count say so. (An
+  // answer without an index over a folder that could not be read never becomes a list: nothing is being found then.)
+  const finding =
+    searching && found === null && searchError === null && !(listing.status === 'error' && answerFor(answer, query) !== null)
   // What a delete that is waiting hides, hidden from the results too.
   const hits = useMemo(() => withoutPending(found?.hits ?? [], pending.list), [found, pending.list])
   const foundTotal = found === null ? 0 : found.total - (found.hits.length - hits.length)
@@ -591,8 +644,10 @@ function Browser({
   const [range, setRange] = useState<[number, number]>([0, 0])
   const visibleRows = useMemo(() => (searching ? [] : entries.slice(range[0], range[1])), [searching, entries, range])
   const ui = useUiPrefs()
+  // One row of the list (the folder's and the results'), from the list font of the settings.
+  const rowHeight = rowHeightFor(LIST_FONT_PX[ui.listFont] as 13 | 14 | 16)
   // A failed save of the view shows its error instead of being lost.
-  const saveView = useAction(async (view: 'list' | 'icons') => setUiPrefs({ view }))
+  const saveView = useAction(async (view: ViewMode) => setUiPrefs({ view }))
   const previewCss = PREVIEW_PX[ui.preview]
   // Results are always a list, without thumbnails.
   const iconView = ui.view === 'icons' && !searching
@@ -605,10 +660,13 @@ function Browser({
   })
   const [preview, setPreview] = useState<{ url: string; left: number; top: number } | null>(null)
   // `entry` is the item under the mouse even before it has a thumbnail; `armed` is true once its hover time was started.
+  // `visit` counts the times the mouse came onto or left an item: a large thumbnail asked for in one visit is never
+  // shown in a later one (leaving a row and coming back to it starts its hover time again).
   const hover = useRef<{
     path: string | null
     entry: DirEntry | null
     armed: boolean
+    visit: number
     timer: ReturnType<typeof setTimeout> | null
     x: number
     y: number
@@ -616,6 +674,7 @@ function Browser({
     path: null,
     entry: null,
     armed: false,
+    visit: 0,
     timer: null,
     x: 0,
     y: 0
@@ -627,6 +686,7 @@ function Browser({
     h.path = null
     h.entry = null
     h.armed = false
+    h.visit++
     setPreview((p) => (p === null ? p : null))
   }, [])
   const onRange = useCallback(
@@ -646,10 +706,11 @@ function Browser({
   const armPreview = (entry: DirEntry): void => {
     const h = hover.current
     h.armed = true
+    const visit = h.visit
     h.timer = setTimeout(() => {
       h.timer = null
       void large(entry, previewCss).then((url) => {
-        if (url === null || !alive.current || hover.current.path !== entry.path) return
+        if (url === null || !alive.current || hover.current.visit !== visit || hover.current.path !== entry.path) return
         const at = previewPlace({ x: hover.current.x, y: hover.current.y }, { width: window.innerWidth, height: window.innerHeight }, previewCss + 8)
         setPreview({ url, ...at })
       })
@@ -686,10 +747,11 @@ function Browser({
     document.addEventListener('focusin', onFocusIn)
     return () => document.removeEventListener('focusin', onFocusIn)
   }, [])
-  // When the control that had the focus is taken away by what the user did (the selection buttons after a move or
-  // a delete, a closed new-folder box, a used [되돌리기], a row that left the list) or is disabled while it has the
-  // focus (a busy [삭제] / [내려받기]), the focus would fall to the page: give it to the list, so F2 / Delete / Enter /
-  // Ctrl+A keep working. Never over a control the user moved to, never while a dialog is open.
+  // When the control that had the focus is taken away by what the user did (a closed new-folder box, a used
+  // [되돌리기], a row that left the list) or is disabled while it has the focus (a busy [삭제] / [내려받기], or a button
+  // of the command row once nothing is picked any more after a move or a delete), the focus would fall to the page:
+  // give it to the list, so F2 / Delete / Enter / Ctrl+A keep working. Never over a control the user moved to, never
+  // while a dialog is open.
   useEffect(() => {
     const el = lastFocus.current
     if (el === null || hidden || !active) return
@@ -841,8 +903,6 @@ function Browser({
     }
   }, [])
 
-  const crumbs = path === '' ? [] : path.split('/').filter(Boolean)
-  const hint = uploadHint(folderLabel(path))
   const downloading = download?.phase === 'busy'
   const uploading = upload?.phase === 'busy'
 
@@ -862,17 +922,23 @@ function Browser({
     }
   }
 
+  // The files whose opening has not answered yet: a second double click or Enter on one of them opens nothing more.
+  const opening = useRef<Set<string>>(new Set())
   const openEntry = async (entry: DirEntry): Promise<void> => {
+    if (!entry.isDir && opening.current.has(entry.path)) return
     setOpenError(null)
     setMoveNote(null)
     if (entry.isDir) {
       setPath(entry.path)
       return
     }
+    opening.current.add(entry.path)
     try {
       await call('vault:open', { path: entry.path })
     } catch (e) {
       if (alive.current) setOpenError(errorMessage(e))
+    } finally {
+      opening.current.delete(entry.path)
     }
   }
 
@@ -1001,7 +1067,7 @@ function Browser({
 
   // A result opened (double click, Enter): its folder is shown, then the item is picked and scrolled into view once that
   // folder is read. `armed` once the read has started (the list on display until then is the old folder's).
-  const wantPick = useRef<{ folder: string; pick: string; armed: boolean } | null>(null)
+  const wantPick = useRef<WantPick | null>(null)
   const goToResult = (hit: SearchHit): void => {
     const t = resultTarget(hit)
     setOpenError(null)
@@ -1009,28 +1075,30 @@ function Browser({
     wantPick.current = t.pick === null ? null : { folder: t.folder, pick: t.pick, armed: t.folder === path }
     setPath(t.folder)
   }
+  // One row of what scrolls (a line of the list, or a row of tiles) and how many items it holds.
+  const lineHeight = iconView ? tileBox(ICON_SIZE_PX[ui.iconSize]).height : rowHeight
+  /** Scrolls so that the item at `index` is in view (in the grid: its row, with the list's padding at both ends). */
+  const showItem = (scroller: HTMLElement, index: number): void => {
+    const columns = iconView ? columnsRef.current : 1
+    const top = Math.floor(index / columns) * lineHeight
+    scroller.scrollTop = scrollToShow(scroller.scrollTop, scroller.clientHeight, top, iconView ? lineHeight + 2 * GRID_PAD_Y : lineHeight)
+  }
   useEffect(() => {
-    const w = wantPick.current
-    if (w === null || searching) return
-    if (listing.status === 'loading') w.armed = true
-    if (!w.armed || listing.status !== 'loaded' || w.folder !== path) return
-    wantPick.current = null
-    const at = order.indexOf(w.pick)
+    // The wish goes when the folder could not be read or the screen is somewhere else by now (wantPickStep).
+    const step = wantPickStep(wantPick.current, { searching, status: listing.status, path })
+    wantPick.current = step.want
+    if (step.pick === null) return
+    const at = order.indexOf(step.pick)
     if (at < 0) return
-    current.current = { path: w.pick, index: at }
-    setSelection(pickOnly(w.pick))
+    current.current = { path: step.pick, index: at }
+    setSelection(pickOnly(step.pick))
     const scroller = listBox.current?.querySelector<HTMLElement>('.vlist')
-    if (scroller) {
-      const columns = iconView ? columnsRef.current : 1
-      const rowHeight = iconView ? tileBox(ICON_SIZE_PX[ui.iconSize]).height : ROW_HEIGHT
-      scroller.scrollTop = scrollToShow(scroller.scrollTop, scroller.clientHeight, Math.floor(at / columns) * rowHeight, rowHeight)
-    }
+    if (scroller) showItem(scroller, at)
   })
 
   const moveSelection = (e: KeyboardEvent, scroller: HTMLElement): boolean => {
     if (e.ctrlKey || e.altKey || e.metaKey) return false
     const columns = iconView ? columnsRef.current : 1
-    const rowHeight = iconView ? tileBox(ICON_SIZE_PX[ui.iconSize]).height : ROW_HEIGHT
     const moved = nextSelection({
       key: e.key,
       shiftKey: e.shiftKey,
@@ -1038,14 +1106,13 @@ function Browser({
       current: current.current,
       order,
       columns,
-      pageItems: Math.max(1, Math.floor(scroller.clientHeight / rowHeight)) * columns
+      pageItems: Math.max(1, Math.floor(scroller.clientHeight / lineHeight)) * columns
     })
     if (moved === null) return false
     e.preventDefault()
-    const to = moved.to
     current.current = moved.current
     setSelection(moved.sel)
-    scroller.scrollTop = scrollToShow(scroller.scrollTop, scroller.clientHeight, Math.floor(to / columns) * rowHeight, rowHeight)
+    showItem(scroller, moved.to)
     return true
   }
 
@@ -1064,7 +1131,8 @@ function Browser({
         metaKey: e.metaKey,
         scrollTop: scroller.scrollTop,
         viewHeight: scroller.clientHeight,
-        contentHeight: scroller.scrollHeight
+        contentHeight: scroller.scrollHeight,
+        ...(iconView ? {} : { rowHeight })
       })
       if (to !== null) {
         e.preventDefault()
@@ -1172,7 +1240,7 @@ function Browser({
     const thumb = entry.isDir || hit !== null ? null : (small.get(thumbKey(entry, thumbCss(undefined))) ?? null)
     return (
       <div
-        className={cx('browser-row', hit !== null && 'is-results', isPicked && 'is-selected')}
+        className={cx('browser-row', hit !== null && 'is-results', isPicked && 'is-selected', (busyHere || preparingHere) && 'is-busy')}
         role="option"
         aria-selected={isPicked}
         {...entryHandlers(entry, thumb)}
@@ -1196,36 +1264,46 @@ function Browser({
         )}
         <span className="browser-size">{entry.isDir ? '' : formatBytes(entry.size)}</span>
         <span className="browser-date">{formatDateTime(entry.modTime)}</span>
-        {hit === null && (
-          <span
-            className="browser-action"
-            onClick={(e) => e.stopPropagation()}
-            onDoubleClick={(e) => e.stopPropagation()}
-          >
-            <Button small busy={busyHere} disabled={downloading && !busyHere} onClick={() => void startDownload([entry])}>
-              내려받기
-            </Button>
-            <Button
-              small
-              variant="danger"
-              busy={preparingHere}
-              disabled={preparing !== null && !preparingHere}
-              onClick={() => void startDelete(entry)}
-            >
-              삭제
-            </Button>
-          </span>
-        )}
+        {/* Two quiet icon buttons, drawn only while the mouse is on the row or the row is picked (styles.css). */}
+        <span className="browser-action" onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
+          <IconButton
+            quiet
+            small
+            icon="download"
+            label="내려받기"
+            busy={busyHere}
+            disabled={downloading && !busyHere}
+            onClick={() => void startDownload([entry])}
+          />
+          <IconButton
+            quiet
+            small
+            danger
+            icon="delete"
+            label="삭제"
+            busy={preparingHere}
+            disabled={preparing !== null && !preparingHere}
+            onClick={() => void startDelete(entry)}
+          />
+        </span>
       </div>
     )
   }
+
+  // The line under the list: what is picked, else what the list holds.
+  let statusText = ''
+  if (picked.length > 0) statusText = selectionSummary(picked)
+  else if (finding) statusText = SEARCHING
+  else if (searching) statusText = found !== null ? foundLine(foundTotal) : ''
+  else if (listing.status === 'loaded') statusText = `${formatCount(entries.length)}개 항목`
+  const pickedBusy = downloading && (download?.path === '' || (picked.length === 1 && download?.path === picked[0].path))
 
   // The dialog sits outside the drop zone: a file dropped on it must not be uploaded.
   return (
     <>
       <section
         ref={section}
-        className={cx('card browser', dragging && 'is-dragging')}
+        className="vault"
         hidden={hidden}
         data-dropzone
         onDragEnter={onDragEnter}
@@ -1233,221 +1311,227 @@ function Browser({
         onDragLeave={onDragLeave}
         onDrop={(e) => void onDrop(e)}
       >
-        <div className="card-head">
-          <div className="row browser-tools">
-            <input
-              type="search"
-              className="search-box"
-              placeholder={SEARCH_PLACEHOLDER}
-              aria-label={SEARCH_PLACEHOLDER}
-              value={query}
-              onChange={(e) => nav.type(e.target.value)}
-              onKeyDown={(e) => {
-                // Esc that ends a Korean IME composition belongs to the IME, not to the search.
-                if (e.key === 'Escape' && searching && !e.nativeEvent.isComposing) {
-                  e.preventDefault()
-                  nav.leave()
-                }
-              }}
-            />
-            <Button
-              small
-              busy={picking}
-              disabled={uploading}
-              aria-haspopup="menu"
-              onClick={(e) => openUploadMenu(e.currentTarget)}
-            >
+        {/* The path row: back / forward / up, where the list is, the search box. */}
+        <div className="vbar">
+          <NavButtons canBack={nav.canBack} canForward={nav.canForward} canUp={nav.canUp} onMove={nav.move} />
+          {searching ? (
+            <div className="found-line">
+              <strong className="found-title">찾기 결과</strong>
+              {foundNote !== null && (
+                <span className="found-note" title={foundNote}>
+                  {foundNote}
+                </span>
+              )}
+              {searchError !== null && <ErrorText>{searchError}</ErrorText>}
+            </div>
+          ) : (
+            <Crumbs path={path} onGo={setPath} />
+          )}
+          <SearchField query={query} searching={searching} onType={nav.type} onLeave={nav.leave} />
+        </div>
+
+        {/* The command row. Every button keeps its place: picking rows only lights up the four that act on them. */}
+        <div className="vbar">
+          <div className="vgroup">
+            <Button variant="primary" busy={picking} disabled={uploading} aria-haspopup="menu" onClick={(e) => openUploadMenu(e.currentTarget)}>
+              {!picking && <Icon name="upload" />}
               올리기 ▾
             </Button>
-            <Button small disabled={creating} onClick={() => act('newFolder', [])}>
-              새 폴더
-            </Button>
-            <Button small busy={listing.status === 'loading'} onClick={() => void load(path)}>
-              새로 고침
-            </Button>
-            {trashStatus?.available === true && (
-              <Button small onClick={onOpenTrash}>
-                {TRASH_BUTTON}
-              </Button>
-            )}
-            {trashStatus?.available === false && <span className="muted small">{trashStatus.reason}</span>}
-            <Choice
-              label="보기 방식"
-              value={ui.view}
-              choices={[
-                { value: 'list', label: '목록' },
-                { value: 'icons', label: '큰 아이콘' }
-              ]}
-              onChange={(view) => void saveView.run(view)}
+            <CommandButton icon="newFolder" label="새 폴더" className="cmd-new" disabled={creating} onClick={() => act('newFolder', [])} />
+          </div>
+          <BarSep />
+          <div className="vgroup vgroup-picked">
+            <CommandButton
+              icon="download"
+              label="내려받기"
+              busy={pickedBusy}
+              disabled={picked.length === 0 || downloading}
+              onClick={() => void startDownload(picked)}
+            />
+            <CommandButton icon="move" label="옮기기" disabled={picked.length === 0} onClick={() => act('move', picked)} />
+            <CommandButton icon="rename" label="이름 바꾸기" disabled={picked.length !== 1} onClick={() => act('rename', picked)} />
+            <CommandButton
+              icon="delete"
+              label="삭제"
+              variant="danger"
+              busy={picked.length > 1 && preparing === MANY_DELETE}
+              disabled={picked.length === 0 || preparing !== null}
+              onClick={() => act('delete', picked)}
             />
           </div>
+          <span className="vfill" />
+          <div className="vgroup">
+            <ViewSwitch view={ui.view} onChange={(view) => void saveView.run(view)} />
+            <IconButton icon="refresh" label="새로 고침" busy={listing.status === 'loading'} onClick={() => void load(path)} />
+            {trashStatus !== null && (
+              <CommandButton
+                icon="trash"
+                label={TRASH_BUTTON}
+                className="cmd-trash"
+                disabled={!trashStatus.available}
+                title={trashStatus.available ? TRASH_BUTTON : trashStatus.reason}
+                onClick={onOpenTrash}
+              />
+            )}
+          </div>
+          <BarSep />
+          {connection.line}
         </div>
-        <ErrorText>{saveView.error}</ErrorText>
+        {connection.problem}
 
-        <div className="path-line">
-          <span className="nav-buttons">
-            {(
-              [
-                ['back', '←', nav.canBack],
-                ['forward', '→', nav.canForward],
-                ['up', '↑', nav.canUp]
-              ] as const
-            ).map(([move, glyph, can]) => (
-              <button
-                key={move}
-                type="button"
-                className="nav-button"
-                title={NAV_TITLES[move]}
-                aria-label={NAV_TITLES[move]}
-                disabled={!can}
-                onClick={() => nav.move(move)}
-              >
-                {glyph}
-              </button>
+        {/* The list in its frame: the column header, the rows (all the height that is left), the notes, the status line. */}
+        <div className={cx('vframe', dragging && 'is-dragging')}>
+          {!iconView && <ListHeader kind={searching ? 'results' : 'folder'} />}
+
+          {creating && (
+            <NewFolderBox
+              parent={path}
+              onClose={() => setCreating(false)}
+              onMade={(made) => {
+                setCreating(false)
+                const folder = path
+                void load(folder, true).then(() => {
+                  if (alive.current && shown.current.path === folder) {
+                    current.current = { path: made, index: 0 }
+                    setSelection(pickOnly(made))
+                  }
+                })
+              }}
+            />
+          )}
+
+          <div
+            ref={listBox}
+            className="browser-body"
+            tabIndex={0}
+            role="listbox"
+            aria-label="보관함 목록"
+            aria-multiselectable="true"
+            onKeyDown={onListKey}
+            onClick={onBodyClick}
+            onContextMenu={onBodyContext}
+            onScrollCapture={hidePreview}
+          >
+            {/* A new query shows nothing of the old one: until its answer comes, this line (the status line says the same). */}
+            {finding && <Loading>{SEARCHING}</Loading>}
+            {searching && found !== null && hits.length === 0 && <Empty>{NOTHING_FOUND}</Empty>}
+            {searching && hits.length > 0 && (
+              <VirtualList
+                key={`search:${query}`}
+                className="browser-list"
+                items={hits}
+                rowHeight={rowHeight}
+                getKey={(entry) => entry.path}
+                renderRow={renderRow}
+                onRangeChange={onRange}
+              />
+            )}
+            {!searching && listing.status === 'loading' && <Loading>폴더 내용을 불러오는 중…</Loading>}
+            {!searching && listing.status === 'error' && (
+              <div className="state-block">
+                <ErrorText>폴더 내용을 불러오지 못했습니다: {listing.message}</ErrorText>
+                <Button small onClick={() => void load(path)}>
+                  다시 시도
+                </Button>
+              </div>
+            )}
+            {!searching && listing.status === 'loaded' && entries.length === 0 && (
+              <Empty>이 폴더는 비어 있습니다. 파일이나 폴더를 여기로 끌어다 놓으면 올라갑니다.</Empty>
+            )}
+            {!searching && listing.status === 'loaded' && entries.length > 0 && iconView && (
+              <BrowserGrid
+                entries={entries}
+                iconPx={ICON_SIZE_PX[ui.iconSize]}
+                resetKey={path}
+                onRange={onRange}
+                onColumns={onColumns}
+                renderTile={renderTile}
+              />
+            )}
+            {!searching && listing.status === 'loaded' && entries.length > 0 && !iconView && (
+              <VirtualList
+                key={path}
+                className="browser-list"
+                items={entries}
+                rowHeight={rowHeight}
+                getKey={(entry) => entry.path}
+                renderRow={renderRow}
+                onRangeChange={onRange}
+              />
+            )}
+          </div>
+
+          {/* The undo popup floats over the last rows, above the notes and the status line; it moves nothing. */}
+          <div className="vtoast-anchor">
+            {active && lastDelete !== null && (lastDelete.result !== null || undoable.length > 0) && (
+              <UndoToast
+                text={deletedToastText(lastDelete.names)}
+                commitAt={Math.max(0, ...pending.list.filter((p) => undoableSet.has(p.id)).map((p) => p.commitAt))}
+                receivedAt={pending.at}
+                result={lastDelete.result}
+                busy={undoingLast}
+                onUndo={() => void undoLast()}
+              />
+            )}
+          </div>
+
+          {/* What the last actions left to say; it takes room only while there is something. */}
+          <Notes>
+            <ErrorText>{saveView.error}</ErrorText>
+            {pending.list.length > 0 && (
+              <PendingDeletes pending={pending} undoing={undoing} notes={deleteNotes(trash !== false, megaConnected)} onUndo={(p) => void undo(p)} />
+            )}
+            {deleteErrors.map((text, i) => (
+              <ErrorText key={i}>{text}</ErrorText>
             ))}
-          </span>
-        {searching ? (
-          <div className="found-line">
-            {found !== null && <span>{foundLine(foundTotal)}</span>}
-            {foundNote !== null && <span className="muted small">{foundNote}</span>}
-            {searchError !== null && <ErrorText>{searchError}</ErrorText>}
-          </div>
-        ) : (
-        <nav className="crumbs" aria-label="현재 위치">
-          <button type="button" className="crumb" disabled={path === ''} onClick={() => setPath('')}>
-            보관함
-          </button>
-          {crumbs.map((name, i) => {
-            const target = crumbs.slice(0, i + 1).join('/')
-            const last = i === crumbs.length - 1
-            return (
-              <span key={target} className="crumb-part">
-                <span className="crumb-sep" aria-hidden="true">
-                  ›
-                </span>
-                <button type="button" className="crumb" disabled={last} onClick={() => setPath(target)}>
-                  {name}
-                </button>
-              </span>
-            )
-          })}
-        </nav>
-        )}
-        </div>
+            {openError !== null && <ErrorText>{openError}</ErrorText>}
+            {moveNote !== null && <ErrorText>{moveNote}</ErrorText>}
 
-        {creating && (
-          <NewFolderBox
-            parent={path}
-            onClose={() => setCreating(false)}
-            onMade={(made) => {
-              setCreating(false)
-              const folder = path
-              void load(folder, true).then(() => {
-                if (alive.current && shown.current.path === folder) {
-                  current.current = { path: made, index: 0 }
-                  setSelection(pickOnly(made))
-                }
-              })
-            }}
-          />
-        )}
-
-        <div className="browser-status">
-          <div className="browser-status-picked">
-            {picked.length > 0 && (
-              <>
-                <span className="muted">{pickedLine(picked.length)}</span>
-                <Button small busy={downloading && (download?.path === '' || (picked.length === 1 && download?.path === picked[0].path))} disabled={downloading} onClick={() => void startDownload(picked)}>
-                  내려받기
-                </Button>
-                <Button small onClick={() => act('move', picked)}>
-                  옮기기
-                </Button>
-                <Button
-                  small
-                  variant="danger"
-                  busy={picked.length > 1 && preparing === MANY_DELETE}
-                  disabled={preparing !== null}
-                  onClick={() => act('delete', picked)}
-                >
-                  삭제
-                </Button>
-              </>
+            {upload?.phase === 'busy' && (
+              <p className="msg">
+                <Spinner /> {formatCount(upload.count)}개 항목의 올리기를 준비하는 중…
+              </p>
             )}
-          </div>
-          {!searching && listing.status === 'loaded' && <span className="muted">{formatCount(entries.length)}개 항목</span>}
-        </div>
+            {upload?.phase === 'queued' && (
+              <div className="row">
+                <p className="msg msg-ok">
+                  ‘{folderLabel(upload.dest)}’에 올릴 {formatCount(upload.count)}개 항목을 전송 목록에 넣었습니다.
+                </p>
+                <Button small variant="link" onClick={goTransfers}>
+                  전송 보기
+                </Button>
+              </div>
+            )}
+            {upload?.phase === 'error' && <ErrorText>올리지 못했습니다: {upload.detail}</ErrorText>}
 
-        {!iconView && (
-          <div className={cx('browser-row browser-header', searching && 'is-results')} aria-hidden="true">
-            <span>이름</span>
-            {searching && <span>들어 있는 폴더</span>}
-            <span className="browser-size">크기</span>
-            <span className="browser-date">수정한 날짜</span>
-            {!searching && <span className="browser-action" />}
-          </div>
-        )}
+            {download?.phase === 'busy' && (
+              <p className="msg">
+                <Spinner /> ‘{download.name}’ — 폴더를 고르는 창이 뜨면 저장할 폴더를 골라 주세요.
+              </p>
+            )}
+            {download?.phase === 'queued' && (
+              <div className="row">
+                <p className="msg msg-ok">‘{download.name}’ 내려받기를 전송 목록에 넣었습니다.</p>
+                <Button small variant="link" onClick={goTransfers}>
+                  전송 보기
+                </Button>
+              </div>
+            )}
+            {download?.phase === 'cancelled' && <p className="msg">폴더를 고르지 않아 내려받기를 시작하지 않았습니다.</p>}
+            {download?.phase === 'error' && (
+              <ErrorText>
+                ‘{download.name}’을(를) 내려받지 못했습니다: {download.detail}
+              </ErrorText>
+            )}
+          </Notes>
 
-        <div
-          ref={listBox}
-          className="browser-body"
-          tabIndex={0}
-          role="listbox"
-          aria-label="보관함 목록"
-          aria-multiselectable="true"
-          onKeyDown={onListKey}
-          onClick={onBodyClick}
-          onContextMenu={onBodyContext}
-          onScrollCapture={hidePreview}
-        >
-          {searching && found !== null && hits.length === 0 && <Empty>{NOTHING_FOUND}</Empty>}
-          {searching && hits.length > 0 && (
-            <VirtualList
-              key={`search:${query}`}
-              className="browser-list"
-              items={hits}
-              rowHeight={ROW_HEIGHT}
-              getKey={(entry) => entry.path}
-              renderRow={renderRow}
-              onRangeChange={onRange}
-            />
-          )}
-          {!searching && listing.status === 'loading' && <Loading>폴더 내용을 불러오는 중…</Loading>}
-          {!searching && listing.status === 'error' && (
-            <div className="state-block">
-              <ErrorText>폴더 내용을 불러오지 못했습니다: {listing.message}</ErrorText>
-              <Button small onClick={() => void load(path)}>
-                다시 시도
-              </Button>
-            </div>
-          )}
-          {!searching && listing.status === 'loaded' && entries.length === 0 && (
-            <Empty>이 폴더는 비어 있습니다. 파일이나 폴더를 여기로 끌어다 놓으면 올라갑니다.</Empty>
-          )}
-          {!searching && listing.status === 'loaded' && entries.length > 0 && iconView && (
-            <BrowserGrid
-              entries={entries}
-              iconPx={ICON_SIZE_PX[ui.iconSize]}
-              resetKey={path}
-              onRange={onRange}
-              onColumns={onColumns}
-              renderTile={renderTile}
-            />
-          )}
-          {!searching && listing.status === 'loaded' && entries.length > 0 && !iconView && (
-            <VirtualList
-              key={path}
-              className="browser-list"
-              items={entries}
-              rowHeight={ROW_HEIGHT}
-              getKey={(entry) => entry.path}
-              renderRow={renderRow}
-              onRangeChange={onRange}
-            />
-          )}
+          <StatusLine text={statusText} hint={UPLOAD_HINT_SHORT} hintTitle={uploadHintText(folderLabel(path))} />
+
+          {/* While files are dragged over the window: the whole list area lights up and says where they would go. */}
           {dragging && (
             <div className="drop-overlay">
-              {uploading ? '앞서 놓은 파일의 올리기를 준비하는 중입니다. 잠시 뒤에 다시 놓아 주세요.' : `여기에 놓으면 ‘${folderLabel(path)}’에 올립니다`}
+              <Icon name="upload" size={24} />
+              <span>{uploading ? '앞서 놓은 파일의 올리기를 준비하는 중입니다. 잠시 뒤에 다시 놓아 주세요.' : dropText(folderLabel(path))}</span>
             </div>
           )}
         </div>
@@ -1458,75 +1542,6 @@ function Browser({
           </div>
         )}
 
-        {active && lastDelete !== null && (lastDelete.result !== null || undoable.length > 0) && (
-          <UndoToast
-            text={deletedToastText(lastDelete.names)}
-            commitAt={Math.max(0, ...pending.list.filter((p) => undoableSet.has(p.id)).map((p) => p.commitAt))}
-            receivedAt={pending.at}
-            result={lastDelete.result}
-            busy={undoingLast}
-            onUndo={() => void undoLast()}
-          />
-        )}
-
-        {pending.list.length > 0 && (
-          <PendingDeletes
-            pending={pending}
-            undoing={undoing}
-            notes={deleteNotes(trash !== false, megaConnected)}
-            onUndo={(p) => void undo(p)}
-          />
-        )}
-        {deleteErrors.map((text, i) => (
-          <ErrorText key={i}>{text}</ErrorText>
-        ))}
-        {openError !== null && <ErrorText>{openError}</ErrorText>}
-        {moveNote !== null && <ErrorText>{moveNote}</ErrorText>}
-
-        <div className="browser-foot">
-          <p className="drop-hint">
-            {hint.before}
-            <strong>{hint.folder}</strong>
-            {hint.after}
-          </p>
-
-          {upload?.phase === 'busy' && (
-            <p className="msg">
-              <Spinner /> {formatCount(upload.count)}개 항목의 올리기를 준비하는 중…
-            </p>
-          )}
-          {upload?.phase === 'queued' && (
-            <div className="row">
-              <p className="msg msg-ok">
-                ‘{folderLabel(upload.dest)}’에 올릴 {formatCount(upload.count)}개 항목을 전송 목록에 넣었습니다.
-              </p>
-              <Button small variant="link" onClick={goTransfers}>
-                전송 보기
-              </Button>
-            </div>
-          )}
-          {upload?.phase === 'error' && <ErrorText>올리지 못했습니다: {upload.detail}</ErrorText>}
-
-          {download?.phase === 'busy' && (
-            <p className="msg">
-              <Spinner /> ‘{download.name}’ — 폴더를 고르는 창이 뜨면 저장할 폴더를 골라 주세요.
-            </p>
-          )}
-          {download?.phase === 'queued' && (
-            <div className="row">
-              <p className="msg msg-ok">‘{download.name}’ 내려받기를 전송 목록에 넣었습니다.</p>
-              <Button small variant="link" onClick={goTransfers}>
-                전송 보기
-              </Button>
-            </div>
-          )}
-          {download?.phase === 'cancelled' && <p className="msg">폴더를 고르지 않아 내려받기를 시작하지 않았습니다.</p>}
-          {download?.phase === 'error' && (
-            <ErrorText>
-              ‘{download.name}’을(를) 내려받지 못했습니다: {download.detail}
-            </ErrorText>
-          )}
-        </div>
       </section>
 
       {active && renaming && (
@@ -1562,6 +1577,8 @@ function Browser({
           }}
         />
       )}
+      {/* Both delete questions give the focus to the list when they close (cancelled or answered), whatever opened
+          them: Delete / F2 / Ctrl+A go on working there. */}
       {active && manyDelete && (
         <ManyDeleteDialog
           items={manyDelete.items}
@@ -1569,6 +1586,7 @@ function Browser({
           megaConnected={megaConnected}
           onScheduled={scheduled}
           onClose={() => setManyDelete(null)}
+          returnFocus={() => listBox.current}
         />
       )}
       {active && confirming && (
@@ -1580,132 +1598,10 @@ function Browser({
           onInfo={(info) => setTrash(info.trash)}
           onScheduled={scheduled}
           onClose={() => setConfirming(null)}
+          returnFocus={() => listBox.current}
         />
       )}
+      {connection.dialog}
     </>
-  )
-}
-
-/** One line per pending delete, counting down, with [되돌리기] until it is sent; then where deleted things go. */
-function PendingDeletes({
-  pending,
-  undoing,
-  notes,
-  onUndo
-}: {
-  pending: Pending
-  undoing: ReadonlySet<string>
-  notes: string[]
-  onUndo: (p: PendingDelete) => void
-}) {
-  // The clock only ticks. Each line is drawn from the list as last received (the main process may move `commitAt`),
-  // and never from a time before that list arrived.
-  const tick = useNow(true, 1000)
-  const now = Math.max(tick, pending.at)
-  return (
-    <div className="pending-deletes">
-      <ul className="pending-list">
-        {pending.list.map((p) => (
-          <li key={p.id} className="pending-row">
-            {p.sending && <Spinner />}
-            <span>{undoLine(p, now)}</span>
-            {!p.sending && (
-              <Button small busy={undoing.has(p.id)} onClick={() => onUndo(p)}>
-                되돌리기
-              </Button>
-            )}
-          </li>
-        ))}
-      </ul>
-      {notes.map((note) => (
-        <p key={note} className="muted small">
-          {note}
-        </p>
-      ))}
-    </div>
-  )
-}
-
-/**
- * Asks before a folder is deleted, and before a file is when deleted things would not go to the trash. Where deleted
- * things go is asked first and on its own: [지우기] waits only for that answer (when it can not be read, nothing is
- * promised and nothing is deleted). A folder is counted beside it, and a slow count never holds up the delete.
- */
-function DeleteDialog({
-  entry,
-  known,
-  megaConnected,
-  onInfo,
-  onScheduled,
-  onClose
-}: {
-  entry: DirEntry
-  /** Already read (a file); when absent the dialog asks. */
-  known?: DeleteInfo
-  megaConnected: boolean
-  onInfo: (info: DeleteInfo) => void
-  onScheduled: (pending: PendingDelete[]) => void
-  onClose: () => void
-}) {
-  // null until where deleted things go is known; the first answer that says it stays (it never flips).
-  const [info, setInfo] = useState<DeleteInfo | null>(known ?? null)
-  // The count may still come.
-  const [counting, setCounting] = useState(!known)
-  const ask = useAction(async () => {
-    const answer = await call('vault:deleteInfo', { path: entry.path, isDir: entry.isDir, count: false })
-    // A count that came first already carries the same answer.
-    setInfo((i) => i ?? { trash: answer.trash })
-    onInfo(answer)
-  })
-  const askRun = ask.run
-  useEffect(() => {
-    if (!known) void askRun()
-  }, [known, askRun])
-
-  // Beside the trash question: when it comes without a count (rclone did not give it in time) or fails, the line
-  // says the folder was not counted.
-  useEffect(() => {
-    if (known) return
-    let open = true
-    call('vault:deleteInfo', { path: entry.path, isDir: entry.isDir }).then(
-      (answer) => {
-        if (!open) return
-        setInfo((i) => ({ files: answer.files, bytes: answer.bytes, trash: i?.trash ?? answer.trash }))
-        setCounting(false)
-      },
-      () => {
-        if (open) setCounting(false)
-      }
-    )
-    return () => {
-      open = false
-    }
-  }, [known, entry.path, entry.isDir])
-
-  const remove = useAction(async () => {
-    onScheduled(await call('vault:delete', { path: entry.path, isDir: entry.isDir, name: entry.name }))
-    onClose()
-  })
-
-  const { title, lines } = deleteDialog(entry, info, megaConnected, counting)
-  return (
-    <Modal
-      title={title}
-      onClose={() => {
-        if (!remove.busy) onClose()
-      }}
-    >
-      {ask.error ? <ErrorText>{ask.error}</ErrorText> : lines.map((line) => <p key={line}>{line}</p>)}
-      <div className="row">
-        {/* A failed trash question blocks the delete, even if the count's answer says where things go. */}
-        <Button variant="danger" busy={remove.busy} disabled={!info || !!ask.error} onClick={() => void remove.run()}>
-          지우기
-        </Button>
-        <Button data-autofocus disabled={remove.busy} onClick={onClose}>
-          취소
-        </Button>
-      </div>
-      <ErrorText>{remove.error}</ErrorText>
-    </Modal>
   )
 }

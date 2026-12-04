@@ -11,10 +11,15 @@ import type {
   TrashRecent,
   TrashRunning
 } from '../../../shared/types'
+import { LIST_FONT_PX } from '../../../shared/uiPrefs'
 import { call, subscribe } from '../api'
 import { formatBytes } from '../format'
+import { Icon } from '../icons'
+import { useUiPrefs } from '../uiPrefs'
 import { errorMessage, useAction } from '../useAction'
-import { Badge, Button, Empty, ErrorText, FileIcon, FolderIcon, Loading, Modal, Spinner, VirtualList } from '../ui'
+import { Badge, Button, Empty, ErrorText, FileIcon, FolderIcon, IconButton, Loading, Modal, Spinner, VirtualList } from '../ui'
+import { rowHeightFor } from './browserView'
+import { BarSep, CrumbTrail, ListHeader, type CrumbPart } from './VaultBars'
 import {
   RECENT_NOTE,
   RECENT_TITLE,
@@ -157,9 +162,6 @@ export function useTrashRestores(): TrashRestores {
   return { outcome, asking, restored, pendingId, restore, dismiss, closed, reset }
 }
 
-// The same rows as the ordinary browser's.
-const ROW_HEIGHT = 38
-
 const hasFiles = (e: DragEvent): boolean => Array.from(e.dataTransfer.types).includes('Files')
 
 /**
@@ -173,6 +175,8 @@ const recentKey = (d: DeletedItem): string => `${d.at}\n${d.path}`
 export default function TrashBrowser({ startPath, active, onClose, restores }: Props) {
   // The answers of the restores live in the vault screen: an answer that came while the view was closed shows now.
   const { outcome, asking, restored, pendingId, restore } = restores
+  // The same rows as the ordinary browser's.
+  const rowHeight = rowHeightFor(LIST_FONT_PX[useUiPrefs().listFont] as 13 | 14 | 16)
 
   // Where the view is (the first crumb is the vault itself) and what that folder holds.
   const [crumbs, setCrumbs] = useState<TrashCrumb[]>([])
@@ -321,7 +325,7 @@ export default function TrashBrowser({ startPath, active, onClose, restores }: P
   })
 
   const renderRow = (e: TrashEntry) => (
-    <div className="browser-row">
+    <div className="browser-row is-trash">
       <span className="trash-name">
         {e.isDir ? (
           <button
@@ -330,12 +334,16 @@ export default function TrashBrowser({ startPath, active, onClose, restores }: P
             title={e.name}
             onClick={() => void listAt([...crumbs, { id: e.id, name: e.name, live: e.live }])}
           >
-            <FolderIcon />
+            <span className="browser-icon">
+              <FolderIcon />
+            </span>
             <span>{e.name}</span>
           </button>
         ) : (
           <span className="browser-name" title={e.name}>
-            <FileIcon />
+            <span className="browser-icon">
+              <FileIcon />
+            </span>
             <span>{e.name}</span>
           </span>
         )}
@@ -359,10 +367,23 @@ export default function TrashBrowser({ startPath, active, onClose, restores }: P
   // No drop zone: the window refuses a drop here, so the note shows as soon as files are dragged over the view. A press
   // of any button in it is the next operation, which takes that note away (and the ones about a folder not opened and
   // a marker not dropped).
+  // The way to the folder on display; each folder that is itself in the trash carries the badge.
+  const trail: CrumbPart[] = crumbs.map((c, i) => ({
+    key: c.id,
+    name: c.name,
+    label: crumbs
+      .slice(0, i + 1)
+      .map((x) => x.name)
+      .join('/'),
+    go: () => void listAt(crumbs.slice(0, i + 1)),
+    mark: c.live ? undefined : <Badge tone="warn">{TRASH_BADGE}</Badge>
+  }))
+
   return (
     <>
       <section
-        className="card browser is-trash"
+        className="vault is-trash"
+        aria-label={TRASH_TITLE}
         onDragEnter={(e) => {
           if (hasFiles(e)) setNoDrop(true)
         }}
@@ -374,19 +395,19 @@ export default function TrashBrowser({ startPath, active, onClose, restores }: P
           }
         }}
       >
-        <div className="card-head">
-          <h2>{TRASH_TITLE}</h2>
-          <div className="row row-tight">
-            <Button small busy={listing.status === 'loading'} onClick={reload}>
-              새로 고침
-            </Button>
-            {/* Before anything was read, back to where the ordinary view was. */}
-            <Button small onClick={() => onClose(crumbs.length > 0 ? liveReturnPath(crumbs) : startPath)}>
-              {TRASH_BACK}
-            </Button>
-          </div>
+        {/* One row: the way back to the ordinary view, where the view is, and reading it again. */}
+        <div className="vbar">
+          {/* Before anything was read, back to where the ordinary view was. */}
+          <Button onClick={() => onClose(crumbs.length > 0 ? liveReturnPath(crumbs) : startPath)}>
+            <Icon name="back" />
+            {TRASH_BACK}
+          </Button>
+          <BarSep />
+          <CrumbTrail parts={trail} lead={<span className="crumb-root">{TRASH_BADGE}</span>} />
+          <IconButton icon="refresh" label="새로 고침" busy={listing.status === 'loading'} onClick={reload} />
         </div>
 
+        {/* Between the row and the list: what is running, how the last restore ended, what the app deleted lately. */}
         {running && (
           <p className="msg">
             <Spinner /> {runningText(running)}
@@ -470,61 +491,41 @@ export default function TrashBrowser({ startPath, active, onClose, restores }: P
           <ErrorText>{openError}</ErrorText>
         </div>
 
-        <nav className="crumbs" aria-label="현재 위치">
-          <span className="crumb-root">휴지통</span>
-          {crumbs.map((c, i) => {
-            const last = i === crumbs.length - 1
-            return (
-              <span key={c.id} className="crumb-part">
-                <span className="crumb-sep" aria-hidden="true">
-                  ›
-                </span>
-                <button type="button" className="crumb" disabled={last} onClick={() => void listAt(crumbs.slice(0, i + 1))}>
-                  {c.name}
-                </button>
-                {!c.live && <Badge tone="warn">{TRASH_BADGE}</Badge>}
-              </span>
-            )
-          })}
-        </nav>
+        {/* The same frame as the ordinary list: the column header, the rows, then what the view has to say. */}
+        <div className="vframe">
+          <ListHeader kind="trash" />
 
-        <div className="browser-row browser-header" aria-hidden="true">
-          <span>이름</span>
-          <span className="browser-size">크기</span>
-          <span className="browser-date">수정한 날짜</span>
-          <span className="browser-action" />
-        </div>
+          <div className="browser-body">
+            {listing.status === 'loading' && <Loading>{TRASH_LOADING}</Loading>}
+            {listing.status === 'error' && (
+              <div className="state-block">
+                <ErrorText>{trashLoadError(listing.message)}</ErrorText>
+                <Button small onClick={reload}>
+                  다시 시도
+                </Button>
+              </div>
+            )}
+            {listing.status === 'loaded' && listing.entries.length === 0 && <Empty>{TRASH_EMPTY}</Empty>}
+            {listing.status === 'loaded' && listing.entries.length > 0 && (
+              <VirtualList
+                key={here?.id}
+                className="browser-list"
+                items={listing.entries}
+                rowHeight={rowHeight}
+                getKey={(e) => e.id}
+                renderRow={renderRow}
+              />
+            )}
+          </div>
 
-        <div className="browser-body">
-          {listing.status === 'loading' && <Loading>{TRASH_LOADING}</Loading>}
-          {listing.status === 'error' && (
-            <div className="state-block">
-              <ErrorText>{trashLoadError(listing.message)}</ErrorText>
-              <Button small onClick={reload}>
-                다시 시도
-              </Button>
-            </div>
-          )}
-          {listing.status === 'loaded' && listing.entries.length === 0 && <Empty>{TRASH_EMPTY}</Empty>}
-          {listing.status === 'loaded' && listing.entries.length > 0 && (
-            <VirtualList
-              key={here?.id}
-              className="browser-list"
-              items={listing.entries}
-              rowHeight={ROW_HEIGHT}
-              getKey={(e) => e.id}
-              renderRow={renderRow}
-            />
-          )}
-        </div>
-
-        <div className="browser-foot">
-          {noDrop && <p className="msg msg-warn">{TRASH_NO_DROP}</p>}
-          {TRASH_NOTES.map((note) => (
-            <p key={note} className="muted small">
-              {note}
-            </p>
-          ))}
+          <div className="vnotes">
+            {noDrop && <p className="msg msg-warn">{TRASH_NO_DROP}</p>}
+            {TRASH_NOTES.map((note) => (
+              <p key={note} className="muted small">
+                {note}
+              </p>
+            ))}
+          </div>
         </div>
       </section>
 

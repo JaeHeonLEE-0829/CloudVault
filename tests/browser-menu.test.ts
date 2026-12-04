@@ -63,6 +63,11 @@ describe('keyAction', () => {
     expect(keyAction(key('A', { ctrlKey: true }), 2)).toBe('selectAll')
     expect(keyAction(key('a'), 0)).toBeNull()
   })
+  it('Ctrl+Shift+A does nothing (B4): only plain Ctrl+A selects all', () => {
+    expect(keyAction(key('A', { ctrlKey: true, shiftKey: true }), 0)).toBeNull()
+    expect(keyAction(key('a', { ctrlKey: true, shiftKey: true }), 3)).toBeNull()
+    expect(keyAction(key('a', { ctrlKey: true, shiftKey: false }), 3)).toBe('selectAll')
+  })
   it('Escape clears', () => {
     expect(keyAction(key('Escape'), 0)).toBe('clear')
   })

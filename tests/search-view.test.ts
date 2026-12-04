@@ -12,10 +12,16 @@ import {
   indexLine,
   leaveSearch,
   resultTarget,
+  SEARCHING,
+  answerFor,
+  searchEscape,
   shownResults,
   tooManyLine,
-  typeInSearch
+  typeInSearch,
+  wantPickStep
 } from '../src/renderer/src/screens/searchView'
+import { matchRank, nameKey, queryWords } from '../src/shared/searchText'
+import { NameIndex } from '../src/main/search/nameIndex'
 import { startHistory, visit, type History } from '../src/renderer/src/screens/folderHistory'
 import { formatDateTime } from '../src/renderer/src/format'
 import type { DirEntry, SearchHit } from '../src/shared/types'
@@ -72,7 +78,8 @@ describe('filterFolder', () => {
 
   it('keeps entries holding every word, ignoring case, and fills the folder', () => {
     const r = filterFolder(list, 'A', 'PHOTO')
-    expect(r.map((h) => h.name)).toEqual(['Holiday Photos', 'photo-2024.JPG'])
+    // v12 (A45): the name that starts with the word comes before the one that only holds it, as in the index.
+    expect(r.map((h) => h.name)).toEqual(['photo-2024.JPG', 'Holiday Photos'])
     expect(r.every((h) => h.folder === 'A')).toBe(true)
     expect(filterFolder(list, 'A', 'photo 2024').map((h) => h.name)).toEqual(['photo-2024.JPG'])
     expect(filterFolder(list, 'A', 'photo zzz')).toEqual([])
@@ -85,6 +92,125 @@ describe('filterFolder', () => {
 
   it('finds nothing for a blank query', () => {
     expect(filterFolder(list, 'A', '   ')).toEqual([])
+  })
+
+  // A45: the same order as the index gives.
+  it('puts the exact name first, then names starting with the first word, then the rest; folders first in each', () => {
+    const mixed = [
+      entry('my report.txt'),
+      entry('report 2024.txt'),
+      entry('Report', true),
+      entry('old report', true),
+      entry('report'),
+      entry('report archive', true),
+      entry('a report.txt')
+    ]
+    expect(filterFolder(mixed, 'A', 'report').map((h) => h.name)).toEqual([
+      'Report',
+      'report',
+      'report archive',
+      'report 2024.txt',
+      'old report',
+      'a report.txt',
+      'my report.txt'
+    ])
+  })
+
+  it('orders like the index does for the same names', () => {
+    const names: [string, boolean][] = [
+      ['보고서 10.txt', false],
+      ['보고서 2.txt', false],
+      ['새 보고서', true],
+      ['보고서', true],
+      ['월간 보고서.txt', false],
+      ['보고서 모음', true]
+    ]
+    const index = new NameIndex()
+    const listing: DirEntry[] = []
+    names.forEach(([name, isDir], i) => {
+      const e = entry(name, isDir, 'A')
+      listing.push(e)
+      index.put(e.path, { name, isDir, size: 1, modTime: e.modTime }, i)
+    })
+    const fromIndex = index.search('보고서', () => false).hits.map((h) => h.name)
+    expect(filterFolder(listing, 'A', '보고서').map((h) => h.name)).toEqual(fromIndex)
+    expect(fromIndex[0]).toBe('보고서')
+  })
+})
+
+describe('matchRank', () => {
+  const rank = (name: string, query: string): number => matchRank(nameKey(name), queryWords(query))
+  it('is 0 for the whole query, 1 for a name starting with its first word, 2 otherwise', () => {
+    expect(rank('Beach 바다', 'beach 바다')).toBe(0)
+    expect(rank('Beach 바다.txt', 'beach')).toBe(1)
+    expect(rank('바다 Beach.txt', 'beach 바다')).toBe(2)
+    expect(rank('my beach', 'beach')).toBe(2)
+  })
+})
+
+describe('the search box and Esc (R3)', () => {
+  const esc = { key: 'Escape', code: 'Escape', isComposing: false }
+  it('Esc leaves the search', () => {
+    expect(searchEscape(esc, true)).toBe('leave')
+  })
+  it('Esc over a folder is left to the box', () => {
+    expect(searchEscape(esc, false)).toBe('ignore')
+  })
+  it('Esc while a Korean syllable is being composed is swallowed: the box keeps its text and the search stays', () => {
+    expect(searchEscape({ ...esc, isComposing: true }, true)).toBe('swallow')
+    expect(searchEscape({ ...esc, isComposing: true }, false)).toBe('swallow')
+    // The IME may deliver the key as `Process` (keyCode 229); the physical key is still Escape.
+    expect(searchEscape({ key: 'Process', code: 'Escape', isComposing: true }, true)).toBe('swallow')
+    expect(searchEscape({ key: 'Process', code: 'Escape', isComposing: false }, true)).toBe('swallow')
+  })
+  it('other keys are never touched, composing or not', () => {
+    expect(searchEscape({ key: 'a', code: 'KeyA', isComposing: false }, true)).toBe('ignore')
+    expect(searchEscape({ key: 'Process', code: 'KeyR', isComposing: true }, true)).toBe('ignore')
+    expect(searchEscape({ key: 'Backspace', code: 'Backspace', isComposing: true }, true)).toBe('ignore')
+  })
+})
+
+describe('answerFor (A38)', () => {
+  const result = { ready: true as const, total: 1, hits: [] }
+  it('says the searching text', () => {
+    expect(SEARCHING).toBe('찾는 중…')
+  })
+  it('shows only the answer made for the query on display', () => {
+    expect(answerFor(null, 'a')).toBeNull()
+    expect(answerFor({ query: 'a', result }, 'a')).toBe(result)
+    expect(answerFor({ query: 'a', result }, 'ab')).toBeNull()
+    expect(answerFor({ query: 'ab', result }, 'a')).toBeNull()
+  })
+  it('keeps the old answer while the same query is asked again (after a rename or a delete)', () => {
+    const old = { query: '보고서', result }
+    expect(answerFor(old, '보고서')).toBe(result)
+  })
+})
+
+describe('wantPickStep (A40)', () => {
+  const want = { folder: 'A/B', pick: 'A/B/x.jpg', armed: false }
+  const at = (o: Partial<Parameters<typeof wantPickStep>[1]> = {}) => ({ searching: false, status: 'loaded' as const, path: 'A/B', ...o })
+  it('does nothing without a wish', () => {
+    expect(wantPickStep(null, at())).toEqual({ want: null, pick: null })
+  })
+  it('waits for the read of the folder to start, then to end, then picks once', () => {
+    // The list on display is still the old folder's: not armed yet.
+    expect(wantPickStep(want, at())).toEqual({ want, pick: null })
+    const armed = wantPickStep(want, at({ status: 'loading' }))
+    expect(armed).toEqual({ want: { ...want, armed: true }, pick: null })
+    expect(wantPickStep(armed.want, at())).toEqual({ want: null, pick: 'A/B/x.jpg' })
+  })
+  it('picks at once when the result is in the folder already on display', () => {
+    expect(wantPickStep({ ...want, armed: true }, at())).toEqual({ want: null, pick: 'A/B/x.jpg' })
+  })
+  it('forgets the wish when the folder could not be read', () => {
+    expect(wantPickStep({ ...want, armed: true }, at({ status: 'error' }))).toEqual({ want: null, pick: null })
+    expect(wantPickStep(want, at({ status: 'error' }))).toEqual({ want: null, pick: null })
+  })
+  it('forgets the wish when the screen went to another folder or back to a search', () => {
+    expect(wantPickStep({ ...want, armed: true }, at({ path: 'A' }))).toEqual({ want: null, pick: null })
+    expect(wantPickStep({ ...want, armed: true }, at({ path: 'A', status: 'loading' }))).toEqual({ want: null, pick: null })
+    expect(wantPickStep({ ...want, armed: true }, at({ searching: true }))).toEqual({ want: null, pick: null })
   })
 })
 
@@ -121,6 +247,19 @@ describe('typing in the search box', () => {
 
   it('an empty box over a folder changes nothing', () => {
     expect(typeInSearch(start, '')).toBe(start)
+  })
+
+  // A39
+  it('white space alone is an empty box: no search place, no [뒤로] step', () => {
+    expect(typeInSearch(start, ' ')).toBe(start)
+    expect(typeInSearch(start, ' \t　')).toBe(start)
+    const h = typeInSearch(typeInSearch(start, 'p'), '   ')
+    expect(h.here).toEqual({ kind: 'folder', path: 'A' })
+    expect(h.back).toHaveLength(0)
+  })
+
+  it('white space around a word stays in the box (the words are cut when asking)', () => {
+    expect(typeInSearch(start, 'p ').here).toEqual({ kind: 'search', query: 'p ', from: 'A' })
   })
 
   it('leaveSearch (Esc) returns to the folder and leaves a folder alone', () => {

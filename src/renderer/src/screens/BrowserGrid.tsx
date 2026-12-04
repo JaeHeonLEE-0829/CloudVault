@@ -4,7 +4,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperti
 import type { DirEntry } from '../../../shared/types'
 import { formatBytes, formatDateTime } from '../format'
 import { FileIcon, FolderIcon, VirtualList, cx } from '../ui'
-import { GRID_PAD_X, gridColumns, gridRows, itemRange, tileBox } from './gridLayout'
+import { GRID_PAD_X, GRID_PAD_Y, TILE_GAP, TILE_PAD, gridColumns, gridRows, itemRange, tileBox } from './gridLayout'
 
 export type TileHandlers = {
   onClick: MouseEventHandler<HTMLDivElement>
@@ -66,16 +66,19 @@ export function BrowserGrid({
   const box = useMemo(() => tileBox(iconPx), [iconPx])
   const wrap = useRef<HTMLDivElement>(null)
   const [width, setWidth] = useState(0)
-  // The width the rows have: the scroller's client width, which leaves out its scrollbar.
+  // The width the rows have: the scroller's client width, which leaves out its scrollbar. The scroller itself is
+  // watched (its content box changes when its scrollbar comes or goes, the wrapper's does not); a new `resetKey`
+  // makes a new scroller, which is then the one watched.
   useLayoutEffect(() => {
     const el = wrap.current
     if (el === null) return
-    const measure = (): void => setWidth((el.querySelector<HTMLElement>('.vlist') ?? el).clientWidth)
+    const scroller = el.querySelector<HTMLElement>('.vlist') ?? el
+    const measure = (): void => setWidth(scroller.clientWidth)
     measure()
     const observer = new ResizeObserver(measure)
-    observer.observe(el)
+    observer.observe(scroller)
     return () => observer.disconnect()
-  }, [])
+  }, [resetKey])
 
   const columns = gridColumns(width, box.width)
   const rows = useMemo(() => gridRows(entries, columns), [entries, columns])
@@ -89,18 +92,32 @@ export function BrowserGrid({
   }, [rowRange, columns, entries.length, onRange])
 
   return (
-    <div ref={wrap} className="browser-grid" style={{ '--tile-w': `${box.width}px`, '--tile-icon': `${iconPx}px`, '--grid-pad': `${GRID_PAD_X}px` } as CSSProperties}>
+    <div
+      ref={wrap}
+      className="browser-grid"
+      role="presentation"
+      style={
+        {
+          '--tile-icon': `${iconPx}px`,
+          '--tile-pad': `${TILE_PAD}px`,
+          '--tile-gap': `${TILE_GAP}px`,
+          '--grid-pad': `${GRID_PAD_X}px`
+        } as CSSProperties
+      }
+    >
       <VirtualList
         key={resetKey}
         className="browser-list"
         items={rows}
         rowHeight={box.height}
         overscan={2}
+        pad={GRID_PAD_Y}
         getKey={(row) => row[0].path}
         renderRow={(row) => (
-          <div className="grid-row" style={{ gridTemplateColumns: `repeat(${columns}, ${box.width}px)` }}>
+          // Layout boxes only: the tiles (options) belong to the list box around the grid.
+          <div className="grid-row" role="presentation" style={{ gridTemplateColumns: `repeat(${columns}, ${box.width}px)` }}>
             {row.map((entry) => (
-              <div key={entry.path} className="grid-cell">
+              <div key={entry.path} className="grid-cell" role="presentation">
                 {renderTile(entry)}
               </div>
             ))}

@@ -3,7 +3,7 @@
 // File names are encrypted on Drive, so Drive cannot search them; this index is kept on this PC instead.
 // Layout: Map<folder path, Map<name, node>>. A folder entry sits in its parent's Map; what is inside it sits in the Map
 // of its own path. '' is the top of the vault.
-import { matchesWords, nameKey, queryWords } from '../../shared/searchText'
+import { matchRank, matchesWords, nameKey, queryWords } from '../../shared/searchText'
 import type { DirEntry, SearchHit } from '../../shared/types'
 import type { VaultChange } from '../vault/recentChanges'
 
@@ -170,16 +170,13 @@ export class NameIndex {
   search(query: string, hidden: (path: string) => boolean): { total: number; hits: SearchHit[] } {
     const words = queryWords(query)
     if (words.length === 0) return { total: 0, hits: [] }
-    const whole = words.join(' ')
-    const first = words[0]
     const ranks = [new Best(), new Best(), new Best()]
     for (const [dir, m] of this.dirs) {
       for (const [name, node] of m) {
         const key = node.key ?? name
         if (!matchesWords(key, words)) continue
         if (hidden(join(dir, name))) continue
-        const rank = key === whole ? 0 : key.startsWith(first) ? 1 : 2
-        ranks[rank].add({ dir, name, e: node.e })
+        ranks[matchRank(key, words)].add({ dir, name, e: node.e })
       }
     }
     const hits: SearchHit[] = []
