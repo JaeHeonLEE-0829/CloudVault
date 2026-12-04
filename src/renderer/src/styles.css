@@ -1516,6 +1516,41 @@ input[type='checkbox'] {
   box-shadow: 0 0 0 2px var(--accent-bg);
 }
 
+.path-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.nav-buttons {
+  display: inline-flex;
+  gap: 2px;
+  flex: none;
+}
+
+.nav-button {
+  width: 28px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--text);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.nav-button:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.nav-button:disabled {
+  color: var(--muted);
+  opacity: 0.5;
+  cursor: default;
+}
+
 .crumbs {
   display: flex;
   flex-wrap: wrap;

@@ -62,6 +62,23 @@ import {
 import UndoToast from './UndoToast'
 import TrashBrowser, { useTrashRestores } from './TrashBrowser'
 import { TRASH_BUTTON } from './trashView'
+import {
+  NAV_TITLES,
+  dropGone,
+  goBack,
+  goForward,
+  isGoneError,
+  navAllowed,
+  navKey,
+  navMouse,
+  placePath,
+  replaceHere,
+  startHistory,
+  upTarget,
+  visit,
+  type History,
+  type NavMove
+} from './folderHistory'
 import ConnectionLine from './ConnectionLine'
 import { uploadHint } from './connectionView'
 
@@ -90,8 +107,33 @@ export default function VaultScreen({
   xdrive
 }: Props) {
   const { listFont } = useUiPrefs()
-  // The folder the browser shows; the trash view starts there and sends it back to a folder of its own.
-  const [path, setPath] = useState('')
+  // Where the browser is, with the places before and after it; the trash view starts at the folder and sends it back to
+  // a folder of its own.
+  const [history, setHistory] = useState<History>(() => startHistory(''))
+  const path = placePath(history.here)
+  const setPath = useCallback((to: string): void => setHistory((h) => visit(h, { kind: 'folder', path: to })), [])
+  const nav = useMemo(
+    () => ({
+      canBack: history.back.length > 0,
+      canForward: history.forward.length > 0,
+      canUp: upTarget(history.here) !== null,
+      move: (m: NavMove): void =>
+        setHistory((h) => {
+          if (m === 'back') return goBack(h) ?? h
+          if (m === 'forward') return goForward(h) ?? h
+          const up = upTarget(h.here)
+          return up === null ? h : visit(h, { kind: 'folder', path: up })
+        }),
+      // The folder `gone` no longer exists: it leaves the history and the place becomes the nearest folder above it.
+      gone: (gone: string): void =>
+        setHistory((h) => {
+          if (placePath(h.here) !== gone) return h
+          const up = upTarget({ kind: 'folder', path: gone })
+          return up === null ? h : replaceHere(dropGone(h, gone), { kind: 'folder', path: up })
+        })
+    }),
+    [history]
+  )
   const [trashOpen, setTrashOpen] = useState(false)
   // Whether the trash view can be used (null while it is being asked).
   const [trashStatus, setTrashStatus] = useState<TrashStatus | null>(null)
@@ -103,7 +145,7 @@ export default function VaultScreen({
   useEffect(() => {
     if (!hasVault) {
       // No vault (yet, or any more): one set up again opens at its top in the ordinary view, with nothing of this one.
-      setPath('')
+      setHistory(startHistory(''))
       setTrashOpen(false)
       setTrashStatus(null)
       resetRestores()
@@ -141,6 +183,7 @@ export default function VaultScreen({
           hidden={trashOpen}
           path={path}
           setPath={setPath}
+          nav={nav}
           trashStatus={trashStatus}
           onOpenTrash={() => setTrashOpen(true)}
           setTransfers={setTransfers}
@@ -229,6 +272,8 @@ type BrowserProps = {
   /** The folder on display, owned by the vault screen so that the trash view can send the browser to a folder. */
   path: string
   setPath: (path: string) => void
+  /** Back, forward and up through the places visited, and what is possible now. */
+  nav: { canBack: boolean; canForward: boolean; canUp: boolean; move: (m: NavMove) => void; gone: (path: string) => void }
   /** Whether the trash view can be used; null while it is being asked (nothing is shown then). */
   trashStatus: TrashStatus | null
   onOpenTrash: () => void
@@ -245,6 +290,7 @@ function Browser({
   hidden,
   path,
   setPath,
+  nav,
   trashStatus,
   onOpenTrash,
   setTransfers,
@@ -305,6 +351,10 @@ function Browser({
   useEffect(() => {
     shown.current = { path, active }
   })
+  const navRef = useRef(nav)
+  useEffect(() => {
+    navRef.current = nav
+  })
   const lastLoadedAt = useRef(0)
   const reasons = useRef<Reasons>(NO_REASONS)
   const recheck = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -326,6 +376,11 @@ function Browser({
       setListing({ status: 'loaded', entries })
     } catch (e) {
       if (mine !== request.current) return
+      // A folder that is gone (not the top): go to the nearest one above it instead of showing an error.
+      if (target !== '' && isGoneError(errorMessage(e)) && shown.current.path === target) {
+        navRef.current.gone(target)
+        return
+      }
       const error: Listing = { status: 'error', message: errorMessage(e) }
       // A read the screen started by itself never empties the list on display (spec 5.4): it stays as it is. Only
       // when there is no list (a read it superseded was still loading) does the error show.
@@ -675,6 +730,41 @@ function Browser({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
+  }, [])
+
+  // Back, forward and up: the keys and the mouse's side buttons, while this screen is shown (not the trash view).
+  useEffect(() => {
+    const allowed = (byKey: boolean, target: EventTarget | null): boolean =>
+      navAllowed({
+        active: shown.current.active,
+        dialogOpen: document.querySelector('dialog[open]') !== null,
+        textTarget: isTextTarget(target instanceof Element ? target : null),
+        byKey
+      })
+    const onKey = (e: globalThis.KeyboardEvent): void => {
+      const move = navKey(e)
+      if (move === null || !allowed(true, e.target)) return
+      e.preventDefault()
+      navRef.current.move(move)
+    }
+    const onMouseDown = (e: globalThis.MouseEvent): void => {
+      // Chromium would otherwise navigate the page itself.
+      if (navMouse(e.button) !== null) e.preventDefault()
+    }
+    const onMouseUp = (e: globalThis.MouseEvent): void => {
+      const move = navMouse(e.button)
+      if (move === null) return
+      e.preventDefault()
+      if (allowed(false, e.target)) navRef.current.move(move)
+    }
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('mousedown', onMouseDown)
+    window.addEventListener('mouseup', onMouseUp)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('mousedown', onMouseDown)
+      window.removeEventListener('mouseup', onMouseUp)
+    }
   }, [])
 
   const crumbs = path === '' ? [] : path.split('/').filter(Boolean)
@@ -1061,6 +1151,28 @@ function Browser({
         </div>
         <ErrorText>{saveView.error}</ErrorText>
 
+        <div className="path-line">
+          <span className="nav-buttons">
+            {(
+              [
+                ['back', '←', nav.canBack],
+                ['forward', '→', nav.canForward],
+                ['up', '↑', nav.canUp]
+              ] as const
+            ).map(([move, glyph, can]) => (
+              <button
+                key={move}
+                type="button"
+                className="nav-button"
+                title={NAV_TITLES[move]}
+                aria-label={NAV_TITLES[move]}
+                disabled={!can}
+                onClick={() => nav.move(move)}
+              >
+                {glyph}
+              </button>
+            ))}
+          </span>
         <nav className="crumbs" aria-label="현재 위치">
           <button type="button" className="crumb" disabled={path === ''} onClick={() => setPath('')}>
             보관함
@@ -1080,6 +1192,7 @@ function Browser({
             )
           })}
         </nav>
+        </div>
 
         {creating && (
           <NewFolderBox
