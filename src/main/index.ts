@@ -46,6 +46,7 @@ import { applyBwLimit, effectiveLimits } from './transfer/bwlimit'
 import { stat } from 'node:fs/promises'
 import { downloadChoice, INSIDE_MOUNT, insideMount } from './transfer/downloadTarget'
 import { loginNotice, needsAwake, newlyNeedsLogin, newlyOffline, noticeText, offlineNotice } from './transfer/notice'
+import { Attention } from './transfer/attention'
 import { isDownloadItems, isVaultPath } from './transfer/paths'
 import { checkLocalPaths, QUITTING } from './transfer/batches'
 import { blockerOf } from './transfer/blocks'
@@ -155,6 +156,8 @@ let tray: Tray | undefined
 let daemon: RcloneDaemon
 let queue: MigrationQueue
 let transferQueue: TransferQueue
+/** Tells the user that a transfer batch asks (window, flashing, notification, one reminder) and that a long check ended. */
+let attention: Attention | undefined
 let verifier: Verifier
 let settings: Settings
 let backup: LocalBackup
@@ -1621,7 +1624,9 @@ function registerIpc(): void {
       items.every(
         (i) =>
           typeof i?.id === 'string' && i.id.length <= 40 && typeof i?.label === 'string' && i.label.length <= 60 && typeof i?.enabled === 'boolean'
-      )
+      ) &&
+      // Not lines alone: a menu nothing can be chosen from is not shown.
+      items.some((i) => i.separator !== true)
     if (!ok || !win) return Promise.resolve(null)
     return new Promise<string | null>((resolve) => {
       let settled = false
@@ -1631,7 +1636,14 @@ function registerIpc(): void {
         settled = true
         resolve(id)
       }
-      const menu = Menu.buildFromTemplate(items.map((i) => ({ label: i.label, enabled: i.enabled, click: () => done(i.id) })))
+      const menu = Menu.buildFromTemplate(
+        items.map((i): Electron.MenuItemConstructorOptions => {
+          if (i.separator === true) return { type: 'separator' }
+          const item = { label: i.label, enabled: i.enabled, click: () => done(i.id) }
+          // A choice among its neighbours (the [정렬] menu): the system draws the ● of the chosen one.
+          return typeof i.mark === 'boolean' ? { ...item, type: 'radio', checked: i.mark } : item
+        })
+      )
       const pos: { x?: number; y?: number } = {}
       if (Number.isFinite(a.x) && Number.isFinite(a.y)) {
         // clientX/clientY are CSS px; the native menu wants window DIPs, which differ by the zoom factor.
@@ -1906,12 +1918,40 @@ function openTransferWindow(o?: { inactive?: boolean }): void {
       /* the window is closed either way */
     }
   })
+  // The user came to the window: its taskbar button stops flashing (a batch that asks started it).
+  w.on('focus', () => attention?.focused())
   delayShutdownWhileBusy(w)
   w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   zoomWindow(w)
   loadPage(w, { window: 'transfers' })
   if (o?.inactive) w.showInactive()
   else w.show()
+}
+
+/**
+ * Puts the transfer window on screen in front of the other windows without giving it the keyboard focus (a batch
+ * asks, v12.3): whatever the user is typing elsewhere goes on going there. A window that is closed is opened, a hidden
+ * or minimized one is shown again (showInactive: SW_SHOWNOACTIVATE, which also brings a minimized window back), and one
+ * that other windows cover is raised by making it 'always on top' for a moment: Windows grants that to a window that
+ * is not the active one, and taking it back leaves the window in front of the ordinary ones. Never focus(), show() or
+ * restore(): each of them would make it the active window.
+ */
+function showTransferWindowQuietly(): void {
+  if (!transferWin || transferWin.isDestroyed()) openTransferWindow({ inactive: true })
+  const w = transferWin
+  // Already the window the user is in: nothing to bring anywhere.
+  if (!w || w.isDestroyed() || w.isFocused()) return
+  if (!w.isVisible() || w.isMinimized()) w.showInactive()
+  w.setAlwaysOnTop(true)
+  w.setAlwaysOnTop(false)
+}
+
+/** Starts or stops the flashing of the transfer window's taskbar button. A window that has the focus is not flashed. */
+function flashTransferWindow(on: boolean): void {
+  const w = transferWin
+  if (!w || w.isDestroyed()) return
+  if (on && w.isFocused()) return
+  w.flashFrame(on)
 }
 
 function showWindow(): void {
@@ -2183,6 +2223,8 @@ async function shutdown(): Promise<void> {
   // Quitting drops the deletes not sent yet: they are never sent (spec 5.5).
   pendingDeletes.cancelAll()
   quitting = true
+  // No reminder of an unanswered question is given any more (it never throws).
+  attention?.stop()
   try {
     // Writes how many X: files are left, for the next start.
     xdrive?.stop()
@@ -2383,6 +2425,15 @@ async function boot(): Promise<void> {
   })
   backup.on('update', (state) => send('backup:update', state))
   const transferTmp = path.join(userData(), 'transfer-tmp')
+  // What it is given may throw (a window that is going away): Attention keeps every such failure to itself.
+  const telling = new Attention({
+    quitting: () => quitting,
+    batch: (id) => transferQueue?.state.batches.find((b) => b.id === id),
+    toast: (text) => toast(() => text, 'transfer-window'),
+    showWindow: showTransferWindowQuietly,
+    flash: flashTransferWindow
+  })
+  attention = telling
   transferQueue = new TransferQueue({
     rc: () => daemon.rc,
     statePath: path.join(userData(), 'transfers.json'),
@@ -2398,8 +2449,13 @@ async function boot(): Promise<void> {
     reachable: () => reachOf(() => vault.usage(daemon.rc, settings.driveRemote)),
     // The state file was read after all: its saved speed limit holds from now on.
     onReadable: () => applyTransferLimits(),
+    // A check of 30 s or more that goes on to send: one notification (attention.ts decides; it never throws).
+    checked: (b, info) => telling.checked(b, info),
     notify: (b) => {
-      toast(() => noticeText(b), 'transfer-window')
+      // A batch that asks is told so that it can not be missed: the window comes to the front without the focus, its
+      // taskbar button flashes, and the notification is shown (and once more after five minutes without an answer).
+      if (b.status === 'asking') telling.asked(b)
+      else toast(() => noticeText(b), 'transfer-window')
       // X: shows what was uploaded through the app now, not when its directory cache runs out (spec 5.4). A failed
       // upload batch has usually uploaded part of its files.
       if ((b.status === 'done' || b.status === 'failed') && b.direction === 'up') {
@@ -2465,6 +2521,8 @@ async function boot(): Promise<void> {
     } catch {
       /* the window is going away; the next update reaches the next one */
     }
+    // A batch that no longer asks is not reminded, and with none asking the flashing stops (it never throws).
+    telling.update(state)
     try {
       // An expired sign-in puts the batch back to waiting without a notify: a hidden window would hear nothing.
       if (newlyNeedsLogin(blockedBefore, state.blocked)) toast(loginNotice, 'setup')

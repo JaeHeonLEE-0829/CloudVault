@@ -44,6 +44,7 @@ import {
   frontIds,
   laneNotices,
   limitText,
+  newlyAsking,
   parseLimit,
   queueButtons,
   showsBar,
@@ -101,6 +102,18 @@ export default function TransfersScreen({ live, xdrive, active, standalone }: Pr
   useEffect(() => {
     if (choosing !== null && state && !asking) setChoosing(null)
   }, [choosing, state, asking])
+
+  // A batch that starts to ask is brought to the top of what is in view (its row has the accent frame): the window was
+  // just put in front of the user for it, and the row must not be somewhere below the fold. The focus is not moved.
+  const askedBefore = useRef<ReadonlySet<string>>(new Set())
+  useEffect(() => {
+    if (!state) return
+    const { show, asking: now } = newlyAsking(askedBefore.current, state.batches)
+    askedBefore.current = now
+    if (show === null) return
+    const row = Array.from(listRef.current?.querySelectorAll<HTMLElement>('li[data-batch]') ?? []).find((li) => li.dataset.batch === show)
+    row?.scrollIntoView({ block: 'start' })
+  }, [state])
 
   /**
    * Where the focus goes when the conflict dialog of batch `id` closes: nowhere special while the row still has its
@@ -498,7 +511,7 @@ function BatchRow({
 
   return (
     // Focusable by script only: the focus lands here when the row's conflict dialog was answered (see afterDialog).
-    <li className="tr-row" data-batch={id} tabIndex={-1}>
+    <li className={cx('tr-row', batch.status === 'asking' && 'is-asking')} data-batch={id} tabIndex={-1}>
       <span className={cx('tr-dir', `is-${batch.direction}`)} role="img" aria-label={DIRECTION[batch.direction]}>
         {ARROW[batch.direction]}
       </span>

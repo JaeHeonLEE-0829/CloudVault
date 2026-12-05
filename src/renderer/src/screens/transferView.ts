@@ -297,6 +297,22 @@ export function parseLimit(text: string): LimitInput {
   return { ok: true, value }
 }
 
+/**
+ * Which row the list brings into view: the first batch that asks now and did not at the last look (`before`), or none.
+ * `asking` is who asks now, for the next look. A batch that was answered and asks again counts as new.
+ */
+export function newlyAsking(before: ReadonlySet<string>, batches: readonly TransferBatch[]): { show: string | null; asking: ReadonlySet<string> } {
+  const asking = new Set(batches.filter((b) => b.status === 'asking').map((b) => b.id))
+  let show: string | null = null
+  for (const id of asking) {
+    if (!before.has(id)) {
+      show = id
+      break
+    }
+  }
+  return { show, asking }
+}
+
 /** The note beside '전송' in the menu: what needs the user comes first. */
 export function navNote(s: TransferState | null): { text: string; tone: Exclude<Tone, 'danger'> } | null {
   if (!s) return null

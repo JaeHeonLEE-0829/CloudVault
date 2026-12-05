@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react'
-import type { DirEntry, PendingDelete, SearchHit, SetupStatus, TransferState, TrashStatus, XDriveState } from '../../../shared/types'
+import type { DirEntry, MoveResult, PendingDelete, SearchHit, SetupStatus, TransferState, TrashStatus, VaultItem, XDriveState } from '../../../shared/types'
 import { call, pathForFile, subscribe } from '../api'
 import { formatBytes, formatCount, formatDateTime } from '../format'
 import { errorMessage, useAction } from '../useAction'
@@ -49,6 +49,7 @@ import {
   SearchField,
   StatusLine,
   ViewSwitch,
+  type DropProps,
   type Pending
 } from './VaultBars'
 import { menuFor, keyAction, uploadMenu, type MenuAction } from './browserMenu'
@@ -120,6 +121,26 @@ import {
   type Answer,
   type WantPick
 } from './searchView'
+import {
+  DRAG_TYPE,
+  MOVED_UNDO_MS,
+  UNDOING,
+  UNDO_BUTTON,
+  dragAllowed,
+  dragLabel,
+  draggedSet,
+  dropVerdict,
+  edgeScrollStep,
+  isAppDrag,
+  isFileDrag,
+  movedItems,
+  movedLine,
+  movingLine,
+  runUndo,
+  undoLine,
+  undoPlan
+} from './dragView'
+import { SORT_BUTTON, nextSort, searchSortStep, shownOrder, sortEntries, sortFromMenu, sortMenu, typeLabel, type Sort } from './sortView'
 import { useSearchStatus } from '../searchStatus'
 import { useConnection } from './ConnectionLine'
 import { UPLOAD_HINT_SHORT, dropText, uploadHintText } from './connectionView'
@@ -292,13 +313,27 @@ type Listing =
 type DownloadNote = { name: string; path: string; phase: 'busy' | 'queued' | 'cancelled' | 'error'; detail?: string }
 type UploadNote = { phase: 'busy' | 'queued' | 'error'; count: number; dest: string; detail?: string }
 
-const collator = new Intl.Collator('ko', { numeric: true, sensitivity: 'base' })
 /** `preparing` while several items are checked for deletion (no single path). */
 const MANY_DELETE = '\0many'
 
 const folderLabel = (path: string): string => (path === '' ? '보관함 맨 위' : path)
 
-const hasFiles = (e: DragEvent): boolean => Array.from(e.dataTransfer.types).includes('Files')
+// A drag over the window: files out of Explorer (an upload), or rows of the list itself (a move).
+const hasFiles = (e: DragEvent): boolean => isFileDrag(Array.from(e.dataTransfer.types))
+const ownDrag = (e: DragEvent): boolean => isAppDrag(Array.from(e.dataTransfer.types))
+
+/**
+ * What a drop of dragged rows is doing, and what it left on the status line: the move running (`done` of `total`
+ * items), the line that says what went where with [되돌리기] (`moved`: by the paths they had, `target`: where they
+ * went), the undo running, and the line that says it went back.
+ */
+type DragMove =
+  | { phase: 'busy'; done: number; total: number }
+  | { phase: 'done'; text: string; moved: VaultItem[]; target: string }
+  | { phase: 'undoing' }
+  | { phase: 'undone'; text: string }
+
+const settled = (d: DragMove | null): boolean => d !== null && (d.phase === 'done' || d.phase === 'undone')
 
 /** Why the folder on display may have to be read again, gathered until the next read. */
 type Reasons = { changed: string[]; becameActive: boolean; focusRegained: boolean }
@@ -397,6 +432,13 @@ function Browser({
   // Why a file did not open, and what a partial move left behind; both go with the next open, move or folder change.
   const [openError, setOpenError] = useState<string | null>(null)
   const [moveNote, setMoveNote] = useState<string | null>(null)
+  // Rows dragged inside the list: what is dragged now (kept here; the drag itself carries only its type), the folder
+  // they are over when they may be dropped there, and what the last drop is doing or left to say.
+  const appDrag = useRef<DirEntry[] | null>(null)
+  const dragGhost = useRef<HTMLElement | null>(null)
+  const [dropAt, setDropAt] = useState<string | null>(null)
+  const [dragMove, setDragMove] = useState<DragMove | null>(null)
+  const moveRunning = useRef(false)
   const menuOpen = useRef(false)
   const section = useRef<HTMLElement>(null)
   const listBox = useRef<HTMLDivElement>(null)
@@ -440,10 +482,8 @@ function Browser({
         if (reading.current?.id === mine) reading.current = null
       })
       if (mine !== request.current) return
-      const entries = [...list].sort((a, b) =>
-        a.isDir === b.isDir ? collator.compare(a.name, b.name) : a.isDir ? -1 : 1
-      )
-      setListing({ status: 'loaded', entries })
+      // As read: the order is given where the rows are made (`entries`), so a new choice needs no new read.
+      setListing({ status: 'loaded', entries: list })
     } catch (e) {
       if (mine !== request.current) return
       // A folder that is gone (not the top): go to the nearest one above it instead of showing an error.
@@ -471,6 +511,9 @@ function Browser({
     setMoving(null)
     setOpenError(null)
     setMoveNote(null)
+    // What a drop left on the status line goes too (a move still running keeps its line).
+    setDragMove((d) => (settled(d) ? null : d))
+    setDropAt(null)
   }, [path])
 
   // Reads the folder on display again when the gathered reasons call for it, never sooner than MIN_RELOAD_GAP_MS
@@ -590,9 +633,12 @@ function Browser({
     return unsubscribe
   }, [applyPending, addDeleteError, want])
 
+  const ui = useUiPrefs()
+  // The order of the list: one choice, kept in the settings, the same in every folder.
+  const sort = useMemo<Sort>(() => ({ key: ui.sortKey, dir: ui.sortDir }), [ui.sortKey, ui.sortDir])
   const entries = useMemo(
-    () => (listing.status === 'loaded' ? withoutPending(listing.entries, pending.list) : []),
-    [listing, pending.list]
+    () => (listing.status === 'loaded' ? sortEntries(withoutPending(listing.entries, pending.list), sort) : []),
+    [listing, pending.list, sort]
   )
 
   // The search: the place is a search while its results replace the list. The answer is asked for 0.2 s after the text
@@ -634,8 +680,24 @@ function Browser({
   // answer without an index over a folder that could not be read never becomes a list: nothing is being found then.)
   const finding =
     searching && found === null && searchError === null && !(listing.status === 'error' && answerFor(answer, query) !== null)
+  // Whether the order was changed during this search: until then the results stay in the order found.
+  const [sortTouched, setSortTouched] = useState(false)
+  useEffect(() => {
+    setSortTouched((t) => searchSortStep(t, { searching, changed: false }))
+  }, [searching])
   // What a delete that is waiting hides, hidden from the results too.
-  const hits = useMemo(() => withoutPending(found?.hits ?? [], pending.list), [found, pending.list])
+  const hits = useMemo(
+    () => shownOrder(withoutPending(found?.hits ?? [], pending.list), sort, sortTouched),
+    [found, pending.list, sort, sortTouched]
+  )
+  // Whether the list on display is in the chosen order (the column header marks it only then).
+  const sortInUse = !searching || sortTouched
+  // A failed save of the order shows its error instead of being lost.
+  const saveSort = useAction(async (s: Sort) => setUiPrefs({ sortKey: s.key, sortDir: s.dir }))
+  const changeSort = (next: Sort): void => {
+    setSortTouched((t) => searchSortStep(t, { searching, changed: true }))
+    if (next.key !== sort.key || next.dir !== sort.dir) void saveSort.run(next)
+  }
   const foundTotal = found === null ? 0 : found.total - (found.hits.length - hits.length)
   // The rows the list holds: the folder's entries, or the results.
   const listed: DirEntry[] = searching ? hits : entries
@@ -645,7 +707,6 @@ function Browser({
 
   // Thumbnails of the rows in view, and the large one shown while the mouse rests on a row.
   const [range, setRange] = useState<[number, number]>([0, 0])
-  const ui = useUiPrefs()
   // The results follow the view like a folder (v12.2): tiles in the large-icon view, the results list otherwise.
   const iconView = drawsTiles(ui.view)
   // Result tiles have thumbnails; the rows of the results list never do.
@@ -788,6 +849,7 @@ function Browser({
   // A file goes straight to 'pending' unless deleted things would not go to the trash; a folder is always confirmed.
   const startDelete = async (entry: DirEntry): Promise<void> => {
     if (preparing !== null) return
+    dismissMoved()
     idsBeforeDelete.current = new Set(knownPending.current.map((p) => p.id))
     setDeleteErrors([])
     if (entry.isDir) {
@@ -916,6 +978,7 @@ function Browser({
 
   const startDownload = async (items: DirEntry[]): Promise<void> => {
     if (downloading || items.length === 0) return
+    dismissMoved()
     // The row's busy mark is for one item only.
     const base = { name: itemsLabel(items.map((i) => i.name)), path: items.length === 1 ? items[0].path : '' }
     setDownload({ ...base, phase: 'busy' })
@@ -990,6 +1053,8 @@ function Browser({
 
   const act = (id: string, items: DirEntry[]): void => {
     const one = items[0]
+    // Something else is started: the line a drop left (with its [되돌리기]) goes.
+    dismissMoved()
     switch (id as MenuAction) {
       case 'open':
         if (items.length === 1) void openEntry(one)
@@ -1166,6 +1231,23 @@ function Browser({
     void showMenu(uploadMenu(), Math.round(box.left), Math.round(box.bottom), [])
   }
 
+  // [정렬]: the four keys and the two directions, under the button.
+  const openSortMenu = async (button: HTMLElement): Promise<void> => {
+    if (menuOpen.current) return
+    menuOpen.current = true
+    hidePreview()
+    const box = button.getBoundingClientRect()
+    try {
+      const id = await call('vault:menu', { items: sortMenu(sort), x: Math.round(box.left), y: Math.round(box.bottom) })
+      const next = id === null ? null : sortFromMenu(sort, id)
+      if (next !== null && alive.current) changeSort(next)
+    } catch (e) {
+      if (alive.current) setOpenError(errorMessage(e))
+    } finally {
+      menuOpen.current = false
+    }
+  }
+
   const onDragEnter = (e: DragEvent): void => {
     if (!hasFiles(e)) return
     e.preventDefault()
@@ -1173,6 +1255,13 @@ function Browser({
     setDragging(true)
   }
   const onDragOver = (e: DragEvent): void => {
+    // Rows of the list dragged over anything that is not a folder they may go into: nothing takes them here (the
+    // folders that do answer before this and stop the event).
+    if (ownDrag(e)) {
+      e.preventDefault()
+      e.dataTransfer.dropEffect = 'none'
+      return
+    }
     if (!hasFiles(e)) return
     e.preventDefault()
     e.dataTransfer.dropEffect = uploading ? 'none' : 'copy'
@@ -1184,9 +1273,15 @@ function Browser({
   }
   const onDrop = async (e: DragEvent): Promise<void> => {
     e.preventDefault()
+    // Rows of the list dropped on empty space: nothing happens (never an upload).
+    if (ownDrag(e)) {
+      endDrag()
+      return
+    }
     dragDepth.current = 0
     setDragging(false)
     if (uploading) return
+    dismissMoved()
     const dest = path
     const localPaths: string[] = []
     for (const file of Array.from(e.dataTransfer.files)) {
@@ -1215,8 +1310,158 @@ function Browser({
     }
   }
 
-  // What a row and a tile do alike: pick, open, menu and the hover preview.
+  // --- Dragging rows of the list onto a folder moves them (v12.3). The drop goes through 'vault:move', the call of
+  // [옮기기], with nothing asked first; what the checks here refuse only never lights up.
+  const moveBusy = dragMove !== null && !settled(dragMove)
+  const canDrag = dragAllowed({ moving: moveBusy, dialogOpen: moving !== null || renaming !== null || confirming !== null || manyDelete !== null })
+  /** The line a finished drop left on the status line goes when the user starts something else. */
+  const dismissMoved = (): void => setDragMove((d) => (settled(d) ? null : d))
+  /** The drag is over (dropped, cancelled with Esc, or its row left the list): nothing is dragged, nothing lit. */
+  const endDrag = useCallback((): void => {
+    appDrag.current = null
+    dragGhost.current?.remove()
+    dragGhost.current = null
+    setDropAt(null)
+  }, [])
+  useEffect(() => endDrag, [endDrag])
+  // How many of a dropped set have gone (two or more items; the same event the move dialog counts by).
+  useEffect(() => subscribe('vault:moveProgress', (m) => setDragMove((d) => (d?.phase === 'busy' ? { ...d, done: m.done } : d))), [])
+  // The line with [되돌리기], and the line after an undo, stay ten seconds.
+  useEffect(() => {
+    if (!settled(dragMove)) return
+    const t = setTimeout(() => setDragMove((d) => (d === dragMove ? null : d)), MOVED_UNDO_MS)
+    return () => clearTimeout(t)
+  }, [dragMove])
+
+  const onItemDragStart = (e: DragEvent<HTMLElement>, entry: DirEntry): void => {
+    const set = canDrag ? draggedSet(selection, listed, entry.path) : null
+    if (set === null || set.items.length === 0) {
+      e.preventDefault()
+      return
+    }
+    hidePreview()
+    dismissMoved()
+    setCurrent(entry.path)
+    if (set.sel !== selection) setSelection(set.sel)
+    appDrag.current = set.items
+    // The type alone says that the drag is the list's own; the paths never leave the screen.
+    e.dataTransfer.setData(DRAG_TYPE, String(set.items.length))
+    e.dataTransfer.effectAllowed = 'move'
+    // Beside the mouse: the name of one item, the count of several.
+    dragGhost.current?.remove()
+    const ghost = document.createElement('div')
+    ghost.className = 'drag-ghost'
+    ghost.textContent = dragLabel(set.items)
+    document.body.appendChild(ghost)
+    dragGhost.current = ghost
+    e.dataTransfer.setDragImage(ghost, -12, -8)
+    // A row scrolled out of the list while it is dragged gets no `dragend`: the first move of the mouse with no button
+    // held (so, after the drag) tidies up as well.
+    const tidy = (ev: globalThis.MouseEvent): void => {
+      if (ev.buttons !== 0) return
+      window.removeEventListener('mousemove', tidy)
+      endDrag()
+    }
+    window.addEventListener('mousemove', tidy)
+  }
+
+  const dropMove = async (items: readonly DirEntry[], target: string): Promise<void> => {
+    if (moveRunning.current) return
+    moveRunning.current = true
+    setOpenError(null)
+    setMoveNote(null)
+    setDragMove({ phase: 'busy', done: 0, total: items.length })
+    let r: MoveResult
+    try {
+      r = await call('vault:move', { items: items.map((i) => ({ path: i.path, isDir: i.isDir })), target })
+    } catch (e) {
+      // Refused (a rule of [옮기기]) or failed before anything moved: the reason, as the move dialog would show it.
+      if (alive.current) {
+        setDragMove(null)
+        setMoveNote(errorMessage(e))
+      }
+      return
+    } finally {
+      moveRunning.current = false
+    }
+    if (!alive.current) return
+    setAgain((n) => n + 1)
+    // [되돌리기] is for what did move; what did not is told as after a move from the dialog.
+    const moved = movedItems(items, r).map((i) => ({ path: i.path, isDir: i.isDir }))
+    if (r.failed) setMoveNote(partialMoveLine({ moved: r.moved, total: r.total, failed: r.failed }))
+    setDragMove(moved.length > 0 ? { phase: 'done', text: movedLine(moved.length, target), moved, target } : null)
+    setSelection(NO_SELECTION)
+    void load(shown.current.path, true)
+  }
+
+  // [되돌리기]: once, and through the same call, so the rules of a move hold on the way back too.
+  const undoDragMove = async (): Promise<void> => {
+    const d = dragMove
+    if (d === null || d.phase !== 'done' || moveRunning.current) return
+    moveRunning.current = true
+    setMoveNote(null)
+    setDragMove({ phase: 'undoing' })
+    const outcome = await runUndo(undoPlan(d.moved, d.target), (c) => call('vault:move', c))
+    moveRunning.current = false
+    if (!alive.current) return
+    setAgain((n) => n + 1)
+    if (outcome.failed.length > 0 || outcome.undone < outcome.total) {
+      setDragMove(null)
+      setMoveNote(undoLine(outcome))
+    } else {
+      setDragMove({ phase: 'undone', text: undoLine(outcome) })
+    }
+    void load(shown.current.path, true)
+  }
+
+  /** What makes the folder `target` a place to drop dragged rows: lit while they are over it and may go in. */
+  const dropOn = (target: string): DropProps => {
+    const allowed = (): boolean => appDrag.current !== null && !moveBusy && dropVerdict(appDrag.current, { path: target, isDir: true }) === 'ok'
+    const over = (e: DragEvent<HTMLElement>): void => {
+      // Files out of Explorer are not this folder's business: they go on to the list, as before.
+      if (!ownDrag(e)) return
+      e.preventDefault()
+      e.stopPropagation()
+      const ok = allowed()
+      e.dataTransfer.dropEffect = ok ? 'move' : 'none'
+      setDropAt((cur) => (ok ? target : cur === target ? null : cur))
+    }
+    return {
+      onDragEnter: over,
+      onDragOver: over,
+      onDragLeave: (e) => {
+        if (!ownDrag(e)) return
+        const to = e.relatedTarget
+        if (to instanceof Node && e.currentTarget.contains(to)) return
+        setDropAt((cur) => (cur === target ? null : cur))
+      },
+      onDrop: (e) => {
+        if (!ownDrag(e)) return
+        e.preventDefault()
+        e.stopPropagation()
+        const items = allowed() ? appDrag.current : null
+        endDrag()
+        if (items !== null) void dropMove(items, target)
+      }
+    }
+  }
+
+  // While rows are dragged near the top or the bottom of the list, it scrolls by itself.
+  const onListDragOver = (e: DragEvent<HTMLElement>): void => {
+    if (!ownDrag(e)) return
+    const scroller = e.currentTarget.querySelector<HTMLElement>('.vlist')
+    if (scroller === null) return
+    const box = scroller.getBoundingClientRect()
+    const step = edgeScrollStep(e.clientY, box.top, box.bottom)
+    if (step !== 0) scroller.scrollTop += step
+  }
+
+  // What a row and a tile do alike: pick, open, menu, the hover preview, and being dragged (a folder also takes what is dragged).
   const entryHandlers = (entry: DirEntry, thumb: string | null) => ({
+    draggable: canDrag,
+    onDragStart: (e: DragEvent<HTMLElement>) => onItemDragStart(e, entry),
+    onDragEnd: endDrag,
+    ...(entry.isDir ? dropOn(entry.path) : {}),
     onClick: (e: MouseEvent) => {
       setCurrent(entry.path)
       setSelection((s) => clickSelect(s, order, entry.path, { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey }))
@@ -1241,6 +1486,7 @@ function Browser({
         entry={entry}
         thumb={thumb}
         picked={selection.picked.has(entry.path)}
+        dropping={dropAt === entry.path}
         handlers={entryHandlers(entry, thumb)}
         // A result tile shows the name only; the folder it is in is in its tooltip.
         {...(searching ? { title: resultTileTitle(entry as SearchHit) } : {})}
@@ -1257,7 +1503,13 @@ function Browser({
     const thumb = entry.isDir || hit !== null ? null : (small.get(thumbKey(entry, thumbCss(undefined))) ?? null)
     return (
       <div
-        className={cx('browser-row', hit !== null && 'is-results', isPicked && 'is-selected', (busyHere || preparingHere) && 'is-busy')}
+        className={cx(
+          'browser-row',
+          hit !== null && 'is-results',
+          isPicked && 'is-selected',
+          (busyHere || preparingHere) && 'is-busy',
+          dropAt === entry.path && 'is-drop'
+        )}
         role="option"
         aria-selected={isPicked}
         {...entryHandlers(entry, thumb)}
@@ -1279,6 +1531,7 @@ function Browser({
             {folderLabel(hit.folder)}
           </span>
         )}
+        <span className="browser-type">{typeLabel(entry)}</span>
         <span className="browser-size">{entry.isDir ? '' : formatBytes(entry.size)}</span>
         <span className="browser-date">{formatDateTime(entry.modTime)}</span>
         {/* Two quiet icon buttons, drawn only while the mouse is on the row or the row is picked (styles.css). */}
@@ -1313,6 +1566,12 @@ function Browser({
   else if (finding) statusText = SEARCHING
   else if (searching) statusText = found !== null ? foundLine(foundTotal) : ''
   else if (listing.status === 'loaded') statusText = `${formatCount(entries.length)}개 항목`
+  // A drop of dragged rows takes the line while it runs and for ten seconds after: what went where, with [되돌리기].
+  if (dragMove !== null) {
+    if (dragMove.phase === 'busy') statusText = movingLine(dragMove.done, dragMove.total)
+    else if (dragMove.phase === 'undoing') statusText = UNDOING
+    else statusText = dragMove.text
+  }
   const pickedBusy = downloading && (download?.path === '' || (picked.length === 1 && download?.path === picked[0].path))
 
   // The dialog sits outside the drop zone: a file dropped on it must not be uploaded.
@@ -1342,7 +1601,7 @@ function Browser({
               {searchError !== null && <ErrorText>{searchError}</ErrorText>}
             </div>
           ) : (
-            <Crumbs path={path} onGo={setPath} />
+            <Crumbs path={path} onGo={setPath} dropOn={dropOn} dropAt={dropAt} />
           )}
           <SearchField query={query} searching={searching} onType={nav.type} onLeave={nav.leave} />
         </div>
@@ -1378,6 +1637,13 @@ function Browser({
           </div>
           <span className="vfill" />
           <div className="vgroup">
+            <CommandButton
+              icon="sort"
+              label={SORT_BUTTON}
+              className="cmd-sort"
+              aria-haspopup="menu"
+              onClick={(e) => void openSortMenu(e.currentTarget)}
+            />
             <ViewSwitch view={ui.view} onChange={(view) => void saveView.run(view)} />
             <IconButton icon="refresh" label="새로 고침" busy={listing.status === 'loading'} onClick={() => void load(path)} />
             {trashStatus !== null && (
@@ -1398,7 +1664,14 @@ function Browser({
 
         {/* The list in its frame: the column header, the rows (all the height that is left), the notes, the status line. */}
         <div className={cx('vframe', dragging && 'is-dragging')}>
-          {!iconView && <ListHeader kind={searching ? 'results' : 'folder'} />}
+          {!iconView && (
+            <ListHeader
+              kind={searching ? 'results' : 'folder'}
+              sort={sort}
+              inUse={sortInUse}
+              onSort={(key) => changeSort(nextSort(sort, key, sortInUse))}
+            />
+          )}
 
           {creating && (
             <NewFolderBox
@@ -1428,6 +1701,7 @@ function Browser({
             onClick={onBodyClick}
             onContextMenu={onBodyContext}
             onScrollCapture={hidePreview}
+            onDragOverCapture={onListDragOver}
           >
             {/* A new query shows nothing of the old one: until its answer comes, this line (the status line says the same). */}
             {finding && <Loading>{SEARCHING}</Loading>}
@@ -1505,6 +1779,7 @@ function Browser({
           {/* What the last actions left to say; it takes room only while there is something. */}
           <Notes>
             <ErrorText>{saveView.error}</ErrorText>
+            <ErrorText>{saveSort.error}</ErrorText>
             {/* Why the trash view cannot be opened: a disabled button has no focus, so its title alone is hard to find. */}
             {trashStatus !== null && !trashStatus.available && <p className="muted small">{trashStatus.reason}</p>}
             {pending.list.length > 0 && (
@@ -1554,7 +1829,20 @@ function Browser({
             )}
           </Notes>
 
-          <StatusLine text={statusText} hint={UPLOAD_HINT_SHORT} hintTitle={uploadHintText(folderLabel(path))} />
+          <StatusLine
+            text={statusText}
+            busy={moveBusy}
+            live={dragMove !== null}
+            action={
+              dragMove?.phase === 'done' ? (
+                <Button small onClick={() => void undoDragMove()}>
+                  {UNDO_BUTTON}
+                </Button>
+              ) : undefined
+            }
+            hint={UPLOAD_HINT_SHORT}
+            hintTitle={uploadHintText(folderLabel(path))}
+          />
 
           {/* While files are dragged over the window: the whole list area lights up and says where they would go. */}
           {dragging && (
@@ -1597,6 +1885,7 @@ function Browser({
           onClose={() => setMoving(null)}
           onMoved={(r) => {
             setMoving(null)
+            dismissMoved()
             setAgain((n) => n + 1)
             void load(path, true).then(() => {
               if (!alive.current) return

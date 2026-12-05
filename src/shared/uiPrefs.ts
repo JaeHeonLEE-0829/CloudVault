@@ -5,6 +5,9 @@ export type ListFont = 'small' | 'normal' | 'large'
 export type ViewMode = 'list' | 'icons'
 export type IconSize = 'medium' | 'large' | 'xlarge'
 export type PreviewSize = 'off' | 'normal' | 'large'
+/** What the vault list is ordered by (folders always come first), and which way. One choice for every folder. */
+export type SortKey = 'name' | 'modTime' | 'type' | 'size'
+export type SortDir = 'asc' | 'desc'
 export type UiPrefs = {
   theme: ThemeChoice
   /** Screen size in percent, one of ZOOM_CHOICES. */
@@ -17,8 +20,12 @@ export type UiPrefs = {
   undoSeconds: number
   /** Where downloads go without asking; set only by the folder dialog in main. */
   downloadDir: string | null
+  sortKey: SortKey
+  sortDir: SortDir
 }
 
+export const SORT_KEYS: readonly SortKey[] = ['name', 'modTime', 'type', 'size']
+export const SORT_DIRS: readonly SortDir[] = ['asc', 'desc']
 export const ZOOM_CHOICES = [90, 100, 110, 125, 150] as const
 export const UNDO_CHOICES = [5, 10, 20, 30] as const
 export const LIST_FONT_PX: Record<ListFont, number> = { small: 13, normal: 14, large: 16 }
@@ -33,7 +40,9 @@ export const DEFAULT_UI_PREFS: UiPrefs = {
   iconSize: 'large',
   preview: 'normal',
   undoSeconds: 10,
-  downloadDir: null
+  downloadDir: null,
+  sortKey: 'name',
+  sortDir: 'asc'
 }
 
 const THEMES: readonly string[] = ['system', 'light', 'dark']
@@ -58,6 +67,8 @@ export function mergeUiPrefs(current: UiPrefs, patch: unknown): UiPrefs {
   if (oneOf<PreviewSize>(PREVIEWS, patch.preview)) next.preview = patch.preview
   if (numOf(UNDO_CHOICES, patch.undoSeconds)) next.undoSeconds = patch.undoSeconds
   if (patch.downloadDir === null) next.downloadDir = null
+  if (oneOf<SortKey>(SORT_KEYS, patch.sortKey)) next.sortKey = patch.sortKey
+  if (oneOf<SortDir>(SORT_DIRS, patch.sortDir)) next.sortDir = patch.sortDir
   return next
 }
 

@@ -649,6 +649,43 @@ describe('transfer queue', () => {
     expect(await vaultEntries('up27')).toEqual(['Top/', 'Top/new.txt', 'Top/sub/', 'Top/sub/deep.txt', 'Top/sub/x.txt'])
   }, 60000)
 
+  it('tells when a check is over and sending starts (v12.3): how many files go, not for a batch that asks first, and a failure there is not the batch’s', async () => {
+    const dir = path.join(tmp, 'pc-checked')
+    const a = put(path.join(dir, 'a.txt'), 'a')
+    const b = put(path.join(dir, 'b.txt'), 'bb')
+    const same = put(path.join(dir, 'same.txt'), 'same', FIXED)
+    const doc = put(path.join(dir, 'doc.txt'), 'my newer, longer text', FIXED)
+    await fx.inVault('up-checked/same.txt', 'same', FIXED)
+    await fx.inVault('up-checked-ask/doc.txt', 'old text', FIXED)
+    const told: { id: string; status: string; checkMs: number; toSend: number }[] = []
+    const { q } = newQueue('q-checked', {
+      checked: (batch, info) => {
+        told.push({ id: batch.id, status: batch.status, ...info })
+        throw new Error('no notification this time')
+      }
+    })
+    q.start()
+
+    // Two new files and one that is already there: two are sent.
+    const sent = await settled(q, q.enqueueUpload([a, b, same], 'up-checked')[0].id)
+    expect(sent.status).toBe('done')
+    expect(sent.doneFiles).toBe(2)
+    expect(told).toHaveLength(1)
+    expect(told[0]).toMatchObject({ id: sent.id, status: 'scanning', toSend: 2 })
+    expect(told[0].checkMs).toBeGreaterThan(0)
+
+    // A batch that has to ask sends nothing yet: it is the question that is told.
+    const asked = await settled(q, q.enqueueUpload([doc], 'up-checked-ask')[0].id)
+    expect(asked.status).toBe('asking')
+    expect(told).toHaveLength(1)
+
+    // Everything already there: nothing to send is told as nothing to send (the caller says nothing then).
+    const again = await settled(q, q.enqueueUpload([same], 'up-checked')[0].id)
+    expect(again.status).toBe('done')
+    expect(told).toHaveLength(2)
+    expect(told[1]).toMatchObject({ id: again.id, toSend: 0 })
+  }, 60000)
+
   it('a batch with conflicts stops at asking with the conflicting names and overwrites nothing', async () => {
     const dir = path.join(tmp, 'pc9')
     const doc = put(path.join(dir, 'doc.txt'), 'my newer, longer text', FIXED)

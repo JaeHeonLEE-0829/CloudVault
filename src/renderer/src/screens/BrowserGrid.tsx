@@ -1,6 +1,6 @@
 // The large-icon view of the vault list: tiles in rows of a VirtualList. It only lays tiles out; picking, opening,
 // menus and hover are the handlers the list rows use, passed in by the screen.
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEventHandler, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEventHandler, type MouseEventHandler, type ReactNode } from 'react'
 import type { DirEntry } from '../../../shared/types'
 import { formatBytes, formatDateTime } from '../format'
 import { FileIcon, FolderIcon, VirtualList, cx } from '../ui'
@@ -13,28 +13,45 @@ export type TileHandlers = {
   onMouseEnter?: MouseEventHandler<HTMLDivElement>
   onMouseMove?: MouseEventHandler<HTMLDivElement>
   onMouseLeave?: MouseEventHandler<HTMLDivElement>
+  /** Dragging the tile to move it, and (a folder) taking what is dragged: the same as a row of the list. */
+  draggable?: boolean
+  onDragStart?: DragEventHandler<HTMLDivElement>
+  onDragEnd?: DragEventHandler<HTMLDivElement>
+  onDragEnter?: DragEventHandler<HTMLElement>
+  onDragOver?: DragEventHandler<HTMLElement>
+  onDragLeave?: DragEventHandler<HTMLElement>
+  onDrop?: DragEventHandler<HTMLElement>
 }
 
 /**
  * One tile: a square with the thumbnail or the big icon, and the name under it (two lines at most). `title`: the
- * tooltip when it is not the folder view's (a result tile says which folder it is in).
+ * tooltip when it is not the folder view's (a result tile says which folder it is in). `dropping`: dragged items are
+ * over this folder and may be dropped into it.
  */
 export function GridTile({
   entry,
   thumb,
   picked,
   handlers,
-  title
+  title,
+  dropping
 }: {
   entry: DirEntry
   thumb: string | null
   picked: boolean
   handlers: TileHandlers
   title?: string
+  dropping?: boolean
 }) {
   const ownTitle = entry.isDir ? `${entry.name}\n${formatDateTime(entry.modTime)}` : `${entry.name}\n${formatBytes(entry.size)}\n${formatDateTime(entry.modTime)}`
   return (
-    <div className={cx('grid-tile', picked && 'is-selected')} role="option" aria-selected={picked} title={title ?? ownTitle} {...handlers}>
+    <div
+      className={cx('grid-tile', picked && 'is-selected', dropping && 'is-drop')}
+      role="option"
+      aria-selected={picked}
+      title={title ?? ownTitle}
+      {...handlers}
+    >
       <span className="grid-tile-art">
         {thumb !== null ? (
           <img className="grid-tile-thumb" src={thumb} alt="" draggable={false} />

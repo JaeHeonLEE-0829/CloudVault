@@ -58,6 +58,11 @@ export type TransferDeps = {
   /** Called once each time a batch becomes done, failed, cancelled or asking. */
   notify?: (b: TransferBatch) => void
   /**
+   * Called when a run's check is over and it goes on to send (not when it asks first): how long that check took and
+   * how many files are sent now (0: everything was already there). What it throws is ignored.
+   */
+  checked?: (b: TransferBatch, info: { checkMs: number; toSend: number }) => void
+  /**
    * How a batch names its vault folders: asked once per pre-check, so that every string of a batch is the same and no
    * two batches share one (spec 2.1). Without it, or when it fails, the vault remote and the path, as ever.
    */
@@ -727,7 +732,9 @@ export class TransferQueue extends EventEmitter {
               timing
             )
       const scan = check && (await this.waits.unlessHalted(check, () => this.halted(batch)))
-      if (check) timing.checkMs += performance.now() - checkStarted
+      // This run's check alone (the batch's earlier runs are in timing.checkMs with it).
+      const checkMs = performance.now() - checkStarted
+      if (check) timing.checkMs += checkMs
       if (!scan || this.halted(batch)) {
         abandoned = true
         run.cut = true
@@ -743,6 +750,12 @@ export class TransferQueue extends EventEmitter {
             others: () => this.state.batches,
             stat: (fs, remote) => statItem(this.rc, fs, remote)
           })
+          // The check is over and nothing is asked first: whoever listens may tell the user (a long check).
+          try {
+            this.deps.checked?.(batch, { checkMs, toSend: routed.sends.length })
+          } catch {
+            /* telling is not part of the transfer */
+          }
           const sendStarted = performance.now()
           try {
             await this.send(batch, scan, run, routed)

@@ -15,6 +15,7 @@ import {
   laneNotices,
   limitText,
   navNote,
+  newlyAsking,
   parseLimit,
   queueButtons,
   showsBar,
@@ -500,6 +501,30 @@ describe('currentFilesText', () => {
 
   it('is nothing between two jobs, when the list is empty', () => {
     expect(currentFilesText(batch({ status: 'running', current: [] }))).toBeNull()
+  })
+})
+
+describe('newlyAsking (v12.3)', () => {
+  it('names the first batch that asks now and did not before, and remembers who asks', () => {
+    const first = newlyAsking(new Set(), [of('a', 'running'), of('b', 'asking'), of('c', 'asking')])
+    expect(first.show).toBe('b')
+    expect([...first.asking]).toEqual(['b', 'c'])
+    // Nothing new: the list is not moved again.
+    expect(newlyAsking(first.asking, [of('a', 'running'), of('b', 'asking'), of('c', 'asking')]).show).toBeNull()
+    // One more asks.
+    expect(newlyAsking(first.asking, [of('a', 'asking'), of('b', 'asking'), of('c', 'asking')]).show).toBe('a')
+  })
+
+  it('a batch that was answered and asks again counts as new', () => {
+    const answered = newlyAsking(new Set(['b']), [of('b', 'running')])
+    expect(answered.show).toBeNull()
+    expect(answered.asking.size).toBe(0)
+    expect(newlyAsking(answered.asking, [of('b', 'asking')]).show).toBe('b')
+  })
+
+  it('is nothing for a list in which nobody asks', () => {
+    expect(newlyAsking(new Set(), [of('a', 'done')]).show).toBeNull()
+    expect(newlyAsking(new Set(), []).show).toBeNull()
   })
 })
 

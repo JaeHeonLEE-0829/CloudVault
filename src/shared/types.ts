@@ -270,7 +270,11 @@ export type TransferBatch = {
 
 export type LaneBlock = 'needs-login' | 'waiting-quota'
 
-export type MenuChoice = { id: string; label: string; enabled: boolean }
+/**
+ * One line of a native menu. `mark`: the line is one of a set of choices and says whether it is the chosen one (drawn
+ * with the system's ●). `separator`: a thin line instead of an item (its id and label are not used).
+ */
+export type MenuChoice = { id: string; label: string; enabled: boolean; mark?: boolean; separator?: boolean }
 
 /** Content of transfers.json. Speed limits live here only (not in settings.json). */
 export type TransferState = {

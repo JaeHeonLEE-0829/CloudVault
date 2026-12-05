@@ -1939,19 +1939,25 @@ input[type='checkbox'] {
    alone (the text is then the tooltip) when it is not; a still narrower row does the same to [휴지통 보기], then to
    [새 폴더]. The widths are those of the vault area (the window less the 224 px menu), measured so that the row never
    overflows, the longest state of the connection (its button working) included: with every text the row needs 1,080 px,
-   without the four 814 px, without [휴지통 보기] 725 px, without [새 폴더] 662 px (the smallest window leaves 696 px). */
-@container vault (max-width: 1087px) {
-  .vgroup-picked .btn-label {
+   without the four 814 px, without [휴지통 보기] 725 px, without [새 폴더] 662 px (the smallest window leaves 696 px).
+   v12.3 added [정렬] to the row: about 84 px with its text (it loses the text together with the four), 38 px as the icon
+   alone, so every width above moved up by that much (not measured in a window; reckoned from the button's css). The
+   narrowest step then needs 700 px, 4 more than the smallest window leaves: there the two lines between the groups
+   give up their side margins (16 px in all). */
+@container vault (max-width: 1171px) {
+  .vgroup-picked .btn-label,
+  .cmd-sort .btn-label {
     display: none;
   }
 
-  .vgroup-picked .btn {
+  .vgroup-picked .btn,
+  .btn.cmd-sort {
     width: 30px;
     padding: 0;
   }
 }
 
-@container vault (max-width: 819px) {
+@container vault (max-width: 857px) {
   .cmd-trash .btn-label {
     display: none;
   }
@@ -1962,7 +1968,7 @@ input[type='checkbox'] {
   }
 }
 
-@container vault (max-width: 727px) {
+@container vault (max-width: 765px) {
   .cmd-new .btn-label {
     display: none;
   }
@@ -1970,6 +1976,10 @@ input[type='checkbox'] {
   .btn.cmd-new {
     width: 30px;
     padding: 0;
+  }
+
+  .vbar > .vsep {
+    margin: 0;
   }
 }
 
@@ -1998,10 +2008,11 @@ input[type='checkbox'] {
 
 /* One line of the list, and the column header above it: the name takes what is left; size and date are numbers set to
    the right; the last column holds the row's two icon buttons. The results have one more column (the folder holding the
-   item), the trash view a wider last one (its button is text): the lines of size and date stay the same. */
+   item), the trash view a wider last one (its button is text): the lines of size and date stay the same. The folder's
+   and the results' have the type before the size (v12.3); the trash view has no type column. */
 .browser-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 84px 124px 56px;
+  grid-template-columns: minmax(0, 1fr) 88px 84px 124px 56px;
   align-items: center;
   column-gap: 12px;
   height: 100%;
@@ -2009,11 +2020,33 @@ input[type='checkbox'] {
 }
 
 .browser-row.is-results {
-  grid-template-columns: minmax(0, 8fr) minmax(0, 5fr) 84px 124px 56px;
+  grid-template-columns: minmax(0, 8fr) minmax(0, 5fr) 88px 84px 124px 56px;
 }
 
 .browser-row.is-trash {
   grid-template-columns: minmax(0, 1fr) 84px 124px 96px;
+}
+
+/* A narrow list gives up the type column first (the [정렬] menu still orders by type): the results, which have one
+   column more, sooner than a folder. */
+@container vault (max-width: 959px) {
+  .browser-row.is-results {
+    grid-template-columns: minmax(0, 8fr) minmax(0, 5fr) 84px 124px 56px;
+  }
+
+  .browser-row.is-results .browser-type {
+    display: none;
+  }
+}
+
+@container vault (max-width: 857px) {
+  .browser-row:not(.is-results, .is-trash) {
+    grid-template-columns: minmax(0, 1fr) 84px 124px 56px;
+  }
+
+  .browser-row .browser-type {
+    display: none;
+  }
 }
 
 .browser-header {
@@ -2029,6 +2062,50 @@ input[type='checkbox'] {
   user-select: none;
 }
 
+/* A column name that orders the list when pressed: it looks like the caption it replaces, with ▲ / ▼ after it while the
+   list is in its order. */
+.col-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  height: 22px;
+  margin: 0 -4px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.col-sort:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.col-sort:active {
+  background: var(--press);
+}
+
+.col-sort.is-on {
+  color: var(--text);
+}
+
+.col-sort:focus-visible {
+  outline-offset: -2px;
+}
+
+.col-sort-mark {
+  font-size: 9px;
+}
+
+.col-sort-mark:empty {
+  display: none;
+}
+
 .vrow .browser-row {
   user-select: none;
   cursor: default;
@@ -2041,6 +2118,39 @@ input[type='checkbox'] {
 .browser-row.is-selected,
 .vrow .browser-row.is-selected:hover {
   background: var(--accent-bg);
+}
+
+/* Rows of the list dragged over a folder they may be dropped into (a row, a tile, a folder of the path): it lights up.
+   Over anything else the cursor says no. */
+.vrow .browser-row.is-drop,
+.vrow .browser-row.is-drop:hover,
+.grid-tile.is-drop,
+.grid-tile.is-drop:hover,
+.crumb.is-drop {
+  background: var(--accent-bg);
+  color: var(--accent-text);
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+/* What goes beside the mouse while rows are dragged (the name of one, the count of several). It is drawn off screen and
+   handed to the drag as its picture. */
+.drag-ghost {
+  position: fixed;
+  top: -200px;
+  left: 0;
+  max-width: 280px;
+  padding: 4px 12px;
+  border: 1px solid var(--accent);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
 }
 
 .browser-name {
@@ -2097,10 +2207,16 @@ button.browser-name:hover > span:last-child {
 
 .browser-size,
 .browser-date,
+.browser-type,
 .browser-folder {
   font-size: 12.5px;
   color: var(--muted);
   white-space: nowrap;
+}
+
+.browser-type {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .browser-size,
@@ -2372,6 +2488,12 @@ button.browser-name:hover > span:last-child {
 
 .tr-row:last-child {
   border-bottom: 0;
+}
+
+/* A batch that waits for the user's answer: an accent frame, so that it is the first thing seen in the list. */
+.tr-row.is-asking {
+  background: var(--accent-bg);
+  box-shadow: inset 0 0 0 2px var(--accent);
 }
 
 .tr-dir {

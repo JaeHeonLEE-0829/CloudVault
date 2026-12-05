@@ -1,9 +1,10 @@
 // The bars around the vault screen's list: the path row (back / forward / up, the path, the search box), the pieces of
 // the command row, the column header, the notes and the status line under the list. They only draw; the screen keeps
 // the state and passes what each press does.
-import { useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react'
+import { useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type HTMLAttributes, type ReactNode } from 'react'
 import type { PendingDelete } from '../../../shared/types'
-import type { ViewMode } from '../../../shared/uiPrefs'
+import type { SortKey, ViewMode } from '../../../shared/uiPrefs'
+import { SORT_LABEL, ariaSort, sortMark, type Sort } from './sortView'
 import { Icon, type IconName } from '../icons'
 import { Button, IconButton, Spinner, cx, useNow } from '../ui'
 import { NAV_TITLES, type NavMove } from './folderHistory'
@@ -26,8 +27,14 @@ export function NavButtons(p: { canBack: boolean; canForward: boolean; canUp: bo
 
 const ROOT_NAME = '보관함'
 
-/** One folder of a path: `label` is the whole way to it (the tooltip of the `…` that hides it), `mark` goes after its name. */
-export type CrumbPart = { key: string; name: string; label: string; go: () => void; mark?: ReactNode }
+/** What makes an element a place to drop the items dragged inside the list (the screen decides what each event does). */
+export type DropProps = Pick<HTMLAttributes<HTMLElement>, 'onDragEnter' | 'onDragOver' | 'onDragLeave' | 'onDrop'>
+
+/**
+ * One folder of a path: `label` is the whole way to it (the tooltip of the `…` that hides it), `mark` goes after its
+ * name. `drop`: dragged items can be dropped on it; `dropping` while they are over it and may be.
+ */
+export type CrumbPart = { key: string; name: string; label: string; go: () => void; mark?: ReactNode; drop?: DropProps; dropping?: boolean }
 
 /**
  * A path as buttons, one per folder (the last one, the folder on display, is not a button to press). It takes the
@@ -71,7 +78,14 @@ export function CrumbTrail({ parts, lead }: { parts: readonly CrumbPart[]; lead?
               ›
             </span>
           )}
-          <button type="button" className="crumb crumb-more" title={folded.label} aria-label={folded.label} onClick={folded.go}>
+          <button
+            type="button"
+            className={cx('crumb crumb-more', folded.dropping && 'is-drop')}
+            title={folded.label}
+            aria-label={folded.label}
+            onClick={folded.go}
+            {...folded.drop}
+          >
             …
           </button>
         </span>
@@ -85,7 +99,7 @@ export function CrumbTrail({ parts, lead }: { parts: readonly CrumbPart[]; lead?
                 ›
               </span>
             )}
-            <button type="button" className="crumb" title={part.name} disabled={last} onClick={part.go}>
+            <button type="button" className={cx('crumb', part.dropping && 'is-drop')} title={part.name} disabled={last} onClick={part.go} {...part.drop}>
               {part.name}
             </button>
             {part.mark}
@@ -96,14 +110,28 @@ export function CrumbTrail({ parts, lead }: { parts: readonly CrumbPart[]; lead?
   )
 }
 
-/** The path of the folder on display, from the top of the vault. */
-export function Crumbs({ path, onGo }: { path: string; onGo: (path: string) => void }) {
+/**
+ * The path of the folder on display, from the top of the vault. `dropOn`: every folder of it takes the items dragged
+ * inside the list (the screen says which may be dropped where); `dropAt` is the folder they are over now.
+ */
+export function Crumbs({
+  path,
+  onGo,
+  dropOn,
+  dropAt
+}: {
+  path: string
+  onGo: (path: string) => void
+  dropOn?: (path: string) => DropProps
+  dropAt?: string | null
+}) {
   const names = path === '' ? [] : path.split('/').filter(Boolean)
+  const drop = (target: string): Pick<CrumbPart, 'drop' | 'dropping'> => (dropOn === undefined ? {} : { drop: dropOn(target), dropping: dropAt === target })
   const parts: CrumbPart[] = [
-    { key: '', name: ROOT_NAME, label: ROOT_NAME, go: () => onGo('') },
+    { key: '', name: ROOT_NAME, label: ROOT_NAME, go: () => onGo(''), ...drop('') },
     ...names.map((name, i) => {
       const target = names.slice(0, i + 1).join('/')
-      return { key: target, name, label: `${ROOT_NAME}/${target}`, go: () => onGo(target) }
+      return { key: target, name, label: `${ROOT_NAME}/${target}`, go: () => onGo(target), ...drop(target) }
     })
   ]
   return <CrumbTrail parts={parts} />
@@ -226,27 +254,85 @@ export function BarSep() {
   return <span className="vsep" aria-hidden="true" />
 }
 
-/** The column header of the list: the folder's, the results' (one more column: the folder holding the item) or the trash view's. */
-export function ListHeader({ kind }: { kind: 'folder' | 'results' | 'trash' }) {
+/**
+ * The column header of the list: the folder's, the results' (one more column: the folder holding the item) or the trash
+ * view's. With `sort` (the folder's and the results') the names of the four columns the list can be ordered by are
+ * buttons: a press orders by that column, another press turns it round; the column in use carries ▲ / ▼ and says so
+ * (`aria-sort`). Without it the header is a caption only.
+ */
+export function ListHeader({
+  kind,
+  sort,
+  inUse = true,
+  onSort
+}: {
+  kind: 'folder' | 'results' | 'trash'
+  sort?: Sort
+  /** False while the list is not in that order (results still as found): no column is marked. */
+  inUse?: boolean
+  onSort?: (key: SortKey) => void
+}) {
+  const cls = cx('browser-row browser-header', kind === 'results' && 'is-results', kind === 'trash' && 'is-trash')
+  if (sort === undefined || kind === 'trash') {
+    return (
+      <div className={cls} aria-hidden="true">
+        <span>이름</span>
+        {kind === 'results' && <span>들어 있는 폴더</span>}
+        <span className="browser-size">크기</span>
+        <span className="browser-date">수정한 날짜</span>
+        <span className="browser-action" />
+      </div>
+    )
+  }
+  const column = (key: SortKey, className?: string) => (
+    <span className={cx('browser-col', className)} role="columnheader" aria-sort={inUse ? ariaSort(sort, key) : 'none'}>
+      <button type="button" className={cx('col-sort', inUse && sort.key === key && 'is-on')} onClick={() => onSort?.(key)}>
+        <span>{SORT_LABEL[key]}</span>
+        <span className="col-sort-mark" aria-hidden="true">
+          {inUse ? sortMark(sort, key) : ''}
+        </span>
+      </button>
+    </span>
+  )
   return (
-    <div className={cx('browser-row browser-header', kind === 'results' && 'is-results', kind === 'trash' && 'is-trash')} aria-hidden="true">
-      <span>이름</span>
-      {kind === 'results' && <span>들어 있는 폴더</span>}
-      <span className="browser-size">크기</span>
-      <span className="browser-date">수정한 날짜</span>
-      <span className="browser-action" />
+    <div className={cls} role="row">
+      {column('name')}
+      {kind === 'results' && <span role="columnheader">들어 있는 폴더</span>}
+      {column('type', 'browser-type')}
+      {column('size', 'browser-size')}
+      {column('modTime', 'browser-date')}
+      <span className="browser-action" aria-hidden="true" />
     </div>
   )
 }
 
-/** The line under the list: what the list holds or what is picked, then one line of hint (its full text is the tooltip). */
-export function StatusLine({ text, busy, hint, hintTitle }: { text: string; busy?: boolean; hint?: string; hintTitle?: string }) {
+/**
+ * The line under the list: what the list holds or what is picked, then one line of hint (its full text is the tooltip).
+ * `live`: the text is the outcome of something the user just did (a drag that moved items) and is announced; `action`
+ * is the button that goes with it ([되돌리기]).
+ */
+export function StatusLine({
+  text,
+  busy,
+  hint,
+  hintTitle,
+  live,
+  action
+}: {
+  text: string
+  busy?: boolean
+  hint?: string
+  hintTitle?: string
+  live?: boolean
+  action?: ReactNode
+}) {
   return (
     <div className="vstatus">
-      <span className="vstatus-text">
+      <span className="vstatus-text" role={live ? 'status' : undefined} title={live ? text : undefined}>
         {busy && <Spinner />}
         {text}
       </span>
+      {action}
       {hint !== undefined && (
         <span className="vstatus-hint" title={hintTitle ?? hint}>
           {hint}

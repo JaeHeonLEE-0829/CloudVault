@@ -11,7 +11,9 @@ it('has the documented defaults and pixel tables', () => {
     iconSize: 'large',
     preview: 'normal',
     undoSeconds: 10,
-    downloadDir: null
+    downloadDir: null,
+    sortKey: 'name',
+    sortDir: 'asc'
   })
   expect(LIST_FONT_PX).toEqual({ small: 13, normal: 14, large: 16 })
   expect(ICON_SIZE_PX).toEqual({ medium: 96, large: 128, xlarge: 192 })
@@ -41,6 +43,22 @@ it('ignores unknown keys and wrong types', () => {
   expect(r).toEqual(DEFAULT_UI_PREFS)
   expect(mergeUiPrefs(DEFAULT_UI_PREFS, null)).toEqual(DEFAULT_UI_PREFS)
   expect(mergeUiPrefs(DEFAULT_UI_PREFS, 'zoom')).toEqual(DEFAULT_UI_PREFS)
+})
+
+it('takes the four sort keys and the two directions, and nothing else (v12.3)', () => {
+  for (const sortKey of ['name', 'modTime', 'type', 'size']) expect(mergeUiPrefs(DEFAULT_UI_PREFS, { sortKey }).sortKey).toBe(sortKey)
+  expect(mergeUiPrefs(DEFAULT_UI_PREFS, { sortDir: 'desc' }).sortDir).toBe('desc')
+  const cur = { ...DEFAULT_UI_PREFS, sortKey: 'size', sortDir: 'desc' } as const
+  expect(mergeUiPrefs(cur, { sortKey: 'uploaded', sortDir: 'down' })).toEqual(cur)
+  expect(mergeUiPrefs(cur, { sortKey: 3, sortDir: null })).toEqual(cur)
+})
+
+it('reads a settings file without a sort, or with a strange one, as name ascending (v12.3)', () => {
+  expect(uiPrefsOf({ zoom: 110 })).toMatchObject({ sortKey: 'name', sortDir: 'asc' })
+  expect(uiPrefsOf({ sortKey: 'date', sortDir: 1 })).toMatchObject({ sortKey: 'name', sortDir: 'asc' })
+  expect(uiPrefsOf({ sortKey: 'modTime', sortDir: 'desc' })).toMatchObject({ sortKey: 'modTime', sortDir: 'desc' })
+  // One good value and one strange one: each is read on its own.
+  expect(uiPrefsOf({ sortKey: 'size', sortDir: 'up' })).toMatchObject({ sortKey: 'size', sortDir: 'asc' })
 })
 
 it('lets a patch clear downloadDir but never set it', () => {

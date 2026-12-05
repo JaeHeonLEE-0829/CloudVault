@@ -15,6 +15,7 @@ export type IconName =
   | 'refresh'
   | 'list'
   | 'grid'
+  | 'sort'
   | 'trash'
   | 'search'
   | 'close'
@@ -72,6 +73,8 @@ const SHAPES: Record<IconName, ReactNode> = {
       <rect x="9" y="9" width="4.5" height="4.5" rx="1" />
     </>
   ),
+  // One arrow up, one down: the order of the list.
+  sort: <path d="M4.75 12.75V3.25M2.25 5.75l2.5-2.5 2.5 2.5M11.25 3.25v9.5M8.75 10.25l2.5 2.5 2.5-2.5" />,
   // An open basket (the view of what was deleted), told apart from the lidded can of `delete`.
   trash: (
     <>
