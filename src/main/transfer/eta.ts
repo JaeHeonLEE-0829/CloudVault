@@ -5,9 +5,9 @@
 // within 2 minutes. rclone's own eta only knows the copy that runs now (one item of the batch) and divides by a
 // 16-second average, so it fell toward 0 at the end of every item and jumped.
 //
-// What is counted is the caller's: bytes for a download, and for an upload to the vault "work" (counting.ts): the bytes
-// plus, for every file, the share of bytes that Google Drive's fixed time per new file comes to. By its bytes alone a
-// folder of small pictures showed 5 minutes with 19 left.
+// What is counted is bytes alone. The caller may shape the value before it is held (`shape`): an upload to the vault
+// shows at least the time its files left take (pace.ts), because by its bytes alone a folder of small pictures showed
+// 5 minutes with 19 left. The shaped value is the one the holds apply to, so the rhythm of the text stays the same.
 
 /** The rate is read over this much of the latest sending. */
 export const ETA_WINDOW_MS = 120_000
@@ -36,15 +36,23 @@ export function newEta(): EtaState {
 }
 
 /**
- * Records the batch's done bytes (or work, see above) at `now` (ms of a monotonic clock) and returns the time left to
- * show, in seconds, or null while it is not known.
+ * Records the batch's done bytes at `now` (ms of a monotonic clock) and returns the time left to show, in seconds, or
+ * null while it is not known. `shape`: what the caller makes of the value of the bytes (null: not known) before it is
+ * shown and held; without it the value is the bytes'.
  */
-export function nextEta(state: EtaState, now: number, doneBytes: number, plannedBytes: number): number | null {
+export function nextEta(
+  state: EtaState,
+  now: number,
+  doneBytes: number,
+  plannedBytes: number,
+  shape?: (bytesSeconds: number | null) => number | null
+): number | null {
   if (state.since === undefined) state.since = now
   const samples = state.samples
   samples.push({ t: now, bytes: doneBytes })
   while (samples.length > 2 && samples[1].t <= now - ETA_WINDOW_MS) samples.shift()
-  const value = estimate(state, now, doneBytes, plannedBytes)
+  const ofBytes = estimate(state, now, doneBytes, plannedBytes)
+  const value = shape ? shape(ofBytes) : ofBytes
   const shown = state.shown
   // A value replaces 'not known' at once; a shown value changes only once it has stood for the hold, which is short
   // when the shown or the new value is within two minutes.

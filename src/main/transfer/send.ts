@@ -5,7 +5,7 @@ import { buildCopy, buildCopyFile, buildMkdir, type RcCommand } from '../rclone/
 import type { JobStatus, RcCaller } from '../rclone/client'
 import { MAX_POLL_FAILURES, jobStatus, stopJob, type Job } from '../rclone/job'
 import { blockerOf } from './blocks'
-import { addFailedName, applyProgress, beginJob, beginSend, planWork, type RcStats, type Run } from './counting'
+import { addFailedName, applyProgress, beginJob, beginSend, planJobs, type RcStats, type Run } from './counting'
 import { transfersFor } from './pace'
 import type { Routed, Send } from './route'
 import type { ScanGroup, ScanResult } from './scan'
@@ -66,8 +66,8 @@ export async function sendRouted(
       for (const s of mine) if (s.to !== undefined) jobs.push({ g, overwrite, files: [s], transfers: 1, to: s.to })
     }
   }
-  // What the run's files weigh in its time left, known before the first of them is sent.
-  planWork(run, batch.direction, jobs.map((j) => ({ files: j.files.length, transfers: j.transfers })))
+  // The files the run has to send, known before the first of them is sent: an upload's time left is at least theirs.
+  planJobs(run, jobs.map((j) => ({ files: j.files.length, transfers: j.transfers })))
 
   batch.status = 'running'
   // Saved before anything is sent, with the names 'keepBoth' chose.
@@ -77,7 +77,7 @@ export async function sendRouted(
   await ctx.rc('core/stats-delete', { group: run.group })
   for (const job of jobs) {
     const { g, overwrite } = job
-    beginJob(run, batch.direction, { files: job.files.length, transfers: job.transfers })
+    beginJob(run, { files: job.files.length, transfers: job.transfers })
     if (job.to === undefined) {
       const list = listFilePath(ctx.tmpDir, run.group, run.listFiles.length)
       mkdirSync(ctx.tmpDir, { recursive: true })

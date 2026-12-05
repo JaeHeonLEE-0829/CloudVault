@@ -5,10 +5,10 @@ import { transferringOf } from '../rclone/stats'
 import type { Blocker } from './blocks'
 import { newEta, nextEta, type EtaState } from './eta'
 import type { Reach } from './offline'
+import { timeLeftWithFiles } from './pace'
 import type { Routed } from './route'
 import type { ScanResult } from './scan'
-import { fileWorkBytes } from './pace'
-import type { TransferBatch, TransferDirection } from '../../shared/types'
+import type { TransferBatch } from '../../shared/types'
 
 /** The parts of core/stats the queue reads. */
 export type RcStats = {
@@ -55,54 +55,54 @@ export type Run = {
   listFiles: string[]
   /** The batch's time left as this run measures it (eta.ts); made at the run's first progress, so every run starts afresh. */
   eta?: EtaState
-  /** What the run's files weigh in its time left beside their bytes (planWork); without it the time left is the bytes'. */
-  work?: Work
+  /** The files of the run's copy jobs (planJobs); without it the time left is that of the bytes alone. */
+  jobs?: JobFiles
   /** The most files a copy job of the run sent at once so far (1: a file copied alone). */
   maxTransfers?: number
 }
 
 /**
- * The file work of a run (pace.ts): Google Drive takes its time for every new file whatever its size, so the time
- * left of an upload counts each file as so many bytes of work beside its own. The jobs of a run follow one another.
+ * The files a run still has to send, kept by its copy jobs, which follow one another: Google Drive takes its time for
+ * every new file whatever its size, so an upload shows at least the time its files left take (pace.ts).
  */
-export type Work = {
-  /** The file work of every job of the run. */
-  total: number
-  /**
-   * The file work of the jobs that have ended, all of it: a file such a job did not send (it was already there, or
-   * failed) is no longer on its way.
-   */
-  ended: number
-  /** The job that runs now: what one of its files weighs, how many it sends, and the group's transfers when it started. */
-  perFile: number
+export type JobFiles = {
+  /** The files of the jobs that have not started yet. */
+  later: number
+  /** The job that runs now: how many files it sends, how many at once, and the group's transfers when it started. */
   files: number
+  transfers: number
   startedAt: number
 }
 
 /** A copy job of a run: how many files it sends, and how many at once (1: a file copied alone). */
 export type JobSize = { files: number; transfers: number }
 
-/** Before the first job of a run: what its files weigh in all. A download's weigh nothing (its time left is its bytes). */
-export function planWork(run: Run, direction: TransferDirection, jobs: readonly JobSize[]): void {
-  const total = jobs.reduce((n, j) => n + j.files * fileWorkBytes(direction, j.transfers), 0)
-  run.work = { total, ended: 0, perFile: 0, files: 0, startedAt: run.transfers }
+/** Before the first job of a run: the files all its jobs send (never the skipped or held ones: they are in no job). */
+export function planJobs(run: Run, jobs: readonly JobSize[]): void {
+  run.jobs = { later: jobs.reduce((n, j) => n + j.files, 0), files: 0, transfers: 0, startedAt: run.transfers }
 }
 
-/** A job of the run starts (the one before it has ended): its files count by its own weight from the transfers so far. */
-export function beginJob(run: Run, direction: TransferDirection, job: JobSize): void {
-  const w = (run.work ??= { total: 0, ended: 0, perFile: 0, files: 0, startedAt: 0 })
-  w.ended += w.files * w.perFile
-  w.perFile = fileWorkBytes(direction, job.transfers)
-  w.files = job.files
-  w.startedAt = run.transfers
+/**
+ * A job of the run starts (the one before it has ended). A file the ended job did not send (it was already there, or
+ * failed) is no longer on its way: only the new job's files, and the later jobs', are left.
+ */
+export function beginJob(run: Run, job: JobSize): void {
+  const j = (run.jobs ??= { later: job.files, files: 0, transfers: 0, startedAt: 0 })
+  j.later = Math.max(0, j.later - job.files)
+  j.files = job.files
+  j.transfers = job.transfers
+  j.startedAt = run.transfers
   run.maxTransfers = Math.max(run.maxTransfers ?? 0, job.transfers)
 }
 
-/** The file work done so far, with `transfers` files counted in the run's stats group. */
-function fileWorkDone(run: Run, transfers: number): number {
-  const w = run.work
-  if (!w) return 0
-  return w.ended + Math.min(w.files, Math.max(0, transfers - w.startedAt)) * w.perFile
+/**
+ * The files the run has still to send, with `transfers` files counted as finished in its stats group: a file on its
+ * way is still left. Without planned jobs: 0.
+ */
+export function filesLeftOf(run: Run, transfers: number): number {
+  const j = run.jobs
+  if (!j) return 0
+  return j.later + Math.max(0, j.files - Math.max(0, transfers - j.startedAt))
 }
 
 /** Most names of failed files a batch keeps. */
@@ -170,14 +170,17 @@ export function applyProgress(batch: TransferBatch, run: Run, stats: RcStats, no
   batch.doneBytes = Math.min(batch.plannedBytes, run.baseBytes + Math.floor(share * run.sendBytes))
   batch.speed = stats.speed ?? 0
   run.eta ??= newEta()
-  // What this run holds back is not on its way: the time left is that of what the run sends. An upload's is counted in
-  // work: its bytes, and for every file the share of bytes Google Drive's own time per file comes to (v12.2 D). The
-  // batch's bytes and files, which the percent and the 'n/m개' text read, stay what they are.
+  // What this run holds back is not on its way: the time left is that of what the run sends. It is counted in bytes
+  // (as before v12.2); an upload shows at least the time its files left take, at the rate of the job that runs now
+  // (v12.2 D). The batch's bytes and files, which the percent and the 'n/m개' text read, stay what they are.
+  const jobs = run.jobs
+  const filesLeft = filesLeftOf(run, stats.transfers ?? 0)
   batch.eta = nextEta(
     run.eta,
     now,
-    batch.doneBytes + fileWorkDone(run, stats.transfers ?? 0),
-    Math.max(0, batch.plannedBytes - run.heldBytes) + (run.work?.total ?? 0)
+    batch.doneBytes,
+    Math.max(0, batch.plannedBytes - run.heldBytes),
+    jobs && ((seconds) => timeLeftWithFiles(seconds, { direction: batch.direction, filesLeft, transfers: jobs.transfers }))
   )
   // rclone names a file by its path below the group's sending folder ('folder/file.bin'); the file's own
   // name is shown.

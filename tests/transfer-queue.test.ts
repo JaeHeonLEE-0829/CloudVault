@@ -4011,7 +4011,39 @@ describe('transfer queue: v12.2 (C reuse of content verdicts, E the end line, F 
     expect(endLines(logs)[1]).toMatch(/^전송 묶음 끝: 올리기 완료 파일 1\/1개 · 21 B · .* · 동시 1$/)
   }, 60000)
 
-  it('D: counting an upload\'s files as work changes neither its bytes nor its files (what the percent and the count read)', async () => {
+  it('D: many tiny files and one large one under a speed limit: the time left is that of the bytes, not seconds while most of a minute is left', async () => {
+    // The sandbox case in small: 100 files of 4 KiB are through in the first seconds, while one file of 6 MB goes on at
+    // the limit for about 20 s. (The first v12.2 rule counted the finished files as work and showed next to nothing
+    // for the large one's last ten seconds and more.)
+    const dir = path.join(tmp, 'pc-d2')
+    const sources = [
+      ...Array.from({ length: 100 }, (_, i) => put(path.join(dir, `s${String(i).padStart(3, '0')}.jpg`), Buffer.alloc(4096, 1 + i))),
+      put(path.join(dir, 'big.bin'), Buffer.alloc(6_000_000, 7))
+    ]
+    const { q } = newQueue('q-d2')
+    const looks: { at: number; eta: number | null; doneFiles: number }[] = []
+    q.on('update', (s: TransferState) => {
+      const b = s.batches[0]
+      if (b?.status === 'running') looks.push({ at: Date.now(), eta: b.eta, doneFiles: b.doneFiles })
+    })
+    q.start()
+    await fx.daemon.rc('core/bwlimit', { rate: '300k' })
+
+    const end = await settled(q, q.enqueueUpload(sources, 'up-d2')[0].id, 80000)
+    const endedAt = Date.now()
+    await fx.daemon.rc('core/bwlimit', { rate: 'off' })
+
+    expect([end.status, end.doneFiles]).toEqual(['done', 101])
+    // Every value shown while more than 8 s were really left: at least half of what was left (a shown value is up to
+    // 5 s old, so it is rather more than less).
+    const shown = looks.filter((l) => l.eta !== null && endedAt - l.at > 8000)
+    expect(shown.length).toBeGreaterThan(0)
+    for (const l of shown) expect((l.eta as number) * 1000).toBeGreaterThan((endedAt - l.at) / 2)
+    // And there were such values after the small files were through, with only the large one still going.
+    expect(shown.some((l) => l.doneFiles >= 100)).toBe(true)
+  }, 120000)
+
+  it('D: an upload\'s bytes and files are counted as before (what the percent and the count read)', async () => {
     const dir = path.join(tmp, 'pc-d1')
     const sources = [put(path.join(dir, 'a.jpg'), 'a'), put(path.join(dir, 'b.jpg'), 'bb'), put(path.join(dir, 'c.jpg'), 'ccc')]
     const { q } = newQueue('q-d1')

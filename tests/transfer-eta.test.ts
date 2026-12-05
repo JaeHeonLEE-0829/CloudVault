@@ -195,4 +195,52 @@ describe('eta', () => {
     feed(st, 0, 40, () => 100, 1000)
     expect(nextEta(st, 41 * SECOND, 50, 1000)).toBeNull()
   })
+
+  // v12.2 D: an upload shapes the value of the bytes (it has at least the time its files left take) before it is shown.
+  describe('a value shaped by the caller (v12.2 D)', () => {
+    it('is asked with the value of the bytes, null included, and what it answers is what shows', () => {
+      const st = newEta()
+      const asked: (number | null)[] = []
+      const shape = (s: number | null): number | null => {
+        asked.push(s)
+        return s === null ? null : Math.max(s, 400)
+      }
+      expect(nextEta(st, 0, 0, 1000, shape)).toBeNull()
+      expect(nextEta(st, 3_000, 300, 1000, shape)).toBeNull()
+      // 500 B left at 100 B/s: 5 s by the bytes, 400 s as shaped.
+      expect(nextEta(st, 5_000, 500, 1000, shape)).toBe(400)
+      expect(asked).toEqual([null, null, 5])
+    })
+
+    it('shows nothing while the bytes have no value, whatever the caller would add', () => {
+      const st = newEta()
+      const shape = (s: number | null): number | null => (s === null ? null : s + 100)
+      for (const [t, bytes] of [[0, 0], [1_000, 100], [2_000, 200], [4_000, 400]]) expect(nextEta(st, t, bytes, 10_000, shape)).toBeNull()
+    })
+
+    it('a shaped value that changes at every reading still shows at the rhythm of the holds: 30 s far away, 5 s within 2 minutes', () => {
+      const st = newEta()
+      // The shaped value falls by 1 s every second from 600 s on (as files left times their time would).
+      let now = 0
+      const shape = (s: number | null): number | null => (s === null ? null : 600 - now)
+      const seen: (number | null)[] = []
+      for (now = 0; now <= 600; now++) seen[now] = nextEta(st, now * SECOND, now, 1_000_000, shape)
+      expect(seen[5]).toBe(595)
+      // Held for 30 s, then the value of that moment.
+      expect(seen[34]).toBe(595)
+      expect(seen[35]).toBe(565)
+      expect(seen[64]).toBe(565)
+      // Within 2 minutes it follows every 5 s.
+      const near = seen.slice(500, 520)
+      expect(new Set(near).size).toBe(4)
+    })
+
+    it('without one the value is the bytes’, as before', () => {
+      const a = newEta()
+      const b = newEta()
+      for (let s = 0; s <= 200; s++) {
+        expect(nextEta(a, s * SECOND, s * 10, 10_000, (v) => v)).toBe(nextEta(b, s * SECOND, s * 10, 10_000))
+      }
+    })
+  })
 })
