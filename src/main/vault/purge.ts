@@ -35,6 +35,8 @@ export { PURGE_ERROR, PURGE_REFUSAL }
 
 /** At most this many lines in one request (the window sends what is picked in one folder). */
 export const PURGE_MAX = 2000
+/** At most this many passes over the folders inside one trashed folder (one is enough unless names are doubled in it). */
+const DIR_PASSES = 20
 
 const AS_PURGE: ReadonlyMap<string, string> = new Map<string, string>([
   [RESTORE_REFUSAL.badPath, PURGE_REFUSAL.badPath],
@@ -218,11 +220,31 @@ export class TrashPurger extends EventEmitter {
       const self = buildTrashPurgeDir({ ...o, dirId: parentId, name: entry.name })
       await this.job(rc, files)
       await this.job(rc, dirs)
+      // rclone finds a folder by its name, so of two folders of one name inside it a pass takes one (seen on the real
+      // Drive): the folders go again, each pass by a string of its own, while some are left and the last pass took some.
+      let left = await this.foldersIn(rc, o, entry.id)
+      for (let pass = 1; left > 0 && pass < DIR_PASSES; pass++) {
+        await this.job(rc, buildTrashPurgeInside({ ...o, nonce: this.nonce(), dirId: entry.id })[1])
+        const now = await this.foldersIn(rc, o, entry.id)
+        if (now >= left) break
+        left = now
+      }
       await rc(self.path, self.params)
     }
     const after = await listTrash(rc, o, parentId)
     if (after.some((l) => l.id === entry.id)) throw new TrashError(PURGE_ERROR.notVerified)
     return entry
+  }
+
+  private nonce(): string {
+    return (this.deps.nonce ?? freshNonce)()
+  }
+
+  /** How many folders are under the trashed folder `dirId` now, as Drive has it (a string rclone has not seen). */
+  private async foldersIn(rc: RcCaller, o: TrashPurge, dirId: string): Promise<number> {
+    const fs = trashPurgeDriveFs({ ...o, nonce: this.nonce(), dirId })
+    const answer = await rc<{ list?: unknown[] }>('operations/list', { fs, remote: '', opt: { recurse: true, dirsOnly: true, noMimeType: true, noModTime: true } })
+    return Array.isArray(answer?.list) ? answer.list.length : 0
   }
 
   /** Sends a job and waits for its end; it is not cut short (a folder half emptied would stay). Throws rclone's reason, screened. */

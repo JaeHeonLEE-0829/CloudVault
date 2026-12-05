@@ -164,7 +164,8 @@ function world(nodes: Node[], x: { rmdirLies?: boolean; statOther?: boolean; fai
     const trashedOnly = String(p?.fs).includes('trashed_only')
     switch (path) {
       case 'operations/list': {
-        const seen = nodes.filter((n) => n.parent === root && (n.isDir ? (trashedOnly ? true : !n.trashed) : trashedOnly ? n.trashed : !n.trashed))
+        const pool = p?.opt?.recurse ? under(root) : nodes.filter((n) => n.parent === root)
+        const seen = pool.filter((n) => (n.isDir ? (trashedOnly ? true : !n.trashed) : trashedOnly ? n.trashed : !n.trashed))
         return { list: seen.filter((n) => !p?.opt?.dirsOnly || n.isDir).map((n) => ({ ID: n.id, Name: n.name, Path: n.name, IsDir: n.isDir, Size: n.isDir ? -1 : n.size, ModTime: '2026-12-01T00:00:00Z' })) }
       }
       case 'operations/stat': {
@@ -188,9 +189,13 @@ function world(nodes: Node[], x: { rmdirLies?: boolean; statOther?: boolean; fai
       case 'operations/delete':
         for (const n of under(root).filter((m) => !m.isDir && m.trashed)) drop(n)
         return { jobid: 1 }
-      case 'operations/rmdirs':
-        for (const n of under(root).filter((m) => m.isDir).reverse()) if (under(n.id).length === 0) drop(n)
+      case 'operations/rmdirs': {
+        // As the real Drive did: rclone finds a folder by its name, so of two folders of one name a pass takes one.
+        const dirs = under(root).filter((m) => m.isDir)
+        const first = (n: Node): boolean => dirs.find((m) => m.parent === n.parent && m.name === n.name) === n
+        for (const n of dirs.filter(first).reverse()) if (under(n.id).length === 0) drop(n)
         return { jobid: 2 }
+      }
       case 'job/status':
         return { finished: true, success: true, error: '' }
       case 'operations/rmdir': {
@@ -276,6 +281,32 @@ describe('TrashPurger', () => {
     const inside = `gdrive,trashed_only,use_trash=false,description=n1,root_folder_id=${D}:`
     expect(w.calls.find((c) => c[0] === 'operations/delete')?.[1]?.fs).toBe(inside)
     expect(w.calls.find((c) => c[0] === 'operations/rmdir')?.[1]).toEqual({ fs: `gcrypt,remote="gdrive,trashed_only,use_trash=false,description=n1,root_folder_id=${P}:":`, remote: '폴더' })
+  })
+
+  it('a trashed folder that holds folders of one name is emptied in passes, each by a string rclone has not seen', async () => {
+    const w = world([
+      f(D, '폴더', { isDir: true }),
+      f(E, 'sub', { parent: D, isDir: true }),
+      f('1SubTwoSubTwoSubTwoSubTwo009', 'sub', { parent: D, isDir: true }),
+      f('1SubThreeSubThreeSubThree010', 'sub', { parent: D, isDir: true }),
+      f(IN, 'x.bin', { parent: E }),
+      f(A, 'a.txt')
+    ])
+    const r = await purger(w).p.purge(req({ id: D, isDir: true, name: '폴더' }))
+    expect(r).toEqual({ requested: 1, done: 1, failed: 0, doneIds: [D] })
+    expect(w.nodes.map((n) => n.id)).toEqual([A])
+    expect(destructive(w.calls)).toEqual(['operations/delete', 'operations/rmdirs', 'operations/rmdirs', 'operations/rmdirs', 'operations/rmdir'])
+    const passes = w.calls.filter((c) => c[0] === 'operations/rmdirs').map((c) => String(c[1]?.fs))
+    expect(new Set(passes).size).toBe(3)
+    for (const fs of passes) expect(fs).toMatch(new RegExp(`^gdrive,trashed_only,use_trash=false,description=n\\d+,root_folder_id=${D}:$`))
+  })
+
+  it('passes that take nothing more end: the folder stays and is not called deleted', async () => {
+    const w = world([f(D, '폴더', { isDir: true }), f(E, 'sub', { parent: D, isDir: true }), f(IN, 'live.bin', { parent: E, trashed: false })])
+    const r = await purger(w).p.purge(req({ id: D, isDir: true, name: '폴더' }))
+    expect(r).toEqual({ requested: 1, done: 0, failed: 1, doneIds: [], reason: PURGE_ERROR.notVerified })
+    expect(w.calls.filter((c) => c[0] === 'operations/rmdirs')).toHaveLength(2)
+    expect(w.nodes).toHaveLength(3)
   })
 
   it('a folder rclone says ok about but that is still there is not called deleted', async () => {
