@@ -5,9 +5,10 @@ import { buildCopy, buildCopyFile, buildMkdir, type RcCommand } from '../rclone/
 import type { JobStatus, RcCaller } from '../rclone/client'
 import { MAX_POLL_FAILURES, jobStatus, stopJob, type Job } from '../rclone/job'
 import { blockerOf } from './blocks'
-import { addFailedName, applyProgress, beginSend, type RcStats, type Run } from './counting'
-import type { Routed } from './route'
-import type { ScanResult } from './scan'
+import { addFailedName, applyProgress, beginJob, beginSend, planWork, type RcStats, type Run } from './counting'
+import { transfersFor } from './pace'
+import type { Routed, Send } from './route'
+import type { ScanGroup, ScanResult } from './scan'
 import type { Reach } from './offline'
 import { listFilePath } from './tempfiles'
 import type { TransferBatch } from '../../shared/types'
@@ -33,6 +34,12 @@ export type SendContext = {
   reach: () => Promise<Reach>
 }
 
+/**
+ * One copy job of a run: a list copy of `files`, `transfers` at once, or (`to`) one file copied alone to that path.
+ * `overwrite`: the files the user chose to replace; every other job leaves what is there alone.
+ */
+type CopyJob = { g: ScanGroup; overwrite: boolean; files: Send[]; transfers: number; to?: string }
+
 export async function sendRouted(
   batch: TransferBatch,
   scan: ScanResult,
@@ -44,53 +51,65 @@ export async function sendRouted(
   beginSend(batch, scan, run, routed)
   if (!sends.length && !scan.groups.some((g) => g.emptyDirs.length)) return
 
+  // The copy jobs of the run, in the order they run. New files first, and they never overwrite: a file that turned
+  // up on the receiving side since the pre-check (which can be hours old by the time the copy reaches it) is left
+  // alone and counts as not sent. Then the files the user chose to replace.
+  const jobs: CopyJob[] = []
+  for (const overwrite of [false, true]) {
+    for (const g of scan.groups) {
+      const mine = sends.filter((s) => s.g === g && s.overwrite === overwrite)
+      // A list copy writes every file under its sending-side name. How many it sends at once is decided by its own
+      // files (pace.ts): small files go 8 at a time.
+      const listed = mine.filter((s) => s.to === undefined)
+      if (listed.length) jobs.push({ g, overwrite, files: listed, transfers: transfersFor(listed.map((s) => s.f.size)) })
+      // A file that goes under another name or spelling is copied alone.
+      for (const s of mine) if (s.to !== undefined) jobs.push({ g, overwrite, files: [s], transfers: 1, to: s.to })
+    }
+  }
+  // What the run's files weigh in its time left, known before the first of them is sent.
+  planWork(run, batch.direction, jobs.map((j) => ({ files: j.files.length, transfers: j.transfers })))
+
   batch.status = 'running'
   // Saved before anything is sent, with the names 'keepBoth' chose.
   ctx.changed()
   const protectedRemotes = await ctx.protectedRemotes()
   // A run stopped earlier on this daemon left its counts and failures in the group.
   await ctx.rc('core/stats-delete', { group: run.group })
-  // New files first, and they never overwrite: a file that turned up on the receiving side since the
-  // pre-check (which can be hours old by the time the copy reaches it) is left alone and counts as not
-  // sent. Then the files the user chose to replace.
-  for (const overwrite of [false, true]) {
-    for (const g of scan.groups) {
-      const mine = sends.filter((s) => s.g === g && s.overwrite === overwrite)
-      // A list copy writes every file under its sending-side name.
-      const listed = mine.filter((s) => s.to === undefined)
-      if (listed.length) {
-        const list = listFilePath(ctx.tmpDir, run.group, run.listFiles.length)
-        mkdirSync(ctx.tmpDir, { recursive: true })
-        run.listFiles.push(list)
-        writeFileSync(list, listed.map((s) => s.f.rel).join('\n'), 'utf8')
-        const cmd = buildCopy({
-          srcFs: g.srcFs,
-          dstFs: g.dstFs,
-          filesFromRaw: list,
-          group: run.group,
-          ignoreExisting: !overwrite,
-          protectedRemotes
-        })
-        if ((await follow(batch, run, cmd, overwrite, ctx)) === 'stopped') return
-      }
-      for (const { f, to } of mine) {
-        if (to === undefined) continue
-        const cmd = buildCopyFile({
-          srcFs: g.srcFs,
-          srcRemote: f.rel,
-          dstFs: g.dstFs,
-          dstRemote: to,
-          group: run.group,
-          ignoreExisting: !overwrite,
-          protectedRemotes
-        })
-        const before = run.transfers
-        const result = await follow(batch, run, cmd, overwrite, ctx)
-        if (result === 'stopped') return
-        // A file that can not be read fails, and one that is already there (or unchanged) is skipped, both
-        // without an entry in core/transferred.
-        if (result === 'failed' || run.transfers === before) addFailedName(run, f.rel)
-      }
+  for (const job of jobs) {
+    const { g, overwrite } = job
+    beginJob(run, batch.direction, { files: job.files.length, transfers: job.transfers })
+    if (job.to === undefined) {
+      const list = listFilePath(ctx.tmpDir, run.group, run.listFiles.length)
+      mkdirSync(ctx.tmpDir, { recursive: true })
+      run.listFiles.push(list)
+      writeFileSync(list, job.files.map((s) => s.f.rel).join('\n'), 'utf8')
+      const cmd = buildCopy({
+        srcFs: g.srcFs,
+        dstFs: g.dstFs,
+        filesFromRaw: list,
+        group: run.group,
+        ignoreExisting: !overwrite,
+        transfers: job.transfers,
+        protectedRemotes
+      })
+      if ((await follow(batch, run, cmd, overwrite, ctx)) === 'stopped') return
+    } else {
+      const [{ f }] = job.files
+      const cmd = buildCopyFile({
+        srcFs: g.srcFs,
+        srcRemote: f.rel,
+        dstFs: g.dstFs,
+        dstRemote: job.to,
+        group: run.group,
+        ignoreExisting: !overwrite,
+        protectedRemotes
+      })
+      const before = run.transfers
+      const result = await follow(batch, run, cmd, overwrite, ctx)
+      if (result === 'stopped') return
+      // A file that can not be read fails, and one that is already there (or unchanged) is skipped, both
+      // without an entry in core/transferred.
+      if (result === 'failed' || run.transfers === before) addFailedName(run, f.rel)
     }
   }
   for (const g of scan.groups) {

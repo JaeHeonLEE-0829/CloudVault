@@ -17,6 +17,7 @@ export type IconName =
   | 'grid'
   | 'trash'
   | 'search'
+  | 'close'
 
 const FOLDER = 'M1.75 4.5a1 1 0 0 1 1-1h3.3l1.5 1.75h5.7a1 1 0 0 1 1 1v5.75a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1z'
 const TRAY = 'M2.5 10.25v2.25a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-2.25'
@@ -83,7 +84,8 @@ const SHAPES: Record<IconName, ReactNode> = {
       <circle cx="7" cy="7" r="4.25" />
       <path d="M10.2 10.2l3.3 3.3" />
     </>
-  )
+  ),
+  close: <path d="M3.5 3.5l9 9M12.5 3.5l-9 9" />
 }
 
 export function Icon(props: { name: IconName; size?: number }) {

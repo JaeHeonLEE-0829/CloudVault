@@ -10,8 +10,11 @@ import {
   UNDO_TIME_CHOICES,
   VIEW_CHOICES,
   ZOOM_TEXT_CHOICES,
+  THUMB_CLEAR_BUTTON,
+  THUMB_HELP,
   downloadLine,
-  limitHelp
+  limitHelp,
+  thumbLine
 } from '../src/renderer/src/screens/settingsView'
 import { DEFAULT_UI_PREFS } from '../src/shared/uiPrefs'
 
@@ -69,6 +72,26 @@ describe('downloadLine', () => {
   })
   it('shows the folder path', () => {
     expect(downloadLine('D:\\받은 파일')).toBe('D:\\받은 파일')
+  })
+})
+
+// v12.2 B: the thumbnails kept on this PC, in the 보관함 group.
+describe('the thumbnail store line', () => {
+  it('says how many are kept and how much room they take', () => {
+    expect(thumbLine({ count: 1234, bytes: 87 * 1024 * 1024 })).toBe('썸네일 보관 1234개 · 87.0 MB')
+    expect(thumbLine({ count: 1, bytes: 900 })).toBe('썸네일 보관 1개 · 900 B')
+  })
+  it('is only the count when nothing is kept (after [썸네일 비우기])', () => {
+    expect(thumbLine({ count: 0, bytes: 0 })).toBe('썸네일 보관 0개')
+  })
+  it('is empty until the count is known', () => {
+    expect(thumbLine(null)).toBe('')
+  })
+  it('has the button and the help of the design, which says the pictures are not encrypted', () => {
+    expect(THUMB_CLEAR_BUTTON).toBe('썸네일 비우기')
+    expect(THUMB_HELP).toBe(
+      '한 번 본 그림의 작은 미리보기를 이 PC 에 저장해 다음에는 바로 보여 줍니다. 암호화되지 않은 채로 저장됩니다.'
+    )
   })
 })
 

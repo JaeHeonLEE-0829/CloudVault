@@ -1,6 +1,7 @@
 // What the vault screen's search says and does, as pure functions (the screen draws them).
 import type { DirEntry, IndexStatus, SearchHit, SearchResult } from '../../../shared/types'
 import { matchRank, matchesWords, nameKey, queryWords } from '../../../shared/searchText'
+import type { ViewMode } from '../../../shared/uiPrefs'
 import { formatCount, formatDateTime } from '../format'
 import { replaceHere, visit, type History } from './folderHistory'
 
@@ -84,16 +85,37 @@ export function leaveSearch(h: History): History {
   return h.here.kind === 'search' ? replaceHere(h, { kind: 'folder', path: h.here.from }) : h
 }
 
+/** An Esc this soon after a syllable ended is still the press that ended it (some IMEs pass the key on). */
+export const ESC_AFTER_COMPOSING_MS = 100
+
 /**
  * What an Escape key in the search box does. While the IME composes a syllable (`isComposing`, or the key arrives as
- * `Process`) the key belongs to the IME: 'swallow' also stops the box's own Esc (it would empty the box, and an empty
- * box ends the search). Otherwise Esc leaves a search ('leave'); over a folder, and for every other key, 'ignore'.
+ * `Process`) the key is the IME's alone: 'ignore', the app does not even stop it (stopping it could cost the text typed
+ * so far along with the syllable). `sinceComposedMs`: how long ago the last composition in the box ended (null: none
+ * yet); an Esc within ESC_AFTER_COMPOSING_MS of that is the same press again: 'swallow' (stopped, and the search
+ * stays). Any other Esc leaves a search ('leave'); over a folder, and for every other key, 'ignore'.
  */
-export function searchEscape(e: { key: string; code: string; isComposing: boolean }, searching: boolean): 'leave' | 'swallow' | 'ignore' {
+export function searchEscape(
+  e: { key: string; code: string; isComposing: boolean },
+  searching: boolean,
+  sinceComposedMs: number | null = null
+): 'leave' | 'swallow' | 'ignore' {
   const byIme = e.key === 'Process'
   if (e.key !== 'Escape' && !(byIme && e.code === 'Escape')) return 'ignore'
-  if (e.isComposing || byIme) return 'swallow'
+  if (e.isComposing || byIme) return 'ignore'
+  if (sinceComposedMs !== null && sinceComposedMs <= ESC_AFTER_COMPOSING_MS) return 'swallow'
   return searching ? 'leave' : 'ignore'
+}
+
+/** The large-icon view draws tiles: the entries of a folder, and since v12.2 the results of a search too. */
+export const drawsTiles = (view: ViewMode): boolean => view === 'icons'
+
+/** Thumbnails are asked for in a folder (rows and tiles) and for result tiles; the rows of the results list have none. */
+export const wantsThumbs = (at: { searching: boolean; tiles: boolean }): boolean => !at.searching || at.tiles
+
+/** The tooltip of a result tile: its name, and the folder it is in (the tile itself shows the name only). */
+export function resultTileTitle(hit: SearchHit): string {
+  return `${hit.name}\n들어 있는 폴더: ${hit.folder === '' ? '보관함 맨 위' : hit.folder}`
 }
 
 /** Shown in place of the results, and of their count, until the answer to a new query comes. */

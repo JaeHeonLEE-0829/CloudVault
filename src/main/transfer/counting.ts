@@ -7,7 +7,8 @@ import { newEta, nextEta, type EtaState } from './eta'
 import type { Reach } from './offline'
 import type { Routed } from './route'
 import type { ScanResult } from './scan'
-import type { TransferBatch } from '../../shared/types'
+import { fileWorkBytes } from './pace'
+import type { TransferBatch, TransferDirection } from '../../shared/types'
 
 /** The parts of core/stats the queue reads. */
 export type RcStats = {
@@ -54,6 +55,54 @@ export type Run = {
   listFiles: string[]
   /** The batch's time left as this run measures it (eta.ts); made at the run's first progress, so every run starts afresh. */
   eta?: EtaState
+  /** What the run's files weigh in its time left beside their bytes (planWork); without it the time left is the bytes'. */
+  work?: Work
+  /** The most files a copy job of the run sent at once so far (1: a file copied alone). */
+  maxTransfers?: number
+}
+
+/**
+ * The file work of a run (pace.ts): Google Drive takes its time for every new file whatever its size, so the time
+ * left of an upload counts each file as so many bytes of work beside its own. The jobs of a run follow one another.
+ */
+export type Work = {
+  /** The file work of every job of the run. */
+  total: number
+  /**
+   * The file work of the jobs that have ended, all of it: a file such a job did not send (it was already there, or
+   * failed) is no longer on its way.
+   */
+  ended: number
+  /** The job that runs now: what one of its files weighs, how many it sends, and the group's transfers when it started. */
+  perFile: number
+  files: number
+  startedAt: number
+}
+
+/** A copy job of a run: how many files it sends, and how many at once (1: a file copied alone). */
+export type JobSize = { files: number; transfers: number }
+
+/** Before the first job of a run: what its files weigh in all. A download's weigh nothing (its time left is its bytes). */
+export function planWork(run: Run, direction: TransferDirection, jobs: readonly JobSize[]): void {
+  const total = jobs.reduce((n, j) => n + j.files * fileWorkBytes(direction, j.transfers), 0)
+  run.work = { total, ended: 0, perFile: 0, files: 0, startedAt: run.transfers }
+}
+
+/** A job of the run starts (the one before it has ended): its files count by its own weight from the transfers so far. */
+export function beginJob(run: Run, direction: TransferDirection, job: JobSize): void {
+  const w = (run.work ??= { total: 0, ended: 0, perFile: 0, files: 0, startedAt: 0 })
+  w.ended += w.files * w.perFile
+  w.perFile = fileWorkBytes(direction, job.transfers)
+  w.files = job.files
+  w.startedAt = run.transfers
+  run.maxTransfers = Math.max(run.maxTransfers ?? 0, job.transfers)
+}
+
+/** The file work done so far, with `transfers` files counted in the run's stats group. */
+function fileWorkDone(run: Run, transfers: number): number {
+  const w = run.work
+  if (!w) return 0
+  return w.ended + Math.min(w.files, Math.max(0, transfers - w.startedAt)) * w.perFile
 }
 
 /** Most names of failed files a batch keeps. */
@@ -121,8 +170,15 @@ export function applyProgress(batch: TransferBatch, run: Run, stats: RcStats, no
   batch.doneBytes = Math.min(batch.plannedBytes, run.baseBytes + Math.floor(share * run.sendBytes))
   batch.speed = stats.speed ?? 0
   run.eta ??= newEta()
-  // What this run holds back is not on its way: the time left is that of what the run sends.
-  batch.eta = nextEta(run.eta, now, batch.doneBytes, Math.max(0, batch.plannedBytes - run.heldBytes))
+  // What this run holds back is not on its way: the time left is that of what the run sends. An upload's is counted in
+  // work: its bytes, and for every file the share of bytes Google Drive's own time per file comes to (v12.2 D). The
+  // batch's bytes and files, which the percent and the 'n/m개' text read, stay what they are.
+  batch.eta = nextEta(
+    run.eta,
+    now,
+    batch.doneBytes + fileWorkDone(run, stats.transfers ?? 0),
+    Math.max(0, batch.plannedBytes - run.heldBytes) + (run.work?.total ?? 0)
+  )
   // rclone names a file by its path below the group's sending folder ('folder/file.bin'); the file's own
   // name is shown.
   const moving = transferringOf(stats)

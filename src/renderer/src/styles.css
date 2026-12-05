@@ -1805,8 +1805,33 @@ input[type='checkbox'] {
   outline: none;
 }
 
-.search-box::-webkit-search-cancel-button {
+/* The ✕ that empties the box: there while the box holds text, shown while the mouse or the focus is on the field
+   (as the one a search box brings by itself; this box is a plain one, see SearchField). */
+.search-clear {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: var(--muted);
   cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.search-field:hover .search-clear,
+.search-field:focus-within .search-clear {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.search-clear:hover {
+  color: var(--text);
 }
 
 /* [목록|큰 아이콘]: two icon buttons joined into one control. */

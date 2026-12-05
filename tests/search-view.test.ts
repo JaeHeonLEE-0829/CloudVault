@@ -1,24 +1,28 @@
 import { describe, expect, it } from 'vitest'
 import {
+  ESC_AFTER_COMPOSING_MS,
   INDEX_HELP,
   MAX_HITS,
   NOTHING_FOUND,
   REBUILD_BUTTON,
   SEARCH_DELAY_MS,
   SEARCH_PLACEHOLDER,
+  drawsTiles,
   filterFolder,
   foundLine,
   folderOnlyLine,
   indexLine,
   leaveSearch,
   resultTarget,
+  resultTileTitle,
   SEARCHING,
   answerFor,
   searchEscape,
   shownResults,
   tooManyLine,
   typeInSearch,
-  wantPickStep
+  wantPickStep,
+  wantsThumbs
 } from '../src/renderer/src/screens/searchView'
 import { matchRank, nameKey, queryWords } from '../src/shared/searchText'
 import { NameIndex } from '../src/main/search/nameIndex'
@@ -158,17 +162,64 @@ describe('the search box and Esc (R3)', () => {
   it('Esc over a folder is left to the box', () => {
     expect(searchEscape(esc, false)).toBe('ignore')
   })
-  it('Esc while a Korean syllable is being composed is swallowed: the box keeps its text and the search stays', () => {
-    expect(searchEscape({ ...esc, isComposing: true }, true)).toBe('swallow')
-    expect(searchEscape({ ...esc, isComposing: true }, false)).toBe('swallow')
+  // v12.2 G (it was 'swallow' in v12: the app stopped the key, and the text typed so far could go with the syllable).
+  it('Esc while a Korean syllable is being composed is not the app’s: it is left to the IME, untouched', () => {
+    expect(searchEscape({ ...esc, isComposing: true }, true)).toBe('ignore')
+    expect(searchEscape({ ...esc, isComposing: true }, false)).toBe('ignore')
     // The IME may deliver the key as `Process` (keyCode 229); the physical key is still Escape.
-    expect(searchEscape({ key: 'Process', code: 'Escape', isComposing: true }, true)).toBe('swallow')
-    expect(searchEscape({ key: 'Process', code: 'Escape', isComposing: false }, true)).toBe('swallow')
+    expect(searchEscape({ key: 'Process', code: 'Escape', isComposing: true }, true)).toBe('ignore')
+    expect(searchEscape({ key: 'Process', code: 'Escape', isComposing: false }, true)).toBe('ignore')
+    // How long ago an earlier syllable ended changes nothing while one is being composed.
+    expect(searchEscape({ ...esc, isComposing: true }, true, 20)).toBe('ignore')
+  })
+  it('the Esc that comes right after the syllable ended (the same press, passed on by the IME) neither leaves the search nor does anything else', () => {
+    expect(ESC_AFTER_COMPOSING_MS).toBe(100)
+    expect(searchEscape(esc, true, 0)).toBe('swallow')
+    expect(searchEscape(esc, true, 35)).toBe('swallow')
+    expect(searchEscape(esc, true, 100)).toBe('swallow')
+    // Over a folder too (a box holding only blanks): the key is stopped all the same.
+    expect(searchEscape(esc, false, 35)).toBe('swallow')
+    // A clock that seems to run backwards is no reason to close the search.
+    expect(searchEscape(esc, true, -1)).toBe('swallow')
+  })
+  it('an Esc later than that is a press of its own: it leaves the search as before', () => {
+    expect(searchEscape(esc, true, 100.5)).toBe('leave')
+    expect(searchEscape(esc, true, 101)).toBe('leave')
+    expect(searchEscape(esc, true, 5000)).toBe('leave')
+    expect(searchEscape(esc, false, 5000)).toBe('ignore')
+    // Nothing was composed in this box yet.
+    expect(searchEscape(esc, true, null)).toBe('leave')
+    expect(searchEscape(esc, true, Number.NaN)).toBe('leave')
   })
   it('other keys are never touched, composing or not', () => {
     expect(searchEscape({ key: 'a', code: 'KeyA', isComposing: false }, true)).toBe('ignore')
     expect(searchEscape({ key: 'Process', code: 'KeyR', isComposing: true }, true)).toBe('ignore')
     expect(searchEscape({ key: 'Backspace', code: 'Backspace', isComposing: true }, true)).toBe('ignore')
+    expect(searchEscape({ key: 'Enter', code: 'Enter', isComposing: false }, true, 10)).toBe('ignore')
+  })
+})
+
+// v12.2 A: the results follow the view of the settings, as a folder does.
+describe('the results as tiles (v12.2 A)', () => {
+  it('the large-icon view draws tiles, in a folder and in the results alike; the list view draws rows', () => {
+    expect(drawsTiles('icons')).toBe(true)
+    expect(drawsTiles('list')).toBe(false)
+  })
+  it('thumbnails are asked for in a folder (both views) and for result tiles, never for the rows of the results list', () => {
+    expect(wantsThumbs({ searching: false, tiles: false })).toBe(true)
+    expect(wantsThumbs({ searching: false, tiles: true })).toBe(true)
+    expect(wantsThumbs({ searching: true, tiles: true })).toBe(true)
+    expect(wantsThumbs({ searching: true, tiles: false })).toBe(false)
+  })
+  it('the tooltip of a result tile is the name and, on the next line, the folder it is in', () => {
+    const file: SearchHit = { ...entry('x.jpg', false, 'A/B'), folder: 'A/B' }
+    const dir: SearchHit = { ...entry('Holiday', true, 'A'), folder: 'A' }
+    expect(resultTileTitle(file)).toBe('x.jpg\n들어 있는 폴더: A/B')
+    expect(resultTileTitle(dir)).toBe('Holiday\n들어 있는 폴더: A')
+  })
+  it('names the top of the vault', () => {
+    const top: SearchHit = { ...entry('top.png', false, ''), folder: '' }
+    expect(resultTileTitle(top)).toBe('top.png\n들어 있는 폴더: 보관함 맨 위')
   })
 })
 

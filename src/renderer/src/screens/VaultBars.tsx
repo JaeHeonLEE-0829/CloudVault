@@ -111,25 +111,61 @@ export function Crumbs({ path, onGo }: { path: string; onGo: (path: string) => v
 
 /** The search box at the right end of the path row. */
 export function SearchField(p: { query: string; searching: boolean; onType: (text: string) => void; onLeave: () => void }) {
+  const input = useRef<HTMLInputElement>(null)
+  // The composition of the IME as the box itself saw it: under way, and when the last one ended (event time).
+  const ime = useRef<{ composing: boolean; endedAt: number | null }>({ composing: false, endedAt: null })
   return (
     <label className="search-field">
       <Icon name="search" />
+      {/* Not type="search": that box empties itself on Esc (whatever the IME is doing), and what Esc does here is
+          the app's rule alone. The role keeps what it is to a screen reader; the ✕ below stands in for its own. */}
       <input
-        type="search"
+        ref={input}
+        role="searchbox"
         className="search-box"
         placeholder={SEARCH_PLACEHOLDER}
         aria-label={SEARCH_PLACEHOLDER}
         value={p.query}
         onChange={(e) => p.onType(e.target.value)}
+        onCompositionStart={() => {
+          ime.current.composing = true
+        }}
+        onCompositionEnd={(e) => {
+          ime.current = { composing: false, endedAt: e.nativeEvent.timeStamp }
+        }}
+        onBlur={() => {
+          ime.current.composing = false
+        }}
         onKeyDown={(e) => {
-          // Esc leaves the search; while the IME composes a syllable the key is the IME's, and the box's own Esc
-          // (which would empty it) is stopped too.
-          const what = searchEscape({ key: e.key, code: e.code, isComposing: e.nativeEvent.isComposing }, p.searching)
+          // Esc leaves the search. While the IME composes a syllable the key is the IME's and is not touched; the Esc
+          // some IMEs pass on right after ending the syllable is the same press, and must not close the search.
+          const { composing, endedAt } = ime.current
+          const what = searchEscape(
+            { key: e.key, code: e.code, isComposing: e.nativeEvent.isComposing || composing },
+            p.searching,
+            endedAt === null ? null : e.nativeEvent.timeStamp - endedAt
+          )
           if (what === 'ignore') return
           e.preventDefault()
           if (what === 'leave') p.onLeave()
         }}
       />
+      {p.query !== '' && (
+        // For the mouse only, like the ✕ a search box has by itself: no stop for Tab, no name of its own.
+        <button
+          type="button"
+          className="search-clear"
+          tabIndex={-1}
+          aria-hidden="true"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => {
+            p.onType('')
+            input.current?.focus()
+          }}
+        >
+          <Icon name="close" size={12} />
+        </button>
+      )}
     </label>
   )
 }

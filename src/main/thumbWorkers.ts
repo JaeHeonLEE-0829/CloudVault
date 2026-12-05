@@ -1,9 +1,10 @@
-// Two hidden worker windows (one per slot) that make Windows thumbnails: createThumbnailFromPath blocks its thread, so
-// it runs in their renderers only (preload worker mode). A window is made when its slot first needs it and closed after
-// idleMs without work. A crashed or given-up worker is replaced; a late answer from a dead one is never used.
+// The hidden worker windows (one per slot, THUMB_CONCURRENCY of them) that make Windows thumbnails:
+// createThumbnailFromPath blocks its thread, so it runs in their renderers only (preload worker mode). A window is made
+// when its slot first needs it and closed after idleMs without work. A crashed or given-up worker is replaced; a late
+// answer from a dead one is never used.
 import { BrowserWindow, ipcMain } from 'electron'
 import { THUMB_MADE, THUMB_MAKE, THUMB_WORKER_ARG, type ThumbDone, type ThumbJob } from '../shared/thumbContract'
-import type { ThumbMaker } from './vault/thumbnails'
+import { THUMB_CONCURRENCY, type ThumbMaker } from './vault/thumbnails'
 
 export const THUMB_IDLE_MS = 60_000
 const PAGE = 'data:text/html,<!doctype html><title>thumbs</title>'
@@ -19,7 +20,13 @@ type Slot = {
 
 export function createThumbWorkers(o: { preload: string; idleMs?: number }): ThumbMaker & { closeAll(): void } {
   const idleMs = o.idleMs ?? THUMB_IDLE_MS
-  const slots: Slot[] = [0, 1].map(() => ({ win: null, ready: null, pending: new Map(), idle: null }))
+  // One window for each thumbnail the scheduler makes at a time: with fewer, its later slots would have no worker.
+  const slots: Slot[] = Array.from({ length: THUMB_CONCURRENCY }, () => ({
+    win: null,
+    ready: null,
+    pending: new Map(),
+    idle: null
+  }))
   let nextId = 1
 
   const clearIdle = (s: Slot): void => {

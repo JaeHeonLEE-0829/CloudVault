@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import type { BackupState, SetupStatus, SubscriptionState, TransferState } from '../../../shared/types'
+import type { BackupState, SetupStatus, SubscriptionState, ThumbUsage, TransferState } from '../../../shared/types'
 import { call } from '../api'
 import { SubscriptionCard } from '../subscription'
 import { setUiPrefs, useUiPrefs } from '../uiPrefs'
@@ -17,12 +17,15 @@ import {
   PREVIEW_CHOICES,
   SETTINGS_LEAD,
   THEME_CHOICES,
+  THUMB_CLEAR_BUTTON,
+  THUMB_HELP,
   UNDO_TIME_CHOICES,
   VIEW_CHOICES,
   ZOOM_HELP,
   ZOOM_TEXT_CHOICES,
   downloadLine,
   limitHelp,
+  thumbLine,
   type DownloadMode
 } from './settingsView'
 import { limitText, parseLimit } from './transferView'
@@ -115,6 +118,7 @@ export default function SettingsScreen({ transfers, active, status, subscription
           />
         </Row>
         {hasVault && <IndexRow />}
+        {hasVault && <ThumbRow active={active} />}
       </section>
 
       <section className="card">
@@ -167,6 +171,48 @@ function IndexRow() {
         </Button>
       </Row>
       <ErrorText>{rebuild.error}</ErrorText>
+    </>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// 썸네일
+// ---------------------------------------------------------------------------
+
+/** The thumbnails kept on this PC. Counted each time the screen comes on display: browsing the vault adds to them. */
+function ThumbRow({ active }: { active: boolean }) {
+  const [usage, setUsage] = useState<ThumbUsage | null>(null)
+  const clear = useAction(async () => {
+    try {
+      setUsage(await call('thumbs:clear'))
+    } catch (e) {
+      // Some could not be removed: the line shows what is left, the error says why.
+      setUsage(await call('thumbs:usage').catch(() => null))
+      throw e
+    }
+  })
+  useEffect(() => {
+    if (!active) return
+    let stale = false
+    call('thumbs:usage').then(
+      (u) => {
+        if (!stale) setUsage(u)
+      },
+      () => undefined
+    )
+    return () => {
+      stale = true
+    }
+  }, [active])
+  return (
+    <>
+      <Row label="썸네일" help={THUMB_HELP}>
+        <span className="set-path">{thumbLine(usage)}</span>
+        <Button small busy={clear.busy} disabled={usage === null} onClick={() => void clear.run()}>
+          {THUMB_CLEAR_BUTTON}
+        </Button>
+      </Row>
+      <ErrorText>{clear.error}</ErrorText>
     </>
   )
 }

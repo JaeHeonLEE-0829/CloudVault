@@ -9,8 +9,10 @@ import {
   thumbPx,
   tileCssOk,
   type ThumbDeps,
+  type ThumbDisk,
   type ThumbMaker
 } from '../src/main/vault/thumbnails'
+import type { ThumbStoreKey } from '../src/main/vault/thumbStore'
 import type { ThumbItem, ThumbResult } from '../src/shared/types'
 
 type Call = { slot: number; xPath: string; px: number; resolve: (v: string | null) => void; reject: (e: Error) => void }
@@ -34,9 +36,31 @@ function setup(over: Partial<ThumbDeps> = {}) {
     xPath: (p) => (p.includes(':') ? null : `X:\\${p.replace(/\//g, '\\')}`),
     usable: () => state.usable,
     onMade: (r) => made.push(r),
+    // The scheduling rules below are told with two workers (v12.2 B made the app's own number four; see 'four at a time').
+    concurrency: 2,
     ...over
   })
   return { svc, calls, resets, made, state }
+}
+
+const keyText = (k: ThumbStoreKey): string => JSON.stringify([k.path, k.size, k.modTime, k.kind, k.px])
+
+/** A service with a disk store: `stored` is what the disk holds, `gets` and `puts` every call made to it. */
+function diskSetup(over: Partial<ThumbDeps> = {}) {
+  const stored = new Map<string, string>()
+  const gets: ThumbStoreKey[] = []
+  const puts: [ThumbStoreKey, string][] = []
+  const disk: ThumbDisk = {
+    get: async (k) => {
+      gets.push(k)
+      return stored.get(keyText(k)) ?? null
+    },
+    put: (k, url) => {
+      puts.push([k, url])
+      stored.set(keyText(k), url)
+    }
+  }
+  return { ...setup({ disk, ...over }), stored, gets, puts }
 }
 
 const item = (path: string, size = 10, modTime = 't1'): ThumbItem => ({ path, size, modTime })
@@ -63,7 +87,7 @@ describe('thumbPx', () => {
     expect(thumbPx('large', 1, 384)).toBe(384)
   })
   it('has the specified constants', () => {
-    expect(THUMB_CONCURRENCY).toBe(2)
+    expect(THUMB_CONCURRENCY).toBe(4)
     expect(THUMB_GIVE_UP_MS).toBe(15_000)
     expect(THUMB_CACHE).toEqual({ small: 4000, large: 100, tile: 600 })
   })
@@ -485,5 +509,182 @@ describe('tile and preview sizes', () => {
     for (const bad of [100, 0, 32, '128', undefined, NaN]) expect(tileCssOk(bad)).toBe(false)
     for (const ok of [256, 384]) expect(previewCssOk(ok)).toBe(true)
     for (const bad of [128, 512, '256', undefined]) expect(previewCssOk(bad)).toBe(false)
+  })
+})
+
+describe('v12.2 B: four at a time', () => {
+  it('the app makes four thumbnails at a time, one on each worker', async () => {
+    const { svc, calls } = setup({ concurrency: undefined })
+    svc.want('f', 1, [1, 2, 3, 4, 5, 6].map((n) => item(`f/${n}.jpg`)))
+    expect(calls.map((c) => c.xPath)).toEqual(['X:\\f\\1.jpg', 'X:\\f\\2.jpg', 'X:\\f\\3.jpg', 'X:\\f\\4.jpg'])
+    expect(calls.map((c) => c.slot)).toEqual([0, 1, 2, 3])
+    calls[2].resolve('data:3')
+    await flush()
+    expect(calls).toHaveLength(5)
+    expect([calls[4].xPath, calls[4].slot]).toEqual(['X:\\f\\5.jpg', 2])
+  })
+})
+
+describe('v12.2 B: the thumbnails kept on disk', () => {
+  const tileKey = (path: string): ThumbStoreKey => ({ path, size: 10, modTime: 't1', kind: 'tile', px: 128 })
+
+  it('a thumbnail on the disk is answered at once and Windows is not asked: X: is not read', async () => {
+    const { svc, calls, stored, made } = diskSetup()
+    stored.set(keyText(tileKey('f/a.jpg')), 'data:disk-a')
+    const answered = await svc.wantStored('f', 1, [item('f/a.jpg'), item('f/b.jpg')], 128)
+    expect(answered).toEqual([{ path: 'f/a.jpg', size: 10, modTime: 't1', folder: 'f', url: 'data:disk-a', css: 128 }])
+    // Only the one the disk does not hold is made.
+    expect(calls.map((c) => c.xPath)).toEqual(['X:\\f\\b.jpg'])
+    expect(made).toEqual([])
+  })
+
+  it('the disk is asked before Windows, and memory before the disk', async () => {
+    const { svc, calls, stored, gets } = diskSetup()
+    stored.set(keyText(tileKey('f/a.jpg')), 'data:disk-a')
+    await svc.wantStored('f', 1, [item('f/a.jpg')], 128)
+    expect(gets).toEqual([tileKey('f/a.jpg')])
+    // Now in memory: the disk is not read again for it.
+    expect((await svc.wantStored('f', 1, [item('f/a.jpg')], 128)).map((r) => r.url)).toEqual(['data:disk-a'])
+    expect(gets).toHaveLength(1)
+    expect(calls).toEqual([])
+  })
+
+  it('a made thumbnail is put on the disk under its file, size class and pixel size; the next start of the app finds it', async () => {
+    const { svc, calls, puts, stored, made } = diskSetup()
+    await svc.wantStored('f', 2, [item('f/a.jpg')], 128)
+    await svc.wantStored('f', 2, [item('f/a.jpg'), item('f/b.jpg')])
+    expect(puts).toEqual([])
+    calls[0].resolve('data:tile-a')
+    calls[1].resolve('data:small-a')
+    await flush()
+    expect(puts).toEqual([
+      [{ path: 'f/a.jpg', size: 10, modTime: 't1', kind: 'tile', px: 256 }, 'data:tile-a'],
+      [{ path: 'f/a.jpg', size: 10, modTime: 't1', kind: 'small', px: 64 }, 'data:small-a']
+    ])
+    // Shown as before (the small one is of the list on display).
+    expect(made.map((r) => r.url)).toContain('data:small-a')
+    // Another service on the same disk (the app started again): nothing is made.
+    const next = diskSetup()
+    for (const [k, v] of stored) next.stored.set(k, v)
+    expect((await next.svc.wantStored('f', 2, [item('f/a.jpg')], 128)).map((r) => r.url)).toEqual(['data:tile-a'])
+    expect(next.calls).toEqual([])
+  })
+
+  it('a changed file (another size or modified time), another tile size or another scale is not the stored one', async () => {
+    const { svc, calls, stored } = diskSetup()
+    stored.set(keyText(tileKey('f/a.jpg')), 'data:disk-a')
+    expect(await svc.wantStored('f', 1, [item('f/a.jpg', 11)], 128)).toEqual([])
+    expect(await svc.wantStored('f', 1, [item('f/a.jpg', 10, 't2')], 128)).toEqual([])
+    expect(await svc.wantStored('f', 1, [item('f/a.jpg')], 192)).toEqual([])
+    expect(await svc.wantStored('f', 2, [item('f/a.jpg')], 128)).toEqual([])
+    expect(await svc.wantStored('f', 1, [item('f/a.jpg')])).toEqual([])
+    expect(calls.length).toBeGreaterThan(0)
+  })
+
+  it('"none", a dead worker and an answer that came while X: was away are not put on the disk', async () => {
+    const { svc, calls, puts, state } = diskSetup()
+    await svc.wantStored('f', 1, [item('f/none.mp4'), item('f/dead.jpg')])
+    calls[0].resolve(null)
+    calls[1].reject(new Error('worker died'))
+    await flush()
+    await svc.wantStored('f', 1, [item('f/away.jpg')])
+    state.usable = false
+    calls[2].resolve('data:away')
+    await flush()
+    expect(puts).toEqual([])
+  })
+
+  it('a disk that can not be read is as if it held nothing: the thumbnail is made', async () => {
+    const { svc, calls, made } = diskSetup({
+      disk: { get: () => Promise.reject(new Error('EIO')), put: () => { throw new Error('ENOSPC') } }
+    })
+    expect(await svc.wantStored('f', 1, [item('f/a.jpg')])).toEqual([])
+    expect(calls).toHaveLength(1)
+    // And a disk that can not be written does not stop the thumbnail from showing.
+    calls[0].resolve('data:a')
+    await flush()
+    expect(made.map((r) => r.url)).toEqual(['data:a'])
+    expect(svc.want('f', 1, [item('f/a.jpg')])[0].url).toBe('data:a')
+  })
+
+  it('what has no thumbnail anyway, and everything while X: is away, never reaches the disk', async () => {
+    const { svc, gets, state } = diskSetup()
+    expect((await svc.wantStored('f', 1, [item('f/a.txt'), item('f/b:c.jpg')])).map((r) => r.url)).toEqual([null, null])
+    state.usable = false
+    expect(await svc.wantStored('f', 1, [item('f/a.jpg')])).toEqual([])
+    expect(gets).toEqual([])
+  })
+
+  it('an older want whose look at the disk ends after a newer one does not bring its rows back', async () => {
+    const waiting: Array<() => void> = []
+    const { svc, calls } = diskSetup({
+      disk: {
+        // Every look at the disk ends when the test lets it.
+        get: () => new Promise<string | null>((resolve) => waiting.push(() => resolve(null))),
+        put: () => undefined
+      }
+    })
+    const older = svc.wantStored('f', 1, [1, 2, 3].map((n) => item(`f/${n}.jpg`)))
+    const newer = svc.wantStored('f', 1, [7, 8, 9].map((n) => item(`f/${n}.jpg`)))
+    // The newer want's looks end first, then the older one's.
+    for (const done of waiting.splice(3)) done()
+    await newer
+    for (const done of waiting.splice(0)) done()
+    await older
+    expect(calls.map((c) => c.xPath)).toEqual(['X:\\f\\7.jpg', 'X:\\f\\8.jpg'])
+    calls[0].resolve('data:7')
+    await flush()
+    // The rows scrolled away from are not made: the next is the newer want's third.
+    expect(calls[2].xPath).toBe('X:\\f\\9.jpg')
+  })
+
+  it('an empty want (the rows in view need nothing) drops the waiting rows, also of a want still looking at the disk', async () => {
+    const waiting: Array<() => void> = []
+    const { svc, calls } = diskSetup({
+      disk: { get: () => new Promise<string | null>((resolve) => waiting.push(() => resolve(null))), put: () => undefined }
+    })
+    const older = svc.wantStored('f', 1, [item('f/1.jpg')])
+    expect(await svc.wantStored('f', 1, [])).toEqual([])
+    for (const done of waiting.splice(0)) done()
+    await older
+    expect(calls).toEqual([])
+  })
+
+  it('the hover preview comes from the disk too, and a made one is put there', async () => {
+    const { svc, calls, stored, puts } = diskSetup()
+    stored.set(keyText({ path: 'f/a.jpg', size: 10, modTime: 't1', kind: 'large', px: 256 }), 'data:disk-large')
+    await expect(svc.large('f', 1, item('f/a.jpg'))).resolves.toBe('data:disk-large')
+    expect(calls).toEqual([])
+    const made = svc.large('f', 1, item('f/b.jpg'), 384)
+    await flush()
+    expect(calls.map((c) => [c.xPath, c.px])).toEqual([['X:\\f\\b.jpg', 384]])
+    calls[0].resolve('data:made-large')
+    await expect(made).resolves.toBe('data:made-large')
+    expect(puts).toEqual([[{ path: 'f/b.jpg', size: 10, modTime: 't1', kind: 'large', px: 384 }, 'data:made-large']])
+  })
+
+  it('a hover that moved on while the disk was read is answered with null, and the newer one is made', async () => {
+    const waiting: Array<() => void> = []
+    const { svc, calls } = diskSetup({
+      disk: { get: () => new Promise<string | null>((resolve) => waiting.push(() => resolve(null))), put: () => undefined }
+    })
+    const a = svc.large('f', 1, item('f/a.jpg'))
+    const b = svc.large('f', 1, item('f/b.jpg'))
+    // The newer look ends first.
+    waiting[1]()
+    await flush()
+    waiting[0]()
+    await expect(a).resolves.toBeNull()
+    expect(calls.map((c) => c.xPath)).toEqual(['X:\\f\\b.jpg'])
+    calls[0].resolve('data:b')
+    await expect(b).resolves.toBe('data:b')
+  })
+
+  it('without a disk store wantStored is want', async () => {
+    const { svc, calls } = setup()
+    expect(await svc.wantStored('f', 1, [item('f/a.jpg'), item('f/n.txt')])).toEqual([
+      { path: 'f/n.txt', size: 10, modTime: 't1', folder: 'f', url: null, css: 32 }
+    ])
+    expect(calls).toHaveLength(1)
   })
 })

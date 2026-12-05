@@ -1,5 +1,7 @@
 // What the settings screen offers: the choices of each row (value <-> text) and the few texts around them.
 // Pure, so it can be tested without a window; SettingsScreen.tsx draws it.
+import { formatBytes } from '../../../shared/formatBytes'
+import type { ThumbUsage } from '../../../shared/types'
 import type { IconSize, ListFont, PreviewSize, ThemeChoice, ViewMode } from '../../../shared/uiPrefs'
 
 export type ChoiceItem<T> = { value: T; label: string }
@@ -55,6 +57,16 @@ export const DOWNLOAD_CHOICES: readonly ChoiceItem<DownloadMode>[] = [
 
 /** `letter`: the vault's drive as the user knows it ('X:'). */
 export const limitHelp = (letter: string): string => `비워 두면 그 방향은 제한하지 않습니다. ${letter} 복사·이전·검증에도 적용됩니다.`
+
+export const THUMB_HELP =
+  '한 번 본 그림의 작은 미리보기를 이 PC 에 저장해 다음에는 바로 보여 줍니다. 암호화되지 않은 채로 저장됩니다.'
+export const THUMB_CLEAR_BUTTON = '썸네일 비우기'
+
+/** The line beside [썸네일 비우기]: how many thumbnails are kept on this PC. `null`: not counted yet. */
+export function thumbLine(usage: ThumbUsage | null): string {
+  if (!usage) return ''
+  return usage.count > 0 ? `썸네일 보관 ${usage.count}개 · ${formatBytes(usage.bytes)}` : '썸네일 보관 0개'
+}
 
 /** The folder line under 받을 곳. */
 export function downloadLine(dir: string | null): string {

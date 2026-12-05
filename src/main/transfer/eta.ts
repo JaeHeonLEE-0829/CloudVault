@@ -4,6 +4,10 @@
 // most every 30 seconds while more than 2 minutes are left, and every 5 seconds once the shown or the new value is
 // within 2 minutes. rclone's own eta only knows the copy that runs now (one item of the batch) and divides by a
 // 16-second average, so it fell toward 0 at the end of every item and jumped.
+//
+// What is counted is the caller's: bytes for a download, and for an upload to the vault "work" (counting.ts): the bytes
+// plus, for every file, the share of bytes that Google Drive's fixed time per new file comes to. By its bytes alone a
+// folder of small pictures showed 5 minutes with 19 left.
 
 /** The rate is read over this much of the latest sending. */
 export const ETA_WINDOW_MS = 120_000
@@ -32,8 +36,8 @@ export function newEta(): EtaState {
 }
 
 /**
- * Records the batch's done bytes at `now` (ms of a monotonic clock) and returns the time left to show, in seconds,
- * or null while it is not known.
+ * Records the batch's done bytes (or work, see above) at `now` (ms of a monotonic clock) and returns the time left to
+ * show, in seconds, or null while it is not known.
  */
 export function nextEta(state: EtaState, now: number, doneBytes: number, plannedBytes: number): number | null {
   if (state.since === undefined) state.since = now

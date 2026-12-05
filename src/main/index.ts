@@ -56,6 +56,7 @@ import { UploadRequests, type UploadRequest } from './upload/requests'
 import { listFailed, mkdirFailed, withoutIds } from './upload/pickerErrors'
 import { XDriveWatcher } from './vault/xdrive'
 import { ThumbnailService, previewCssOk, tileCssOk } from './vault/thumbnails'
+import { ThumbStore } from './vault/thumbStore'
 import { createThumbWorkers } from './thumbWorkers'
 import { xPathOf } from '../shared/vaultNames'
 import {
@@ -160,9 +161,10 @@ let backup: LocalBackup
 let quitting = false
 let blockerId: number | undefined
 let xdrive: XDriveWatcher
-/** Windows thumbnails of the vault screen: made in two hidden worker windows. */
+/** Windows thumbnails of the vault screen: made in hidden worker windows, and kept in the thumbs folder (thumbStore). */
 let thumbWorkers: ReturnType<typeof createThumbWorkers> | undefined
 let thumbs: ThumbnailService | undefined
+let thumbStore: ThumbStore | undefined
 /** What the app deleted from the vault lately, and the folder restore that was cut short (deleted.json). */
 let deletedLog: DeletedLog
 /** Restores one thing at a time out of the Google Drive trash. */
@@ -1600,13 +1602,16 @@ function registerIpc(): void {
     }
     // A tile size outside the allowed set is refused like a bad item.
     if (a.tile !== undefined && !tileCssOk(a.tile)) return []
-    return thumbs.want(a.folder, a.scale, items, a.tile)
+    // The thumbs folder is looked at before Windows is asked: what it holds is shown without reading X:.
+    return thumbs.wantStored(a.folder, a.scale, items, a.tile)
   })
   handle('vault:largeThumbnail', (a) => {
     if (!thumbs || !isVaultPath(a?.folder) || !thumbItemOk(a.item)) return null
     if (a.css !== undefined && !previewCssOk(a.css)) return null
     return thumbs.large(a.folder, a.scale, { path: a.item.path, size: a.item.size, modTime: a.item.modTime }, a.css)
   })
+  handle('thumbs:usage', async () => (await thumbStore?.stats()) ?? { count: 0, bytes: 0 })
+  handle('thumbs:clear', async () => (await thumbStore?.clear()) ?? { count: 0, bytes: 0 })
   handle('vault:menu', (a) => {
     const items = a?.items
     const ok =
@@ -2274,11 +2279,15 @@ async function boot(): Promise<void> {
     }
   })
   thumbWorkers = createThumbWorkers({ preload: path.join(__dirname, '../preload/index.js') })
+  // Counted and pruned once now, in the background: the first thumbnails wait for neither.
+  thumbStore = new ThumbStore(path.join(userData(), 'thumbs'))
+  void thumbStore.start()
   thumbs = new ThumbnailService({
     maker: thumbWorkers,
     xPath: (p) => xPathOf(settings.mountPoint, p),
     usable: () => xdrive.state.mounted,
-    onMade: (r) => send('vault:thumbnail', r)
+    onMade: (r) => send('vault:thumbnail', r),
+    disk: thumbStore
   })
   pendingDeletes.on('update', (e) => send('vault:deletes', e))
   // Made here, before any channel is registered or any window opens: no call can come before them.

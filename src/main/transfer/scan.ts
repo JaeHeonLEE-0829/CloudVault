@@ -60,6 +60,22 @@ export type ContentChecker = (
   shouldStop?: () => boolean
 ) => Promise<Set<string>>
 
+/**
+ * What a content comparison found for one pair, with the four values of the two files it compared: a later scan of
+ * the same batch uses it only for a pair that still has exactly these (the sizes, and the times as rclone gave them,
+ * letter for letter). Anything else is compared again.
+ */
+export type Verdict = { localSize: number; localModTime: string; vaultSize: number; vaultModTime: string; same: boolean }
+
+/**
+ * The verdicts of a batch's latest scan, by pair (verdictKey). The queue keeps one per batch in memory (timing.ts):
+ * never saved, and dropped when the batch ends.
+ */
+export type Verdicts = Map<string, Verdict>
+
+/** A pair's place in Verdicts: the sending path and the receiving path it is compared with (both relative to the batch). */
+const verdictKey = (sendingRel: string, receivingRel: string): string => JSON.stringify([sendingRel, receivingRel])
+
 export { pairKey } from './names'
 
 /** An entry of operations/list and operations/stat. */
@@ -206,6 +222,11 @@ function emptyFolders(picked: string, entries: RcItem[]): string[] {
  * `folderFs` names a vault folder (the upload's receiving folder, the download's sending folders): the app gives each
  * batch strings rclone has not seen before, so that a folder deleted and made again since is found as it is now.
  * `shouldStop` is looked at before each group and goes to the content check: once it holds, the scan rejects.
+ *
+ * `verdicts`: what the batch's earlier scans found by comparing content (v12.2 C). Everything is still listed and
+ * stat-ed afresh; only a pair whose two sizes and two times are exactly those of its verdict is not compared again,
+ * and `onChecking` counts only the pairs that are. The scan leaves in it the verdicts of the pairs it judged by
+ * content, old and new: what was changed, sent or removed meanwhile is forgotten.
  */
 export async function scanBatch(
   rc: RcCaller,
@@ -214,7 +235,8 @@ export async function scanBatch(
   check: ContentChecker,
   onChecking?: (done: number, total: number) => void,
   folderFs: (path: string) => string = (p) => joinFs(vaultRemote, p),
-  shouldStop?: () => boolean
+  shouldStop?: () => boolean,
+  verdicts?: Verdicts
 ): Promise<ScanResult> {
   const up = batch.direction === 'up'
   const dstFs = up ? folderFs(trimSlashes(batch.target)) : batch.target
@@ -308,8 +330,10 @@ export async function scanBatch(
   /** A file that pairs goes exactly where its counterpart is; a new one into its folders' receiving spelling. */
   const receivingPath = (f: ScanFile): string =>
     peerOf(f.rel)?.rel ?? joinRel(spellFolder(parentOf(f.rel)), baseOf(f.rel))
+  /** A pair to judge by its content: `key` and `values` are its place in the verdicts and what a verdict must match. */
+  type Pending = { rel: string; pair: ContentPair; key: string; values: Omit<Verdict, 'same'> }
   const toCheck = scanned.map(({ group }) => {
-    const pending: { rel: string; pair: ContentPair }[] = []
+    const pending: Pending[] = []
     for (const f of group.files) {
       result.totalFiles++
       result.totalBytes += f.size
@@ -324,7 +348,15 @@ export async function scanBatch(
       else if (peer.size !== f.size) result.conflicts.push(f.rel)
       else if (Math.abs(Date.parse(peer.modTime) - Date.parse(f.modTime)) <= SAME_TIME_MS) result.identical.push(f.rel)
       // `f` is the sending side's file in both directions.
-      else pending.push({ rel: f.rel, pair: { local: up ? f.rel : peer.rel, vault: up ? peer.rel : f.rel, size: f.size } })
+      else {
+        const [local, vault] = up ? [f, peer] : [peer, f]
+        pending.push({
+          rel: f.rel,
+          pair: { local: local.rel, vault: vault.rel, size: f.size },
+          key: verdictKey(f.rel, peer.rel),
+          values: { localSize: local.size, localModTime: local.modTime, vaultSize: vault.size, vaultModTime: vault.modTime }
+        })
+      }
     }
     return pending
   })
@@ -341,22 +373,50 @@ export async function scanBatch(
     })
   }
 
-  // Same size, other time: compare the content, one checker call per group.
-  const total = toCheck.reduce((n, pending) => n + pending.length, 0)
+  // Same size, other time: the content decides. A pair an earlier scan of the batch compared, and whose two sizes and
+  // two times are still exactly those, keeps that verdict; the others are compared, one checker call per group.
+  // A scan that has to stop judges nothing: its batch may already be scanned again, with the same verdicts.
+  if (shouldStop?.()) throw new Error(STOPPED)
+  // A pair no longer judged by its content (changed in size, sent, gone) loses its verdict first: should it come back
+  // with its old sizes and times, nothing says it is the file that was compared.
+  if (verdicts) {
+    const judged = new Set(toCheck.flatMap((pending) => pending.map((p) => p.key)))
+    for (const key of [...verdicts.keys()]) if (!judged.has(key)) verdicts.delete(key)
+  }
+  const known = (p: Pending): Verdict | undefined => {
+    const v = verdicts?.get(p.key)
+    return v && sameValues(v, p.values) ? v : undefined
+  }
+  const fresh = toCheck.map((pending) => pending.filter((p) => !known(p)))
+  const total = fresh.reduce((n, pending) => n + pending.length, 0)
   if (total) onChecking?.(0, total)
   let base = 0
   for (const [i, pending] of toCheck.entries()) {
     if (!pending.length) continue
+    for (const p of pending) {
+      const v = known(p)
+      if (v) (v.same ? result.identical : result.conflicts).push(p.rel)
+    }
+    const compare = fresh[i]
+    if (!compare.length) continue
     const g = scanned[i].group
     const [localRoot, vaultRoot] = up ? [g.srcFs, g.dstFs] : [g.dstFs, g.srcFs]
     const offset = base
-    const pairs = pending.map((p) => p.pair)
+    const pairs = compare.map((p) => p.pair)
     const same = await check(localRoot, vaultRoot, pairs, (done) => onChecking?.(offset + done, total), shouldStop)
-    for (const p of pending) (same.has(p.pair.local) ? result.identical : result.conflicts).push(p.rel)
-    base += pending.length
+    for (const p of compare) {
+      const isSame = same.has(p.pair.local)
+      ;(isSame ? result.identical : result.conflicts).push(p.rel)
+      // Kept as soon as its group is compared: a scan cut short in a later group does not lose it.
+      verdicts?.set(p.key, { ...p.values, same: isSame })
+    }
+    base += compare.length
   }
   return result
 }
+
+const sameValues = (a: Omit<Verdict, 'same'>, b: Omit<Verdict, 'same'>): boolean =>
+  a.localSize === b.localSize && a.localModTime === b.localModTime && a.vaultSize === b.vaultSize && a.vaultModTime === b.vaultModTime
 
 /** Last line of rclone's output without its timestamp. */
 function lastLine(output: string | undefined): string {

@@ -14,7 +14,8 @@ import {
   scanBatch,
   type ContentChecker,
   type ContentPair,
-  type ScanFile
+  type ScanFile,
+  type Verdicts
 } from '../src/main/transfer/scan'
 import type { TransferBatch, TransferDirection } from '../src/shared/types'
 import { FIXED, OLD, openVault, put, settings, type VaultFixture } from './transfer-fixture'
@@ -630,6 +631,155 @@ describe('pre-transfer scan', () => {
     // Without it, the plain strings as before.
     const plain = await scanBatch(daemon.rc, 'gcrypt', batch('down', ['t15dl/docs'], out), noCheck)
     expect(plain.groups.map((g) => [g.srcFs, g.dstFs])).toEqual([['gcrypt:t15dl', out]])
+  }, 60000)
+})
+
+describe('v12.2 C: a second scan of a batch reuses its content verdicts', () => {
+  const OTHER = new Date('2022-03-04T05:06:07Z')
+
+  /** The pairs each call of the checker was asked about, as sorted PC-side names. */
+  const askedNames = (asked: ContentPair[][]): string[][] => asked.map((pairs) => pairs.map((p) => p.local).sort())
+
+  /**
+   * A folder `name` with two files whose vault twins have the same size and another time (one with the same content,
+   * one with other content), a new file and a file that is the same by its time.
+   */
+  async function conflictFolder(name: string): Promise<string[]> {
+    const dir = path.join(tmp, name)
+    const sources = [
+      put(path.join(dir, 'same.txt'), 'twin content', OLD),
+      put(path.join(dir, 'edited.txt'), 'final draft!', OLD),
+      put(path.join(dir, 'fresh.txt'), 'fresh'),
+      put(path.join(dir, 'kept.txt'), 'kept', FIXED)
+    ]
+    await inVault(`${name}/same.txt`, 'twin content', FIXED)
+    await inVault(`${name}/edited.txt`, 'first draft!', FIXED)
+    await inVault(`${name}/kept.txt`, 'kept', FIXED)
+    return sources
+  }
+
+  it('nothing changed: the listing and the stats are read again, the content is not compared again, and no progress is counted', async () => {
+    const sources = await conflictFolder('c1')
+    const verdicts: Verdicts = new Map()
+    const { checker, asked } = recordingChecker()
+    const seen: [number, number][] = []
+    const first = await scanBatch(daemon.rc, 'gcrypt', batch('up', sources, 'c1'), checker, (d, t) => seen.push([d, t]), undefined, undefined, verdicts)
+    expect(askedNames(asked)).toEqual([['edited.txt', 'same.txt']])
+    expect(seen.at(-1)).toEqual([2, 2])
+    expect([first.identical.sort(), first.conflicts, first.newFiles]).toEqual([['kept.txt', 'same.txt'], ['edited.txt'], ['fresh.txt']])
+
+    // The second scan (after the answer to the conflict question) lists and stats afresh...
+    const calls: string[] = []
+    const rc = ((p: string, params?: Record<string, unknown>) => {
+      calls.push(p)
+      return daemon.rc(p, params)
+    }) as RcCaller
+    const seenAgain: [number, number][] = []
+    const second = await scanBatch(rc, 'gcrypt', batch('up', sources, 'c1'), noCheck, (d, t) => seenAgain.push([d, t]), undefined, undefined, verdicts)
+    expect(calls.filter((p) => p === 'operations/list')).toHaveLength(1)
+    // ...the receiving folder and each of the four picked files...
+    expect(calls.filter((p) => p === 'operations/stat')).toHaveLength(5)
+    // ...and gives the same answer, the conflict included, without a comparison (noCheck throws when called).
+    expect([second.identical.sort(), second.conflicts, second.newFiles]).toEqual([['kept.txt', 'same.txt'], ['edited.txt'], ['fresh.txt']])
+    expect(seenAgain).toEqual([])
+  }, 60000)
+
+  it('a PC file with another modified time is compared again, alone, and the progress counts only it', async () => {
+    const sources = await conflictFolder('c2')
+    const verdicts: Verdicts = new Map()
+    const { checker, asked } = recordingChecker()
+    await scanBatch(daemon.rc, 'gcrypt', batch('up', sources, 'c2'), checker, undefined, undefined, undefined, verdicts)
+    // The content changes too, but keeps its length: only the time shows it.
+    put(sources[0], 'TWIN CONTENT', OTHER)
+    const seen: [number, number][] = []
+    const r = await scanBatch(daemon.rc, 'gcrypt', batch('up', sources, 'c2'), checker, (d, t) => seen.push([d, t]), undefined, undefined, verdicts)
+    expect(askedNames(asked)).toEqual([['edited.txt', 'same.txt'], ['same.txt']])
+    expect(seen[0]).toEqual([0, 1])
+    expect(seen.at(-1)).toEqual([1, 1])
+    // The old verdict ('the same') is not used: the file now differs.
+    expect([r.identical, r.conflicts.sort()]).toEqual([['kept.txt'], ['edited.txt', 'same.txt']])
+  }, 60000)
+
+  it('a vault file with another modified time is compared again, alone', async () => {
+    const sources = await conflictFolder('c3')
+    const verdicts: Verdicts = new Map()
+    const { checker, asked } = recordingChecker()
+    await scanBatch(daemon.rc, 'gcrypt', batch('up', sources, 'c3'), checker, undefined, undefined, undefined, verdicts)
+    // Someone stores the PC's content in the vault meanwhile, under another time.
+    await inVault('c3/edited.txt', 'final draft!', OTHER)
+    const r = await scanBatch(daemon.rc, 'gcrypt', batch('up', sources, 'c3'), checker, undefined, undefined, undefined, verdicts)
+    expect(askedNames(asked)).toEqual([['edited.txt', 'same.txt'], ['edited.txt']])
+    expect([r.identical.sort(), r.conflicts]).toEqual([['edited.txt', 'kept.txt', 'same.txt'], []])
+  }, 60000)
+
+  it('both sizes changed alike with both times as before: compared again', async () => {
+    const sources = await conflictFolder('c4')
+    const verdicts: Verdicts = new Map()
+    const { checker, asked } = recordingChecker()
+    await scanBatch(daemon.rc, 'gcrypt', batch('up', sources, 'c4'), checker, undefined, undefined, undefined, verdicts)
+    put(sources[0], 'twin content, longer', OLD)
+    await inVault('c4/same.txt', 'TWIN CONTENT, LONGER', FIXED)
+    const r = await scanBatch(daemon.rc, 'gcrypt', batch('up', sources, 'c4'), checker, undefined, undefined, undefined, verdicts)
+    expect(askedNames(asked)).toEqual([['edited.txt', 'same.txt'], ['same.txt']])
+    expect(r.conflicts.sort()).toEqual(['edited.txt', 'same.txt'])
+  }, 60000)
+
+  it('one size changed: a conflict by its size as ever, without a comparison, and its old verdict is forgotten', async () => {
+    const sources = await conflictFolder('c5')
+    const verdicts: Verdicts = new Map()
+    const { checker, asked } = recordingChecker()
+    await scanBatch(daemon.rc, 'gcrypt', batch('up', sources, 'c5'), checker, undefined, undefined, undefined, verdicts)
+    expect(verdicts.size).toBe(2)
+    put(sources[0], 'twin content with more', OLD)
+    const r = await scanBatch(daemon.rc, 'gcrypt', batch('up', sources, 'c5'), noCheck, undefined, undefined, undefined, verdicts)
+    expect(asked).toHaveLength(1)
+    expect(r.conflicts.sort()).toEqual(['edited.txt', 'same.txt'])
+    // Only the pair still judged by its content is remembered.
+    expect(verdicts.size).toBe(1)
+    // Back at its old size and time, with other content: nothing says it is the file that was compared, so it is compared.
+    put(sources[0], 'TWIN CONTENT', OLD)
+    const back = await scanBatch(daemon.rc, 'gcrypt', batch('up', sources, 'c5'), checker, undefined, undefined, undefined, verdicts)
+    expect(askedNames(asked)).toEqual([['edited.txt', 'same.txt'], ['same.txt']])
+    expect(back.conflicts.sort()).toEqual(['edited.txt', 'same.txt'])
+  }, 60000)
+
+  it('a scan without a place for verdicts compares every time, as before', async () => {
+    const sources = await conflictFolder('c6')
+    const { checker, asked } = recordingChecker()
+    await scanBatch(daemon.rc, 'gcrypt', batch('up', sources, 'c6'), checker)
+    await scanBatch(daemon.rc, 'gcrypt', batch('up', sources, 'c6'), checker)
+    expect(askedNames(asked)).toEqual([['edited.txt', 'same.txt'], ['edited.txt', 'same.txt']])
+  }, 60000)
+
+  it('a comparison that fails leaves the verdicts as they were', async () => {
+    const sources = await conflictFolder('c7')
+    const verdicts: Verdicts = new Map()
+    const { checker } = recordingChecker()
+    await scanBatch(daemon.rc, 'gcrypt', batch('up', sources, 'c7'), checker, undefined, undefined, undefined, verdicts)
+    const before = new Map(verdicts)
+    fs.utimesSync(sources[0], OTHER, OTHER)
+    await expect(scanBatch(daemon.rc, 'gcrypt', batch('up', sources, 'c7'), noCheck, undefined, undefined, undefined, verdicts)).rejects.toThrow(
+      'the content check must not run'
+    )
+    expect(verdicts).toEqual(before)
+  }, 60000)
+
+  it('a download reuses its verdicts the same way: the PC file is the receiving side', async () => {
+    const out = path.join(tmp, 'c8-out')
+    await inVault('c8/same.txt', 'twin content', FIXED)
+    await inVault('c8/edited.txt', 'vault draft!', FIXED)
+    put(path.join(out, 'same.txt'), 'twin content', OLD)
+    put(path.join(out, 'edited.txt'), 'local draft!', OLD)
+    const verdicts: Verdicts = new Map()
+    const { checker, asked } = recordingChecker()
+    const first = await scanBatch(daemon.rc, 'gcrypt', batch('down', ['c8/same.txt', 'c8/edited.txt'], out), checker, undefined, undefined, undefined, verdicts)
+    expect([first.identical, first.conflicts]).toEqual([['same.txt'], ['edited.txt']])
+    const second = await scanBatch(daemon.rc, 'gcrypt', batch('down', ['c8/same.txt', 'c8/edited.txt'], out), noCheck, undefined, undefined, undefined, verdicts)
+    expect([second.identical, second.conflicts]).toEqual([['same.txt'], ['edited.txt']])
+    // The PC file (here the receiving side) changes its time: compared again, alone.
+    fs.utimesSync(path.join(out, 'same.txt'), OTHER, OTHER)
+    await scanBatch(daemon.rc, 'gcrypt', batch('down', ['c8/same.txt', 'c8/edited.txt'], out), checker, undefined, undefined, undefined, verdicts)
+    expect(askedNames(asked)).toEqual([['edited.txt', 'same.txt'], ['same.txt']])
   }, 60000)
 })
 

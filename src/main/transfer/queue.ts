@@ -13,6 +13,8 @@
 // can not be reached does not fail its batch: the batch waits again and no batch starts until Google Drive answers
 // (offline.ts). A state file that is there but can not be read is never written over: the queue then shows an empty
 // list, refuses every change and reads the file again now and then ('unreadable').
+// What a batch carries from run to run in memory only (timing.ts): the verdicts of its content comparisons, which its
+// next pre-check uses for the pairs that did not change, and its times, written to app.log in one line when it ends.
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { rmSync } from 'node:fs'
@@ -29,6 +31,7 @@ import { route, statItem, type Routed } from './route'
 import { scanBatch, type ContentChecker, type ScanResult } from './scan'
 import { sendRouted } from './send'
 import { clearOwnTempFiles } from './tempfiles'
+import { batchEndLine, newTiming, type BatchTiming } from './timing'
 import { Waits } from './waits'
 import {
   clearFinished,
@@ -132,6 +135,12 @@ export class TransferQueue extends EventEmitter {
    * failed, asking, cancelled, cut) clears it. Kept in memory only.
    */
   private lostRuns = new Map<string, number>()
+  /**
+   * What each batch that has run since the app started carries from run to run, until it ends (timing.ts): the verdicts
+   * of its content comparisons, so that the pre-check after an answer (or a pause) compares only what changed, and the
+   * times for its line in app.log. Kept in memory only: after a restart every batch compares afresh.
+   */
+  private timings = new Map<string, BatchTiming>()
   /** The lane blocks and the timer that lifts the daily-limit wait. */
   private blocks: LaneBlocks
   /** The rest while Google Drive can not be reached, and its clock. Kept in memory only. */
@@ -252,6 +261,8 @@ export class TransferQueue extends EventEmitter {
     switch (batch.status) {
       case 'waiting':
         this.state.batches = this.state.batches.filter((b) => b !== batch)
+        // It leaves the list without an end of its own: what an earlier run of it left in memory goes with it.
+        this.timings.delete(id)
         this.changed()
         break
       case 'asking':
@@ -608,6 +619,7 @@ export class TransferQueue extends EventEmitter {
       delete batch.checking
       delete batch.stopping
       notSending(batch)
+      this.ended(batch)
       try {
         this.changed()
       } catch {
@@ -695,8 +707,12 @@ export class TransferQueue extends EventEmitter {
     const unwanted = (): boolean => abandoned || this.halted(batch)
     /** Conflicts the run ends up asking about. */
     let ask: string[] = []
+    // What the batch carries from its earlier runs since the app started; this run adds its own.
+    const timing = this.timings.get(batch.id) ?? newTiming()
+    this.timings.set(batch.id, timing)
     try {
       // A run that has to end before its pre-check starts is cut without one.
+      const checkStarted = performance.now()
       const check =
         identity === undefined || this.halted(batch)
           ? undefined
@@ -707,9 +723,11 @@ export class TransferQueue extends EventEmitter {
                 batch.checking = { done, total }
                 this.progressed()
               },
-              unwanted
+              unwanted,
+              timing
             )
       const scan = check && (await this.waits.unlessHalted(check, () => this.halted(batch)))
+      if (check) timing.checkMs += performance.now() - checkStarted
       if (!scan || this.halted(batch)) {
         abandoned = true
         run.cut = true
@@ -725,7 +743,13 @@ export class TransferQueue extends EventEmitter {
             others: () => this.state.batches,
             stat: (fs, remote) => statItem(this.rc, fs, remote)
           })
-          await this.send(batch, scan, run, routed)
+          const sendStarted = performance.now()
+          try {
+            await this.send(batch, scan, run, routed)
+          } finally {
+            timing.sendMs += performance.now() - sendStarted
+            timing.transfers = Math.max(timing.transfers, run.maxTransfers ?? 0)
+          }
           // Everything else has been sent; what the answer does not cover is asked about now.
           ask = routed.ask.map((f) => f.rel)
         }
@@ -822,10 +846,13 @@ export class TransferQueue extends EventEmitter {
   private async preCheck(
     batch: TransferBatch,
     onChecking: (done: number, total: number) => void,
-    shouldStop: () => boolean
+    shouldStop: () => boolean,
+    timing: BatchTiming
   ): Promise<ScanResult> {
     const folderFs = this.deps.folderFs ? await this.deps.folderFs().catch(() => undefined) : undefined
-    return scanBatch(this.rc, this.deps.vaultRemote, batch, this.deps.check, onChecking, folderFs, shouldStop)
+    // With the batch's verdicts: everything is listed and stat-ed again, and only a pair whose sizes or times differ
+    // from those its verdict was made for is compared again (scan.ts).
+    return scanBatch(this.rc, this.deps.vaultRemote, batch, this.deps.check, onChecking, folderFs, shouldStop, timing.verdicts)
   }
 
   private send(batch: TransferBatch, scan: ScanResult, run: Run, routed: Routed): Promise<void> {
@@ -890,10 +917,22 @@ export class TransferQueue extends EventEmitter {
     delete batch.checking
     delete batch.stopping
     notSending(batch)
+    // A batch that asks has not ended: it keeps what it carries for its next run.
+    if (status !== 'asking') this.ended(batch)
     try {
       this.changed()
     } finally {
       this.deps.notify?.(batch)
     }
+  }
+
+  /**
+   * The batch ended (done, failed or cancelled): one line in app.log says how long it took, without a name, and what
+   * the batch carried in memory is dropped. A [다시 시도] later starts with nothing: it compares afresh.
+   */
+  private ended(batch: TransferBatch): void {
+    const timing = this.timings.get(batch.id) ?? newTiming()
+    this.timings.delete(batch.id)
+    this.log(batchEndLine(batch, timing))
   }
 }

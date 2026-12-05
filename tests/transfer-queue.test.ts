@@ -33,6 +33,16 @@ afterAll(async () => {
   await fx?.close()
 })
 
+/**
+ * Collects app.log lines for the tests about the queue's other lines (rclone restarts, the offline rest, the state
+ * file). The line every batch ends with since v12.2 (E) is left out here: it has its own tests at the end of the file.
+ */
+const logInto =
+  (logs: string[]) =>
+  (line: string): void => {
+    if (!line.startsWith('전송 묶음 끝')) logs.push(line)
+  }
+
 /** A queue on the state file and temporary folder named `name`. `notified` records every notify call. */
 function newQueue(name: string, extra: Partial<TransferDeps> = {}): { q: TransferQueue; notified: TransferBatch[] } {
   const tmpDir = path.join(tmp, `${name}-tmp`)
@@ -298,7 +308,7 @@ function startedSlowly(
     return true
   })
   const logs: string[] = []
-  const queue = newQueue(name, { rc: () => flaky.rc, log: (l) => logs.push(l), ...extra })
+  const queue = newQueue(name, { rc: () => flaky.rc, log: logInto(logs), ...extra })
   queue.q.start()
   return { ...flaky, ...queue, logs, wentAway: () => wentAway }
 }
@@ -810,7 +820,7 @@ describe('transfer queue', () => {
       return fx.daemon.rc(p, params)
     }) as RcCaller
     const logs: string[] = []
-    const { q, notified } = newQueue('q15', { rc: () => rc, log: (l) => logs.push(l) })
+    const { q, notified } = newQueue('q15', { rc: () => rc, log: logInto(logs) })
     q.start()
 
     const [bad] = q.enqueueUpload([broken], 'up15')
@@ -1015,9 +1025,9 @@ describe('transfer queue', () => {
     expect(end.plannedBytes).toBe(200 * SIZE)
     const midway = seen.filter(([doneFiles]) => doneFiles > 0 && doneFiles < end.plannedFiles)
     expect(midway.length).toBeGreaterThan(0)
-    // The bytes shown never run ahead of the files: at most the 4 files in flight (buildCopy's Transfers)
-    // can have bytes counted before they are done.
-    for (const [doneFiles, doneBytes] of midway) expect(doneBytes).toBeLessThanOrEqual((doneFiles + 4) * SIZE)
+    // The bytes shown never run ahead of the files: at most the 8 files in flight (the Transfers of a list copy of
+    // small files since v12.2 F; 4 before) can have bytes counted before they are done.
+    for (const [doneFiles, doneBytes] of midway) expect(doneBytes).toBeLessThanOrEqual((doneFiles + 8) * SIZE)
     expect(end.doneBytes).toBe(end.plannedBytes)
   }, 60000)
 
@@ -2233,7 +2243,7 @@ describe('transfer queue', () => {
     const big = put(path.join(tmp, 'pc62', 'big.bin'), Buffer.alloc(3_000_000, 4))
     const { rc, jobs } = jobRecordingRc()
     const logs: string[] = []
-    const { q, notified } = newQueue('q62', { rc: () => rc, log: (l) => logs.push(l) })
+    const { q, notified } = newQueue('q62', { rc: () => rc, log: logInto(logs) })
     q.start()
     await fx.daemon.rc('core/bwlimit', { rate: '300k' })
     const [b] = q.enqueueUpload([big], 'up62')
@@ -2350,7 +2360,7 @@ describe('transfer queue', () => {
     // app.log can not be written to (the disk is full): that changes nothing for the batch.
     const logs: string[] = []
     const log = (line: string): void => {
-      logs.push(line)
+      logInto(logs)(line)
       throw new Error('ENOSPC: no space left on device')
     }
     const { q, notified } = newQueue('q74', { rc: () => rc, log, rcloneWaitMs: 100 })
@@ -2429,7 +2439,7 @@ describe('transfer queue', () => {
     })
     state.pid = (await fx.daemon.rc<{ pid: number }>('core/pid')).pid
     const logs: string[] = []
-    const { q, notified } = newQueue('q77', { rc: () => rc, log: (l) => logs.push(l), rcloneWaitMs: 100 })
+    const { q, notified } = newQueue('q77', { rc: () => rc, log: logInto(logs), rcloneWaitMs: 100 })
     q.start()
     const [b] = q.enqueueUpload([folder], 'up77')
 
@@ -2489,7 +2499,7 @@ describe('transfer queue', () => {
     })
     state.pid = (await fx.daemon.rc<{ pid: number }>('core/pid')).pid
     const logs: string[] = []
-    const { q } = newQueue('q79', { rc: () => rc, log: (l) => logs.push(l), rcloneWaitMs: 100 })
+    const { q } = newQueue('q79', { rc: () => rc, log: logInto(logs), rcloneWaitMs: 100 })
     q.start()
     const [b] = q.enqueueUpload([folder], 'up79')
     expect((await settled(q, b.id)).status).toBe('asking')
@@ -2621,7 +2631,7 @@ describe('transfer queue', () => {
     }) as RcCaller
     const logs: string[] = []
     const check = cryptcheckChecker(rc, path.join(tmp, 'qA85-tmp'), { pollMs: 50 })
-    const { q, notified } = newQueue('qA85', { rc: () => rc, check, log: (l) => logs.push(l), rcloneWaitMs: 100 })
+    const { q, notified } = newQueue('qA85', { rc: () => rc, check, log: logInto(logs), rcloneWaitMs: 100 })
     q.start()
 
     const end = await settled(q, q.enqueueUpload([folder], 'upA85')[0].id)
@@ -2648,7 +2658,7 @@ describe('transfer queue', () => {
     })
     state.pid = (await fx.daemon.rc<{ pid: number }>('core/pid')).pid
     const logs: string[] = []
-    const { q, notified } = newQueue('q81', { rc: () => rc, log: (l) => logs.push(l), rcloneWaitMs: 100 })
+    const { q, notified } = newQueue('q81', { rc: () => rc, log: logInto(logs), rcloneWaitMs: 100 })
     // The first save of the run after the first restart reaches a listener that throws, as webContents.send does once
     // the window is gone: that run fails by the exception. That save is the first to show the batch checking again
     // after it went back to waiting.
@@ -2685,7 +2695,7 @@ describe('transfer queue', () => {
     const { rc, calls, state } = flakyRc(() => false)
     state.down = true
     const logs: string[] = []
-    const { q } = newQueue('q82', { rc: () => rc, log: (l) => logs.push(l), rcloneWaitMs: 100 })
+    const { q } = newQueue('q82', { rc: () => rc, log: logInto(logs), rcloneWaitMs: 100 })
     q.start()
     const [b] = q.enqueueUpload([folder], 'up82')
 
@@ -3253,7 +3263,7 @@ describe('transfer queue: a lost connection (D7)', () => {
     const { rc, starts } = failingJobRc(uploads, { error: NO_HOST })
     const p = probe('no')
     const logs: string[] = []
-    const { q, notified } = newQueue('q-off1', { rc: () => rc, reachable: p.reachable, offlineWaitMs: WAIT, log: (l) => logs.push(l) })
+    const { q, notified } = newQueue('q-off1', { rc: () => rc, reachable: p.reachable, offlineWaitMs: WAIT, log: logInto(logs) })
     q.start()
     const [up] = q.enqueueUpload([file], 'up-off1')
     // What the upload batch shows in every update that tells of a resting queue.
@@ -3366,7 +3376,7 @@ describe('transfer queue: a lost connection (D7)', () => {
     const { rc, starts } = failingJobRc(uploads, { error: PHRASE })
     const p = probe('yes')
     const logs: string[] = []
-    const { q, notified } = newQueue('q-off4', { rc: () => rc, reachable: p.reachable, offlineWaitMs: 500, log: (l) => logs.push(l) })
+    const { q, notified } = newQueue('q-off4', { rc: () => rc, reachable: p.reachable, offlineWaitMs: 500, log: logInto(logs) })
     const rested: boolean[] = []
     q.on('update', (s: TransferState) => rested.push(s.offline !== undefined))
     q.start()
@@ -3461,7 +3471,7 @@ describe('transfer queue: a lost connection (D7)', () => {
     const { rc, starts } = failingJobRc(uploads, { error: NO_HOST })
     const p = probe('no')
     const logs: string[] = []
-    const { q } = newQueue('q-off6', { rc: () => rc, reachable: p.reachable, offlineWaitMs: 60_000, log: (l) => logs.push(l) })
+    const { q } = newQueue('q-off6', { rc: () => rc, reachable: p.reachable, offlineWaitMs: 60_000, log: logInto(logs) })
     q.start()
     await fx.daemon.rc('core/bwlimit', { rate: '300k' })
     const [down] = q.enqueueDownload([{ path: 'dl-off6/large.bin', isDir: false }], out)
@@ -3657,7 +3667,7 @@ describe('transfer queue: a state file that can not be read (D8, Review Focus 3)
     let q: TransferQueue
     try {
       // Read while another program holds it: the constructor's one read and start()'s five all fail.
-      q = newQueue('q-unread1', { rereadMs: 60_000, log: (l) => logs.push(l), onReadable: () => readable++ }).q
+      q = newQueue('q-unread1', { rereadMs: 60_000, log: logInto(logs), onReadable: () => readable++ }).q
       const began = Date.now()
       q.start()
       // Five tries, 200 ms apart.
@@ -3716,7 +3726,7 @@ describe('transfer queue: a state file that can not be read (D8, Review Focus 3)
     try {
       q = newQueue('q-unread2', {
         rereadMs: 300,
-        log: (l) => logs.push(l),
+        log: logInto(logs),
         // As the app does it: the saved limit is applied to rclone.
         onReadable: () => {
           readable++
@@ -3792,4 +3802,222 @@ describe('transfer queue: a state file that can not be read (D8, Review Focus 3)
     expect(q.state.unreadable).toBeUndefined()
     expect(() => q.pause()).not.toThrow()
   })
+})
+
+describe('transfer queue: v12.2 (C reuse of content verdicts, E the end line, F transfers per job)', () => {
+  /** A queue whose content check records the PC-side names of each call, and whose app.log lines are kept. */
+  function watchedQueue(name: string, asked: string[][] = []): ReturnType<typeof newQueue> & { asked: string[][]; logs: string[] } {
+    const logs: string[] = []
+    const real = cryptcheckChecker(fx.daemon.rc, path.join(tmp, `${name}-tmp`))
+    const check: ContentChecker = (localRoot, vaultRoot, pairs, onProgress, shouldStop) => {
+      asked.push(pairs.map((p) => p.local).sort())
+      return real(localRoot, vaultRoot, pairs, onProgress, shouldStop)
+    }
+    return { ...newQueue(name, { check, log: (l) => logs.push(l) }), asked, logs }
+  }
+
+  /**
+   * A PC folder and its vault folder `up`: 'same.txt' has the vault's content under another time, 'edited.txt' other
+   * content of the same length, 'doc.txt' another size, and 'fresh.txt' is new.
+   */
+  async function answeredFolder(pc: string, up: string): Promise<string[]> {
+    const dir = path.join(tmp, pc)
+    const sources = [
+      put(path.join(dir, 'same.txt'), 'twin content', OLD),
+      put(path.join(dir, 'edited.txt'), 'final draft!', OLD),
+      put(path.join(dir, 'doc.txt'), 'my newer, longer text'),
+      put(path.join(dir, 'fresh.txt'), 'fresh')
+    ]
+    await fx.inVault(`${up}/same.txt`, 'twin content', FIXED)
+    await fx.inVault(`${up}/edited.txt`, 'first draft!', FIXED)
+    await fx.inVault(`${up}/doc.txt`, 'old text')
+    return sources
+  }
+
+  const END_LINE = /^전송 묶음 끝: (올리기|내려받기) (완료|실패|취소) 파일 \d+\/\d+개 · [\d.]+ (B|KB|MB|GB|TB|PB) · 확인 [\d.]+초 · 보내기 [\d.]+초 · 동시 \d+$/
+  const endLines = (logs: string[]): string[] => logs.filter((l) => l.startsWith('전송 묶음 끝'))
+
+  it('C: after the answer nothing is compared again and no comparison is counted; replace overwrites the answered names only', async () => {
+    const sources = await answeredFolder('pc-c1', 'up-c1')
+    const { q, asked, logs } = watchedQueue('q-c1')
+    // Every 'checking' count the screens were shown, with the number of answers given by then.
+    let answers = 0
+    const counted: [number, number, number][] = []
+    q.on('update', (s: TransferState) => {
+      const c = s.batches[0]?.checking
+      if (c) counted.push([answers, c.done, c.total])
+    })
+    q.start()
+    const [b] = q.enqueueUpload(sources, 'up-c1')
+    const first = await settled(q, b.id)
+    expect(first.status).toBe('asking')
+    expect([...first.conflicts!].sort()).toEqual(['doc.txt', 'edited.txt'])
+    expect(asked).toEqual([['edited.txt', 'same.txt']])
+    expect(counted.at(-1)).toEqual([0, 2, 2])
+    // A batch that asks has not ended: no line yet.
+    expect(endLines(logs)).toEqual([])
+
+    answers = 1
+    q.answer(b.id, 'replace')
+    const end = await settled(q, b.id)
+
+    expect(end.status).toBe('done')
+    // The second pre-check listed and stat-ed again (it found what to send) and compared nothing.
+    expect(asked).toEqual([['edited.txt', 'same.txt']])
+    expect(counted.filter(([n]) => n === 1)).toEqual([])
+    expect([end.plannedFiles, end.doneFiles, end.skipped, end.failed]).toEqual([4, 3, 1, 0])
+    expect(await vaultText('up-c1/edited.txt')).toBe('final draft!')
+    expect(await vaultText('up-c1/doc.txt')).toBe('my newer, longer text')
+    expect(await vaultText('up-c1/fresh.txt')).toBe('fresh')
+    expect(await vaultText('up-c1/same.txt')).toBe('twin content')
+    // E: one line for the batch, with the time of both pre-checks added up and 8 at once (small files).
+    expect(endLines(logs)).toHaveLength(1)
+    expect(endLines(logs)[0]).toMatch(END_LINE)
+    expect(endLines(logs)[0]).toMatch(/^전송 묶음 끝: 올리기 완료 파일 3\/3개 · 38 B · .* · 동시 8$/)
+    // No line of the batch's end names the batch, a file or a folder.
+    for (const name of ['same', 'edited', 'doc', 'fresh', 'txt', 'pc-c1', 'up-c1']) expect(endLines(logs).join('\n')).not.toContain(name)
+  }, 60000)
+
+  it('C: a file that changed while the question waited is compared again, and replace does not touch it: it was not in the answer', async () => {
+    const sources = await answeredFolder('pc-c2', 'up-c2')
+    const { q, asked } = watchedQueue('q-c2')
+    q.start()
+    const [b] = q.enqueueUpload(sources, 'up-c2')
+    expect([...(await settled(q, b.id)).conflicts!].sort()).toEqual(['doc.txt', 'edited.txt'])
+    // The file found the same gets other content of the same length while the question waits.
+    put(sources[0], 'TWIN CONTENT', new Date('2022-03-04T05:06:07Z'))
+
+    q.answer(b.id, 'replace')
+    const again = await settled(q, b.id)
+
+    // Only the changed pair was compared again.
+    expect(asked).toEqual([['edited.txt', 'same.txt'], ['same.txt']])
+    // The answered names were replaced; the new conflict is asked about, and the vault's file is as it was.
+    expect(again.status).toBe('asking')
+    expect(again.conflicts).toEqual(['same.txt'])
+    expect(await vaultText('up-c2/same.txt')).toBe('twin content')
+    expect(await vaultText('up-c2/edited.txt')).toBe('final draft!')
+    expect(await vaultText('up-c2/doc.txt')).toBe('my newer, longer text')
+  }, 60000)
+
+  it('C: the verdicts are kept in memory only: after a restart of the app everything is compared again', async () => {
+    const sources = await answeredFolder('pc-c3', 'up-c3')
+    const asked: string[][] = []
+    const before = watchedQueue('q-c3', asked)
+    before.q.start()
+    const [b] = before.q.enqueueUpload(sources, 'up-c3')
+    expect((await settled(before.q, b.id)).status).toBe('asking')
+    await before.q.stop()
+
+    const after = watchedQueue('q-c3', asked)
+    after.q.start()
+    after.q.answer(b.id, 'replace')
+    expect((await settled(after.q, b.id)).status).toBe('done')
+    expect(asked).toEqual([['edited.txt', 'same.txt'], ['edited.txt', 'same.txt']])
+  }, 60000)
+
+  it('C: a batch that ended has no verdicts left: [다시 시도] compares again', async () => {
+    const sources = await answeredFolder('pc-c4', 'up-c4')
+    const { q, asked, logs } = watchedQueue('q-c4')
+    q.start()
+    const [b] = q.enqueueUpload([...sources, path.join(tmp, 'pc-c4', 'gone.txt')], 'up-c4')
+    expect((await settled(q, b.id)).status).toBe('asking')
+    q.answer(b.id, 'skip')
+    // The picked item that is not there fails the batch.
+    const failed = await settled(q, b.id)
+    expect(failed.status).toBe('failed')
+    expect(asked).toEqual([['edited.txt', 'same.txt']])
+    expect(endLines(logs)).toHaveLength(1)
+    expect(endLines(logs)[0]).toMatch(/^전송 묶음 끝: 올리기 실패 파일 1\/2개 · 5 B · /)
+
+    q.retry(b.id)
+    await settled(q, b.id)
+    expect(asked).toEqual([['edited.txt', 'same.txt'], ['edited.txt', 'same.txt']])
+    expect(endLines(logs)).toHaveLength(2)
+  }, 60000)
+
+  it('E: a batch cancelled while it asks ends with a line too; a waiting batch taken off the list has none', async () => {
+    const sources = await answeredFolder('pc-e1', 'up-e1')
+    const { q, logs } = watchedQueue('q-e1')
+    q.start()
+    const [b] = q.enqueueUpload(sources, 'up-e1')
+    expect((await settled(q, b.id)).status).toBe('asking')
+    q.cancel(b.id)
+    expect(endLines(logs)).toHaveLength(1)
+    expect(endLines(logs)[0]).toMatch(END_LINE)
+    expect(endLines(logs)[0]).toMatch(/^전송 묶음 끝: 올리기 취소 파일 0\/3개 · 0 B · .* · 보내기 0\.0초 · 동시 0$/)
+
+    q.pause()
+    const [waiting] = q.enqueueUpload([sources[3]], 'up-e1b')
+    q.cancel(waiting.id)
+    expect(endLines(logs)).toHaveLength(1)
+  }, 60000)
+
+  /** An rc that records what each copy job was started with: how many at once for a list copy, 'file' for a file copied alone. */
+  function transfersRc(): { rc: RcCaller; jobs: (number | string | undefined)[] } {
+    const jobs: (number | string | undefined)[] = []
+    const rc = ((p: string, params?: Record<string, unknown>) => {
+      const config = params?._config as { Transfers?: number } | undefined
+      if (p === 'sync/copy') jobs.push(config?.Transfers)
+      if (p === 'operations/copyfile') jobs.push(config?.Transfers === undefined ? 'file' : `file ${config.Transfers}`)
+      return fx.daemon.rc(p, params)
+    }) as RcCaller
+    return { rc, jobs }
+  }
+
+  it('F: a list copy of files under 16 MB on average sends 8 at once, one of larger files 4; each job is decided by its own files', async () => {
+    const small = path.join(tmp, 'pc-f1', 'small')
+    const large = path.join(tmp, 'pc-f1', 'large')
+    const sources = [
+      put(path.join(small, 'a.jpg'), 'a'),
+      put(path.join(small, 'b.jpg'), 'bb'),
+      put(path.join(large, 'film.mkv'), Buffer.alloc(16 * MiB, 3))
+    ]
+    const { rc, jobs } = transfersRc()
+    const logs: string[] = []
+    const { q } = newQueue('q-f1', { rc: () => rc, log: (l) => logs.push(l) })
+    q.start()
+    const end = await settled(q, q.enqueueUpload(sources, 'up-f1')[0].id)
+    expect(end.status).toBe('done')
+    // Two parent folders are two list copies: the pictures' and the film's.
+    expect(jobs).toEqual([8, 4])
+    expect(await vaultEntries('up-f1')).toEqual(['a.jpg', 'b.jpg', 'film.mkv'])
+    // E: the line says the most the batch used.
+    expect(endLines(logs)[0]).toMatch(/^전송 묶음 끝: 올리기 완료 파일 3\/3개 · 16\.0 MB · .* · 동시 8$/)
+  }, 60000)
+
+  it('F: a download is decided the same way, and a file copied alone is started as before', async () => {
+    await fx.inVault('dl-f2/a.jpg', 'a')
+    await fx.inVault('dl-f2/b.jpg', 'bb')
+    const out = path.join(tmp, 'pc-f2-out')
+    const { rc, jobs } = transfersRc()
+    const logs: string[] = []
+    const { q } = newQueue('q-f2', { rc: () => rc, log: (l) => logs.push(l) })
+    q.start()
+    const down = await settled(q, q.enqueueDownload([{ path: 'dl-f2/a.jpg', isDir: false }, { path: 'dl-f2/b.jpg', isDir: false }], out)[0].id)
+    expect(down.status).toBe('done')
+    expect(jobs).toEqual([8])
+    expect(endLines(logs)[0]).toMatch(/^전송 묶음 끝: 내려받기 완료 파일 2\/2개 · 3 B · .* · 동시 8$/)
+
+    // 'keepBoth' sends a conflicting file under another name: one file, copied alone, with no number of its own.
+    jobs.length = 0
+    const doc = put(path.join(tmp, 'pc-f2', 'doc.txt'), 'my newer, longer text')
+    await fx.inVault('up-f2/doc.txt', 'old text')
+    const [b] = q.enqueueUpload([doc], 'up-f2')
+    expect((await settled(q, b.id)).status).toBe('asking')
+    q.answer(b.id, 'keepBoth')
+    expect((await settled(q, b.id)).status).toBe('done')
+    expect(jobs).toEqual(['file'])
+    expect(endLines(logs)[1]).toMatch(/^전송 묶음 끝: 올리기 완료 파일 1\/1개 · 21 B · .* · 동시 1$/)
+  }, 60000)
+
+  it('D: counting an upload\'s files as work changes neither its bytes nor its files (what the percent and the count read)', async () => {
+    const dir = path.join(tmp, 'pc-d1')
+    const sources = [put(path.join(dir, 'a.jpg'), 'a'), put(path.join(dir, 'b.jpg'), 'bb'), put(path.join(dir, 'c.jpg'), 'ccc')]
+    const { q } = newQueue('q-d1')
+    q.start()
+    const up = await settled(q, q.enqueueUpload(sources, 'up-d1')[0].id)
+    // The percent and the count are the batch's bytes and files, as before.
+    expect([up.status, up.plannedFiles, up.doneFiles, up.plannedBytes, up.doneBytes]).toEqual(['done', 3, 3, 6, 6])
+  }, 60000)
 })

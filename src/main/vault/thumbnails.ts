@@ -1,11 +1,15 @@
 // Thumbnail scheduling for the vault screen (pure: no Electron). Which requests go to the hidden worker windows and in
 // what order: the hover (large) one first, then the small ones of the rows in view, at most THUMB_CONCURRENCY at a time
-// (one per worker slot), each given up on after THUMB_GIVE_UP_MS. Made thumbnails are kept in a size-split LRU.
+// (one per worker slot), each given up on after THUMB_GIVE_UP_MS. Made thumbnails are kept in a size-split LRU, and
+// (v12.2) in a store on the disk that is asked after the LRU and before Windows: a thumbnail found there is shown
+// without the file being read through X: at all.
 import { ICON_SIZE_PX } from '../../shared/uiPrefs'
 import { THUMB_LARGE_CSS, THUMB_SMALL_CSS, thumbKind } from '../../shared/vaultNames'
 import type { ThumbItem, ThumbResult } from '../../shared/types'
+import type { ThumbStoreKey } from './thumbStore'
 
-export const THUMB_CONCURRENCY = 2
+/** Making one waits mostly for Google Drive, not for this PC: four at a time (two until v12.1). thumbWorkers.ts has a window for each. */
+export const THUMB_CONCURRENCY = 4
 export const THUMB_GIVE_UP_MS = 15_000
 export const THUMB_CACHE = { small: 4000, large: 100, tile: 600 } as const
 /** How many given-up job keys are remembered (the oldest drops out first). */
@@ -26,10 +30,19 @@ export function thumbPx(size: ThumbSize, scale: number, css?: number): number {
 }
 
 export type ThumbMaker = {
-  /** Windows' thumbnail of `xPath` at `px` on worker `slot` (0 or 1): a PNG data URL, or null when it has none. Rejects when the worker died. */
+  /** Windows' thumbnail of `xPath` at `px` on worker `slot` (0 … THUMB_CONCURRENCY - 1): a PNG data URL, or null when it has none. Rejects when the worker died. */
   make(slot: number, xPath: string, px: number): Promise<string | null>
   /** `slot` was given up on: its worker is replaced; a late answer from it is never used. */
   reset(slot: number): void
+}
+
+/**
+ * The thumbnails kept on this PC (thumbStore.ts). `get` gives the stored data URL or null; a failure of either call
+ * counts as "not stored" and is never the thumbnail's.
+ */
+export type ThumbDisk = {
+  get(key: ThumbStoreKey): Promise<string | null>
+  put(key: ThumbStoreKey, url: string): unknown
 }
 
 export type ThumbDeps = {
@@ -41,6 +54,10 @@ export type ThumbDeps = {
   onMade: (r: ThumbResult) => void
   giveUpMs?: number
   cache?: { small: number; large: number; tile?: number }
+  /** Without it nothing is kept on the disk (thumbnails are made as before). */
+  disk?: ThumbDisk
+  /** How many are made at a time (default THUMB_CONCURRENCY); the maker has a worker for each. */
+  concurrency?: number
 }
 
 type Request = {
@@ -84,7 +101,10 @@ class Lru {
 export class ThumbnailService {
   private readonly giveUpMs: number
   private readonly caches: Record<ThumbSize, Lru>
-  private readonly running: Array<Running | null> = Array.from({ length: THUMB_CONCURRENCY }, () => null)
+  private readonly running: Array<Running | null>
+  /** Counts the calls of wantStored and of large: one whose look at the disk ends after a newer call began is stale. */
+  private wantSeq = 0
+  private largeSeq = 0
   private waitingSmall: Request[] = []
   private waitingLarge: Request | null = null
   private folder: string | null = null
@@ -100,6 +120,57 @@ export class ThumbnailService {
     this.giveUpMs = deps.giveUpMs ?? THUMB_GIVE_UP_MS
     const c = deps.cache ?? THUMB_CACHE
     this.caches = { small: new Lru(c.small), large: new Lru(c.large), tile: new Lru(c.tile ?? THUMB_CACHE.tile) }
+    this.running = Array.from({ length: deps.concurrency ?? THUMB_CONCURRENCY }, () => null)
+  }
+
+  /**
+   * want(), after a look at the disk for what memory does not hold: a thumbnail found there is put into memory, so that
+   * want() answers it at once and Windows is asked only for the rest (X: is not read for it). When a newer call began
+   * while the disk was read, this one is stale: it leaves the waiting list alone and answers only what is known.
+   */
+  async wantStored(folder: string, scale: number, items: readonly ThumbItem[], tile?: number): Promise<ThumbResult[]> {
+    const seq = ++this.wantSeq
+    const disk = this.deps.disk
+    if (!disk || !this.deps.usable()) return this.want(folder, scale, items, tile)
+    const size: ThumbSize = tile === undefined ? 'small' : 'tile'
+    const px = thumbPx(size, scale, tile)
+    const looks: Promise<void>[] = []
+    const looked = new Set<string>()
+    for (const item of items) {
+      const key = keyOf(size, px, item)
+      if (looked.has(key) || !this.unknown(size, key, item)) continue
+      looked.add(key)
+      looks.push(this.fromDisk(disk, size, px, key, item))
+    }
+    await Promise.all(looks)
+    if (seq === this.wantSeq) return this.want(folder, scale, items, tile)
+    // Stale: the rows of a newer call are the ones in view now. What is known is still answered (the caller drops
+    // answers that are no longer its own).
+    const css = tile ?? THUMB_SMALL_CSS
+    const answered: ThumbResult[] = []
+    for (const item of items) {
+      const cached = this.caches[size].get(keyOf(size, px, item))
+      if (cached !== undefined) answered.push({ ...item, folder, url: cached, css })
+    }
+    return answered
+  }
+
+  /** Whether only the disk or Windows can answer for `item`: it can have a thumbnail, and none is in memory, given up on or being made. */
+  private unknown(size: ThumbSize, key: string, item: ThumbItem): boolean {
+    if (!thumbKind(baseName(item.path)) || this.deps.xPath(item.path) === null) return false
+    if (this.caches[size].has(key) || this.gaveUp.has(key)) return false
+    return !this.running.some((r) => r !== null && r.key === key)
+  }
+
+  /** Reads one thumbnail from the disk into memory. Whatever fails there, it is simply not stored. */
+  private async fromDisk(disk: ThumbDisk, size: ThumbSize, px: number, key: string, item: ThumbItem): Promise<void> {
+    let url: string | null = null
+    try {
+      url = await disk.get(diskKey(size, px, item))
+    } catch {
+      url = null
+    }
+    if (typeof url === 'string' && url !== '' && !this.caches[size].has(key)) this.caches[size].set(key, url)
   }
 
   /** `tile`: the css size of a large-icon tile (validated by the caller); without it the 32 px list thumbnails. */
@@ -146,8 +217,24 @@ export class ThumbnailService {
     return answered
   }
 
-  /** `css`: the preview's css size (256 by default). */
+  /**
+   * `css`: the preview's css size (256 by default). With a disk store the disk is looked at first, as in wantStored;
+   * a hover that moved on to another file meanwhile gets what is known and starts nothing.
+   */
   large(folder: string, scale: number, item: ThumbItem, css: number = THUMB_LARGE_CSS): Promise<string | null> {
+    const seq = ++this.largeSeq
+    const disk = this.deps.disk
+    if (!disk || !this.deps.usable()) return this.largeNow(folder, scale, item, css)
+    const px = thumbPx('large', scale, css)
+    const key = keyOf('large', px, item)
+    if (!this.unknown('large', key, item) || this.waitingLarge?.key === key) return this.largeNow(folder, scale, item, css)
+    return this.fromDisk(disk, 'large', px, key, item).then(() => {
+      if (seq === this.largeSeq) return this.largeNow(folder, scale, item, css)
+      return this.caches.large.get(key) ?? null
+    })
+  }
+
+  private largeNow(folder: string, scale: number, item: ThumbItem, css: number): Promise<string | null> {
     this.enter(folder)
     if (!this.deps.usable()) {
       this.dropWaiting()
@@ -265,6 +352,8 @@ export class ThumbnailService {
     this.running[slot] = null
     const usable = this.deps.usable()
     if (answered && usable) this.caches[job.size].set(job.key, url)
+    // Only a thumbnail Windows really made goes to the disk: "none" may be a file that was not readable just then.
+    if (answered && usable && url !== null) this.keep(job, url)
     const onDisplay = job.folder === this.folder
     if (job.size === 'large') {
       this.settleWaiters(job, answered && usable && onDisplay ? url : null)
@@ -277,11 +366,27 @@ export class ThumbnailService {
     }
     this.pump()
   }
+
+  /** Puts a made thumbnail on the disk. A disk that can not be written never stops the thumbnail from showing. */
+  private keep(job: Running, url: string): void {
+    const disk = this.deps.disk
+    if (!disk) return
+    try {
+      void Promise.resolve(disk.put(diskKey(job.size, job.px, job.item), url)).catch(() => undefined)
+    } catch {
+      // Not kept: it is made again another time.
+    }
+  }
 }
 
 /** Job key: the size class too, so a tile and a preview of the same pixel size never share a running job. */
 function keyOf(size: ThumbSize, px: number, item: ThumbItem): string {
   return `${size}|${px}|${item.path}|${item.size}|${item.modTime}`
+}
+
+/** What a stored thumbnail is found by: the same five values as the job key. */
+function diskKey(size: ThumbSize, px: number, item: ThumbItem): ThumbStoreKey {
+  return { path: item.path, size: item.size, modTime: item.modTime, kind: size, px }
 }
 
 function baseName(path: string): string {

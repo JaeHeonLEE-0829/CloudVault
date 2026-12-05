@@ -15,21 +15,26 @@ export type TileHandlers = {
   onMouseLeave?: MouseEventHandler<HTMLDivElement>
 }
 
-/** One tile: a square with the thumbnail or the big icon, and the name under it (two lines at most). */
+/**
+ * One tile: a square with the thumbnail or the big icon, and the name under it (two lines at most). `title`: the
+ * tooltip when it is not the folder view's (a result tile says which folder it is in).
+ */
 export function GridTile({
   entry,
   thumb,
   picked,
-  handlers
+  handlers,
+  title
 }: {
   entry: DirEntry
   thumb: string | null
   picked: boolean
   handlers: TileHandlers
+  title?: string
 }) {
-  const title = entry.isDir ? `${entry.name}\n${formatDateTime(entry.modTime)}` : `${entry.name}\n${formatBytes(entry.size)}\n${formatDateTime(entry.modTime)}`
+  const ownTitle = entry.isDir ? `${entry.name}\n${formatDateTime(entry.modTime)}` : `${entry.name}\n${formatBytes(entry.size)}\n${formatDateTime(entry.modTime)}`
   return (
-    <div className={cx('grid-tile', picked && 'is-selected')} role="option" aria-selected={picked} title={title} {...handlers}>
+    <div className={cx('grid-tile', picked && 'is-selected')} role="option" aria-selected={picked} title={title ?? ownTitle} {...handlers}>
       <span className="grid-tile-art">
         {thumb !== null ? (
           <img className="grid-tile-thumb" src={thumb} alt="" draggable={false} />
@@ -55,7 +60,7 @@ export function BrowserGrid({
   entries: readonly DirEntry[]
   /** The css size of the icon square. */
   iconPx: number
-  /** A new key starts the grid at the top (the folder on display). */
+  /** A new key starts the grid at the top (the folder on display, or the query of the results). */
   resetKey: string
   /** The entries in view, [first, last), whenever they change. */
   onRange: (first: number, last: number) => void

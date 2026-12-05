@@ -1,7 +1,7 @@
 // Counting rules of a batch: plan, beginSend, applyProgress, failed names.
 import { describe, expect, it } from 'vitest'
 import {
-  addFailedName, applyProgress, beginSend, encryptedSize, failedCount, missingError, notSending, plan, type Run
+  addFailedName, applyProgress, beginJob, beginSend, encryptedSize, failedCount, missingError, notSending, plan, planWork, type Run
 } from '../src/main/transfer/counting'
 import type { ScanFile, ScanGroup, ScanResult } from '../src/main/transfer/scan'
 import type { TransferBatch } from '../src/shared/types'
@@ -155,6 +155,167 @@ describe('counting', () => {
     next.countedBytes = 700
     applyProgress(b, next, { bytes: 100 }, 31_000)
     expect(b.eta).toBeNull()
+  })
+
+  describe('v12.2 D: the time left of an upload counts files as work beside their bytes', () => {
+    const MiB = 1024 * 1024
+    /** A run that sends `bytes` (counted as they are, to keep the numbers plain). */
+    const sending = (bytes: number): Run => {
+      const r = run()
+      r.sendBytes = bytes
+      r.countedBytes = bytes
+      return r
+    }
+
+    it('at 4 transfers a file is 5 MB of work: done = bytes + finished files x 5 MB, of all bytes + all files x 5 MB', () => {
+      // 10 files of 1 MB: 10 MB of bytes and 50 MB of file work.
+      const b = batch({ plannedFiles: 10, plannedBytes: 10 * MiB })
+      const r = sending(10 * MiB)
+      planWork(r, 'up', [{ files: 10, transfers: 4 }])
+      beginJob(r, 'up', { files: 10, transfers: 4 })
+      applyProgress(b, r, { bytes: 0, transfers: 0 }, 0)
+      applyProgress(b, r, { bytes: 3 * MiB, transfers: 0 }, 3_000)
+      applyProgress(b, r, { bytes: 5 * MiB, transfers: 5 }, 30_000)
+      // 30 of 60 MB of work are done, 27 of them in the 27 s since the first 3 seconds: 30 s left.
+      expect(b.eta).toBe(30)
+      // The percent and the 'n/m개' text read these, which are as before.
+      expect([b.doneFiles, b.doneBytes, b.plannedBytes, b.plannedFiles]).toEqual([5, 5 * MiB, 10 * MiB, 10])
+    })
+
+    it('the same numbers as a download: the bytes alone, as before', () => {
+      const b = batch({ direction: 'down', plannedFiles: 10, plannedBytes: 10 * MiB })
+      const r = sending(10 * MiB)
+      planWork(r, 'down', [{ files: 10, transfers: 4 }])
+      beginJob(r, 'down', { files: 10, transfers: 4 })
+      applyProgress(b, r, { bytes: 0, transfers: 0 }, 0)
+      applyProgress(b, r, { bytes: 3 * MiB, transfers: 0 }, 3_000)
+      applyProgress(b, r, { bytes: 5 * MiB, transfers: 5 }, 30_000)
+      // 5 MB left at 2 MB in 27 s.
+      expect(b.eta).toBe(67.5)
+    })
+
+    it('at 8 transfers a file is 3 MB of work', () => {
+      const b = batch({ plannedFiles: 10, plannedBytes: 10 * MiB })
+      const r = sending(10 * MiB)
+      planWork(r, 'up', [{ files: 10, transfers: 8 }])
+      beginJob(r, 'up', { files: 10, transfers: 8 })
+      applyProgress(b, r, { bytes: 0, transfers: 0 }, 0)
+      applyProgress(b, r, { bytes: 2 * MiB, transfers: 0 }, 3_000)
+      applyProgress(b, r, { bytes: 5 * MiB, transfers: 5 }, 30_000)
+      // 20 of 40 MB are done, 18 of them in 27 s: 20 MB left take 30 s.
+      expect(b.eta).toBe(30)
+    })
+
+    it('nothing is left only when every file is counted, not when the bytes have gone', () => {
+      const b = batch({ plannedFiles: 2, plannedBytes: 2 * MiB })
+      const r = sending(2 * MiB)
+      planWork(r, 'up', [{ files: 2, transfers: 4 }])
+      beginJob(r, 'up', { files: 2, transfers: 4 })
+      applyProgress(b, r, { bytes: 0, transfers: 0 }, 0)
+      applyProgress(b, r, { bytes: MiB, transfers: 0 }, 3_000)
+      // Every byte is with Google, and Google is still making the second file.
+      applyProgress(b, r, { bytes: 2 * MiB, transfers: 1 }, 10_000)
+      expect(b.eta).toBeGreaterThan(0)
+      applyProgress(b, r, { bytes: 2 * MiB, transfers: 2 }, 15_000)
+      expect(b.eta).toBe(0)
+    })
+
+    it('a run of several jobs: each job has its own weight, and a job that ended counts wholly (a file it left alone is not on its way)', () => {
+      // 4 small files at 8 (3 MB each), then 1 file copied alone (5 MB): 17 MB of file work beside 5 MB of bytes.
+      const b = batch({ plannedFiles: 5, plannedBytes: 5 * MiB })
+      const r = sending(5 * MiB)
+      planWork(r, 'up', [{ files: 4, transfers: 8 }, { files: 1, transfers: 1 }])
+      expect(r.work?.total).toBe(17 * MiB)
+      beginJob(r, 'up', { files: 4, transfers: 8 })
+      applyProgress(b, r, { bytes: 0, transfers: 0 }, 0)
+      applyProgress(b, r, { bytes: MiB, transfers: 0 }, 3_000)
+      // The list copy ends having sent 3 of its 4 files (one was already there and was left alone).
+      applyProgress(b, r, { bytes: 3 * MiB, transfers: 3 }, 20_000)
+      beginJob(r, 'up', { files: 1, transfers: 1 })
+      // (A shown value within two minutes stands for 5 s: the next look comes after that.)
+      applyProgress(b, r, { bytes: 3 * MiB, transfers: 3 }, 26_000)
+      // Done: 3 MB of bytes and the whole first job (12 MB); left: 2 MB of bytes and the last file's 5 MB.
+      const done = 3 * MiB + 12 * MiB
+      const rate = (done - MiB) / 23
+      expect(b.eta).toBeCloseTo((22 * MiB - done) / rate, 6)
+      // The most files a job of the run sent at once.
+      expect(r.maxTransfers).toBe(8)
+    })
+
+    it('files skipped as identical are in neither total: the work is that of the files the run sends', () => {
+      const send = file('new.jpg', MiB)
+      const b = batch({ plannedFiles: 3, plannedBytes: MiB, skipped: 2 })
+      const scan = scanOf([send, file('same1.jpg', MiB), file('same2.jpg', MiB)], { identical: ['same1.jpg', 'same2.jpg'] })
+      const r = run()
+      beginSend(b, scan, r, { sends: [{ g: scan.groups[0], f: send, overwrite: false }], unsent: [], ask: [] })
+      planWork(r, 'up', [{ files: 1, transfers: 8 }])
+      expect(r.work?.total).toBe(3 * MiB)
+    })
+
+    /**
+     * Sends `sizes` one after another as the 12-05 measurements say an upload goes (`perFile` seconds for each file
+     * whatever its size, then its bytes at 13.2 MB/s), reads the progress every second and returns, for every tenth
+     * second, the time left the batch showed and the time that was really left.
+     */
+    function simulate(direction: 'up' | 'down', sizes: number[], transfers: 4 | 8, perFile: number): { shown: number | null; real: number }[] {
+      const total = sizes.reduce((n, s) => n + s, 0)
+      const b = batch({ direction, plannedFiles: sizes.length, plannedBytes: total })
+      const r = sending(total)
+      planWork(r, direction, [{ files: sizes.length, transfers }])
+      beginJob(r, direction, { files: sizes.length, transfers })
+      const perByte = 0.076 / MiB
+      // When each file is done, and the bytes sent before it.
+      const ends: number[] = []
+      const before: number[] = []
+      let t = 0
+      let sent = 0
+      for (const s of sizes) {
+        before.push(sent)
+        t += perFile + s * perByte
+        sent += s
+        ends.push(t)
+      }
+      const out: { shown: number | null; real: number }[] = []
+      let i = 0
+      for (let now = 0; now <= Math.ceil(t); now++) {
+        while (i < sizes.length && ends[i] <= now) i++
+        // The file on its way: Google's own time first, then its bytes.
+        const into = i < sizes.length ? Math.max(0, now - (ends[i] - sizes[i] * perByte)) / perByte : 0
+        const bytes = i < sizes.length ? before[i] + Math.min(sizes[i], into) : total
+        applyProgress(b, r, { bytes, transfers: i }, now * 1000)
+        if (now % 10 === 0) out.push({ shown: b.eta, real: Math.max(0, t - now) })
+      }
+      return out
+    }
+
+    /**
+     * 2,530 pictures with five films of 100-274 MB between them, shaped like the 12-05 batch: the first 1,000 pictures
+     * are 50 KB to 1.5 MB, the rest 50 KB each, and three of the films come near the end.
+     */
+    function pictureFolder(): number[] {
+      const sizes = Array.from({ length: 2530 }, (_, i) => (i >= 1000 ? 50 * 1024 : i % 5 === 0 ? 1.5 * MiB : i % 5 === 1 ? 600 * 1024 : 50 * 1024))
+      for (const [at, mb] of [[2500, 100], [2400, 120], [2300, 150], [400, 200], [100, 274]]) sizes.splice(at, 0, mb * MiB)
+      return sizes
+    }
+
+    /** The largest miss of the shown time left, as a share of the real one, between the first minute and the last five. */
+    const worstMiss = (points: { shown: number | null; real: number }[]): number =>
+      Math.max(...points.filter((p, i) => i >= 6 && p.real > 300).map((p) => (p.shown === null ? 1 : Math.abs(p.shown - p.real) / p.real)))
+
+    it('2,530 small files and a few large ones, 4 at a time: the time left stays near the real one from start to end', () => {
+      const points = simulate('up', pictureFolder(), 4, 0.4)
+      // Nearly 19 minutes in all.
+      expect(points[0].real).toBeGreaterThan(1100)
+      // Within a fifth of the real time left at every look (a shown value is up to 30 s old).
+      expect(worstMiss(points)).toBeLessThan(0.2)
+      // By its bytes alone (as before v12.2, and as a download still counts) the same batch is off by several times.
+      expect(worstMiss(simulate('down', pictureFolder(), 4, 0.4))).toBeGreaterThan(2)
+    })
+
+    it('the same folder 8 at a time (0.24 s a file, 3 MB of work each) is as near', () => {
+      const points = simulate('up', pictureFolder(), 8, 0.24)
+      expect(worstMiss(points)).toBeLessThan(0.2)
+    })
   })
 
   it('addFailedName keeps at most 20 names', () => {

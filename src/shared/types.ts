@@ -440,6 +440,8 @@ export type ThumbItem = { path: string; size: number; modTime: string }
 /** The answer for a ThumbItem in `folder`: a PNG data URL, or null when it has no thumbnail. */
 /** `css`: the css size the thumbnail was made for (32 in the list, the tile size in the icon view). */
 export type ThumbResult = ThumbItem & { folder: string; url: string | null; css: number }
+/** The thumbnails kept on this PC: how many files, and their size together. */
+export type ThumbUsage = { count: number; bytes: number }
 
 export type Result<T = void> = { ok: true; value: T } | { ok: false; error: string }
 
@@ -576,6 +578,10 @@ export type Api = {
   'vault:wantThumbnails': [{ folder: string; scale: number; items: ThumbItem[]; tile?: number }, ThumbResult[]]
   /** The hover (large) thumbnail of one item; `null`: none. */
   'vault:largeThumbnail': [{ folder: string; scale: number; item: ThumbItem; css?: number }, string | null]
+  /** The thumbnails kept on this PC (the thumbs folder): how many, and their size in bytes. */
+  'thumbs:usage': [void, ThumbUsage]
+  /** Removes them all; resolves to what is left (nothing). Throws when a file can not be removed. */
+  'thumbs:clear': [void, ThumbUsage]
   'ui:get': [void, UiPrefs]
   /** Validated and merged in main; resolves to the complete prefs. */
   'ui:set': [Partial<UiPrefs>, UiPrefs]

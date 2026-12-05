@@ -1,24 +1,9 @@
 // Display formatters. Everything returns Korean, ready-to-show text.
 
-const UNITS = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
+import { formatBytes } from '../../shared/formatBytes'
 
-/** 1536 -> '1.50 KB'. Unknown or negative sizes (rclone reports -1 for folders) -> '-'. */
-export function formatBytes(n: number | null | undefined): string {
-  if (n == null || !Number.isFinite(n) || n < 0) return '-'
-  let value = n
-  let unit = 0
-  while (value >= 1024 && unit < UNITS.length - 1) {
-    value /= 1024
-    unit++
-  }
-  const digits = (v: number): number => (unit === 0 || v >= 100 ? 0 : v >= 10 ? 1 : 2)
-  // 1023.99 would otherwise print as '1024 KB'.
-  if (Number(value.toFixed(digits(value))) >= 1024 && unit < UNITS.length - 1) {
-    value /= 1024
-    unit++
-  }
-  return `${value.toFixed(digits(value))} ${UNITS[unit]}`
-}
+// The size text lives in src/shared: app.log writes sizes the same way (the main process uses it too).
+export { formatBytes }
 
 /** Bytes per second -> '3.2 MB/초'. */
 export function formatSpeed(bytesPerSecond: number | null | undefined): string {

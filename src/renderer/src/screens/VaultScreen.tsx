@@ -106,14 +106,17 @@ import {
   SEARCHING,
   SEARCH_DELAY_MS,
   answerFor,
+  drawsTiles,
   folderOnlyLine,
   foundLine,
   leaveSearch,
   resultTarget,
+  resultTileTitle,
   shownResults,
   tooManyLine,
   typeInSearch,
   wantPickStep,
+  wantsThumbs,
   type Answer,
   type WantPick
 } from './searchView'
@@ -642,20 +645,25 @@ function Browser({
 
   // Thumbnails of the rows in view, and the large one shown while the mouse rests on a row.
   const [range, setRange] = useState<[number, number]>([0, 0])
-  const visibleRows = useMemo(() => (searching ? [] : entries.slice(range[0], range[1])), [searching, entries, range])
   const ui = useUiPrefs()
+  // The results follow the view like a folder (v12.2): tiles in the large-icon view, the results list otherwise.
+  const iconView = drawsTiles(ui.view)
+  // Result tiles have thumbnails; the rows of the results list never do.
+  const thumbsOn = wantsThumbs({ searching, tiles: iconView })
+  const visibleRows = useMemo(() => (thumbsOn ? listed.slice(range[0], range[1]) : []), [thumbsOn, listed, range])
   // One row of the list (the folder's and the results'), from the list font of the settings.
   const rowHeight = rowHeightFor(LIST_FONT_PX[ui.listFont] as 13 | 14 | 16)
   // A failed save of the view shows its error instead of being lost.
   const saveView = useAction(async (view: ViewMode) => setUiPrefs({ view }))
   const previewCss = PREVIEW_PX[ui.preview]
-  // Results are always a list, without thumbnails.
-  const iconView = ui.view === 'icons' && !searching
   const tile = iconView ? ICON_SIZE_PX[ui.iconSize] : undefined
+  // The tag of the requests is the folder on display, and in a search the folder it started from: one tag for the whole
+  // search, though its results lie in many folders (the main process drops what waits when the tag changes, and
+  // makes a thumbnail for any vault path whatever the tag).
   const { small, large } = useThumbnails({
     folder: path,
     visible: visibleRows,
-    enabled: !hidden && active && !searching && xdrive?.mounted === true,
+    enabled: !hidden && active && thumbsOn && xdrive?.mounted === true,
     ...(tile === undefined ? {} : { tile })
   })
   const [preview, setPreview] = useState<{ url: string; left: number; top: number } | null>(null)
@@ -1228,7 +1236,16 @@ function Browser({
 
   const renderTile = (entry: DirEntry) => {
     const thumb = entry.isDir ? null : (small.get(thumbKey(entry, thumbCss(tile))) ?? null)
-    return <GridTile entry={entry} thumb={thumb} picked={selection.picked.has(entry.path)} handlers={entryHandlers(entry, thumb)} />
+    return (
+      <GridTile
+        entry={entry}
+        thumb={thumb}
+        picked={selection.picked.has(entry.path)}
+        handlers={entryHandlers(entry, thumb)}
+        // A result tile shows the name only; the folder it is in is in its tooltip.
+        {...(searching ? { title: resultTileTitle(entry as SearchHit) } : {})}
+      />
+    )
   }
 
   const renderRow = (entry: DirEntry) => {
@@ -1415,7 +1432,17 @@ function Browser({
             {/* A new query shows nothing of the old one: until its answer comes, this line (the status line says the same). */}
             {finding && <Loading>{SEARCHING}</Loading>}
             {searching && found !== null && hits.length === 0 && <Empty>{NOTHING_FOUND}</Empty>}
-            {searching && hits.length > 0 && (
+            {searching && hits.length > 0 && iconView && (
+              <BrowserGrid
+                entries={hits}
+                iconPx={ICON_SIZE_PX[ui.iconSize]}
+                resetKey={`search:${query}`}
+                onRange={onRange}
+                onColumns={onColumns}
+                renderTile={renderTile}
+              />
+            )}
+            {searching && hits.length > 0 && !iconView && (
               <VirtualList
                 key={`search:${query}`}
                 className="browser-list"
