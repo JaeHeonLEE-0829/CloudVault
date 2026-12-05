@@ -140,7 +140,7 @@ import {
   undoLine,
   undoPlan
 } from './dragView'
-import { SORT_BUTTON, nextSort, searchSortStep, shownOrder, sortEntries, sortFromMenu, sortMenu, typeLabel, type Sort } from './sortView'
+import { DIR_LABEL, SORT_BUTTON, SORT_LABEL, nextSort, searchSortStep, shownOrder, sortEntries, sortFromMenu, sortMenu, typeLabel, type Sort } from './sortView'
 import { useSearchStatus } from '../searchStatus'
 import { useConnection } from './ConnectionLine'
 import { UPLOAD_HINT_SHORT, dropText, uploadHintText } from './connectionView'
@@ -1641,6 +1641,7 @@ function Browser({
               icon="sort"
               label={SORT_BUTTON}
               className="cmd-sort"
+              title={`${SORT_BUTTON}: ${SORT_LABEL[sort.key]} · ${DIR_LABEL[sort.dir]}`}
               aria-haspopup="menu"
               onClick={(e) => void openSortMenu(e.currentTarget)}
             />

@@ -1942,7 +1942,10 @@ function showTransferWindowQuietly(): void {
   // Already the window the user is in: nothing to bring anywhere.
   if (!w || w.isDestroyed() || w.isFocused()) return
   if (!w.isVisible() || w.isMinimized()) w.showInactive()
-  w.setAlwaysOnTop(true)
+  // At the 'screen-saver' level: the default level puts the window only as high as the taskbar, which Windows lowers
+  // under the other windows while a full-screen window covers the display (seen in the v12.3 check: the plain call
+  // left the window under six others and isAlwaysOnTop() stayed false).
+  w.setAlwaysOnTop(true, 'screen-saver')
   w.setAlwaysOnTop(false)
 }
 
