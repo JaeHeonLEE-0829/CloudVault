@@ -127,19 +127,24 @@ import {
   UNDOING,
   UNDO_BUTTON,
   dragAllowed,
-  dragLabel,
+  draggedPaths,
   draggedSet,
+  dropHint,
   dropVerdict,
   edgeScrollStep,
+  ghostMark,
+  ghostView,
   isAppDrag,
   isFileDrag,
   movedItems,
   movedLine,
   movingLine,
   runUndo,
+  searchClosed,
   undoLine,
   undoPlan
 } from './dragView'
+import { DragGhost, type DragGhostHandle, type GhostShown } from './DragGhost'
 import { DIR_LABEL, SORT_BUTTON, SORT_LABEL, nextSort, searchSortStep, shownOrder, sortEntries, sortFromMenu, sortMenu, typeLabel, type Sort } from './sortView'
 import { useSearchStatus } from '../searchStatus'
 import { useConnection } from './ConnectionLine'
@@ -435,7 +440,11 @@ function Browser({
   // Rows dragged inside the list: what is dragged now (kept here; the drag itself carries only its type), the folder
   // they are over when they may be dropped there, and what the last drop is doing or left to say.
   const appDrag = useRef<DirEntry[] | null>(null)
-  const dragGhost = useRef<HTMLElement | null>(null)
+  // What the drag hands the browser as its picture: nothing (the ghost is drawn in the page, v12.4).
+  const dragBlank = useRef<HTMLElement | null>(null)
+  // The ghost beside the mouse and the rows that fade while they are dragged.
+  const [ghost, setGhost] = useState<(GhostShown & { paths: ReadonlySet<string> }) | null>(null)
+  const ghostRef = useRef<DragGhostHandle>(null)
   const [dropAt, setDropAt] = useState<string | null>(null)
   const [dragMove, setDragMove] = useState<DragMove | null>(null)
   const moveRunning = useRef(false)
@@ -1319,8 +1328,9 @@ function Browser({
   /** The drag is over (dropped, cancelled with Esc, or its row left the list): nothing is dragged, nothing lit. */
   const endDrag = useCallback((): void => {
     appDrag.current = null
-    dragGhost.current?.remove()
-    dragGhost.current = null
+    dragBlank.current?.remove()
+    dragBlank.current = null
+    setGhost(null)
     setDropAt(null)
   }, [])
   useEffect(() => endDrag, [endDrag])
@@ -1333,7 +1343,18 @@ function Browser({
     return () => clearTimeout(t)
   }, [dragMove])
 
-  const onItemDragStart = (e: DragEvent<HTMLElement>, entry: DirEntry): void => {
+  // A search that is closed takes the line a drop left ('…옮겼습니다 [되돌리기]') and what an undo could not do with it:
+  // the folder behind it is the same path, so the effect of a new folder does not run.
+  const wasSearching = useRef(searching)
+  useEffect(() => {
+    if (searchClosed(wasSearching.current, searching)) {
+      setDragMove((d) => (settled(d) ? null : d))
+      setMoveNote(null)
+    }
+    wasSearching.current = searching
+  }, [searching])
+
+  const onItemDragStart = (e: DragEvent<HTMLElement>, entry: DirEntry, thumb: string | null): void => {
     const set = canDrag ? draggedSet(selection, listed, entry.path) : null
     if (set === null || set.items.length === 0) {
       e.preventDefault()
@@ -1347,14 +1368,22 @@ function Browser({
     // The type alone says that the drag is the list's own; the paths never leave the screen.
     e.dataTransfer.setData(DRAG_TYPE, String(set.items.length))
     e.dataTransfer.effectAllowed = 'move'
-    // Beside the mouse: the name of one item, the count of several.
-    dragGhost.current?.remove()
-    const ghost = document.createElement('div')
-    ghost.className = 'drag-ghost'
-    ghost.textContent = dragLabel(set.items)
-    document.body.appendChild(ghost)
-    dragGhost.current = ghost
-    e.dataTransfer.setDragImage(ghost, -12, -8)
+    // The browser's own picture of the drag is an empty element; what is seen beside the mouse is the ghost of the page.
+    dragBlank.current?.remove()
+    const blank = document.createElement('div')
+    blank.className = 'drag-blank'
+    document.body.appendChild(blank)
+    dragBlank.current = blank
+    e.dataTransfer.setDragImage(blank, 0, 0)
+    ghostRef.current?.at(e.clientX, e.clientY)
+    const view = ghostView(set.items)
+    const first = set.items[0]
+    // The first item's thumbnail when the list shows one for it (the dragged row's is at hand).
+    const picture = first.isDir ? null : first.path === entry.path ? thumb : searching ? null : (small.get(thumbKey(first, thumbCss(tile))) ?? null)
+    // Drawn after this event: a change to the dragged row while the drag is starting can make the browser give it up.
+    setTimeout(() => {
+      if (appDrag.current === set.items && view !== null) setGhost({ view, thumb: picture, paths: draggedPaths(set.items) })
+    }, 0)
     // A row scrolled out of the list while it is dragged gets no `dragend`: the first move of the mouse with no button
     // held (so, after the drag) tidies up as well.
     const tidy = (ev: globalThis.MouseEvent): void => {
@@ -1440,6 +1469,8 @@ function Browser({
         e.preventDefault()
         e.stopPropagation()
         const items = allowed() ? appDrag.current : null
+        // Taken: the ghost shrinks into this folder. Not taken: it just goes.
+        if (items !== null) ghostRef.current?.flyTo(e.currentTarget.getBoundingClientRect())
         endDrag()
         if (items !== null) void dropMove(items, target)
       }
@@ -1459,7 +1490,7 @@ function Browser({
   // What a row and a tile do alike: pick, open, menu, the hover preview, and being dragged (a folder also takes what is dragged).
   const entryHandlers = (entry: DirEntry, thumb: string | null) => ({
     draggable: canDrag,
-    onDragStart: (e: DragEvent<HTMLElement>) => onItemDragStart(e, entry),
+    onDragStart: (e: DragEvent<HTMLElement>) => onItemDragStart(e, entry, thumb),
     onDragEnd: endDrag,
     ...(entry.isDir ? dropOn(entry.path) : {}),
     onClick: (e: MouseEvent) => {
@@ -1487,6 +1518,7 @@ function Browser({
         thumb={thumb}
         picked={selection.picked.has(entry.path)}
         dropping={dropAt === entry.path}
+        dragged={ghost !== null && ghost.paths.has(entry.path)}
         handlers={entryHandlers(entry, thumb)}
         // A result tile shows the name only; the folder it is in is in its tooltip.
         {...(searching ? { title: resultTileTitle(entry as SearchHit) } : {})}
@@ -1508,7 +1540,8 @@ function Browser({
           hit !== null && 'is-results',
           isPicked && 'is-selected',
           (busyHere || preparingHere) && 'is-busy',
-          dropAt === entry.path && 'is-drop'
+          dropAt === entry.path && 'is-drop',
+          ghost !== null && ghost.paths.has(entry.path) && 'is-dragged'
         )}
         role="option"
         aria-selected={isPicked}
@@ -1853,6 +1886,9 @@ function Browser({
             </div>
           )}
         </div>
+
+        {/* What is dragged, beside the mouse: where it would go, or that it can not be dropped here. */}
+        <DragGhost ref={ghostRef} drag={ghost} hint={dropHint(dropAt)} mark={ghostMark(dropAt)} />
 
         {preview !== null && (
           <div className="browser-preview" style={{ left: preview.left, top: preview.top }}>

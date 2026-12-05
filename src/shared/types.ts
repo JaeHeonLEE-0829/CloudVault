@@ -377,6 +377,16 @@ export type RestoreResult =
   | { result: 'exists'; path: string; suggested: string }
   | { result: 'partial'; path: string; done: number; total: number }
 export type TrashRunning = { id: string; name: string; isDir: boolean; done?: number; total?: number }
+/** Deleting for good out of the trash (v12.4): lines of ONE folder's trash view. `parentId`: that folder's Drive id; `dir`: its vault path. */
+export type PurgeItem = { id: string; isDir: boolean; name: string }
+export type PurgeRequest = { parentId: string; dir: string; items: PurgeItem[] }
+/**
+ * `doneIds`: what is gone for good. `bytes`: the sizes of the deleted files added up, absent when a folder was among them.
+ * `reason`: why the first one that was not deleted was not.
+ */
+export type PurgeResult = { requested: number; done: number; failed: number; doneIds: string[]; bytes?: number; reason?: string }
+/** While a delete for good runs: how many of the asked items have been dealt with. */
+export type PurgeRunning = { done: number; total: number }
 
 export type Settings = {
   /** Files migrated at the same time (default 8). */
@@ -554,6 +564,9 @@ export type Api = {
   'trash:restore': [RestoreRequest, RestoreResult]
   'trash:dropMarker': [void, TrashRecent]
   'trash:running': [void, { running: TrashRunning | null }]
+  /** Deletes the chosen lines of one folder's trash view for good, one after the other. */
+  'trash:purge': [PurgeRequest, PurgeResult]
+  'trash:purging': [void, { running: PurgeRunning | null }]
   /** Opens the transfer window, or brings it to the front. */
   'window:openTransfers': [void, void]
   /** Whether the transfer window opens by itself when a transfer starts. Without `enabled` it only reads the setting. */
@@ -604,6 +617,7 @@ export type Events = {
   'vault:deletes': { pending: PendingDelete[]; outcomes?: DeleteOutcome[] }
   'trash:recent': TrashRecent
   'trash:running': { running: TrashRunning | null }
+  'trash:purging': { running: PurgeRunning | null }
   /** The name index changed its state or its count. To the main and the transfer window. */
   'search:update': IndexStatus
   /** Main asks the main window to show a screen (tray menu, a clicked notification). Never sent to the transfer window. */

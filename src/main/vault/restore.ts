@@ -20,7 +20,7 @@ import { ProtectedRemoteError, buildEncode, buildTrashRestoreDir, buildTrashRest
 import { isVaultPath } from '../transfer/paths'
 import type { RestoreRequest, RestoreResult, TrashRunning } from '../../shared/types'
 import type { DeletedLog } from './deletedLog'
-import { RESTORE_REFUSAL, TRASH_ERROR, TRASH_UNAVAILABLE, freshNonce, isDirNotFound, itemAt, listTrash, restoreName } from './trash'
+import { PURGE_ERROR, PURGE_REFUSAL, RESTORE_REFUSAL, TRASH_ERROR, TRASH_UNAVAILABLE, freshNonce, isDirNotFound, itemAt, listTrash, restoreName } from './trash'
 
 export const RESTORE_ERROR = {
   gone: '휴지통에서 찾지 못했습니다 (30일이 지났거나 이미 비워졌습니다).',
@@ -46,7 +46,13 @@ export function restoreReason(raw: string | undefined): string {
 export class TrashError extends Error {}
 
 /** The fixed sentences of trash.ts: they hold nothing but themselves. */
-const FIXED_SENTENCES: ReadonlySet<string> = new Set<string>([...Object.values(TRASH_UNAVAILABLE), ...Object.values(TRASH_ERROR), ...Object.values(RESTORE_REFUSAL)])
+const FIXED_SENTENCES: ReadonlySet<string> = new Set<string>([
+  ...Object.values(TRASH_UNAVAILABLE),
+  ...Object.values(TRASH_ERROR),
+  ...Object.values(RESTORE_REFUSAL),
+  ...Object.values(PURGE_REFUSAL),
+  ...Object.values(PURGE_ERROR)
+])
 
 /**
  * What a trash channel may throw to the screen and the log: a TrashError as it is; an error whose message is one of the

@@ -29,6 +29,31 @@ export const RESTORE_REFUSAL = {
   running: '다른 것을 되살리는 중입니다. 끝난 뒤에 다시 눌러 주세요.'
 } as const
 
+/** Why nothing may be deleted for good now (v12.4): the rules of RESTORE_REFUSAL in a delete's words, and its own two. */
+export const PURGE_REFUSAL = {
+  badPath: '보관함 안의 경로가 올바르지 않습니다.',
+  busy: '이전이나 검증이 도는 동안에는 완전히 지울 수 없습니다.',
+  transfersUnknown: '전송 목록을 읽지 못해 지금은 할 수 없습니다. 잠시 뒤 다시 해 주세요.',
+  transfer: '전송 중인 항목과 겹칩니다. 전송이 끝난 뒤에 지워 주세요.',
+  pendingDelete: '삭제 예정이거나 지우는 중인 항목과 겹칩니다. 끝난 뒤에 지워 주세요.',
+  restoring: '되살리는 중입니다. 끝난 뒤에 다시 눌러 주세요.',
+  running: '다른 것을 지우는 중입니다. 끝난 뒤에 다시 눌러 주세요.'
+} as const
+
+/** Why ONE chosen line was not deleted for good. */
+export const PURGE_ERROR = {
+  duplicate: '같은 이름이 여럿이라 지금은 완전히 지울 수 없습니다. Google Drive 휴지통에서 지워 주세요.',
+  gone: '휴지통의 그 폴더에서 찾지 못했습니다 (이미 지워졌거나 되살려졌습니다).',
+  live: '지금 보관함에 있는 폴더는 완전히 지울 수 없습니다.',
+  kind: '파일인지 폴더인지가 화면과 달라 지우지 않았습니다. 새로 고친 뒤 다시 해 주세요.',
+  changed: '휴지통이 그 사이에 바뀌어 지우지 않았습니다. 새로 고친 뒤 다시 해 주세요.',
+  notEmpty: '폴더 안에 아직 휴지통으로 표시되지 않은 것이 있습니다. 잠시 뒤 다시 해 주세요.',
+  notVerified: '지웠는지 확인하지 못했습니다 (휴지통에 아직 보입니다). 잠시 뒤 다시 해 주세요.',
+  noReason: '완전히 지우지 못했습니다 (rclone 이 사유를 알려 주지 않았습니다).',
+  stopped: '완전히 삭제를 멈췄습니다.',
+  badRequest: '지울 항목이 올바르지 않습니다.'
+} as const
+
 type Dump = Record<string, Record<string, string> | undefined>
 
 /** Reads the config. Throws an Error whose message is one of TRASH_UNAVAILABLE. */

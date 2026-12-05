@@ -1,6 +1,15 @@
 import { describe, expect, it } from 'vitest'
-import { formatCount, formatDateTime } from '../src/renderer/src/format'
+import { formatBytes, formatCount, formatDateTime } from '../src/renderer/src/format'
 import {
+  PURGE_BUTTON,
+  canPurge,
+  purgeDialog,
+  purgeOrder,
+  purgePicked,
+  purgeRequest,
+  purgeResult,
+  purgingText,
+  trashMenu,
   RECENT_TITLE,
   TRASH_BACK,
   TRASH_BUTTON,
@@ -148,6 +157,68 @@ describe('trash view', () => {
       '‘폴더’ 폴더를 되살리다 멈췄습니다.',
       '휴지통을 읽지 못했습니다: 사유'
     ])
-    expect(TRASH_NOTES).toHaveLength(2)
+    expect(TRASH_NOTES).toHaveLength(3)
+    expect(TRASH_NOTES[2]).toBe('[완전히 삭제] 로 지운 것은 되살릴 수 없습니다.')
+  })
+})
+
+describe('deleting for good (v12.4)', () => {
+  const e = (id: string, name: string, x: Partial<TrashEntry> = {}): TrashEntry => ({ id, name, isDir: false, size: 1024, modTime: '', live: false, ...x })
+  const list = [e('L', '살아 있는 폴더', { isDir: true, live: true }), e('D', '지운 폴더', { isDir: true }), e('A', 'a.txt'), e('B', 'b.txt', { size: 2048 })]
+
+  it('what can be chosen: every file and every trashed folder, never a live folder', () => {
+    expect(list.map(canPurge)).toEqual([false, true, true, true])
+    expect(purgeOrder(list)).toEqual(['D', 'A', 'B'])
+    expect(purgePicked(list, new Set(['L', 'A', 'B', 'gone'])).map((x) => x.id)).toEqual(['A', 'B'])
+    expect(purgePicked(list, new Set(['L']))).toEqual([])
+  })
+
+  it('the button and the menu line', () => {
+    expect(PURGE_BUTTON).toBe('완전히 삭제')
+    expect(trashMenu(2, false)).toEqual([{ id: 'purge', label: '완전히 삭제', enabled: true }])
+    expect(trashMenu(0, false)).toEqual([{ id: 'purge', label: '완전히 삭제', enabled: false }])
+    expect(trashMenu(1, true)).toEqual([{ id: 'purge', label: '완전히 삭제', enabled: false }])
+  })
+
+  it('the question: one by its name, several by their count; folders say so, files alone say their size', () => {
+    expect(purgeDialog([e('A', '사진.jpg')])).toEqual({ title: '완전히 삭제', body: '‘사진.jpg’을(를) 완전히 지웁니다. 되살릴 수 없습니다.', notes: [`크기: ${formatBytes(1024)}`] })
+    expect(purgeDialog([e('A', '보고서')]).body).toBe('‘보고서’를 완전히 지웁니다. 되살릴 수 없습니다.')
+    expect(purgeDialog([e('A', 'a.txt'), e('B', 'b.txt', { size: 2048 })])).toEqual({
+      title: '완전히 삭제',
+      body: '2개를 완전히 지웁니다. 되살릴 수 없습니다.',
+      notes: [`크기 합: ${formatBytes(3072)}`]
+    })
+    expect(purgeDialog([e('D', '폴더', { isDir: true }), e('A', 'a.txt')])).toEqual({
+      title: '완전히 삭제',
+      body: '2개를 완전히 지웁니다. 되살릴 수 없습니다.',
+      notes: ['폴더는 안에 든 것도 모두 지웁니다.']
+    })
+    expect(purgeDialog([e('D', '폴더', { isDir: true })]).notes).toEqual(['폴더는 안에 든 것도 모두 지웁니다.'])
+    expect(purgeDialog(Array.from({ length: 1234 }, (_, i) => e(`i${i}`, `${i}`))).body).toBe(`${formatCount(1234)}개를 완전히 지웁니다. 되살릴 수 없습니다.`)
+  })
+
+  it('the progress line counts only when there are several', () => {
+    expect(purgingText({ done: 0, total: 1 })).toBe('완전히 지우는 중…')
+    expect(purgingText({ done: 2, total: 5 })).toBe('완전히 지우는 중… 2/5')
+    expect(purgingText({ done: 9, total: 5 })).toBe('완전히 지우는 중… 5/5')
+  })
+
+  it('the result line: all, some, none', () => {
+    expect(purgeResult({ requested: 3, done: 3, failed: 0, doneIds: [], bytes: 3072 })).toEqual({ tone: 'ok', text: `3개를 완전히 지웠습니다 · ${formatBytes(3072)}` })
+    expect(purgeResult({ requested: 1, done: 1, failed: 0, doneIds: [] })).toEqual({ tone: 'ok', text: '1개를 완전히 지웠습니다' })
+    expect(purgeResult({ requested: 3, done: 2, failed: 1, doneIds: [], bytes: 10, reason: '까닭' })).toEqual({ tone: 'warn', text: '2개를 완전히 지웠고 1개는 지우지 못했습니다: 까닭' })
+    expect(purgeResult({ requested: 2, done: 0, failed: 2, doneIds: [], reason: '까닭' })).toEqual({ tone: 'error', text: '완전히 지우지 못했습니다: 까닭' })
+    expect(purgeResult({ requested: 2, done: 1, failed: 1, doneIds: [] }).text).toBe('1개를 완전히 지웠고 1개는 지우지 못했습니다')
+  })
+
+  it('the request names the folder on display by its id and path, and the lines by id, kind and name only', () => {
+    const crumbsHere = [{ id: 'ROOT', name: '보관함', live: true }, { id: 'P1', name: '사진', live: true }]
+    expect(purgeRequest(crumbsHere, [e('A', 'a.txt'), e('D', '폴더', { isDir: true })])).toEqual({
+      parentId: 'P1',
+      dir: '사진',
+      items: [{ id: 'A', isDir: false, name: 'a.txt' }, { id: 'D', isDir: true, name: '폴더' }]
+    })
+    expect(purgeRequest([], [e('A', 'a.txt')])).toBeNull()
+    expect(purgeRequest(crumbsHere, [])).toBeNull()
   })
 })

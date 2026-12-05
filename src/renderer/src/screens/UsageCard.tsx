@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { Usage } from '../../../shared/types'
-import { call } from '../api'
+import { call, subscribe } from '../api'
 import { formatBytes, percent } from '../format'
 import { useAction } from '../useAction'
 import { Button, Empty, ErrorText, Loading, ProgressBar } from '../ui'
@@ -16,6 +16,14 @@ export default function UsageCard() {
   useEffect(() => {
     void loadRun()
   }, [loadRun])
+  // A delete for good out of the trash has ended: the space it freed shows without a press of the button.
+  useEffect(
+    () =>
+      subscribe('trash:purging', ({ running }) => {
+        if (running === null) void loadRun()
+      }),
+    [loadRun]
+  )
 
   const { total, used, free } = usage ?? {}
   // Any two of the three numbers are enough to draw the bar.

@@ -34,7 +34,8 @@ export function GridTile({
   picked,
   handlers,
   title,
-  dropping
+  dropping,
+  dragged
 }: {
   entry: DirEntry
   thumb: string | null
@@ -42,11 +43,13 @@ export function GridTile({
   handlers: TileHandlers
   title?: string
   dropping?: boolean
+  /** It is being dragged: it fades where it is until the drag ends. */
+  dragged?: boolean
 }) {
   const ownTitle = entry.isDir ? `${entry.name}\n${formatDateTime(entry.modTime)}` : `${entry.name}\n${formatBytes(entry.size)}\n${formatDateTime(entry.modTime)}`
   return (
     <div
-      className={cx('grid-tile', picked && 'is-selected', dropping && 'is-drop')}
+      className={cx('grid-tile', picked && 'is-selected', dropping && 'is-drop', dragged && 'is-dragged')}
       role="option"
       aria-selected={picked}
       title={title ?? ownTitle}

@@ -1,10 +1,12 @@
 // The trash view of the vault screen's browser card: what is in the Google Drive trash, folder by folder, with the
-// names decrypted, and restoring a chosen file or folder to its place. Nothing is uploaded, downloaded or deleted
-// here. Every message the main process sends is already a finished sentence; a Drive id is never shown.
-import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react'
+// names decrypted, restoring a chosen file or folder to its place, and (v12.4) deleting chosen lines for good after a
+// question. Nothing is uploaded or downloaded here. Every message the main process sends is already a finished
+// sentence; a Drive id is never shown.
+import { useCallback, useEffect, useRef, useState, type DragEvent, type MouseEvent } from 'react'
 import type {
   Api,
   DeletedItem,
+  PurgeRunning,
   RestoreRequest,
   TrashCrumb,
   TrashEntry,
@@ -20,8 +22,19 @@ import { errorMessage, useAction } from '../useAction'
 import { useDriveLetter } from '../useDriveLetter'
 import { Badge, Button, Empty, ErrorText, FileIcon, FolderIcon, IconButton, Loading, Modal, Spinner, VirtualList } from '../ui'
 import { rowHeightFor } from './browserView'
+import { cx } from '../ui'
+import { NO_SELECTION, clickSelect, contextSelect, keepListed, type Selection } from './selection'
 import { BarSep, CrumbTrail, ListHeader, type CrumbPart } from './VaultBars'
 import {
+  PURGE_BUTTON,
+  canPurge,
+  purgeDialog,
+  purgeOrder,
+  purgePicked,
+  purgeRequest,
+  purgeResult,
+  purgingText,
+  trashMenu,
   RECENT_TITLE,
   RESTORED_MARK,
   RESTORE_BUTTON,
@@ -213,14 +226,40 @@ export default function TrashBrowser({ startPath, active, onClose, restores }: P
     setRunning(r)
   }, [])
 
+  // Deleting for good (v12.4): the lines picked in the list (by Drive id; a live folder is never picked), the question
+  // about them, the delete the main process runs now, and how the last one asked for here ended.
+  const [sel, setSel] = useState<Selection>(NO_SELECTION)
+  const [purgeAsk, setPurgeAsk] = useState<TrashEntry[] | null>(null)
+  const [purging, setPurging] = useState<PurgeRunning | null>(null)
+  const [purgeSending, setPurgeSending] = useState(false)
+  const [purgeOutcome, setPurgeOutcome] = useState<ReturnType<typeof purgeResult> | null>(null)
+  const purgingVersion = useRef(0)
+  // The same as `purgeSending`, at once: a second press before the next render sends nothing.
+  const purgeBusy = useRef(false)
+  const menuOpen = useRef(false)
+  const alive = useRef(true)
+  useEffect(() => {
+    alive.current = true
+    return () => {
+      alive.current = false
+    }
+  }, [])
+
+  const applyPurging = useCallback((r: PurgeRunning | null): void => {
+    purgingVersion.current++
+    setPurging(r)
+  }, [])
+
   useEffect(() => {
     const offRecent = subscribe('trash:recent', applyRecent)
     const offRunning = subscribe('trash:running', ({ running: r }) => applyRunning(r))
+    const offPurging = subscribe('trash:purging', ({ running: r }) => applyPurging(r))
     return () => {
       offRecent()
       offRunning()
+      offPurging()
     }
-  }, [applyRecent, applyRunning])
+  }, [applyRecent, applyRunning, applyPurging])
 
   /** The first read: the folder the ordinary view showed, or once more the top of the vault when that one is gone. */
   const openStart = useCallback(async (): Promise<void> => {
@@ -283,11 +322,54 @@ export default function TrashBrowser({ startPath, active, onClose, restores }: P
         /* not known: the main process refuses a second restore with its own sentence */
       }
     )
-  }, [active, openStart, applyRecent, applyRunning])
+    const askedPurging = purgingVersion.current
+    call('trash:purging').then(
+      ({ running: r }) => {
+        if (purgingVersion.current === askedPurging) applyPurging(r)
+      },
+      () => {
+        /* not known: the main process refuses a second delete with its own sentence */
+      }
+    )
+  }, [active, openStart, applyRecent, applyRunning, applyPurging])
 
   const reload = (): void => {
     // Before the first read succeeded there are no crumbs to read again.
     void (crumbs.length > 0 ? listAt(crumbs) : openStart())
+  }
+
+  // The folder on display as of now, for the read after a delete for good (the view may have moved on meanwhile).
+  const crumbsNow = useRef(crumbs)
+  crumbsNow.current = crumbs
+
+  // Only lines that are on display stay picked (another folder, a list read again).
+  useEffect(() => {
+    if (listing.status === 'loaded') setSel((s) => keepListed(s, purgeOrder(listing.entries)))
+    else if (listing.status === 'error') setSel(NO_SELECTION)
+  }, [listing])
+
+  /** Sends the delete the question was answered with; afterwards the list is read again and the line says how it ended. */
+  const purge = async (items: TrashEntry[]): Promise<void> => {
+    const req = purgeRequest(crumbs, items)
+    if (req === null || purgeBusy.current) return
+    purgeBusy.current = true
+    setPurgeAsk(null)
+    setPurgeOutcome(null)
+    setPurgeSending(true)
+    try {
+      const r = await call('trash:purge', req)
+      if (alive.current) setPurgeOutcome(purgeResult(r))
+    } catch (e) {
+      const n = req.items.length
+      if (alive.current) setPurgeOutcome(purgeResult({ requested: n, done: 0, failed: n, doneIds: [], reason: errorMessage(e) }))
+    } finally {
+      purgeBusy.current = false
+      if (alive.current) {
+        setPurgeSending(false)
+        setSel(NO_SELECTION)
+        if (crumbsNow.current.length > 0) void listAt(crumbsNow.current)
+      }
+    }
   }
 
   /** [있던 폴더 열기]: the view moves only once that folder could be read; otherwise it stays where it was and says why. */
@@ -310,8 +392,35 @@ export default function TrashBrowser({ startPath, active, onClose, restores }: P
 
   const dropMarker = useAction(async () => applyRecent(await call('trash:dropMarker')))
 
-  // While one runs or its answer is awaited (also from an earlier opening), nothing else is restored.
-  const locked = running !== null || pendingId !== null
+  // While one runs or its answer is awaited (also from an earlier opening), nothing else is restored — nor while lines
+  // are deleted for good, and nothing is deleted for good while something is restored.
+  const locked = running !== null || pendingId !== null || purging !== null || purgeSending
+  const entries = listing.status === 'loaded' ? listing.entries : []
+  const picked = purgePicked(entries, sel.picked)
+
+  const onRowClick = (ev: MouseEvent, e: TrashEntry): void => {
+    // A button of the row (the folder name, [되살리기]) does its own thing.
+    if (!canPurge(e) || (ev.target instanceof Element && ev.target.closest('button'))) return
+    setSel(clickSelect(sel, purgeOrder(entries), e.id, { ctrl: ev.ctrlKey || ev.metaKey, shift: ev.shiftKey }))
+  }
+
+  const onRowContext = async (ev: MouseEvent, e: TrashEntry): Promise<void> => {
+    ev.preventDefault()
+    if (!canPurge(e) || menuOpen.current) return
+    const next = contextSelect(sel, e.id)
+    setSel(next)
+    const over = purgePicked(entries, next.picked)
+    menuOpen.current = true
+    try {
+      const id = await call('vault:menu', { items: trashMenu(over.length, locked), x: Math.round(ev.clientX), y: Math.round(ev.clientY) })
+      if (id === 'purge' && alive.current) setPurgeAsk(over)
+    } catch {
+      /* no menu: the button above the list does the same */
+    } finally {
+      menuOpen.current = false
+    }
+  }
+  const question = purgeAsk ? purgeDialog(purgeAsk) : null
   const marker = recent?.restoring ?? null
   const { shown, more } = recentShown(recent?.items ?? [], allRecent)
   const here = crumbs[crumbs.length - 1]
@@ -328,7 +437,12 @@ export default function TrashBrowser({ startPath, active, onClose, restores }: P
   })
 
   const renderRow = (e: TrashEntry) => (
-    <div className="browser-row is-trash">
+    <div
+      className={cx('browser-row is-trash', sel.picked.has(e.id) && 'is-selected')}
+      aria-selected={canPurge(e) ? sel.picked.has(e.id) : undefined}
+      onClick={(ev) => onRowClick(ev, e)}
+      onContextMenu={(ev) => void onRowContext(ev, e)}
+    >
       <span className="trash-name">
         {e.isDir ? (
           <button
@@ -407,6 +521,10 @@ export default function TrashBrowser({ startPath, active, onClose, restores }: P
           </Button>
           <BarSep />
           <CrumbTrail parts={trail} lead={<span className="crumb-root">{TRASH_BADGE}</span>} />
+          {/* On only while lines of the trash are picked; it asks first. Never the Delete key. */}
+          <Button variant="danger" disabled={picked.length === 0 || locked} onClick={() => setPurgeAsk(picked)}>
+            {PURGE_BUTTON}
+          </Button>
           <IconButton icon="refresh" label="새로 고침" busy={listing.status === 'loading'} onClick={reload} />
         </div>
 
@@ -443,6 +561,15 @@ export default function TrashBrowser({ startPath, active, onClose, restores }: P
         )}
         {outcome?.kind === 'partial' && <p className="msg msg-warn">{outcome.text}</p>}
         {outcome?.kind === 'failed' && <ErrorText>{outcome.text}</ErrorText>}
+        {(purging ?? (purgeSending ? { done: 0, total: 1 } : null)) && (
+          <p className="msg">
+            <Spinner /> {purgingText(purging ?? { done: 0, total: 1 })}
+          </p>
+        )}
+        {purgeOutcome && !purgeSending && purgeOutcome.tone !== 'error' && (
+          <p className={cx('msg', purgeOutcome.tone === 'ok' ? 'msg-ok' : 'msg-warn')}>{purgeOutcome.text}</p>
+        )}
+        {purgeOutcome && !purgeSending && purgeOutcome.tone === 'error' && <ErrorText>{purgeOutcome.text}</ErrorText>}
 
         <div className="trash-recent">
           {shown.length > 0 && (
@@ -541,6 +668,24 @@ export default function TrashBrowser({ startPath, active, onClose, restores }: P
               다른 이름으로 되살리기
             </Button>
             <Button data-autofocus onClick={restores.dismiss}>
+              취소
+            </Button>
+          </div>
+        </Modal>
+      )}
+
+      {active && purgeAsk && question && (
+        <Modal title={question.title} onClose={() => setPurgeAsk(null)}>
+          <p>{question.body}</p>
+          {question.notes.map((note) => (
+            <p key={note}>{note}</p>
+          ))}
+          <div className="row">
+            <Button variant="danger" disabled={locked} onClick={() => void purge(purgeAsk)}>
+              {PURGE_BUTTON}
+            </Button>
+            {/* The focus starts here: Enter does not delete. Escape closes the question. */}
+            <Button data-autofocus onClick={() => setPurgeAsk(null)}>
               취소
             </Button>
           </div>

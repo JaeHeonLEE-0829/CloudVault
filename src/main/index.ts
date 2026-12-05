@@ -85,6 +85,7 @@ import {
   type RestoreContext
 } from './vault/trash'
 import { RESTORE_ERROR, screenError, TrashError, TrashRestorer } from './vault/restore'
+import { PURGE_ERROR, PURGE_REFUSAL, purgeRefusal, TrashPurger } from './vault/purge'
 import { CONNECT_REFUSED, driveLetter, driveTakenText, driveTitle, unmountWarning, wakeNotice, xdriveNoticeText } from './vault/xdriveNotice'
 import { stageFs } from './stagefs'
 import { isBusy, quitLines, shouldAutoShow, type Work } from './busy'
@@ -172,6 +173,8 @@ let thumbStore: ThumbStore | undefined
 let deletedLog: DeletedLog
 /** Restores one thing at a time out of the Google Drive trash. */
 let restorer: TrashRestorer
+/** Deletes chosen lines of the trash view for good (v12.4), one request at a time. */
+let purger: TrashPurger
 /** The name index of the vault (spec 7): made in boot() before any channel is registered. */
 let indexService: IndexService
 /** X: was connected by the app and has not been disconnected by the user since: it comes back with rclone. */
@@ -464,7 +467,8 @@ const QUIET_CHANNELS: readonly string[] = [
   'vault:unmountCheck',
   'trash:status',
   'trash:recent',
-  'trash:running'
+  'trash:running',
+  'trash:purging'
 ]
 
 /** The body of a drag-and-drop or picked upload: refused while quitting or for bad paths (the queue turns the drive top down). */
@@ -1499,6 +1503,14 @@ function registerIpc(): void {
     return deletedLog.recent()
   })
   handle('trash:running', () => ({ running: restorer.running() }))
+  // Deleting for good (v12.4): the purger checks the request and each line. None is started while the app quits.
+  handle('trash:purge', (a) =>
+    screened(async () => {
+      if (quitting) throw new TrashError(PURGE_ERROR.stopped)
+      return purger.purge(a)
+    })
+  )
+  handle('trash:purging', () => ({ running: purger.running() }))
   handle('vault:setAutoMount', async (a) => {
     settings.autoMount = a.enabled
     saveSettings()
@@ -2237,6 +2249,8 @@ async function shutdown(): Promise<void> {
   // A restore that runs is stopped; a folder's marker stays, so the next restore of it goes on. Its wait for the job's
   // end is an rc call without a time limit: 2 s at most.
   await Promise.race([restorer?.stop(), sleep(2000)]).catch(() => undefined)
+  // A delete for good takes no further line; the one under way gets 5 s to end (a folder is three calls).
+  await Promise.race([purger?.stop(), sleep(5000)]).catch(() => undefined)
   // A delete already being sent ends (and is logged) before rclone is stopped; like the transfer queue, 5 s at most.
   await Promise.race([pendingDeletes.idle(), sleep(5000)]).catch(() => undefined)
   // A build of the name index is stopped (its list job too) and a changed index is saved: 3 s at most. After the deletes
@@ -2341,12 +2355,30 @@ async function boot(): Promise<void> {
     rc: () => daemon.rc,
     source: () => trashSource(daemon.rc, settings.vaultRemote),
     protectedRemotes: protectedNow,
-    refusal: (p) => restoreRefusal(p, restoreContext()),
+    // Nothing is restored while lines of the trash are being deleted for good.
+    refusal: (p) => (purger.running() !== null ? PURGE_REFUSAL.running : restoreRefusal(p, restoreContext())),
     log: deletedLog,
     forget: (dir) => vault.forget(daemon.rc, settings.vaultRemote, dir),
     appLog,
     // The one nonce maker of the process: the batches and delete dialogs draw from it too.
     nonce: freshNonce
+  })
+  purger = new TrashPurger({
+    rc: () => daemon.rc,
+    source: () => trashSource(daemon.rc, settings.vaultRemote),
+    protectedRemotes: protectedNow,
+    // The rules of a restore, and no delete for good while something is restored.
+    refusal: (p) => purgeRefusal(p, { ...restoreContext(), restoring: restorer.running() !== null, purging: false }),
+    log: deletedLog,
+    appLog,
+    nonce: freshNonce
+  })
+  purger.on('update', (e: Events['trash:purging']) => {
+    try {
+      send('trash:purging', e)
+    } catch {
+      /* a listener's failure must not reach the purger */
+    }
   })
   deletedLog.on('update', () => {
     try {

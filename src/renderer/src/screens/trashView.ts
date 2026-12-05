@@ -1,9 +1,9 @@
 // What the trash view says (its fixed sentences, the progress and result lines, the question before a restore beside a
 // file of the same name) and where its crumbs lead. Pure functions, so they can be tested without a window;
 // TrashBrowser.tsx draws them.
-import type { DeletedItem, RestoreMarker, RestoreResult, TrashCrumb, TrashEntry, TrashRunning } from '../../../shared/types'
+import type { DeletedItem, PurgeRequest, PurgeResult, PurgeRunning, RestoreMarker, RestoreResult, TrashCrumb, TrashEntry, TrashRunning } from '../../../shared/types'
 import { withEul } from '../../../shared/josa'
-import { formatCount, formatDateTime } from '../format'
+import { formatBytes, formatCount, formatDateTime } from '../format'
 
 export const TRASH_BUTTON = '휴지통 보기'
 export const TRASH_TITLE = '휴지통 보기'
@@ -16,8 +16,10 @@ export const TRASH_EMPTY = '이 폴더에는 휴지통에 있는 파일이 없�
 export const TRASH_NO_DROP = '휴지통 보기에서는 올릴 수 없습니다. ‘보관함으로 돌아가기’를 누른 뒤 올려 주세요.'
 export const TRASH_NOTES = [
   'Google Drive 휴지통에 있는 것입니다. 지운 지 30일이 지나면 Google 이 완전히 지웁니다. 언제 지웠는지는 Google 이 알려 주지 않아, 날짜는 파일을 마지막으로 고친 날짜입니다.',
-  '되살리면 원래 자리에 사본이 생깁니다. 휴지통의 것은 30일이 될 때까지 남아 저장 공간을 차지합니다.'
+  '되살리면 원래 자리에 사본이 생깁니다. 휴지통의 것은 30일이 될 때까지 남아 저장 공간을 차지합니다.',
+  '[완전히 삭제] 로 지운 것은 되살릴 수 없습니다.'
 ] as const
+export const PURGE_BUTTON = '완전히 삭제'
 export const RECENT_TITLE = '최근에 앱에서 지운 것'
 /** `letter`: the vault's drive as the user knows it ('X:'). */
 export const recentNote = (letter: string): string => `탐색기(${letter})에서 지운 것은 여기 나오지 않습니다. 있던 폴더로 가서 찾아 주세요.`
@@ -108,4 +110,54 @@ export function existsDialog(name: string, suggested: string): { title: string; 
 
 export function markerText(m: RestoreMarker): string {
   return `‘${m.name}’ 폴더를 되살리다 멈췄습니다.`
+}
+
+// ---- deleting for good (v12.4) ----
+
+/** What can be deleted for good: what can be restored (every file, a folder only when it is in the trash). */
+export function canPurge(e: TrashEntry): boolean {
+  return canRestore(e)
+}
+
+/** The ids a click, a Shift range or a right-click can pick, in the order of the list: a live folder is never one. */
+export function purgeOrder(entries: readonly TrashEntry[]): string[] {
+  return entries.filter(canPurge).map((e) => e.id)
+}
+
+/** The picked lines that are on display and can be deleted for good, in the order of the list. */
+export function purgePicked(entries: readonly TrashEntry[], picked: ReadonlySet<string>): TrashEntry[] {
+  return entries.filter((e) => picked.has(e.id) && canPurge(e))
+}
+
+/** The right-click menu of the trash list. `count`: the lines the delete would take; `locked`: something runs. */
+export function trashMenu(count: number, locked: boolean): { id: 'purge'; label: string; enabled: boolean }[] {
+  return [{ id: 'purge', label: PURGE_BUTTON, enabled: count > 0 && !locked }]
+}
+
+/** The question before a delete for good. `notes`: that folders go with what is in them, or (files alone) how much it is. */
+export function purgeDialog(items: readonly { name: string; isDir: boolean; size: number }[]): { title: string; body: string; notes: string[] } {
+  const what = items.length === 1 ? withEul(items[0].name) : `${formatCount(items.length)}개를`
+  const notes: string[] = []
+  if (items.some((i) => i.isDir)) notes.push('폴더는 안에 든 것도 모두 지웁니다.')
+  else notes.push(`${items.length === 1 ? '크기' : '크기 합'}: ${formatBytes(items.reduce((sum, i) => sum + i.size, 0))}`)
+  return { title: PURGE_BUTTON, body: `${what} 완전히 지웁니다. 되살릴 수 없습니다.`, notes }
+}
+
+export function purgingText(r: PurgeRunning): string {
+  return r.total > 1 ? `완전히 지우는 중… ${formatCount(Math.min(r.done, r.total))}/${formatCount(r.total)}` : '완전히 지우는 중…'
+}
+
+/** The status line after a delete for good: all gone, some gone (with the first reason), none gone. */
+export function purgeResult(r: PurgeResult): { tone: 'ok' | 'warn' | 'error'; text: string } {
+  const why = r.reason !== undefined ? `: ${r.reason}` : ''
+  if (r.failed === 0) return { tone: 'ok', text: `${formatCount(r.done)}개를 완전히 지웠습니다${r.bytes !== undefined ? ` · ${formatBytes(r.bytes)}` : ''}` }
+  if (r.done === 0) return { tone: 'error', text: `완전히 지우지 못했습니다${why}` }
+  return { tone: 'warn', text: `${formatCount(r.done)}개를 완전히 지웠고 ${formatCount(r.failed)}개는 지우지 못했습니다${why}` }
+}
+
+/** What is sent: the folder on display (the last crumb's id, the crumbs' vault path) and its chosen lines. null when there is nothing to send. */
+export function purgeRequest(crumbs: readonly TrashCrumb[], items: readonly TrashEntry[]): PurgeRequest | null {
+  const here = crumbs[crumbs.length - 1]
+  if (!here || items.length === 0) return null
+  return { parentId: here.id, dir: crumbPath([...crumbs]), items: items.map((e) => ({ id: e.id, isDir: e.isDir, name: e.name })) }
 }

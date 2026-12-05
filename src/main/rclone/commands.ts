@@ -365,6 +365,88 @@ export function buildTrashRestoreDir(o: TrashSource & { dirId: string; encPath: 
   return { path: 'sync/copy', params }
 }
 
+/**
+ * Deleting for good out of the trash (v12.4). Worked out against the real Drive (raw/2026-12-05-v12.4/v12.4-report.md):
+ * - rclone has no call that deletes by Drive id, and refuses a purge through a `trashed_only` fs;
+ * - a `trashed_only` fs sees the trashed files of ONE folder (and every sub-folder, live or not), never a live file, and
+ *   with `use_trash=false` its deletes do not go to the trash;
+ * - by name rclone takes one of two equal names on its own, so a name is used only when the caller has seen that it is
+ *   there once; a file can be renamed by its id first (`moveid`), a folder can not.
+ * Every string carries a nonce: rclone builds the fs anew, so nothing it remembers of a folder is used.
+ */
+export type TrashPurge = TrashSource & { nonce: string; protectedRemotes: string[] }
+
+/** A name inside one folder: not empty, no '/', no '\', not '.' or '..'. */
+function leafName(name: string): string {
+  if (typeof name !== 'string' || name.includes('/')) throw new ProtectedRemoteError(`not a name inside a folder: ${JSON.stringify(name)}`)
+  return innerPath(name, 'name')
+}
+
+/** The name a file is given, by its id, right before it is deleted for good (two files of one name can not be told apart by name). */
+export function purgeTempName(nonce: string): string {
+  return `cvpurge-${nonceOf(nonce)}`
+}
+
+/** The trash of ONE Drive folder, by its id, as Drive has it (encrypted names): what is deleted through it is gone for good. */
+function purgeDriveFs(o: TrashPurge, dirId: string): string {
+  const g = trashGuard(o)
+  const fs = `${g.driveRemote},trashed_only,use_trash=false,description=${nonceOf(o.nonce)},root_folder_id=${driveId(dirId)}:`
+  assertWritable(fs, o.protectedRemotes)
+  return fs
+}
+
+/** The same, seen through the vault's encryption (names as the trash view shows them). */
+export function trashPurgeFs(o: TrashPurge & { dirId: string }): string {
+  const g = trashGuard(o)
+  const fs = `${g.vaultRemote},remote="${purgeDriveFs(o, o.dirId)}":`
+  assertWritable(fs, o.protectedRemotes)
+  return fs
+}
+
+/** The raw string of the same folder's trash (for the look at a file renamed by buildTrashPurgeRename). */
+export function trashPurgeDriveFs(o: TrashPurge & { dirId: string }): string {
+  return purgeDriveFs(o, o.dirId)
+}
+
+/** Deletes for good the ONE trashed file of this name in the folder `dirId`. The caller has seen that the name is there once. */
+export function buildTrashPurgeFile(o: TrashPurge & { dirId: string; name: string }): RcCommand {
+  return { path: 'operations/deletefile', params: { fs: trashPurgeFs(o), remote: leafName(o.name) } }
+}
+
+/** Renames ONE trashed file, named by its Drive id, to purgeTempName(nonce) inside its own folder `dirId` (it stays in the trash). */
+export function buildTrashPurgeRename(o: TrashPurge & { dirId: string; fileId: string }): RcCommand {
+  const g = trashGuard(o)
+  const fs = `${g.driveRemote},trashed_only,root_folder_id=${driveId(o.dirId)}:`
+  assertWritable(fs, o.protectedRemotes)
+  return { path: 'backend/command', params: { command: 'moveid', fs, arg: [driveId(o.fileId), fs + purgeTempName(o.nonce)] } }
+}
+
+/** Deletes for good the file buildTrashPurgeRename renamed with this nonce. */
+export function buildTrashPurgeRenamed(o: TrashPurge & { dirId: string }): RcCommand {
+  return { path: 'operations/deletefile', params: { fs: purgeDriveFs(o, o.dirId), remote: purgeTempName(o.nonce) } }
+}
+
+/**
+ * Empties ONE trashed folder, named by its own Drive id, for good: first every (trashed) file under it, then the folders
+ * under it. Two jobs, sent in this order. Nothing outside that folder can be reached through this fs.
+ */
+export function buildTrashPurgeInside(o: TrashPurge & { dirId: string }): [RcCommand, RcCommand] {
+  const fs = purgeDriveFs(o, o.dirId)
+  return [
+    { path: 'operations/delete', params: { fs, _async: true } },
+    { path: 'operations/rmdirs', params: { fs, remote: '', leaveRoot: true, _async: true } }
+  ]
+}
+
+/**
+ * Deletes for good the emptied trashed folder of this name in the folder `dirId`. The caller has seen that no other
+ * folder there, live or trashed, has the name. rclone answers ok without deleting a folder that still holds trashed
+ * files, and refuses one that holds live ones: the caller reads the trash again afterwards.
+ */
+export function buildTrashPurgeDir(o: TrashPurge & { dirId: string; name: string }): RcCommand {
+  return { path: 'operations/rmdir', params: { fs: trashPurgeFs(o), remote: leafName(o.name) } }
+}
+
 export type FreshVault = { driveRemote: string; vaultFolder: string; nonce: string }
 
 /** The one top of the vault both sides of a change are named by: freshVaultTopFs's string, or '<vault remote>:' when fresh is null. */

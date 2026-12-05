@@ -6,9 +6,19 @@ import {
   MOVED_UNDO_MS,
   UNDO_BUTTON,
   UNDOING,
+  GHOST_FLY_MS,
+  GHOST_OFFSET,
+  NO_DROP_MARK,
   dragAllowed,
-  dragLabel,
+  draggedPaths,
   draggedSet,
+  dropHint,
+  flightEnd,
+  ghostMark,
+  ghostPlace,
+  ghostView,
+  leftWindow,
+  searchClosed,
   dropVerdict,
   edgeScrollStep,
   folderShowName,
@@ -69,11 +79,54 @@ describe('draggedSet', () => {
   })
 })
 
-describe('dragLabel', () => {
-  it('is the name of one item, the count of several', () => {
-    expect(dragLabel([item('d/사진.jpg')])).toBe('사진.jpg')
-    expect(dragLabel([item('d/a'), item('d/b'), item('d/c')])).toBe('3개')
-    expect(dragLabel(Array.from({ length: 1234 }, (_, i) => item(`d/${i}`)))).toBe('1,234개')
+describe('the drag ghost (v12.4): what follows the mouse', () => {
+  it('shows the first item by its name and kind; several are a stack with their count', () => {
+    expect(ghostView([item('d/사진.jpg')])).toEqual({ name: '사진.jpg', isDir: false, path: 'd/사진.jpg', stacked: false, badge: null })
+    expect(ghostView([item('d/폴더', true), item('d/b'), item('d/c')])).toEqual({ name: '폴더', isDir: true, path: 'd/폴더', stacked: true, badge: '3' })
+    expect(ghostView(Array.from({ length: 1234 }, (_, i) => item(`d/${i}`)))?.badge).toBe('1,234')
+    expect(ghostView([])).toBeNull()
+  })
+
+  it('says where a drop would go, by the folder’s own name; the top is the vault', () => {
+    expect(dropHint('사진/여행')).toBe('→ ‘여행’ 으로 옮기기')
+    expect(dropHint('')).toBe('→ ‘보관함’ 으로 옮기기')
+    expect(dropHint(null)).toBeNull()
+  })
+
+  it('is marked as not droppable wherever no folder is lit', () => {
+    expect(NO_DROP_MARK).toBe('⊘')
+    expect(ghostMark(null)).toBe('⊘')
+    expect(ghostMark('사진')).toBeNull()
+    expect(ghostMark('')).toBeNull()
+  })
+
+  it('dims exactly the dragged rows', () => {
+    expect([...draggedPaths([item('d/a'), item('d/b', true)])]).toEqual(['d/a', 'd/b'])
+    expect(draggedPaths([]).size).toBe(0)
+  })
+
+  it('stays beside the mouse, and flies to the middle of the folder it was dropped on', () => {
+    expect(ghostPlace(100, 50)).toEqual({ x: 100 + GHOST_OFFSET.x, y: 50 + GHOST_OFFSET.y })
+    expect(flightEnd({ left: 10, top: 20, width: 100, height: 40 })).toEqual({ x: 60, y: 40 })
+    expect(GHOST_FLY_MS).toBe(150)
+  })
+
+  it('hides when the drag leaves the window: no element entered, or a point on or past an edge', () => {
+    const win = { width: 800, height: 600 }
+    expect(leftWindow({ related: false, x: 300, y: 200 }, win)).toBe(true)
+    expect(leftWindow({ related: true, x: 300, y: 200 }, win)).toBe(false)
+    expect(leftWindow({ related: true, x: 0, y: 200 }, win)).toBe(true)
+    expect(leftWindow({ related: true, x: 300, y: 600 }, win)).toBe(true)
+    expect(leftWindow({ related: true, x: 800, y: 10 }, win)).toBe(true)
+  })
+})
+
+describe('closing a search takes the lines of a drop with it (v12.4)', () => {
+  it('only the change from searching to not searching', () => {
+    expect(searchClosed(true, false)).toBe(true)
+    expect(searchClosed(false, false)).toBe(false)
+    expect(searchClosed(false, true)).toBe(false)
+    expect(searchClosed(true, true)).toBe(false)
   })
 })
 

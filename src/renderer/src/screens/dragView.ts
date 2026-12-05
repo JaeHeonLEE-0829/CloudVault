@@ -40,9 +40,59 @@ export function draggedSet<T extends { path: string }>(sel: Selection, listed: r
   return one === undefined ? { items: [], sel } : { items: [one], sel: pickOnly(path) }
 }
 
-/** Beside the mouse while dragging: the name of one item, 'n개' of several. */
-export function dragLabel(items: readonly { name: string }[]): string {
-  return items.length === 1 ? items[0].name : `${formatCount(items.length)}개`
+// ---- The drag ghost (v12.4): what follows the mouse, drawn in the page (DragGhost.tsx) so that it shows in a capture. ----
+
+/** What the ghost shows: the first dragged item (its icon or thumbnail, its name); several are a stack with their count. */
+export type GhostView = { name: string; isDir: boolean; path: string; stacked: boolean; badge: string | null }
+
+export function ghostView(items: readonly { name: string; isDir: boolean; path: string }[]): GhostView | null {
+  const first = items[0]
+  if (first === undefined) return null
+  const many = items.length >= 2
+  return { name: first.name, isDir: first.isDir, path: first.path, stacked: many, badge: many ? formatCount(items.length) : null }
+}
+
+/** Under the ghost while it is over a folder it may go into (`target`: that folder, '' the top of the vault). */
+export function dropHint(target: string | null): string | null {
+  return target === null ? null : `→ ‘${folderShowName(target)}’ 으로 옮기기`
+}
+
+export const NO_DROP_MARK = '⊘'
+
+/** On the ghost wherever a drop would do nothing: everywhere but over a lit folder. */
+export function ghostMark(target: string | null): string | null {
+  return target === null ? NO_DROP_MARK : null
+}
+
+/** The rows and tiles that fade while they are dragged. */
+export function draggedPaths(items: readonly { path: string }[]): ReadonlySet<string> {
+  return new Set(items.map((i) => i.path))
+}
+
+/** Where the ghost's top left corner is for a mouse at (x, y): beside the pointer, never under it. */
+export const GHOST_OFFSET = { x: 14, y: 12 } as const
+export function ghostPlace(x: number, y: number): { x: number; y: number } {
+  return { x: x + GHOST_OFFSET.x, y: y + GHOST_OFFSET.y }
+}
+
+/** How long the ghost takes to shrink into the folder it was dropped on. */
+export const GHOST_FLY_MS = 150
+/** Where it shrinks to: the middle of that folder's row, tile or path piece. */
+export function flightEnd(box: { left: number; top: number; width: number; height: number }): { x: number; y: number } {
+  return { x: box.left + box.width / 2, y: box.top + box.height / 2 }
+}
+
+/**
+ * Whether a `dragleave` means the drag left the window (the ghost hides until it is back): no element was entered
+ * (`related` false), or the point is on or past an edge of the window.
+ */
+export function leftWindow(at: { related: boolean; x: number; y: number }, win: { width: number; height: number }): boolean {
+  return !at.related || at.x <= 0 || at.y <= 0 || at.x >= win.width || at.y >= win.height
+}
+
+/** A search was closed: the line a drop left ('…옮겼습니다 [되돌리기]') and what an undo could not do go with it. */
+export function searchClosed(was: boolean, now: boolean): boolean {
+  return was && !now
 }
 
 const parentOf = (path: string): string => (path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '')
