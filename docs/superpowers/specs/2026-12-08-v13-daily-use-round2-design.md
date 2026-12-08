@@ -159,18 +159,26 @@ chose; a time left that is "smooth" but wrong; new npm dependencies.
   expiry question already reads; kept in memory until a minute before it ends; never logged, never in an error.
   Retries with back-off on 429 / 5xx / rate-limit 403; time limits; abortable.
 - `src/main/vault/recycleBin.ts` — the only module that writes through it:
-  - **list**: `files.list q="trashed = true"` paged; keeps `explicitlyTrashed` items whose parent chain reaches the
-    vault folder's id (parents fetched once and cached); names decrypted through the vault remote's `decode`; a name
-    that does not decrypt is not the vault's and is left out. Line: name, original folder, deleted at
-    (`trashedTime`), size (decrypted size from the encrypted one; folders none), kind. A line whose folder is itself
-    in the bin says so.
+  - **list**: `files.list q="trashed = true"` paged; a line = an `explicitlyTrashed` item whose parent chain reaches
+    the vault folder's id **and whose parent folder is live** (parents fetched once and cached); names decrypted
+    through the vault remote's `decode`; a name that does not decrypt is not the vault's and is left out. Line: name,
+    original folder, deleted at (`trashedTime` where Drive gives one for My Drive — to be measured in the real-Drive
+    check; else blank), size (decrypted size from the encrypted one; folders none), kind.
+    Separately trashed items inside a trashed folder are **not lines of their own**: they belong to the line of the
+    top-most trashed folder, like the Windows bin. (A folder deleted in Explorer through X: arrives as every file
+    trashed one by one and then the folder — it must read as one line, not thousands. Added 12-08 after the spec's
+    first version; controller's call.)
   - **restore**: fresh look at the item (trashed, explicitly, inside the vault, parent live — else
     `원래 폴더가 휴지통에 있습니다. 그 폴더를 먼저 복원해 주세요.`); a live item of that name in the same folder →
-    restored as `이름 (복원).확장자` (next free number); then un-trash. The folder is forgotten in the VFS and the
-    list/index are told.
+    restored as `이름 (복원).확장자` (next free number); then un-trash. A folder also brings back, parents first, the
+    separately trashed items under it that went in the same run of deletes as the folder (walking back from the
+    folder's trash time while the gap to the next older one is ≤ 5 minutes; an item without a trash time counts as in
+    the run); older separate deletes stay in the bin and show as lines of their own once their folder is live. The
+    result says how many came back. The folder is forgotten in the VFS and the list/index are told.
   - **delete for good**: fresh look (trashed, inside the vault, not the vault folder), `files.delete`, then a look
     that it is gone. Folders go with what is in them. Same names are no obstacle.
   - **empty**: every listed top-level line, after a dialog that states the count; progress `n / m`; stops cleanly.
+    One `files.delete` per line — never `files.emptyTrash`, which empties the whole Drive's trash, not the vault's.
   - Refusals of v12.4 stay (migration/verify busy, overlapping transfers or pending deletes, one run at a time).
 - Guard, tested against an in-memory fake Drive: an id that is live, outside the vault, or the vault folder itself is
   never deleted or changed; doubled folder names (item 12); nested trashed items; the token never appears in a log.
