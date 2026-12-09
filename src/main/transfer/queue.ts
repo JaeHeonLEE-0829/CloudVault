@@ -874,12 +874,17 @@ export class TransferQueue extends EventEmitter {
       batch.speed = 0
       batch.eta = null
       notSending(batch)
+      // P2: waiting for rclone is shown as such, whatever step the error came in; the step is put back once it answers.
+      const stageWas = batch.stage
+      batch.stage = { kind: 'prepare', since: Date.now() }
       this.progressed()
       const now = await this.answeringRclone(() => this.stopping)
       // [취소] pressed during the wait stands, also when the app quits before rclone answers (rclone goes with it).
       if (this.cancelling.has(batch.id)) return this.cancelled(batch, run)
       // The app quits: the batch keeps its status, as on any stop.
       if (now === undefined) return
+      if (stageWas) batch.stage = stageWas
+      else delete batch.stage
       if (now !== identity) run.lost = true
     }
     if (run.lost) {

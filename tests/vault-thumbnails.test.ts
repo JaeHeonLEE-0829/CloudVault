@@ -684,11 +684,18 @@ describe('the rows in view, the hover and the folder (as before v13.2)', () => {
     const r = setup({ disk: { get: () => new Promise<string | null>((resolve) => waiting.push(() => resolve(null))), put: () => undefined } })
     const a = r.svc.large('f', 1, item('f/a.jpg'))
     const b = r.svc.large('f', 1, item('f/b.jpg'))
-    waiting[1]()
-    await flush()
-    waiting[0]()
+    // (Each looks at the sharp ones on the disk in turn: 256, 512, 1024.) The newer one's looks end first.
+    for (let i = 0; i < 3; i++) {
+      waiting.splice(1, 1)[0]()
+      await flush()
+    }
+    for (let i = 0; i < 3; i++) {
+      waiting.splice(0, 1)[0]()
+      await flush()
+    }
     await expect(a).resolves.toBeNull()
     expect(r.fetches.map((f) => f.path)).toEqual(['f/b.jpg'])
+    void b
   })
 })
 
@@ -1105,6 +1112,25 @@ describe('v13.3 P1: the hover preview at once', () => {
     expect(await r.svc.previewStored(1.25, item('f/a.jpg'), 768)).toEqual({ url: url('N', 1024), sharp: true })
     await expect(r.svc.large('f', 1.25, item('f/a.jpg'), 768)).resolves.toBe(url('N', 1024))
     expect(r.fetches).toHaveLength(1)
+  })
+
+  it('review M2: the 64 a list row put in memory does not hide the 512 on the disk; no read', async () => {
+    const r = diskSetup()
+    r.state.previewCss = 768
+    r.stored.set(keyText({ path: 'f/a.jpg', size: 10, modTime: MOD, rendition: 'r64' }), url('s', 64))
+    r.stored.set(keyText({ path: 'f/a.jpg', size: 10, modTime: MOD, rendition: 'r512' }), url('s', 512))
+    // The list row's 64 goes into memory.
+    expect(await r.svc.wantStored('f', 1.25, [item('f/a.jpg')])).toMatchObject([{ url: url('s', 64), outcome: 'stored' }])
+    expect(await r.svc.previewStored(1.25, item('f/a.jpg'), 768)).toEqual({ url: url('s', 512), sharp: false })
+    expect(r.fetches).toEqual([])
+  })
+
+  it('review N2: a 256 preview takes a stored 512 as sharp, and is never read only to swap in a smaller one', async () => {
+    const r = diskSetup()
+    r.stored.set(keyText({ path: 'f/a.jpg', size: 10, modTime: MOD, rendition: 'r512' }), url('s', 512))
+    expect(await r.svc.previewStored(1, item('f/a.jpg'), 256)).toEqual({ url: url('s', 512), sharp: true })
+    await expect(r.svc.large('f', 1, item('f/a.jpg'), 256)).resolves.toBe(url('s', 512))
+    expect(r.fetches).toEqual([])
   })
 
   it('a preview v13.2 kept (l960 for 768 css at 125 %) shows sharp at once, no read', async () => {

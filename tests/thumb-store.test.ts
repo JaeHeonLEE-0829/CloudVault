@@ -74,9 +74,10 @@ describe('the file name of a stored picture', () => {
     const { createHash } = require('node:crypto') as typeof import('node:crypto')
     const v132 = (rendition: string): string =>
       `${createHash('sha256').update(JSON.stringify([key().path, key().size, '2026-07-01T10:00:00Z', rendition]), 'utf8').digest('hex')}.webp`
-    for (const r of ['r64', 'r256', 'r512', 'l960'] as const) expect(thumbFileName(key({ rendition: r }))).toBe(v132(r))
-    const big = thumbFileName(key({ rendition: 'r1024' }))
-    expect(big).toBe(v132('r1024'))
+    for (const r of ['r64', 'r256', 'r512'] as const) expect(thumbFileName(key({ rendition: r }))).toBe(v132(r))
+    // Review S3: the big ones are named apart (.b.webp), so that a prune can take them first.
+    expect(thumbFileName(key({ rendition: 'r1024' }))).toBe(v132('r1024').replace(/.webp$/, '.b.webp'))
+    expect(thumbFileName(key({ rendition: 'l960' }))).toBe(v132('l960').replace(/.webp$/, '.b.webp'))
     expect(new Set(['r64', 'r256', 'r512', 'r1024', 'l960'].map((r) => thumbFileName(key({ rendition: r as 'r64' })))).size).toBe(5)
   })
 
@@ -274,5 +275,57 @@ describe('ThumbStore', () => {
     expect(await store.get(key())).toBe(url(300))
     await store.start()
     expect(await store.stats()).toEqual({ count: 1, bytes: 300 })
+  })
+
+  it("review S3: v13.2's big hover picture is found under its plain name, and the start renames it as a big one", async () => {
+    fs.mkdirSync(dir, { recursive: true })
+    const legacy = key({ rendition: 'l960' })
+    const plain = thumbFileName(legacy).replace(/.b.webp$/, '.webp')
+    // A WebP of 960 × 720 (VP8X), about 40 KB.
+    const b = Buffer.alloc(40 * 1024, 3)
+    b.write('RIFF', 0, 'latin1')
+    b.write('WEBP', 8, 'latin1')
+    b.write('VP8X', 12, 'latin1')
+    b.writeUIntLE(959, 24, 3)
+    b.writeUIntLE(719, 27, 3)
+    fs.writeFileSync(path.join(dir, plain), b)
+    const before = new ThumbStore(dir)
+    expect(await before.get(legacy)).toBe(`data:image/webp;base64,${b.toString('base64')}`)
+    await before.settled()
+    const store = new ThumbStore(dir)
+    await store.start()
+    expect(files()).toEqual([thumbFileName(legacy)])
+    expect(await store.get(legacy)).not.toBeNull()
+  })
+
+  it('review S3: big pictures hold at most half of the limit and go first; every small one stays until the small ones alone pass the limit', async () => {
+    // Limit 10,000 B: big ones at most 5,000. A file: 64 / 256 / 512 of 100 / 200 / 300 B, and a 1024 of 1,500 B.
+    const store = new ThumbStore(dir, { maxBytes: 10_000 })
+    await store.start()
+    const smallOf = (n: number): ThumbStoreKey[] => (['r64', 'r256', 'r512'] as const).map((r) => key({ path: `${n}.jpg`, rendition: r }))
+    const bigOf = (n: number): ThumbStoreKey => key({ path: `${n}.jpg`, rendition: 'r1024' })
+    const sizes = [100, 200, 300]
+    const has = (k: ThumbStoreKey): boolean => fs.existsSync(fileOf(k))
+    const bigBytes = (): number => files().filter((f) => f.endsWith('.b.webp')).length * 1500
+    for (let n = 1; n <= 16; n++) {
+      for (const [i, k] of smallOf(n).entries()) await store.put(k, pic(sizes[i]))
+      await store.put(bigOf(n), pic(1500))
+      await store.settled()
+      // Each file older than the next (in use order).
+      for (const k of [...smallOf(n), bigOf(n)]) if (has(k)) usedAt(k, 1_000_000 + n * 1000)
+      // Every file's three small pictures are all still there (16 × 600 B < the limit).
+      for (let m = 1; m <= n; m++) for (const k of smallOf(m)) expect(has(k), `${m} ${k.rendition}`).toBe(true)
+      expect(bigBytes()).toBeLessThanOrEqual(5_000)
+      expect((await store.stats()).bytes).toBeLessThanOrEqual(10_000)
+    }
+    // 17 files: the small ones alone pass the limit. No big one is left; the small ones used longest ago go, a file's
+    // three together (they were used together).
+    for (const [i, k] of smallOf(17).entries()) await store.put(k, pic(sizes[i]))
+    await store.put(bigOf(17), pic(1500))
+    await store.settled()
+    expect(bigBytes()).toBe(0)
+    for (const k of [...smallOf(1), ...smallOf(2)]) expect(has(k)).toBe(false)
+    for (let m = 3; m <= 17; m++) for (const k of smallOf(m)) expect(has(k)).toBe(true)
+    expect(await store.stats()).toEqual({ count: 45, bytes: 9_000 })
   })
 })

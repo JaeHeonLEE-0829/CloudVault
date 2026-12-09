@@ -298,10 +298,10 @@ export async function scanBatch(
   }
   const listedDirs = new Set<string>()
   const targetCount = (): number => received.length + receivedDirs.length
-  extras.stage?.('target', targetCount())
   /** Files found on the sending side so far. */
   let found = 0
-  extras.stage?.('source')
+  // A step is announced when its work starts (no count yet: the row shows the seconds) and given its count after.
+  extras.stage?.('target', targetCount() || undefined)
 
   const scanned: { group: ScanGroup; picked: string[]; empty: string[] }[] = []
   const missing: string[] = []
@@ -311,6 +311,7 @@ export async function scanBatch(
     const group: ScanGroup = { srcFs, dstFs, files: [], emptyDirs: [] }
     const s = { group, picked: [] as string[], empty: [] as string[] }
     for (const name of names) {
+      extras.stage?.('source', found || undefined)
       const item = await stat(rc, srcFs, name)
       if (!item) {
         missing.push(name)
@@ -331,6 +332,7 @@ export async function scanBatch(
       for (const peer of topDirsByKey.get(pairKey(name)) ?? []) {
         if (listedDirs.has(peer)) continue
         listedDirs.add(peer)
+        extras.stage?.('target', targetCount() || undefined)
         for (const e of await list(rc, dstFs, peer, true)) addReceived(e)
         extras.stage?.('target', targetCount())
       }

@@ -1,7 +1,8 @@
 // The hover preview's timing (v13.3 P1), apart from the screen so that it can be tested with a fake clock:
-// - after SHARP_AFTER_MS of rest the sharp picture is asked for (of a folder: all its pictures, up to four, at once);
-//   a pointer that sweeps over tiles faster starts no read, and when it leaves an item what was asked for and has not
-//   started is dropped;
+// - after SHARP_AFTER_MS of rest - no movement of the pointer (review M1: movement inside the item starts the rest
+//   again) - the sharp picture is asked for (of a folder: all its pictures, up to four, at once); a pointer that keeps
+//   moving starts no read, and when it leaves an item what was asked for and has not started is dropped (main also
+//   drops it when another item's request comes: one hover's reads at most wait to start);
 // - after HOVER_MS the best stored picture shows at once (memory or disk, no Drive read), and the sharp one replaces it
 //   in place when it arrives (a failed or given-up sharp one leaves the first). Without any stored picture the sharp
 //   one shows when it comes;
@@ -46,7 +47,13 @@ type Visit = {
   sharpShown: boolean
   /** Bumped by every wheel step: an older step's late answer is not shown. */
   step: number
+  /** The rest time came: the sharp requests went out; the showing began. */
+  askedAll: boolean
+  showing: boolean
 }
+
+/** A movement of the pointer smaller than this (css px, either way) from where it came to rest is still rest. */
+export const MOVE_PX = 3
 
 /** Decodes a picture (a data URL) before it is shown, so that a swap never shows a blank frame; its own size, or null. */
 export function decodedSize(url: string): Promise<{ width: number; height: number } | null> {
@@ -64,16 +71,61 @@ export class HoverPreview {
   private cur: Visit | null = null
   private timers: ReturnType<typeof setTimeout>[] = []
 
+  /** Where the pointer came to rest (a movement of less than MOVE_PX from it is still rest). */
+  private restAt: { x: number; y: number } | null = null
+
   constructor(private readonly deps: HoverDeps) {}
 
-  /** The pointer rests on an item (`items`: its picture, or a folder's pictures); what was shown before is gone. */
-  enter(items: readonly ThumbItem[]): void {
+  /**
+   * The pointer came onto an item (`items`: its picture, or a folder's pictures) at `at`; what was shown before is
+   * gone. Nothing is asked for until it rests there (review M1): see moved().
+   */
+  enter(items: readonly ThumbItem[], at?: { x: number; y: number }): void {
     this.leave()
     if (items.length === 0) return
-    const v: Visit = { id: ++this.visits, items, asked: new Map(), answered: new Map(), open: 0, index: null, sharpShown: false, step: 0 }
+    const v: Visit = {
+      id: ++this.visits,
+      items,
+      asked: new Map(),
+      answered: new Map(),
+      open: 0,
+      index: null,
+      sharpShown: false,
+      step: 0,
+      askedAll: false,
+      showing: false
+    }
     this.cur = v
-    this.timers.push(setTimeout(() => this.askAll(v), SHARP_AFTER_MS))
-    this.timers.push(setTimeout(() => void this.showFrom(v, 0, 1, v.step), HOVER_MS))
+    this.restAt = at ?? null
+    this.arm(v)
+  }
+
+  /**
+   * The pointer moved over the item (review M1): the rest begins again - the sharp request (a whole-file read, of a
+   * folder four) waits for SHARP_AFTER_MS without movement, the picture for HOVER_MS. Once both happened, nothing changes.
+   */
+  moved(x: number, y: number): void {
+    const v = this.cur
+    if (v === null) return
+    const r = this.restAt
+    if (r !== null && Math.abs(x - r.x) < MOVE_PX && Math.abs(y - r.y) < MOVE_PX) return
+    this.restAt = { x, y }
+    if (v.askedAll && v.showing) return
+    this.arm(v)
+  }
+
+  /** The rest timers of a visit, from now: the sharp request and the showing, each until it has happened. */
+  private arm(v: Visit): void {
+    for (const t of this.timers) clearTimeout(t)
+    this.timers = []
+    if (!v.askedAll) this.timers.push(setTimeout(() => this.askAll(v), SHARP_AFTER_MS))
+    if (!v.showing)
+      this.timers.push(
+        setTimeout(() => {
+          v.showing = true
+          void this.showFrom(v, 0, 1, v.step)
+        }, HOVER_MS)
+      )
   }
 
   /** The pointer left (or the preview closes): nothing more shows, and unanswered sharp requests are dropped. */
@@ -107,6 +159,7 @@ export class HoverPreview {
 
   private askAll(v: Visit): void {
     if (this.cur !== v) return
+    v.askedAll = true
     v.items.forEach((_, i) => this.ask(v, i))
   }
 

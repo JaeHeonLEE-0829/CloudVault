@@ -47,10 +47,22 @@ export function previewRendition(css: number, scale: number): { px: number; lega
   return { px: BIG_PX, legacy: previewBucket(css) > MASTER_PX ? largeName(need) : null }
 }
 
-/** The stored pictures a preview may show at once while the sharp one comes, best first (the big ones only when it needs one). */
+/**
+ * The stored pictures that are sharp for a preview of rendition `px` (review N2): that one, else the smallest bigger
+ * one (a 256 preview is sharp from the 512 too); for the big one, also v13.2's picture of that preview (`legacy`).
+ */
+export function sharpNames(px: number, legacy: RenditionName | null): RenditionName[] {
+  if (px === BIG_PX) return [renditionName(BIG_PX), ...(legacy ? [legacy] : [])]
+  return [...RENDITIONS.filter((r) => r >= px), BIG_PX].map(renditionName)
+}
+
+/**
+ * The stored pictures a preview may show at once while the sharp one comes, best first (review M2): the sharp ones
+ * (sharpNames), then the largest smaller one first.
+ */
 export function previewFallbacks(px: number, legacy: RenditionName | null): RenditionName[] {
-  const out: RenditionName[] = px === BIG_PX ? [renditionName(BIG_PX), ...(legacy ? [legacy] : [])] : []
-  for (const r of [...RENDITIONS].reverse()) out.push(renditionName(r))
+  const out = sharpNames(px, legacy)
+  for (const r of [...RENDITIONS].reverse()) if (r < px) out.push(renditionName(r))
   return out
 }
 

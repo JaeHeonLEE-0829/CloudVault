@@ -2444,6 +2444,21 @@ describe('transfer queue', () => {
     expect(await vaultEntries('up75')).toEqual(['docs/', 'docs/a.txt', 'next.txt'])
   }, 60000)
 
+  it('P2 S2: while the run waits for rclone the row says it prepares, whatever step the error came in', async () => {
+    const folder = path.join(tmp, 'pc-s2', 'docs')
+    put(path.join(folder, 'a.txt'), 'alpha')
+    const { state, q, wentAway } = startedSlowly('q-s2', { rcloneWaitMs: 100 })
+    const [b] = q.enqueueUpload([folder], 'up-s2')
+    await until(() => wentAway() >= 0, 'rclone to go away')
+    await sleep(600)
+    const waiting = q.state.batches.find((x) => x.id === b.id)!
+    expect(waiting.stage?.kind).toBe('prepare')
+    expect(q.state.batches.find((x) => x.id === b.id)!.status).toBe('scanning')
+    state.down = false
+    await settled(q, b.id)
+    expect(q.state.batches.find((x) => x.id === b.id)!.stage).toBeUndefined()
+  }, 60000)
+
   it('when the same rclone answers again, the batch fails with its error as before', async () => {
     const folder = path.join(tmp, 'pc76', 'docs')
     put(path.join(folder, 'a.txt'), 'alpha')

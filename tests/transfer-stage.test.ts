@@ -135,6 +135,36 @@ describe('v13.3 P2: stages of a batch', () => {
     expect(end.stage).toBeUndefined()
   }, 90000)
 
+  it('S1: while the vault listing of a re-upload is pending, the row names the vault listing, not the PC count', async () => {
+    const dir = path.join(tmp, 'pc-s1')
+    put(path.join(dir, 'tree', 'a.txt'), 'a')
+    put(path.join(dir, 'tree', 'b.txt'), 'b')
+    await fx.inVault('up-s1/tree/a.txt', 'a')
+    let release: () => void = () => undefined
+    const gate = new Promise<void>((r) => (release = r))
+    let blocked = false
+    const rc = (async (p: string, params?: Record<string, unknown>) => {
+      const opt = params?.opt as { recurse?: boolean } | undefined
+      // The recursive listing of the vault folder that pairs with the picked one.
+      if (p === 'operations/list' && opt?.recurse && String(params?.fs).startsWith('gcrypt')) {
+        blocked = true
+        await gate
+      }
+      return fx.daemon.rc(p, params)
+    }) as RcCaller
+    const { q } = newQueue('q-s1', rc)
+    q.start()
+    const [b] = q.enqueueUpload([path.join(dir, 'tree')], 'up-s1')
+    for (let i = 0; i < 400 && !blocked; i++) await new Promise((r) => setTimeout(r, 25))
+    expect(blocked).toBe(true)
+    const shown = q.state.batches.find((x) => x.id === b.id)!
+    // The PC folder has been counted (2 files); the step now is the vault listing, with no count of its own yet.
+    expect(shown.stage?.kind).toBe('target')
+    expect(statusText(shown, undefined, Date.now() + 5000)).toMatch(/^보관함 목록 읽는 중/)
+    release()
+    expect((await ended(q, b.id)).status).toBe('done')
+  }, 90000)
+
   it('a count reaches the window at most every STAGE_EMIT_MS (the steps themselves at once)', async () => {
     const dir = path.join(tmp, 'pc-many')
     const sources: string[] = []

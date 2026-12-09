@@ -58,6 +58,68 @@ describe('timing', () => {
     expect(r.drops()).toBe(0)
   })
 
+  it('review M1: a pointer moving every 60 ms across 20 items for 5 s starts no read', async () => {
+    const r = rig()
+    let x = 0
+    for (let t = 0, n = 0; t < 5000; t += 60) {
+      // A new item every 250 ms (an item crossed in about four moves).
+      if (t % 240 === 0) r.hp.enter([item(`i${n++ % 20}`)], { x, y: 10 })
+      x += 12
+      await vi.advanceTimersByTimeAsync(60)
+      r.hp.moved(x, 10)
+    }
+    expect(r.sharp).toEqual([])
+    expect(r.storedAsked).toEqual([])
+  })
+
+  it('review M1: staying 300 ms on each of 20 items while still moving inside them starts no read', async () => {
+    const r = rig()
+    for (let n = 0; n < 20; n++) {
+      r.hp.enter([item(`i${n}`)], { x: 0, y: 0 })
+      for (let k = 1; k <= 5; k++) {
+        await vi.advanceTimersByTimeAsync(60)
+        r.hp.moved(k * 5, 0)
+      }
+    }
+    expect(r.sharp).toEqual([])
+  })
+
+  it('review M1: a shake of under 3 px is still rest; resting then asks for exactly one item (a folder: its set at once)', async () => {
+    const r = rig()
+    r.hp.enter([item('a')], { x: 50, y: 50 })
+    await vi.advanceTimersByTimeAsync(60)
+    r.hp.moved(52, 51)
+    await vi.advanceTimersByTimeAsync(40)
+    expect(r.sharp.map((s) => s.item.path)).toEqual(['a'])
+    // After it rested and showed, moving inside changes nothing (no second request, no new showing).
+    await vi.advanceTimersByTimeAsync(HOVER_MS)
+    r.hp.moved(90, 90)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(r.sharp).toHaveLength(1)
+    expect(r.shown).toHaveLength(1)
+    const f = rig()
+    f.hp.enter(['d/1', 'd/2', 'd/3', 'd/4'].map(item), { x: 0, y: 0 })
+    await vi.advanceTimersByTimeAsync(60)
+    f.hp.moved(20, 0)
+    await vi.advanceTimersByTimeAsync(99)
+    expect(f.sharp).toEqual([])
+    await vi.advanceTimersByTimeAsync(1)
+    expect(f.sharp.map((s) => s.item.path)).toEqual(['d/1', 'd/2', 'd/3', 'd/4'])
+  })
+
+  it('review M1: a move between the sharp request and the showing puts off only the showing', async () => {
+    const r = rig()
+    r.hp.enter([item('a')], { x: 0, y: 0 })
+    await vi.advanceTimersByTimeAsync(SHARP_AFTER_MS + 20)
+    expect(r.sharp).toHaveLength(1)
+    r.hp.moved(30, 0)
+    await vi.advanceTimersByTimeAsync(HOVER_MS - 1)
+    expect(r.shown).toEqual([])
+    await vi.advanceTimersByTimeAsync(1)
+    expect(r.shown.map((s) => s.url)).toEqual(['stored:a'])
+    expect(r.sharp).toHaveLength(1)
+  })
+
   it('leaving after the sharp request but before its answer drops it; nothing shows', async () => {
     const r = rig()
     r.hp.enter([item('a')])

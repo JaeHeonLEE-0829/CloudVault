@@ -34,6 +34,7 @@ import {
   pictureFor,
   pictureUrl,
   previewFallbacks,
+  sharpNames,
   previewRendition,
   renditionFor,
   renditionName,
@@ -471,8 +472,11 @@ export class ThumbnailService {
       ![...this.hovers].some((a) => a.fk === fk)
     if (!lookable) return this.largeNow(folder, item, px, legacy, g)
     return (async () => {
-      await this.fromDisk(disk, item, renditionName(px), px === BIG_PX ? this.largeMem : this.mem)
-      if (legacy !== null && this.largeMem.get(`${renditionName(px)}|${fk}`) === undefined) await this.fromDisk(disk, item, legacy, this.largeMem)
+      // The sharp ones on the disk, in order, until one is found.
+      for (const n of sharpNames(px, legacy)) {
+        await this.fromDisk(disk, item, n, this.memOf(n))
+        if (this.memOf(n).get(`${n}|${fk}`) !== undefined) break
+      }
       if (g === this.latestGroup) return this.largeNow(folder, item, px, legacy, g)
       return this.sharpKnown(px, legacy, item, fk) ?? null
     })()
@@ -500,13 +504,21 @@ export class ThumbnailService {
 
   /** The sharp picture memory knows for a preview: a data URL, null when the file has none, undefined when only a read can tell. */
   private sharpKnown(px: number, legacy: RenditionName | null, item: ThumbItem, fk: string): string | null | undefined {
+    // The one needed, else a bigger one (review N2: a read only to swap in a smaller picture is never made).
+    for (const n of sharpNames(px, legacy)) {
+      const url = this.memOf(n).get(`${n}|${fk}`)
+      if (url !== undefined) return url
+    }
     if (px !== BIG_PX) {
       const k = this.known(px, item, fk)
-      return k ? k.url : undefined
+      if (k) return k.url
     }
-    const url = this.largeMem.get(`${renditionName(BIG_PX)}|${fk}`) ?? (legacy !== null ? this.largeMem.get(`${legacy}|${fk}`) : undefined)
-    if (url !== undefined) return url
     return this.none.has(fk) ? null : undefined
+  }
+
+  /** The memory a picture is kept in: the big ones (and v13.2's) apart, by bytes. */
+  private memOf(n: RenditionName): ByteLru {
+    return n === renditionName(BIG_PX) || n.startsWith('l') ? this.largeMem : this.mem
   }
 
   /**
@@ -518,20 +530,15 @@ export class ThumbnailService {
     const { px, legacy } = previewRendition(css, scale)
     const fk = fileKey(item)
     if (this.route(item) !== 'ok' || this.none.has(fk)) return { url: null, sharp: true }
-    const names = previewFallbacks(px, legacy)
-    const sharpName = (n: RenditionName): boolean => n === renditionName(px) || n === legacy
-    const memOf = (n: RenditionName): ByteLru => (n === renditionName(BIG_PX) || n.startsWith('l') ? this.largeMem : this.mem)
-    for (const n of names) {
-      const url = memOf(n).get(`${n}|${fk}`)
-      if (url !== undefined) return { url, sharp: sharpName(n) }
-    }
+    // Best first, each in memory and then on the disk (review M2: a 64 in memory never hides the 512 on the disk). A disk
+    // look is one file read, never behind the queue of reads.
+    const sharp = new Set(sharpNames(px, legacy))
     const disk = this.deps.disk
-    if (disk) {
-      for (const n of names) {
-        await this.fromDisk(disk, item, n, memOf(n))
-        const url = memOf(n).get(`${n}|${fk}`)
-        if (url !== undefined) return { url, sharp: sharpName(n) }
-      }
+    for (const n of previewFallbacks(px, legacy)) {
+      const mem = this.memOf(n)
+      if (mem.get(`${n}|${fk}`) === undefined && disk) await this.fromDisk(disk, item, n, mem)
+      const url = mem.get(`${n}|${fk}`)
+      if (url !== undefined) return { url, sharp: sharp.has(n) }
     }
     return { url: null, sharp: false }
   }

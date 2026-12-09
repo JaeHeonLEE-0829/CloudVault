@@ -2,32 +2,49 @@
 // folder, so that the next visit shows it without reading the file again. A file is named by a hash of what the picture
 // was made of (vault path, size, modified time to the whole second, which rendition), so no original name shows in the
 // folder. The folder is limited (a setting, 1-8 GB): once it passes the limit, the pictures unused for the longest go (a
-// read counts as a use). The pictures are stored as they are, not encrypted. Nothing here ever fails its caller: a
-// folder that can not be read or written only means that thumbnails are made as before.
+// read counts as a use). v13.3 (review S3): the big pictures (1024, and v13.2's hover-made ones) are files of their own
+// kind (`.b.webp`); they may hold at most half of the limit, and they go first - the small ones (64 / 256 / 512) only
+// when no big one is left and the small ones alone pass the limit. The pictures are stored as they are, not encrypted.
+// Nothing here ever fails its caller: a folder that can not be read or written only means that thumbnails are made as before.
 import { createHash } from 'node:crypto'
 // Through `promises` of node:fs, not node:fs/promises: one object, so a test can watch the calls.
 import { promises as fsp } from 'node:fs'
 import path from 'node:path'
-import { modSecond, pictureMime, pictureUrl, type RenditionName } from './thumbRules'
+import { MASTER_PX, imageSize, modSecond, pictureMime, pictureUrl, type RenditionName } from './thumbRules'
 
 /** The default limit (설정 > 보관함 > 썸네일 offers 1 / 2 / 4 / 8 GB). */
 export const THUMB_STORE_MAX_BYTES = 2 * 1024 * 1024 * 1024
 /** A prune goes down to this share of the limit, so that the next write does not prune again. */
 const KEEP_SHARE = 0.9
+/** The big pictures may hold at most this share of the limit. */
+const BIG_SHARE = 0.5
+/** A plain file of v13.2 bigger than this may be one of its big hover pictures: its first bytes are looked at, once. */
+const LEGACY_BIG_HINT = 32 * 1024
 
 /** What a picture was made of: the file as the listing gives it, and which rendition it is. */
 export type ThumbStoreKey = { path: string; size: number; modTime: string; rendition: RenditionName }
 
 export type ThumbStoreStats = { count: number; bytes: number }
 
-/** The modified time goes in to the whole second: a picture made from the PC copy at upload matches the listing later. */
+/** Whether a rendition is a big one: the 1024, or a preview v13.2 made at its own size (`l<px>`). */
+export const isBigRendition = (r: RenditionName): boolean => r.startsWith('l') || Number(r.slice(1)) > MASTER_PX
+
+/**
+ * The modified time goes in to the whole second: a picture made from the PC copy at upload matches the listing later.
+ * A big one is named `.b.webp` (so that a prune can tell it apart); the small ones keep v13.2's names.
+ */
 export function thumbFileName(key: ThumbStoreKey): string {
-  const text = JSON.stringify([key.path, key.size, modSecond(key.modTime), key.rendition])
-  return `${createHash('sha256').update(text, 'utf8').digest('hex')}.webp`
+  return `${hashOf(key)}${isBigRendition(key.rendition) ? '.b' : ''}.webp`
 }
 
-/** The store's own files: a picture, or one being written. Nothing else in the folder is counted or removed. */
-const OWN = /^[0-9a-f]{64}\.(webp|tmp)$/
+function hashOf(key: ThumbStoreKey): string {
+  const text = JSON.stringify([key.path, key.size, modSecond(key.modTime), key.rendition])
+  return createHash('sha256').update(text, 'utf8').digest('hex')
+}
+
+/** The store's own files: a picture (a big one `.b`), or one being written. Nothing else in the folder is counted or removed. */
+const OWN = /^[0-9a-f]{64}(\.b)?\.(webp|tmp)$/
+const isBigFile = (name: string): boolean => /\.b\.(webp|tmp)$/.test(name)
 /** The PNG files of v12.2-v13.1: their names can no longer be found (another key), so they go at the start. */
 const OLD = /^[0-9a-f]{64}\.png$/
 
@@ -40,6 +57,8 @@ export class ThumbStore {
   /** The running total of the pictures in the folder: set by a look at the folder (start, prune), kept by the writes. */
   private count = 0
   private bytes = 0
+  /** Of those, the big pictures' bytes (they may hold BIG_SHARE of the limit). */
+  private bigBytes = 0
   /** Writes, prunes and counts run one after another: the total is never changed by two at once. */
   private chain: Promise<unknown> = Promise.resolve()
   /** The marks of a use that are still being written. */
@@ -68,7 +87,7 @@ export class ThumbStore {
     this.maxBytes = maxBytes
     this.keepBytes = Math.floor(maxBytes * KEEP_SHARE)
     return this.queued(async () => {
-      if (this.bytes > this.maxBytes) await this.prune(false)
+      if (this.bytes > this.maxBytes || this.bigBytes > this.maxBytes * BIG_SHARE) await this.prune(false)
     })
   }
 
@@ -78,12 +97,19 @@ export class ThumbStore {
 
   /** The stored picture as a data URL, or null when there is none (or it can not be read). Marks it as used now. */
   async get(key: ThumbStoreKey): Promise<string | null> {
-    const file = path.join(this.dir, thumbFileName(key))
+    let file = path.join(this.dir, thumbFileName(key))
     let data: Buffer
     try {
       data = await fsp.readFile(file)
     } catch {
-      return null
+      // A v13.2 hover picture not renamed yet (start() renames those it finds) keeps its plain name.
+      if (!key.rendition.startsWith('l')) return null
+      file = path.join(this.dir, `${hashOf(key)}.webp`)
+      try {
+        data = await fsp.readFile(file)
+      } catch {
+        return null
+      }
     }
     const url = data.length === 0 ? null : pictureUrl(data)
     if (url === null) {
@@ -92,6 +118,7 @@ export class ThumbStore {
         await fsp.unlink(file)
         this.count = Math.max(0, this.count - 1)
         this.bytes = Math.max(0, this.bytes - data.length)
+        if (isBigFile(path.basename(file))) this.bigBytes = Math.max(0, this.bigBytes - data.length)
       })
       return null
     }
@@ -118,7 +145,8 @@ export class ThumbStore {
       await fsp.rename(tmp, file)
       this.count++
       this.bytes += data.length
-      if (this.bytes > this.maxBytes) await this.prune(false)
+      if (isBigRendition(key.rendition)) this.bigBytes += data.length
+      if (this.bytes > this.maxBytes || this.bigBytes > this.maxBytes * BIG_SHARE) await this.prune(false)
     })
   }
 
@@ -169,42 +197,87 @@ export class ThumbStore {
   }
 
   /**
-   * A look at the whole folder: the total is set from what is really there, and when that is over the limit the
-   * pictures unused for the longest are removed until `keepBytes` or less are left. `tidy`: half-written files of an
-   * earlier run are removed too (only at the start: later one may be a write under way).
+   * A look at the whole folder: the totals are set from what is really there. Then (review S3) the big pictures go
+   * first, unused for the longest first: down to 90 % of their share when they hold more than BIG_SHARE of the limit,
+   * and further, while the whole folder is over the limit, until none is left. The small pictures go (unused for the
+   * longest first, down to `keepBytes`) only when they alone pass the limit. `tidy` (the start): half-written files
+   * of an earlier run are removed too, and v13.2's big hover pictures are found by their size and renamed `.b.webp`.
    */
   private async prune(tidy: boolean): Promise<void> {
-    const kept: { file: string; bytes: number; used: number }[] = []
+    type Kept = { file: string; bytes: number; used: number }
+    const big: Kept[] = []
+    const small: Kept[] = []
     for (const name of await this.names(OWN)) {
-      const file = path.join(this.dir, name)
+      let file = path.join(this.dir, name)
       if (name.endsWith('.tmp')) {
         if (tidy) await fsp.unlink(file).catch(() => undefined)
         continue
       }
       try {
         const st = await fsp.stat(file)
-        if (st.isFile()) kept.push({ file, bytes: st.size, used: st.mtimeMs })
+        if (!st.isFile()) continue
+        let isBig = isBigFile(name)
+        if (!isBig && tidy && st.size > LEGACY_BIG_HINT && (await this.bigPicture(file))) {
+          const renamed = file.replace(/\.webp$/, '.b.webp')
+          await fsp.rename(file, renamed)
+          file = renamed
+          isBig = true
+        }
+        ;(isBig ? big : small).push({ file, bytes: st.size, used: st.mtimeMs })
       } catch {
         /* gone meanwhile, or unreadable: not counted */
       }
     }
-    let bytes = kept.reduce((n, f) => n + f.bytes, 0)
-    let count = kept.length
-    if (bytes > this.maxBytes) {
-      kept.sort((a, b) => a.used - b.used)
-      for (const f of kept) {
-        if (bytes <= this.keepBytes) break
-        try {
-          await fsp.unlink(f.file)
-          bytes -= f.bytes
-          count--
-        } catch {
-          /* held open by another program: it stays, and stays counted */
-        }
+    const sum = (l: Kept[]): number => l.reduce((n, f) => n + f.bytes, 0)
+    let bigBytes = sum(big)
+    let smallBytes = sum(small)
+    let count = big.length + small.length
+    const drop = async (f: Kept): Promise<boolean> => {
+      try {
+        await fsp.unlink(f.file)
+        count--
+        return true
+      } catch {
+        return false // held open by another program: it stays, and stays counted
+      }
+    }
+    big.sort((a, b) => a.used - b.used)
+    const bigShare = this.maxBytes * BIG_SHARE
+    const bigKeep = Math.floor(bigShare * KEEP_SHARE)
+    const overAll = bigBytes + smallBytes > this.maxBytes
+    if (bigBytes > bigShare || overAll) {
+      for (const f of big) {
+        const total = bigBytes + smallBytes
+        if (bigBytes <= bigKeep && (!overAll || total <= this.keepBytes)) break
+        if (await drop(f)) bigBytes -= f.bytes
+      }
+    }
+    if (smallBytes > this.maxBytes) {
+      small.sort((a, b) => a.used - b.used)
+      for (const f of small) {
+        if (bigBytes + smallBytes <= this.keepBytes) break
+        if (await drop(f)) smallBytes -= f.bytes
       }
     }
     this.count = count
-    this.bytes = bytes
+    this.bytes = bigBytes + smallBytes
+    this.bigBytes = bigBytes
+  }
+
+  /** Whether a stored file is a big picture (its long side over the master), by its first bytes. */
+  private async bigPicture(file: string): Promise<boolean> {
+    let h: Awaited<ReturnType<typeof fsp.open>> | undefined
+    try {
+      h = await fsp.open(file, 'r')
+      const head = Buffer.alloc(64)
+      const { bytesRead } = await h.read(head, 0, 64, 0)
+      const size = imageSize(head.subarray(0, bytesRead))
+      return size !== null && Math.max(size.width, size.height) > MASTER_PX
+    } catch {
+      return false
+    } finally {
+      await h?.close().catch(() => undefined)
+    }
   }
 }
 

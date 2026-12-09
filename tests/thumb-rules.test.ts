@@ -18,6 +18,7 @@ import {
   BIG_PX,
   bigNeeded,
   previewFallbacks,
+  sharpNames,
   previewRendition,
   sizesOf,
   renditionFor,
@@ -74,10 +75,14 @@ describe('renditions (T2)', () => {
     expect(sizesOf(true)).toEqual([64, 256, 512, 1024])
   })
 
-  it('v13.3 P1: the stored pictures a preview may show at once, best first', () => {
+  it('v13.3 P1 (review M2 / N2): the stored pictures a preview may show at once, best first: the sharp ones, then the largest smaller', () => {
     expect(previewFallbacks(1024, 'l960')).toEqual(['r1024', 'l960', 'r512', 'r256', 'r64'])
     expect(previewFallbacks(1024, null)).toEqual(['r1024', 'r512', 'r256', 'r64'])
-    expect(previewFallbacks(256, null)).toEqual(['r512', 'r256', 'r64'])
+    // A 256 preview: the 256, else a bigger one (sharp too), else the 64.
+    expect(previewFallbacks(256, null)).toEqual(['r256', 'r512', 'r1024', 'r64'])
+    expect(sharpNames(256, null)).toEqual(['r256', 'r512', 'r1024'])
+    expect(sharpNames(512, null)).toEqual(['r512', 'r1024'])
+    expect(sharpNames(1024, 'l960')).toEqual(['r1024', 'l960'])
   })
 
   it('picks the picture made for a size, else the next bigger, else the biggest', () => {

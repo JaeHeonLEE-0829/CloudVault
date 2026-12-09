@@ -962,7 +962,8 @@ function Browser({
           if (!alive.current) return
           setPreview((p) => {
             // The sharp one in the place of the stored one: same box, same place.
-            if (s.replace && p !== null) return { ...p, url: s.url }
+            // (Its long side kept, its other side from its own shape: a slightly other shape is not stretched.)
+            if (s.replace && p !== null) return { ...p, url: s.url, ...previewBox(s.width, s.height, Math.max(p.width, p.height)) }
             const view = { width: window.innerWidth, height: window.innerHeight }
             const size = p?.size ?? previewShown(previewCssNow.current, view)
             const at = p !== null ? { left: p.left, top: p.top } : previewPlace({ x: hover.current.x, y: hover.current.y }, view, size + 8)
@@ -1005,7 +1006,7 @@ function Browser({
   }
   const armPreview = (entry: DirEntry): void => {
     hover.current.armed = true
-    hoverer.enter([entry])
+    hoverer.enter([entry], { x: hover.current.x, y: hover.current.y })
   }
   // A folder's tile (large-icon view): its pictures (up to four) are asked for together; the first shows after the same
   // rest time, the wheel steps through the others at once.
@@ -1021,7 +1022,7 @@ function Browser({
     h.armed = true
     h.folder = true
     folderPic.current = { at: 0 }
-    hoverer.enter(items)
+    hoverer.enter(items, { x: h.x, y: h.y })
   }
   const folderPreviewOn = preview?.folder !== undefined
   // While a folder's preview shows, the wheel over the window steps through its pictures instead of scrolling the list.
@@ -1954,6 +1955,8 @@ function Browser({
     onMouseMove: (e: MouseEvent) => {
       hover.current.x = e.clientX
       hover.current.y = e.clientY
+      // v13.3 review M1: the rest begins again with every movement (nothing is read while the pointer moves).
+      hoverer.moved(e.clientX, e.clientY)
     },
     onMouseLeave: hidePreview
   })
