@@ -9,7 +9,7 @@ type Img = { isEmpty(): boolean; toPNG(): Uint8Array }
 
 function rig(o: {
   make?: (path: string, size: { width: number; height: number }) => Promise<Img>
-  encode?: (blob: Blob, sizes: readonly number[], quality: number) => Promise<Picture[]>
+  encode?: (blob: Blob, sizes: readonly number[], quality: number, maxPixels?: number) => Promise<Picture[]>
 }) {
   const listeners = new Map<string, (e: unknown, job: unknown) => void>()
   const sent: Array<{ channel: string; done: ThumbDone }> = []
@@ -78,6 +78,19 @@ describe('thumbnail worker loop', () => {
     r.make({ id: 3, path: 'X:\\a.jpg', sizes: [64] })
     await r.settle()
     expect(r.sent.map((s) => s.done)).toEqual([{ id: 3, pictures: null, error: true }])
+  })
+
+  it('passes the pixel cap of a decode job to the encoder (review S6)', async () => {
+    const caps: (number | undefined)[] = []
+    const r = rig({
+      encode: async (_b, sizes, _q, maxPixels) => {
+        caps.push(maxPixels)
+        return sizes.map((px) => ({ px, width: px, height: px, type: 'image/webp', data: new Uint8Array([1]) }))
+      }
+    })
+    r.decode({ id: 9, bytes: Uint8Array.from([1]), type: 'image/png', sizes: [64], maxPixels: 1000 } as never)
+    await r.settle()
+    expect(caps).toEqual([1000])
   })
 
   it('decodes the bytes of a picture file with its type; bytes it can not decode answer null', async () => {

@@ -8,6 +8,7 @@ import {
   logLineText,
   progressAnswer,
   progressAsk,
+  progressBgAnswer,
   progressBgAsk,
   progressMode,
   progressRatio,
@@ -123,5 +124,32 @@ describe('background progress (v13.2 T3)', () => {
 
   it('the pause sentence shows with the background line too', () => {
     expect(pauseShown(progressBgAsk(NO_PROGRESS, 3), 5000, 1000)).toBe(true)
+  })
+})
+
+describe('review S1: background answers come counted, and the log is not copied per answer', () => {
+  it('a batch adds its count and its last lines once; the round ends at the list size', () => {
+    let p = progressBgAsk(NO_PROGRESS, 21_500)
+    const lines = Array.from({ length: 30 }, (_, i) => ({ name: `p${i}.jpg`, outcome: 'stored' as const }))
+    p = progressBgAnswer(p, 21_000, lines)
+    expect([p.bgDone, p.bgTotal]).toEqual([21_000, 21_500])
+    expect(p.log.map((l) => l.name)).toEqual(lines.map((l) => l.name))
+    expect(p.nextId).toBe(31)
+    p = progressBgAnswer(p, 500, [{ name: 'last.jpg', outcome: 'made', ms: 1200 }])
+    expect([p.bgDone, p.bgTotal]).toEqual([0, 0])
+    expect(p.log).toHaveLength(THUMB_LOG_MAX)
+    expect(p.log[p.log.length - 1]).toMatchObject({ name: 'last.jpg', outcome: 'made', ms: 1200, id: 31 })
+    // With no background round under way a batch changes nothing.
+    expect(progressBgAnswer(NO_PROGRESS, 5, lines)).toBe(NO_PROGRESS)
+  })
+
+  it('21,000 answers in one call keep 30 lines with the right ids, the newest last', () => {
+    const many = Array.from({ length: 21_000 }, (_, i) => ans(`k${i}`, 'stored'))
+    const p = progressAnswer(progressAsk(NO_PROGRESS, ['k20999']), many)
+    expect(p.log).toHaveLength(THUMB_LOG_MAX)
+    expect(p.log[0]).toMatchObject({ id: 20_971, name: 'k20970' })
+    expect(p.log[29]).toMatchObject({ id: 21_000, name: 'k20999' })
+    expect(p.nextId).toBe(21_001)
+    expect(progressVisible(p)).toBe(false)
   })
 })

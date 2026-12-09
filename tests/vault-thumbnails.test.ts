@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { FetchResult } from '../src/main/vault/thumbFetch'
 import {
+  THUMB_BG_BATCH_MS,
   THUMB_DIRECT_GIVE_UP_MS,
   THUMB_GIVE_UP_MS,
   THUMB_HOLD_POLL_MS,
@@ -18,7 +19,7 @@ import {
 import type { ThumbStoreKey } from '../src/main/vault/thumbStore'
 import { modSecond } from '../src/main/vault/thumbRules'
 import type { Picture } from '../src/shared/thumbContract'
-import type { ThumbItem, ThumbResult } from '../src/shared/types'
+import type { ThumbBackgroundBatch, ThumbItem, ThumbResult } from '../src/shared/types'
 
 type ShellCall = { slot: number; path: string; sizes: readonly number[]; resolve: (p: Picture[] | null) => void; reject: (e: Error) => void }
 type DecodeCall = { bytes: Uint8Array; type: string; sizes: readonly number[]; resolve: (p: Picture[] | null) => void; reject: (e: Error) => void }
@@ -34,6 +35,7 @@ function setup(over: Partial<ThumbDeps> = {}) {
   const made: ThumbResult[] = []
   const pauses: (number | null)[] = []
   const reads: string[] = []
+  const bg: ThumbBackgroundBatch[] = []
   const state = { mounted: true, ready: true, rate: { ...FREE }, held: false, decoderResets: 0 }
   const svc = new ThumbnailService({
     shell: {
@@ -51,6 +53,7 @@ function setup(over: Partial<ThumbDeps> = {}) {
     xPath: (p) => (p.includes(':') ? null : `X:\\${p.replace(/\//g, '\\')}`),
     mounted: () => state.mounted,
     onMade: (r) => void made.push(r),
+    onBackground: (b) => void bg.push(b),
     onPause: (u) => void pauses.push(u),
     rate: () => state.rate,
     backgroundHeld: () => state.held,
@@ -61,7 +64,9 @@ function setup(over: Partial<ThumbDeps> = {}) {
     shellSlots: 2,
     ...over
   })
-  return { svc, shells, decodes, fetches, resets, made, pauses, reads, state }
+  /** Background answers told so far (their batches come within THUMB_BG_BATCH_MS). */
+  const bgDone = (): number => bg.reduce((n, b) => n + b.done, 0)
+  return { svc, shells, decodes, fetches, resets, made, pauses, reads, state, bg, bgDone }
 }
 
 /** A disk store in memory: `stored` by key text, every get and put recorded. */
@@ -96,7 +101,18 @@ const webp = (tag: string): Uint8Array => {
 const pics = (tag: string, sizes: readonly number[]): Picture[] =>
   sizes.map((px) => ({ px, width: px, height: px, type: 'image/webp', data: webp(`${tag}@${px}`) }))
 const url = (tag: string, px: number): string => `data:image/webp;base64,${Buffer.from(webp(`${tag}@${px}`)).toString('base64')}`
-const ok = (text = 'bytes'): FetchResult => ({ ok: true, bytes: Buffer.from(text), length: null, lastModified: null })
+/** The first bytes of a PNG of w × h (a picture whose size is known is decoded beside others; review S6). */
+const pngHead = (w = 10, h = 10): Buffer => {
+  const b = Buffer.alloc(24)
+  b.writeUInt32BE(0x89504e47, 0)
+  b.writeUInt32BE(0x0d0a1a0a, 4)
+  b.writeUInt32BE(13, 8)
+  b.write('IHDR', 12, 'latin1')
+  b.writeUInt32BE(w, 16)
+  b.writeUInt32BE(h, 20)
+  return b
+}
+const ok = (text = 'bytes'): FetchResult => ({ ok: true, bytes: Buffer.concat([pngHead(), Buffer.from(text)]), length: null, lastModified: null })
 const refused: FetchResult = { ok: false, refused: true, status: 500, why: 'HTTP 500' }
 const notFound: FetchResult = { ok: false, refused: false, status: 404, why: 'HTTP 404' }
 
@@ -156,7 +172,7 @@ describe('T1: the direct read and the Windows way', () => {
     expect(r.decodes).toHaveLength(1)
     expect(r.decodes[0].type).toBe('image/jpeg')
     expect(r.decodes[0].sizes).toEqual([64, 256, 512])
-    expect(Buffer.from(r.decodes[0].bytes).toString()).toBe('A')
+    expect(Buffer.from(r.decodes[0].bytes).subarray(24).toString()).toBe('A')
     r.decodes[0].resolve(pics('A', [64, 256, 512]))
     await flush()
     expect(r.made).toMatchObject([{ path: 'f/a.jpg', folder: 'f', url: url('A', 64), css: 32, outcome: 'made' }])
@@ -206,6 +222,59 @@ describe('T1: the direct read and the Windows way', () => {
     expect(s.svc.want('f', 1, [item('f/a.jpg'), item('f/v.mp4')])).toEqual([])
     expect(s.fetches.map((f) => f.path)).toEqual(['f/a.jpg'])
     expect(s.shells).toEqual([])
+  })
+
+  it('review S4: without X:, a picture whose direct read fails for good is not read again on every scroll; with X: it goes the Windows way at once', async () => {
+    const r = setup()
+    r.state.mounted = false
+    r.svc.want('f', 1, [item('f/gone.png'), item('f/odd.png'), item('f/blip.png')])
+    r.fetches[0].resolve(notFound)
+    r.fetches[1].resolve(ok())
+    // No answer at all (rclone restarting): may work next time.
+    r.fetches[2].resolve({ ok: false, refused: false, status: 0, why: 'ECONNREFUSED' })
+    await flush()
+    r.decodes[0].resolve(null)
+    await flush()
+    expect(r.made.map((m) => [m.path, m.outcome])).toEqual([
+      ['f/gone.png', 'failed'],
+      ['f/blip.png', 'failed'],
+      ['f/odd.png', 'failed']
+    ])
+    // The next scroll: the two that fail for good are answered at once; the blip is read again.
+    expect(r.svc.want('f', 1, [item('f/gone.png'), item('f/odd.png'), item('f/blip.png')])).toMatchObject([
+      { path: 'f/gone.png', url: null, outcome: 'timeout' },
+      { path: 'f/odd.png', url: null, outcome: 'timeout' }
+    ])
+    expect(r.fetches.map((f) => f.path)).toEqual(['f/gone.png', 'f/odd.png', 'f/blip.png', 'f/blip.png'])
+    // X: comes: they go the Windows way, without another direct read.
+    r.state.mounted = true
+    r.svc.want('f', 1, [item('f/gone.png'), item('f/odd.png')])
+    expect(r.shells.map((s) => s.path)).toEqual(['X:\\f\\gone.png', 'X:\\f\\odd.png'])
+    expect(r.fetches).toHaveLength(4)
+  })
+
+  it('review S6: pictures whose size the first bytes do not tell are decoded one at a time', async () => {
+    const r = setup()
+    r.svc.want('f', 1, [item('f/a.png'), item('f/b.png')])
+    r.fetches[0].resolve({ ok: true, bytes: Buffer.from('no header a'), length: null, lastModified: null })
+    r.fetches[1].resolve({ ok: true, bytes: Buffer.from('no header b'), length: null, lastModified: null })
+    await flush()
+    expect(r.decodes).toHaveLength(1)
+    r.decodes[0].resolve(pics('A', r.decodes[0].sizes))
+    await flush()
+    expect(r.decodes).toHaveLength(2)
+  })
+
+  it('sends the decode window only the file, not the buffer it is a part of (review N3)', async () => {
+    const r = setup()
+    r.svc.want('f', 1, [item('f/a.png')])
+    const pool = Buffer.alloc(8192, 7)
+    const file = pool.subarray(100, 100 + 40)
+    pngHead().copy(file)
+    r.fetches[0].resolve({ ok: true, bytes: file, length: null, lastModified: null })
+    await flush()
+    expect(r.decodes[0].bytes.byteLength).toBe(40)
+    expect(r.decodes[0].bytes.buffer.byteLength).toBe(40)
   })
 
   it('answers what is not a picture or video, or a Windows-only file without a name on X:, with none at once', async () => {
@@ -454,7 +523,7 @@ describe('order, rate and refusals', () => {
     expect(r.pauses).toEqual([])
   })
 
-  it('a direct read that does not answer in time is aborted and counts as a refusal; after three tries it is given up on', async () => {
+  it('a direct read that does not answer in time is aborted and counts as a refusal; review S5: it is read again after the stop, never remembered as given up', async () => {
     const r = setup({ directGiveUpMs: 1000 })
     r.svc.want('f', 1, [item('f/slow.jpg')])
     expect(r.fetches).toHaveLength(1)
@@ -465,11 +534,34 @@ describe('order, rate and refusals', () => {
     expect(r.fetches).toHaveLength(2)
     await vi.advanceTimersByTimeAsync(2000)
     r.fetches[1].resolve({ ok: false, refused: false, status: 0, why: 'aborted' })
-    // The third time-out in a row: a pause, and the file is given up on.
+    // The third time-out in a row begins a stop: the file waits for its end (not counted, not given up on).
     await vi.advanceTimersByTimeAsync(2000)
     expect(r.pauses).toHaveLength(1)
+    expect(r.made).toEqual([])
+    expect(r.fetches).toHaveLength(3)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(r.fetches).toHaveLength(4)
+    // A time-out after the stop: its third counted try; it ends without a picture and is not remembered.
+    await vi.advanceTimersByTimeAsync(2000)
     expect(r.made.map((m) => m.outcome)).toEqual(['timeout'])
-    expect(r.svc.want('f', 1, [item('f/slow.jpg')])).toMatchObject([{ outcome: 'timeout' }])
+    expect(r.svc.want('f', 1, [item('f/slow.jpg')])).toEqual([])
+    expect(r.fetches).toHaveLength(5)
+  })
+
+  it('review S5: a Windows thumbnail that times out while Google refuses is not remembered as given up', async () => {
+    const r = setup({ giveUpMs: 15_000 })
+    r.state.rate = { atOnce: 3, perSecond: 1000, burst: 1000 }
+    r.svc.want('f', 1, [item('f/v.mp4'), item('f/1.jpg'), item('f/2.jpg'), item('f/3.jpg')])
+    expect(r.shells.map((s) => s.path)).toEqual(['X:\\f\\v.mp4'])
+    for (const f of r.fetches.slice(0, 3)) f.resolve(refused)
+    await flush()
+    expect(r.pauses).toHaveLength(1)
+    // The video's 15 s run out during the stop: told as a time-out, but read again later.
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(r.made.map((m) => [m.path, m.outcome])).toEqual([['f/v.mp4', 'timeout']])
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(r.svc.want('f', 1, [item('f/v.mp4')])).toEqual([])
+    expect(r.shells).toHaveLength(2)
   })
 
   it('a decode that hangs replaces the decode window; the file then goes the Windows way', async () => {
@@ -592,14 +684,17 @@ describe('the rows in view, the hover and the folder (as before v13.2)', () => {
 })
 
 describe('T3: background work (entry points for stage 2)', () => {
-  it('after the rows in view, at half the rate and half the reads at a time; results say background', async () => {
+  it('after the rows in view, at half the rate and half the reads at a time; answers are counted in batches, without pictures', async () => {
     const r = setup()
     r.state.rate = { atOnce: 4, perSecond: 1000, burst: 1000 }
     r.svc.want('f', 1, [item('f/v.jpg')], undefined, [1, 2, 3, 4, 5].map((n) => item(`f/b${n}.jpg`)))
     expect(r.fetches.map((f) => f.path)).toEqual(['f/v.jpg', 'f/b1.jpg', 'f/b2.jpg'])
     await serve(r, 1, 'b1')
-    expect(r.made).toMatchObject([{ path: 'f/b1.jpg', background: true, outcome: 'made', css: 32 }])
+    // Nothing of it reaches the rows' channel; the batch comes a moment later.
+    expect(r.made).toEqual([])
     expect(r.fetches).toHaveLength(4)
+    await vi.advanceTimersByTimeAsync(THUMB_BG_BATCH_MS)
+    expect(r.bg).toEqual([{ folder: 'f', css: 32, done: 1, log: [{ name: 'b1.jpg', outcome: 'made', ms: 0 }] }])
   })
 
   it('background takes at most half the sustained rate and never the lower half of the burst', async () => {
@@ -664,8 +759,10 @@ describe('T3: background work (entry points for stage 2)', () => {
     r.stored.set(keyText({ path: 'f/b1.jpg', size: 10, modTime: MOD, rendition: 'r64' }), url('disk', 64))
     r.svc.want('f', 1, [], undefined, [item('f/b1.jpg'), item('f/b2.jpg')])
     await flush()
-    expect(r.made).toMatchObject([{ path: 'f/b1.jpg', url: url('disk', 64), outcome: 'stored', background: true }])
     expect(r.fetches.map((f) => f.path)).toEqual(['f/b2.jpg'])
+    await vi.advanceTimersByTimeAsync(THUMB_BG_BATCH_MS)
+    expect(r.bg).toEqual([{ folder: 'f', css: 32, done: 1, log: [{ name: 'b1.jpg', outcome: 'stored' }] }])
+    expect(r.made).toEqual([])
   })
 
   it('a list of a whole big folder (21,500 files) is not walked to its end at every step', async () => {
@@ -686,15 +783,156 @@ describe('T3: background work (entry points for stage 2)', () => {
     expect(r.fetches.length).toBeGreaterThan(0)
   })
 
-  it('what memory knows is answered at once, marked background', async () => {
+  it('what memory knows is counted at once (in the next batch), not answered in the reply', async () => {
     const r = setup()
     r.svc.want('f', 1, [item('f/a.jpg')])
     await serve(r, 0, 'A')
     const res = r.svc.want('f', 1, [], undefined, [item('f/a.jpg'), item('f/n.txt')])
-    expect(res).toMatchObject([
-      { path: 'f/a.jpg', outcome: 'stored', background: true },
-      { path: 'f/n.txt', outcome: 'none', background: true }
+    expect(res).toEqual([])
+    await vi.advanceTimersByTimeAsync(THUMB_BG_BATCH_MS)
+    expect(r.bg).toEqual([
+      { folder: 'f', css: 32, done: 2, log: [{ name: 'a.jpg', outcome: 'stored' }, { name: 'n.txt', outcome: 'none' }] }
     ])
+  })
+
+  it('review S1: a revisited folder of 21,500 known pictures sends no picture and no big message', async () => {
+    const r = setup({ memoryBytes: 64 * 1024 * 1024 })
+    const all = Array.from({ length: 21_500 }, (_, n) => item(`f/sub/photo ${n}.jpg`))
+    // Every one made once (in memory now, as after a first visit).
+    r.state.rate = { atOnce: 100_000, perSecond: 1e9, burst: 1e9 }
+    r.svc.want('f', 1, all.slice(0, 200))
+    for (let i = 0; i < 200; i++) await serve(r, i, `p${i}`)
+    // Revisited: the list comes again (another order).
+    r.svc.want('g', 1, [])
+    const bytesOf = (v: unknown): number => Buffer.byteLength(JSON.stringify(v))
+    const reply = r.svc.want('f', 1, all.slice(0, 40), undefined, [...all.slice(40)].reverse())
+    expect(bytesOf(reply)).toBeLessThan(40 * 1024)
+    await vi.advanceTimersByTimeAsync(THUMB_BG_BATCH_MS)
+    // The 160 known ones are counted in one batch of a few KB (the log keeps the last 30); no data URL anywhere.
+    const known = r.bg.reduce((n, b) => n + b.done, 0)
+    expect(known).toBe(160)
+    for (const b of r.bg) {
+      expect(bytesOf(b)).toBeLessThan(4 * 1024)
+      expect(b.log.length).toBeLessThanOrEqual(30)
+      expect(JSON.stringify(b)).not.toContain('data:')
+    }
+  })
+
+  it('review S2: a want overtaken by a newer one while it looked at the disk still brings its background list', async () => {
+    const waiting: Array<() => void> = []
+    const r = setup({ disk: { get: () => new Promise<string | null>((resolve) => waiting.push(() => resolve(null))), put: () => undefined } })
+    r.state.rate = { atOnce: 2, perSecond: 1000, burst: 1000 }
+    const first = r.svc.wantStored('f', 1, [item('f/1.jpg')], undefined, [item('f/b1.jpg'), item('f/b2.jpg')])
+    const second = r.svc.wantStored('f', 1, [item('f/2.jpg')])
+    waiting[1]()
+    await second
+    waiting[0]()
+    await first
+    await flush()
+    // The second's row, then the first's background list (its disk looks answered by the test).
+    for (const done of waiting.splice(0)) done()
+    await flush()
+    expect(r.fetches.map((f) => f.path)).toEqual(['f/2.jpg', 'f/b1.jpg'])
+    // A newer list is not replaced by an older one that comes late.
+    const s = setup({ disk: { get: () => new Promise<string | null>((resolve) => waiting.push(() => resolve(null))), put: () => undefined } })
+    waiting.length = 0
+    s.state.held = true
+    const old = s.svc.wantStored('f', 1, [item('f/1.jpg')], undefined, [item('f/old.jpg')])
+    const newer = s.svc.wantStored('f', 1, [item('f/2.jpg')], undefined, [item('f/new.jpg')])
+    waiting[1]()
+    await newer
+    waiting[0]()
+    await old
+    s.state.held = false
+    s.svc.poke()
+    for (let i = 0; i < 3; i++) {
+      for (const done of waiting.splice(0)) done()
+      await flush()
+    }
+    expect(s.fetches.map((f) => f.path)).toEqual(['f/2.jpg', 'f/new.jpg'])
+  })
+
+  describe('review M1: a step never walks the list (20,000 files)', () => {
+    /** A service whose every look at how a job is made (rclone ready?) is counted. */
+    function counted(over: Partial<ThumbDeps> = {}) {
+      let looks = 0
+      const r = diskSetup({
+        fetcher: {
+          ready: () => {
+            if (++looks > 50_000) throw new Error('walked the list again and again')
+            return true
+          },
+          get: (path, o) => new Promise((resolve) => void r.fetches.push({ path, signal: o.signal, resolve }))
+        },
+        ...over
+      })
+      return { ...r, looks: () => looks }
+    }
+    const list = Array.from({ length: 20_000 }, (_, n) => item(`f/b${n}.jpg`))
+    /** Lets disk looks end and timers run for `ms`, in steps. */
+    async function run(ms: number): Promise<void> {
+      for (let t = 0; t < ms; t += 100) {
+        await flush()
+        await vi.advanceTimersByTimeAsync(100)
+      }
+    }
+
+    it('while the rows in view wait for tokens', async () => {
+      const r = counted()
+      r.state.rate = { atOnce: 32, perSecond: 1, burst: 1 }
+      r.svc.want('f', 1, [1, 2, 3].map((n) => item(`f/v${n}.jpg`)), undefined, list)
+      await run(30_000)
+      // About one look per step and per token, not per file of the list.
+      expect(r.looks()).toBeLessThan(2_000)
+      // Only a round of files was looked at on the disk ahead of their reads.
+      expect(r.gets.length).toBeLessThan(100)
+    })
+
+    it('during a refusal pause', async () => {
+      const r = counted()
+      r.state.rate = { atOnce: 3, perSecond: 1000, burst: 1000 }
+      r.svc.want('f', 1, [1, 2, 3].map((n) => item(`f/v${n}.jpg`)), undefined, list)
+      for (const f of r.fetches.slice(0, 3)) f.resolve(refused)
+      await flush()
+      expect(r.pauses).toHaveLength(1)
+      const before = r.looks()
+      await run(59_000)
+      expect(r.looks() - before).toBeLessThan(2_000)
+      expect(r.gets.length).toBeLessThan(100)
+    })
+
+    it('at the cap of 보통 (8 background reads that do not answer)', async () => {
+      const r = counted()
+      r.state.rate = { atOnce: 16, perSecond: 1000, burst: 1000 }
+      r.svc.want('f', 1, [], undefined, list)
+      await run(10_000)
+      expect(r.fetches).toHaveLength(8)
+      expect(r.looks()).toBeLessThan(2_000)
+      expect(r.gets.length).toBeLessThan(100)
+    })
+
+    it('and the whole list is still made, in order, once reads go through', async () => {
+      const r = counted()
+      r.state.rate = { atOnce: 1000, perSecond: 1000, burst: 1000 }
+      const few = list.slice(0, 300)
+      r.svc.want('f', 1, [], undefined, few)
+      // Answer every read and decode as it comes, until nothing more comes.
+      let fetched = 0
+      let decoded = 0
+      for (let step = 0; step < 2_000 && decoded < 300; step++) {
+        await flush()
+        while (fetched < r.fetches.length) r.fetches[fetched++].resolve(ok('b'))
+        await flush()
+        while (decoded < r.decodes.length) {
+          const d = r.decodes[decoded++]
+          d.resolve(pics('b', d.sizes))
+        }
+      }
+      await vi.advanceTimersByTimeAsync(THUMB_BG_BATCH_MS)
+      expect(r.fetches.map((f) => f.path)).toEqual(few.map((f) => f.path))
+      expect(r.bgDone()).toBe(300)
+      expect(r.looks()).toBeLessThan(3_000)
+    })
   })
 })
 
@@ -757,15 +995,17 @@ describe('T4: made at upload (entry points for stage 2)', () => {
     await expect(r.svc.makeFromDrive(item('f/y.heic'))).resolves.toBe(false)
   })
 
-  it('a row in view of a file being made from its PC copy waits for that, and is not read from Drive', async () => {
+  it('a row in view of a file being made from its PC copy waits for that, is not read from Drive, and is answered under its own time text (review S3)', async () => {
     const r = setup()
-    const up = r.svc.makeFromLocal(item('f/new.png'), 'C:\\new.png')
+    // The PC copy's time as node gives it; the listing writes the same second otherwise.
+    const up = r.svc.makeFromLocal(item('f/new.png', 10, '2026-12-09T14:58:32.971Z'), 'C:\\new.png')
     await flush()
-    r.svc.want('f', 1, [item('f/new.png')])
+    const listed = item('f/new.png', 10, '2026-12-09T23:58:32.9714895+09:00')
+    r.svc.want('f', 1, [listed])
     expect(r.fetches).toEqual([])
     r.decodes[0].resolve(pics('N', r.decodes[0].sizes))
     await expect(up).resolves.toBe(true)
-    expect(r.made).toMatchObject([{ path: 'f/new.png', url: url('N', 64), outcome: 'made' }])
+    expect(r.made).toEqual([{ ...listed, folder: 'f', url: url('N', 64), css: 32, outcome: 'made', ms: 0 }])
   })
 
   it('is not stopped by a refusal pause (no Drive read)', async () => {

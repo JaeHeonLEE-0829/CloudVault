@@ -144,7 +144,19 @@ export function imageSize(b: Uint8Array): { width: number; height: number } | nu
   const ok = (width: number, height: number): { width: number; height: number } | null =>
     width > 0 && height > 0 && Number.isFinite(width) && Number.isFinite(height) ? { width, height } : null
   if (b.length >= 24 && be32(0) === 0x89504e47 && ascii(12, 4) === 'IHDR') return ok(be32(16), be32(20))
-  if (b.length >= 10 && ascii(0, 4) === 'GIF8') return ok(le16(6), le16(8))
+  if (b.length >= 10 && ascii(0, 4) === 'GIF8') return gifSize(b, le16) ?? ok(le16(6), le16(8))
+  // AVIF / HEIF (review S6): the biggest `ispe` (image spatial extent) box near the start - a grid's whole size.
+  if (b.length >= 12 && ascii(4, 4) === 'ftyp') {
+    let best: { width: number; height: number } | null = null
+    // The box's type at i, its width and height in the 8 bytes from i + 8.
+    const end = Math.min(b.length - 15, 1 << 16)
+    for (let i = 8; i < end; i++) {
+      if (b[i] !== 0x69 || b[i + 1] !== 0x73 || b[i + 2] !== 0x70 || b[i + 3] !== 0x65) continue
+      const s = ok(be32(i + 8), be32(i + 12))
+      if (s && (best === null || s.width * s.height > best.width * best.height)) best = s
+    }
+    return best
+  }
   if (b.length >= 26 && ascii(0, 2) === 'BM') return ok(Math.abs(le32(18)), Math.abs(le32(22)))
   if (b.length >= 30 && ascii(0, 4) === 'RIFF' && ascii(8, 4) === 'WEBP') {
     const chunk = ascii(12, 4)
@@ -174,6 +186,32 @@ export function imageSize(b: Uint8Array): { width: number; height: number } | nu
       }
       i += 2 + be16(i + 2)
     }
+  }
+  return null
+}
+
+/**
+ * A GIF's size as Chromium draws it (review S6): the logical screen, grown to hold the first image when that is
+ * bigger. Null when the first image descriptor is not reached.
+ */
+function gifSize(b: Uint8Array, le16: (i: number) => number): { width: number; height: number } | null {
+  const screenW = le16(6)
+  const screenH = le16(8)
+  const flags = b[10] ?? 0
+  let i = 13 + (flags & 0x80 ? 3 * (1 << ((flags & 7) + 1)) : 0)
+  while (i < b.length) {
+    const block = b[i]
+    if (block === 0x2c) {
+      if (i + 9 > b.length) return null
+      const w = Math.max(screenW, le16(i + 1) + le16(i + 5))
+      const h = Math.max(screenH, le16(i + 3) + le16(i + 7))
+      return w > 0 && h > 0 ? { width: w, height: h } : null
+    }
+    if (block !== 0x21) return null
+    // An extension: its label, then sub-blocks of a length byte each, up to an empty one.
+    i += 2
+    while (i < b.length && b[i] !== 0) i += b[i] + 1
+    i++
   }
   return null
 }

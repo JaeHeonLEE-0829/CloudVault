@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { DirEntry, ThumbItem, ThumbResult } from '../../../shared/types'
 import { call, subscribe } from '../api'
-import { NO_PROGRESS, progressAnswer, progressAsk, progressBgAsk, progressReset, thumbName, type ThumbProgress } from './thumbProgress'
+import { NO_PROGRESS, progressAnswer, progressAsk, progressBgAnswer, progressBgAsk, progressReset, thumbName, type ThumbProgress } from './thumbProgress'
 import { backgroundPlan, backgroundWants, orderSignature, type BackgroundSent } from './thumbBackground'
 import { THUMB_MAP_MAX, THUMB_WANT_DELAY_MS, capThumbs, shouldSendWants, takesThumb, thumbCss, thumbKey, thumbWants } from './browserView'
 
@@ -98,8 +98,14 @@ export function useThumbnails(o: {
     const off = subscribe('vault:thumbnail', (r) => {
       if (epoch.current === mine && r.folder === folder) put([r])
     })
+    // Background answers come counted, a few times a second at most (review S1): no pictures, one log update per batch.
+    const offBg = subscribe('vault:thumbBackground', (b) => {
+      if (epoch.current !== mine || b.folder !== folder || b.css !== thumbCss(tileNow.current)) return
+      setProgress((p) => progressBgAnswer(p, b.done, b.log))
+    })
     return () => {
       off()
+      offBg()
       epoch.current++
       call('vault:wantThumbnails', { folder, scale: scaleNow(), items: [], background: [] }).catch(() => undefined)
     }

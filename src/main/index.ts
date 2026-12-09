@@ -471,7 +471,7 @@ function applyUiPrefs(): void {
 
 /**
  * To the main and the transfer window; 'app:navigate' only to the main window (the transfer window has no screens);
- * 'vault:thumbnail' and 'vault:thumbPause' only to the main window; 'upload:changed' only to the picker window of that request. A window that is closing is skipped, and nothing throws
+ * 'vault:thumbnail', 'vault:thumbPause' and 'vault:thumbBackground' only to the main window; 'upload:changed' only to the picker window of that request. A window that is closing is skipped, and nothing throws
  * out of here: listeners of the queues call this.
  */
 function send<K extends keyof Events>(event: K, payload: Events[K]): void {
@@ -479,6 +479,7 @@ function send<K extends keyof Events>(event: K, payload: Events[K]): void {
     event === 'app:navigate' ||
     event === 'vault:thumbnail' ||
     event === 'vault:thumbPause' ||
+    event === 'vault:thumbBackground' ||
     event === 'vault:changed' ||
     event === 'downloads:changed' ||
     event === 'favorites:changed'
@@ -2734,6 +2735,7 @@ async function boot(): Promise<void> {
     xPath: (p) => xPathOf(settings.mountPoint, p),
     mounted: () => xdrive.state.mounted,
     onMade: (r) => send('vault:thumbnail', r),
+    onBackground: (b) => send('vault:thumbBackground', b),
     onPause: (until) => {
       send('vault:thumbPause', { until })
       if (until !== null) appLog('썸네일: Google 이 요청을 거절해 1분 동안 읽지 않음')

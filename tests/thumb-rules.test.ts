@@ -198,6 +198,23 @@ describe("a picture's size from its first bytes", () => {
     expect(imageSize(riff('VP8X', [0, 0, 0, 0, 1599 & 255, (1599 >> 8) & 255, 0, 1199 & 255, (1199 >> 8) & 255, 0]))).toEqual({ width: 1600, height: 1200 })
   })
 
+  it('review S6: AVIF by its biggest ispe box; GIF grown to its first image', () => {
+    const box = (type: string, body: number[]): number[] => [...be32(8 + body.length), ...[...type].map((c) => c.charCodeAt(0)), ...body]
+    const ispe = (w: number, h: number): number[] => box('ispe', [0, 0, 0, 0, ...be32(w), ...be32(h)])
+    const avif = Uint8Array.from([
+      ...box('ftyp', [...'avifmif1'].map((c) => c.charCodeAt(0))),
+      ...box('meta', [0, 0, 0, 0, ...box('iprp', [...box('ipco', [...ispe(512, 512), ...ispe(40_000, 30_000)])])])
+    ])
+    expect(imageSize(avif)).toEqual({ width: 40_000, height: 30_000 })
+    expect(decodable(avif)).toBe(false)
+    expect(imageSize(Uint8Array.from(box('ftyp', [...'avif'].map((c) => c.charCodeAt(0)))))).toBeNull()
+    // GIF: a 10 × 10 screen, a global table of 2 colours, a graphic control extension, then a 30,000 × 20 frame at 5, 5.
+    const gif = bytes('GIF89a', le16(10), le16(10), [0x80, 0, 0], [0, 0, 0, 255, 255, 255], [0x21, 0xf9, 4, 0, 0, 0, 0, 0], [0x2c], le16(5), le16(5), le16(30_000), le16(20), [0])
+    expect(imageSize(gif)).toEqual({ width: 30_005, height: 25 })
+    // Without the first image (cut short), the screen.
+    expect(imageSize(bytes('GIF89a', le16(320), le16(200), [0, 0, 0]))).toEqual({ width: 320, height: 200 })
+  })
+
   it('null for what it does not know or a cut-off header', () => {
     expect(imageSize(bytes('hello world, no picture'))).toBeNull()
     expect(imageSize(Uint8Array.from([0xff, 0xd8, 0xff]))).toBeNull()

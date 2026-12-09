@@ -11,11 +11,15 @@ export function fitWithin(width: number, height: number, max: number): { width: 
   return { width: Math.max(1, Math.round(width * f)), height: Math.max(1, Math.round(height * f)) }
 }
 
-/** The pictures of `blob` at `sizes` (long sides). Rejects when it can not be decoded or encoded. */
-export async function encodePictures(blob: Blob, sizes: readonly number[], quality: number): Promise<Picture[]> {
+/**
+ * The pictures of `blob` at `sizes` (long sides). Rejects when it can not be decoded or encoded, or (review S6) when it
+ * decodes to more than `maxPixels`: such a bitmap is dropped at once instead of being scaled and encoded.
+ */
+export async function encodePictures(blob: Blob, sizes: readonly number[], quality: number, maxPixels = Infinity): Promise<Picture[]> {
   const full = await createImageBitmap(blob, { imageOrientation: 'from-image' })
   const made: ImageBitmap[] = []
   try {
+    if (full.width * full.height > maxPixels) throw new Error('picture too big')
     let source: ImageBitmap = full
     const out: Picture[] = []
     for (const px of [...new Set(sizes)].sort((a, b) => b - a)) {

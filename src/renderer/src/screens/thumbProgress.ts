@@ -44,25 +44,47 @@ export const progressBgAsk = (p: ThumbProgress, total: number): ThumbProgress =>
 /** `background`: the answer is for the background list (counted there, logged like the others). */
 export type ThumbAnswer = { key: string; name: string; outcome: ThumbOutcome | undefined; ms?: number; background?: boolean }
 
-/** Results that arrived (events and the immediate answers alike). One without an outcome counts but has no log line. */
+/**
+ * Results that arrived (events and the immediate answers alike). One without an outcome counts but has no log line.
+ * The log is added to once per call, with the last THUMB_LOG_MAX lines only (review S1: never copied per answer).
+ */
 export function progressAnswer(p: ThumbProgress, answers: readonly ThumbAnswer[]): ThumbProgress {
   if (answers.length === 0) return p
   const pending = new Set(p.pending)
   let done = p.done
-  let nextId = p.nextId
-  let log = p.log
   let bgDone = p.bgDone
+  const lines: { name: string; outcome: ThumbOutcome; ms?: number }[] = []
   for (const a of answers) {
     if (a.background) {
       if (p.bgTotal > 0) bgDone++
     } else if (pending.delete(a.key)) done++
-    if (a.outcome === undefined) continue
-    log = [...log, { id: nextId++, name: a.name, outcome: a.outcome, ...(a.ms === undefined ? {} : { ms: a.ms }) }]
+    if (a.outcome !== undefined) lines.push({ name: a.name, outcome: a.outcome, ...(a.ms === undefined ? {} : { ms: a.ms }) })
   }
-  if (log.length > THUMB_LOG_MAX) log = log.slice(log.length - THUMB_LOG_MAX)
+  const { log, nextId } = appendLog(p, lines)
   // The background round ends when every file of its list has answered.
   const bgOver = p.bgTotal > 0 && bgDone >= p.bgTotal
   return { pending, done: pending.size === 0 ? 0 : done, log, nextId, bgTotal: bgOver ? 0 : p.bgTotal, bgDone: bgOver ? 0 : bgDone }
+}
+
+/**
+ * v13.2 (review S1): `done` background answers counted in main, with the last few of them for the log (no pictures,
+ * no per-file events). Ignored while no background round is under way.
+ */
+export function progressBgAnswer(p: ThumbProgress, done: number, lines: readonly { name: string; outcome: ThumbOutcome; ms?: number }[]): ThumbProgress {
+  if (p.bgTotal === 0 || !(done > 0)) return p
+  const { log, nextId } = appendLog(p, lines)
+  const bgDone = p.bgDone + done
+  const bgOver = bgDone >= p.bgTotal
+  return { ...p, log, nextId, bgTotal: bgOver ? 0 : p.bgTotal, bgDone: bgOver ? 0 : bgDone }
+}
+
+/** The log with `lines` added at its end, kept to THUMB_LOG_MAX: one copy, whatever the number of lines. */
+function appendLog(p: ThumbProgress, lines: readonly { name: string; outcome: ThumbOutcome; ms?: number }[]): { log: readonly ThumbLogLine[]; nextId: number } {
+  if (lines.length === 0) return { log: p.log, nextId: p.nextId }
+  const skipped = Math.max(0, lines.length - THUMB_LOG_MAX)
+  const fresh = lines.slice(skipped).map((l, i) => ({ id: p.nextId + skipped + i, ...l }))
+  const log = [...p.log.slice(Math.max(0, p.log.length + fresh.length - THUMB_LOG_MAX)), ...fresh]
+  return { log, nextId: p.nextId + lines.length }
 }
 
 export const progressTotal = (p: ThumbProgress): number => p.done + p.pending.size

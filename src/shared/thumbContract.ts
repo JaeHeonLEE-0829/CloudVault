@@ -13,7 +13,8 @@ export const THUMB_MADE = 'thumb:made'
 export type Picture = { px: number; width: number; height: number; type: string; data: Uint8Array }
 
 export type ThumbJob = { id: number; path: string; sizes: number[]; quality: number }
-export type DecodeJob = { id: number; bytes: Uint8Array; type: string; sizes: number[]; quality: number }
+/** `maxPixels` (review S6): a decoded picture bigger than this is dropped at once and answered as not decodable. */
+export type DecodeJob = { id: number; bytes: Uint8Array; type: string; sizes: number[]; quality: number; maxPixels?: number }
 /**
  * `pictures` null: Windows has no thumbnail (THUMB_MAKE), or the bytes could not be decoded (THUMB_DECODE).
  * `error`: Windows gave a thumbnail but it could not be made into pictures.

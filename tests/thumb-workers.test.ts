@@ -7,6 +7,7 @@ type FakeWindow = { destroyed: boolean; sent: { channel: string; job: Record<str
 const h = vi.hoisted(() => ({
   wins: [] as { destroyed: boolean; sent: { channel: string; job: Record<string, unknown> }[]; webContents: unknown }[],
   sendThrows: false,
+  options: [] as { webPreferences: Record<string, unknown> }[],
   made: [] as ((e: { sender: unknown }, done: unknown) => void)[]
 }))
 
@@ -28,8 +29,9 @@ vi.mock('electron', () => {
         this.sent.push({ channel, job })
       }
     }
-    constructor() {
+    constructor(options: { webPreferences: Record<string, unknown> }) {
       h.wins.push(this)
+      h.options.push(options)
     }
     on(): void {}
     isDestroyed(): boolean {
@@ -54,6 +56,7 @@ const answer = (w: FakeWindow, done: unknown): void => {
 beforeEach(() => {
   vi.useFakeTimers()
   wins.length = 0
+  h.options.length = 0
   h.made.length = 0
   h.sendThrows = false
 })
@@ -127,7 +130,9 @@ describe('the decode window', () => {
     const sent = wins[0].sent[0].job
     expect(sent).toMatchObject({ bytes, type: 'image/png', sizes: [64, 256, 512] })
     // Bytes only: nothing that names where they came from.
-    expect(Object.keys(sent).sort()).toEqual(['bytes', 'id', 'quality', 'sizes', 'type'])
+    expect(Object.keys(sent).sort()).toEqual(['bytes', 'id', 'maxPixels', 'quality', 'sizes', 'type'])
+    // A decoded picture over the cap is dropped in the window (review S6).
+    expect(sent.maxPixels).toBe(100_000_000)
     answer(wins[0], { id: wins[0].sent[1].job.id, pictures: null })
     await expect(b).resolves.toBeNull()
     const pic = { px: 512, width: 512, height: 384, type: 'image/webp', data: Uint8Array.from([9]) }
@@ -154,6 +159,19 @@ describe('the decode window', () => {
     expect(wins).toHaveLength(3)
     answer(wins[2], { id: wins[2].sent[0].job.id, pictures: [] })
     await expect(again).resolves.toBeNull()
+    workers.closeAll()
+    decoder.closeAll()
+  })
+
+  it('review S7: the decode window runs sandboxed in a partition of its own; the Windows-way windows can not', async () => {
+    const workers = createThumbWorkers({ preload: 'preload.js', count: 1 })
+    const decoder = createThumbDecoder({ preload: 'preload.js' })
+    workers.make(0, 'X:\a.jpg', [64]).catch(() => undefined)
+    decoder.decode(Uint8Array.from([1]), 'image/png', [64]).catch(() => undefined)
+    await vi.advanceTimersByTimeAsync(0)
+    const [shell, decode] = h.options.map((o) => o.webPreferences)
+    expect(decode).toMatchObject({ sandbox: true, partition: 'cv-thumbs-decode', contextIsolation: true, nodeIntegration: false })
+    expect(shell).toMatchObject({ sandbox: false, partition: 'cv-thumbs', contextIsolation: true, nodeIntegration: false })
     workers.closeAll()
     decoder.closeAll()
   })

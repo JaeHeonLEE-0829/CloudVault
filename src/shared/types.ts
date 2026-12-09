@@ -498,9 +498,17 @@ export type ThumbResult = ThumbItem & {
 /**
  * A request for thumbnails (v13.2). `items`: the rows in view (they replace what waited before). `background`: the rest
  * of the folder in the order to make it (from the view outward); it replaces the earlier list, `[]` drops it, left out
- * it stays as it was. Its answers come as 'vault:thumbnail' with `background: true`, at a lower rate, after the rows in view.
+ * it stays as it was. Its answers come counted as 'vault:thumbBackground' (no pictures), at a lower rate, after the rows
+ * in view; the reply to the want holds the rows' answers only.
  */
 export type ThumbWant = { folder: string; scale: number; items: ThumbItem[]; tile?: number; background?: ThumbItem[] }
+/** One line of the thumbnail log: a file's name, what came of it, and how long it took when it was made or given up on. */
+export type ThumbLogItem = { name: string; outcome: ThumbOutcome; ms?: number }
+/**
+ * Background answers since the last batch (review S1): how many, for which folder and css size, and the last few of
+ * them for the log (at most 30). Never a picture: the window keeps none of files that are not in view.
+ */
+export type ThumbBackgroundBatch = { folder: string; css: number; done: number; log: ThumbLogItem[] }
 /** The thumbnails kept on this PC: how many files, and their size together. */
 export type ThumbUsage = { count: number; bytes: number }
 
@@ -721,6 +729,8 @@ export type Events = {
    * reading goes on again. Only to the main window.
    */
   'vault:thumbPause': { until: number | null }
+  /** v13.2 (review S1): background answers, counted in batches (no pictures). Only to the main window. */
+  'vault:thumbBackground': ThumbBackgroundBatch
   /**
    * How far a 'vault:move' of two or more items is: sent after each item that went (`done` of `total` picked items),
    * only to the window that asked for the move. A move with a choice (v13.1) is told after every file or folder that

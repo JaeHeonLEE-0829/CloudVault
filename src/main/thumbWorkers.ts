@@ -4,11 +4,13 @@
 // - the decode window (`createThumbDecoder`, v13.2): one window that decodes the bytes of picture files read straight
 //   from rclone, several at a time. It gets bytes only, never a URL or the rc credentials.
 // Both make the same pictures (WebP, the sizes asked). A window is made when it is first needed and closed after idleMs
-// without work. A crashed or given-up window is replaced; a late answer from a dead one is never used.
+// without work. A crashed or given-up window is replaced; a late answer from a dead one is never used. The decode window
+// runs in Chromium's sandbox, in a partition of its own (review S7): it decodes pictures from anywhere and needs nothing
+// from Node; the Windows-way windows can not (createThumbnailFromPath needs an unsandboxed renderer).
 import { BrowserWindow, ipcMain } from 'electron'
 import { THUMB_DECODE, THUMB_MADE, THUMB_MAKE, THUMB_WORKER_ARG, type Picture, type ThumbDone } from '../shared/thumbContract'
 import { THUMB_SHELL_SLOTS, type Decoder, type ShellMaker } from './vault/thumbnails'
-import { WEBP_QUALITY } from './vault/thumbRules'
+import { DECODE_MAX_PIXELS, WEBP_QUALITY } from './vault/thumbRules'
 
 export const THUMB_IDLE_MS = 60_000
 const PAGE = 'data:text/html,<!doctype html><title>thumbs</title>'
@@ -23,7 +25,7 @@ type Slot = {
 }
 
 /** `count` worker windows; request() sends one job to one of them and resolves with its answer (rejects when it died). */
-function createPool(o: { preload: string; idleMs?: number; count: number }): {
+function createPool(o: { preload: string; idleMs?: number; count: number; sandbox: boolean; partition: string }): {
   request(slot: number, channel: string, job: Record<string, unknown>): Promise<ThumbDone>
   discard(slot: number, why: string, crash: boolean): void
   closeAll(): void
@@ -85,10 +87,10 @@ function createPool(o: { preload: string; idleMs?: number; count: number }): {
       paintWhenInitiallyHidden: false,
       webPreferences: {
         preload: o.preload,
-        partition: 'cv-thumbs',
+        partition: o.partition,
         contextIsolation: true,
         nodeIntegration: false,
-        sandbox: false,
+        sandbox: o.sandbox,
         backgroundThrottling: false,
         additionalArguments: [THUMB_WORKER_ARG]
       }
@@ -186,7 +188,7 @@ function picturesOf(done: ThumbDone): Picture[] | null {
 /** The Windows way: Windows' thumbnail of a path on window `slot`, made into pictures of `sizes`. */
 export function createThumbWorkers(o: { preload: string; idleMs?: number; count?: number }): ShellMaker & { closeAll(): void } {
   // One window for each thumbnail the scheduler makes at a time: with fewer, its later slots would have no worker.
-  const pool = createPool({ preload: o.preload, idleMs: o.idleMs, count: o.count ?? THUMB_SHELL_SLOTS })
+  const pool = createPool({ preload: o.preload, idleMs: o.idleMs, count: o.count ?? THUMB_SHELL_SLOTS, sandbox: false, partition: 'cv-thumbs' })
   return {
     make: (slot, path, sizes) =>
       pool.request(slot, THUMB_MAKE, { path, sizes: [...sizes], quality: WEBP_QUALITY }).then((done) => {
@@ -200,10 +202,10 @@ export function createThumbWorkers(o: { preload: string; idleMs?: number; count?
 
 /** The decode window: the bytes of a picture file (read straight from rclone, or a PC copy) made into pictures of `sizes`. */
 export function createThumbDecoder(o: { preload: string; idleMs?: number }): Decoder & { closeAll(): void } {
-  const pool = createPool({ preload: o.preload, idleMs: o.idleMs, count: 1 })
+  const pool = createPool({ preload: o.preload, idleMs: o.idleMs, count: 1, sandbox: true, partition: 'cv-thumbs-decode' })
   return {
     decode: (bytes, type, sizes) =>
-      pool.request(0, THUMB_DECODE, { bytes, type, sizes: [...sizes], quality: WEBP_QUALITY }).then((done) => {
+      pool.request(0, THUMB_DECODE, { bytes, type, sizes: [...sizes], quality: WEBP_QUALITY, maxPixels: DECODE_MAX_PIXELS }).then((done) => {
         const p = picturesOf(done)
         return p === null || p.length === 0 ? null : p
       }),

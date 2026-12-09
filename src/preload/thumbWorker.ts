@@ -6,7 +6,7 @@ import type { DecodeJob, Picture, ThumbDone, ThumbJob } from '../shared/thumbCon
 import { THUMB_DECODE, THUMB_MADE, THUMB_MAKE } from '../shared/thumbContract'
 import { encodePictures } from './thumbEncode'
 
-type Encode = (blob: Blob, sizes: readonly number[], quality: number) => Promise<Picture[]>
+type Encode = (blob: Blob, sizes: readonly number[], quality: number, maxPixels?: number) => Promise<Picture[]>
 
 export function runThumbWorker(deps: {
   ipcRenderer: {
@@ -46,7 +46,7 @@ export function runThumbWorker(deps: {
     void (async () => {
       try {
         const blob = new Blob([job.bytes as Uint8Array<ArrayBuffer>], { type: job.type })
-        send({ id: job.id, pictures: await encode(blob, job.sizes, job.quality) })
+        send({ id: job.id, pictures: await encode(blob, job.sizes, job.quality, job.maxPixels) })
       } catch {
         // Not decodable here (a kind or variant Chromium does not read): main tries the Windows way.
         send({ id: job.id, pictures: null })
