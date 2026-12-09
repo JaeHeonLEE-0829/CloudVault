@@ -1,7 +1,7 @@
 // Where vault items were downloaded to on this PC (v13 A3): downloads.json in the app's data folder. One record per
 // picked item of a download batch; the newest of a vault path wins. Pure rules here, and the file's read and save.
 // Nothing of a record ever goes to app.log.
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { closeSync, fsyncSync, mkdirSync, openSync, renameSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { toLocalName, toLocalSegments } from './vault/rcloneNames'
 import type { DownloadMarks } from '../shared/types'
@@ -88,15 +88,6 @@ export function parseDownloads(raw: unknown): DownloadRecord[] {
     ok.push({ path: v.path, isDir: v.isDir, local: v.local, at: typeof v.at === 'number' && Number.isFinite(v.at) ? v.at : 0 })
   }
   return recordDownloads([], ok)
-}
-
-/** Reads a JSON file of the app's data folder; `undefined` when it is not there or can not be read. */
-export function readJsonFile(file: string): unknown {
-  try {
-    return JSON.parse(readFileSync(file, 'utf8'))
-  } catch {
-    return undefined
-  }
 }
 
 /** Atomic save (as transfers.json): write `<file>.tmp`, flush it, swap it in. */

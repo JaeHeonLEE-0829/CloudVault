@@ -18,6 +18,7 @@ export const BIN_ERROR = {
   noVault: '보관함 폴더를 Google Drive에서 찾지 못했습니다.',
   unsupported: '이 보관함 구성에서는 휴지통을 쓸 수 없습니다.',
   badRequest: '고른 항목이 올바르지 않습니다. 목록을 새로 고친 뒤 다시 해 주세요.',
+  tooMany: '한 번에 20,000개까지만 할 수 있습니다. 항목을 나누어 골라 다시 해 주세요.',
   running: '휴지통 작업이 이미 진행 중입니다. 끝난 뒤에 다시 해 주세요.',
   outside: '보관함의 휴지통에 있는 항목이 아니어서 건드리지 않았습니다.',
   notTrashed: '휴지통에 있는 항목이 아닙니다. 목록을 새로 고쳐 주세요.',
@@ -107,6 +108,12 @@ export class RecycleBin extends EventEmitter {
   private names: { remote: string; names: BinNames } | null = null
   /** What this bin restored or deleted, and when. */
   private touched = new Map<string, number>()
+  /**
+   * Folders this bin took out of the trash, and when. Google brings back what is under such a folder only afterwards,
+   * one by one, and until then still answers "in the trash" for it — by itself too, when it was deleted separately.
+   * For DOUBT_MS nothing under such a folder is deleted for good (review S2).
+   */
+  private cameBack = new Map<string, number>()
 
   constructor(private deps: RecycleBinDeps) {
     super()
@@ -320,7 +327,8 @@ export class RecycleBin extends EventEmitter {
   // ---- runs ----
 
   private checked(ids: unknown): string[] {
-    if (!Array.isArray(ids) || ids.length === 0 || ids.length > MOST || !ids.every(isDriveId) || new Set(ids).size !== ids.length) throw new BinError('badRequest')
+    if (Array.isArray(ids) && ids.length > MOST) throw new BinError('tooMany')
+    if (!Array.isArray(ids) || ids.length === 0 || !ids.every(isDriveId) || new Set(ids).size !== ids.length) throw new BinError('badRequest')
     return [...(ids as string[])]
   }
 
@@ -413,11 +421,22 @@ export class RecycleBin extends EventEmitter {
     })
   }
 
+  /** Whether this bin took the folder out of the trash within the doubt period. */
+  private justBack(id: string): boolean {
+    const at = this.cameBack.get(id)
+    if (at === undefined) return false
+    if ((this.deps.now ?? Date.now)() - at <= DOUBT_MS) return true
+    this.cameBack.delete(id)
+    return false
+  }
+
   private async deleteOne(id: string, vault: VaultFacts): Promise<Outcome<true>> {
     const chain = await this.chainOf(id, vault)
     const why = writeRefusal('delete', id, chain, vault)
     if (why === 'gone') return { gone: true }
     if (why !== null) return { fail: this.refusalText(why) }
+    // Under a folder that has just come back: Google may still be taking this very item out of the trash.
+    if (chain.above.some((f) => this.justBack(f.id))) return { fail: this.refusalText('settling') }
     const plain = await this.plainOf(chain, vault)
     if (plain === null || chain.item === null) return { fail: BIN_ERROR.outside }
     const path = plain.folder === '' ? plain.name : `${plain.folder}/${plain.name}`
@@ -526,6 +545,8 @@ export class RecycleBin extends EventEmitter {
         }
       }
       for (const n of [...pending.values()]) settled(n, false)
+      // The doubt period counts from the last look, not from the folder's own call.
+      this.cameBack.set(id, (this.deps.now ?? Date.now)())
       line.left = nested.length - line.came
       try {
         line.renamedUnder = await this.renameDoubles(back, run)
@@ -639,7 +660,9 @@ export class RecycleBin extends EventEmitter {
       if (proof.why !== null) return { fail: this.refusalText(proof.why) }
       if (proof.chain.above[0].id !== parent) return { fail: BIN_ERROR.outside }
     }
-    const after = await api.update(id, stored === undefined ? { trashed: false } : { trashed: false, name: stored })
+    let after = await api.update(id, stored === undefined ? { trashed: false } : { trashed: false, name: stored })
+    // An answer that names no folder says nothing about where the item is: a look at the item does (review N7).
+    if (after.parents.length === 0) after = (await api.get(id)) ?? after
     if (after.parents.length !== 1 || after.parents[0] !== parent) {
       // Drive moved it (a folder above went to the trash in this very moment): back into its folder and into the trash.
       this.log('bin restore: an item was moved by Drive, putting it back')
@@ -655,6 +678,7 @@ export class RecycleBin extends EventEmitter {
       return { fail: BIN_ERROR.parentTrashed }
     }
     this.touched.set(id, now())
+    if (item.isFolder) this.cameBack.set(id, now())
     return { ok: { id, name, path: pathOf(name), isDir: item.isFolder, renamed } }
   }
 

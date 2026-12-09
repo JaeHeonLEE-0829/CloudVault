@@ -83,6 +83,7 @@ export type WriteRefusal = 'protected' | 'gone' | 'outside' | 'notTrashed' | 'pa
  * - 'notTrashed': it is not in the trash;
  * - a restore also needs every folder above to be live: 'parentTrashed' when one was put in the trash itself, 'settling'
  *   when Google is still taking one (or the item) out of the trash after a folder above came back;
+ * - a delete needs the item to be in the trash by itself (`explicitlyTrashed`), not only flagged with a folder above;
  * - 'rename' (the item came back with its folder and its name is taken): the same place, and nothing in the trash.
  */
 export function writeRefusal(what: 'restore' | 'delete' | 'rename', id: string, chain: Chain, vault: { id: string; above: ReadonlySet<string> }): WriteRefusal | null {
@@ -102,7 +103,9 @@ export function writeRefusal(what: 'restore' | 'delete' | 'rename', id: string, 
   // A new name for an item that came back with its folder: it and every folder above must be live.
   if (what === 'rename') return item.trashed || above.some((f) => f.trashed) ? 'settling' : null
   if (!item.trashed) return 'notTrashed'
-  if (what === 'delete') return null
+  // Deleting for good needs the item to have been put in the trash ITSELF, as it says right now: what is only flagged
+  // lies under a folder in the trash (no line of the bin) or under one that Google is still bringing back.
+  if (what === 'delete') return item.explicitlyTrashed ? null : above.some((f) => f.explicitlyTrashed) ? 'notTrashed' : 'settling'
   if (above.some((f) => f.explicitlyTrashed)) return 'parentTrashed'
   if (above.some((f) => f.trashed) || !item.explicitlyTrashed) return 'settling'
   return null

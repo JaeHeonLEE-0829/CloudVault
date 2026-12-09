@@ -196,6 +196,13 @@ describe('writeRefusal: the look right before a write', () => {
   it('a restore of an item that is only in the trash through a folder that no longer is waits too', () => {
     const c = chain(file('X', 'A', { trashed: true }), [dir('A', VAULT), vaultDir])
     expect(writeRefusal('restore', 'X', c, vault)).toBe('settling')
-    expect(writeRefusal('delete', 'X', c, vault)).toBeNull()
+    // Review S2: and it is not deleted for good — Google may be bringing it back with its folder.
+    expect(writeRefusal('delete', 'X', c, vault)).toBe('settling')
+  })
+
+  it('a delete needs the item itself to have been put in the trash (review S2)', () => {
+    // Only flagged, under a folder that is in the trash: not a line of the bin.
+    const under = chain(file('X', 'A', { trashed: true }), [dir('A', VAULT, TRASHED), vaultDir])
+    expect(writeRefusal('delete', 'X', under, vault)).toBe('notTrashed')
   })
 })

@@ -41,15 +41,15 @@ import {
   marksForFolder,
   marksForPaths,
   parseDownloads,
-  readJsonFile,
   recordDownloads,
-  saveJsonFile,
   type DownloadRecord
 } from './downloads'
+import { JsonStore, StoreBlocked, versionOne } from './jsonStore'
 import { menuChoicesOk } from '../shared/menuChoices'
 import {
   addItems,
   applyVaultMove,
+  EMPTY_FAVORITES,
   FAV_MAX_ITEMS,
   moveEntries,
   newFolder,
@@ -841,38 +841,63 @@ function vaultChanged(c: VaultChange): void {
 const FOLDER_PREVIEW_MAX = 4
 
 // --- Favourites (v13 A6): favorites.json of this profile. Nothing here changes the vault. ---
+// A file that is there but does not read as this build's favourites is never taken for an empty one and never saved
+// over (review S1, jsonStore.ts): changes are refused with FAV_BLOCKED until it reads again.
 const FAV_SAVE_FAILED = '즐겨찾기를 저장하지 못했습니다.'
-const favoritesPath = (): string => path.join(userData(), 'favorites.json')
-let favoritesNow: Favorites | undefined
+const FAV_BLOCKED =
+  '저장된 즐겨찾기 파일을 읽을 수 없어 즐겨찾기를 바꾸지 않았습니다. 파일은 그대로 두었습니다. 앱을 다시 시작해도 같으면 문의해 주세요.'
+let favoritesStore: JsonStore<Favorites> | undefined
+const favStore = (): JsonStore<Favorites> =>
+  (favoritesStore ??= new JsonStore<Favorites>({
+    file: path.join(userData(), 'favorites.json'),
+    read: (raw) => (versionOne(raw, ['folders', 'items']) ? parseFavorites(raw) : null),
+    write: (v) => v,
+    empty: EMPTY_FAVORITES,
+    blocked: FAV_BLOCKED
+  }))
 function favorites(): Favorites {
-  return (favoritesNow ??= parseFavorites(readJsonFile(favoritesPath())))
+  return favStore().get()
 }
-/** Saves and tells the window; the list in memory changes only when the file was written. */
-function setFavorites(next: Favorites): Favorites {
-  if (next === favorites()) return next
+/** Saves and tells the window; the list in memory changes only when the file was written. `startAnew`: the vault is reset. */
+function setFavorites(next: Favorites, o: { startAnew?: boolean } = {}): Favorites {
+  if (next === favorites() && favStore().blockedBy() === null) return next
   try {
-    saveJsonFile(favoritesPath(), next)
-  } catch {
-    throw new Error(FAV_SAVE_FAILED)
+    favStore().save(next, o)
+  } catch (e) {
+    throw e instanceof StoreBlocked ? e : new Error(FAV_SAVE_FAILED)
   }
-  favoritesNow = next
   send('favorites:changed', next)
   return next
 }
 
 // --- Where downloads went (v13 A3): downloads.json of this profile. ---
-const downloadsPath = (): string => path.join(userData(), 'downloads.json')
-let downloadsNow: DownloadRecord[] | undefined
+// The same rule as for favourites: a file that does not read is left alone, and nothing is recorded until it reads.
+const DOWNLOADS_BLOCKED = '저장된 받은 곳 기록 파일을 읽을 수 없어 기록을 바꾸지 않았습니다. 파일은 그대로 두었습니다.'
+let downloadsStore: JsonStore<DownloadRecord[]> | undefined
+let downloadsBlockedTold = false
+const dlStore = (): JsonStore<DownloadRecord[]> =>
+  (downloadsStore ??= new JsonStore<DownloadRecord[]>({
+    file: path.join(userData(), 'downloads.json'),
+    read: (raw) => (versionOne(raw, ['records']) ? parseDownloads(raw) : null),
+    write: (records) => ({ version: 1, records }),
+    empty: [],
+    blocked: DOWNLOADS_BLOCKED
+  }))
 function downloads(): DownloadRecord[] {
-  return (downloadsNow ??= parseDownloads(readJsonFile(downloadsPath())))
+  return dlStore().get()
 }
-function setDownloads(next: DownloadRecord[]): void {
-  if (next === downloads()) return
-  downloadsNow = next
+/** The records in memory change only when the file was written. `startAnew`: the vault is reset. */
+function setDownloads(next: DownloadRecord[], o: { startAnew?: boolean } = {}): void {
+  if (next === downloads() && dlStore().blockedBy() === null) return
   try {
-    saveJsonFile(downloadsPath(), { version: 1, records: next })
+    dlStore().save(next, o)
   } catch (e: any) {
-    appLog(`받은 곳 기록 저장 실패: ${String(e?.code ?? 'error')}`)
+    if (!(e instanceof StoreBlocked)) appLog(`받은 곳 기록 저장 실패: ${String(e?.code ?? 'error')}`)
+    else if (!downloadsBlockedTold) {
+      downloadsBlockedTold = true
+      appLog(DOWNLOADS_BLOCKED)
+    }
+    return
   }
   send('downloads:changed', { at: Date.now() })
 }
@@ -1323,11 +1348,11 @@ function registerIpc(): void {
     }
     // Favourites and download records name items of the old vault.
     try {
-      setFavorites({ version: 1, folders: [], items: [] })
+      setFavorites({ version: 1, folders: [], items: [] }, { startAnew: true })
     } catch {
       /* told when the user next changes them */
     }
-    setDownloads([])
+    setDownloads([], { startAnew: true })
     // The saved kit holds the old passwords: it must be exported again.
     settings.recoveryKitSaved = false
     saveSettings()
@@ -2609,12 +2634,13 @@ async function boot(): Promise<void> {
     refusal: (p, what) => binRefusal(p, what, restoreContext()),
     deletedAt: (id) => deletedLog.atOf(id),
     onRestored: (r) => {
+      // First, and whatever fails below: it is no longer a deleted item (review N8).
+      deletedLog.remove(r.id)
       // The folder it is in again is forgotten in the VFS; the list and the name index are told.
       void vault.forget(daemon.rc, settings.vaultRemote, parentOf(r.path)).catch(() => undefined)
       vaultChanged({ kind: 'add', entry: { name: r.name, path: r.path, isDir: r.isDir, size: 0, modTime: '' } })
       // A restored folder brings what was inside it: read a little later (spec 7).
       indexService.refreshSubtree(r.path, r.isDir)
-      deletedLog.remove(r.id)
     },
     onDeleted: (r) => deletedLog.remove(r.id),
     appLog
@@ -2647,7 +2673,12 @@ async function boot(): Promise<void> {
   vaultChangeListeners.push((c) => indexService.changed(c))
   // A registered favourite follows the app's own move or rename (v13 A6).
   vaultChangeListeners.push((c) => {
-    if (c.kind === 'move') setFavorites(applyVaultMove(favorites(), c.from, c.to))
+    if (c.kind !== 'move') return
+    try {
+      setFavorites(applyVaultMove(favorites(), c.from, c.to))
+    } catch {
+      /* the favourites file could not be written or read: the move itself is done, and the user is told at their next change */
+    }
   })
   // The window drops what it kept of these folders (the pictures on a folder's tile).
   vaultChangeListeners.push((c) => send('vault:changed', { folders: changedFolders(c) }))

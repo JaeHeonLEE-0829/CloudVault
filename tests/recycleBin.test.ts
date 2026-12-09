@@ -302,6 +302,67 @@ describe('delete for good', () => {
     expect(r).toMatchObject({ doneIds: [], failed: 1, reason: BIN_ERROR.notVerified })
   })
 
+  it('review S2: what Google only flags under a folder that came back is not deleted for good — the item itself must be in the trash', async () => {
+    const w = world()
+    const top = w.folder('P', 'top', PHOTOS)
+    const x = w.file('PX', 'x.txt', top)
+    w.drive.trash(top)
+    await w.bin.restore([top])
+    // Google has not reached it yet: a look at the item still says "in the trash".
+    w.drive.lag.set(x, { value: true, left: 99 })
+    for (const kind of ['deleteForGood', 'empty'] as const) {
+      expect(await w.bin[kind]([x])).toMatchObject({ doneIds: [], goneIds: [], failed: 1, reason: BIN_ERROR.settling })
+    }
+    expect(w.drive.files.has(x)).toBe(true)
+    expect(w.drive.writes().map((q) => q.method)).toEqual(['PATCH'])
+  })
+
+  it('review S2: a folder restore that ran out of looks — what was deleted separately under it is not deleted for good in the doubt period', async () => {
+    const t = { now: 1_000_000 }
+    // No look brings them back and the bin does not get to do it itself: left over, still flagged by themselves.
+    const w = world({ now: () => t.now, settleTries: 0 })
+    const tree = w.folder('T', 'tree', PHOTOS)
+    const sub = w.folder('TS', 'sub', tree)
+    const files = [w.file('T1', '1.txt', tree), w.file('T2', '2.txt', sub)]
+    for (const id of [...files, sub, tree]) w.drive.trash(id)
+    const r = await w.bin.restore([tree])
+    expect(r.restored[0]).toMatchObject({ id: tree, came: 0, left: 3 })
+    // They are lines of their own now (their folder is live) — and may not be deleted.
+    expect((await w.bin.list()).lines.map((l) => l.id).sort()).toEqual([files[0], sub].sort())
+    const d = await w.bin.empty([files[0], sub])
+    expect(d).toMatchObject({ doneIds: [], failed: 2, reason: BIN_ERROR.settling })
+    expect([...files, sub].every((id) => w.drive.files.has(id))).toBe(true)
+    expect(w.drive.writes().every((q) => q.method === 'PATCH')).toBe(true)
+    // They can still be restored, and once the doubt period is over what is really left can be deleted.
+    expect((await w.bin.restore([files[0]])).restored.length).toBe(1)
+    t.now += 3 * 60 * 1000 + 1
+    expect((await w.bin.deleteForGood([sub])).doneIds).toEqual([sub])
+  })
+
+  it('review S2: the same after a restore that was stopped', async () => {
+    let stopping: Promise<void> | undefined
+    const w = world({ sleep: async () => void (stopping ??= w.bin.stop()) })
+    const tree = w.folder('T', 'tree', PHOTOS)
+    const a = w.file('T1', '1.txt', tree)
+    for (const id of [a, tree]) w.drive.trash(id)
+    const r = await w.bin.restore([tree])
+    await stopping
+    expect(r.restored[0]).toMatchObject({ came: 0, left: 1 })
+    expect(await w.bin.deleteForGood([a])).toMatchObject({ doneIds: [], failed: 1, reason: BIN_ERROR.settling })
+    expect(w.drive.files.has(a)).toBe(true)
+  })
+
+  it('review S2 and item 12: after a restore beside them, each of two trashed folders of one name can still be deleted, the live third stays', async () => {
+    const w = world()
+    const d = doubled(w)
+    const other = w.folder('O', 'other', PHOTOS)
+    w.drive.trash(other)
+    await w.bin.restore([other])
+    expect((await w.bin.empty([d.first, d.second])).doneIds).toEqual([d.first, d.second])
+    expect([d.first, d.f1, d.second, d.f2].some((id) => w.drive.files.has(id))).toBe(false)
+    expect(w.live(d.third) && w.live(d.f3) && w.live(other)).toBe(true)
+  })
+
   it('one run at a time', async () => {
     const w = world()
     const a = w.file('A', 'a.txt', PHOTOS)
@@ -528,6 +589,28 @@ describe('restore', () => {
     expect(r).toMatchObject({ failed: 1, reason: BIN_ERROR.parentTrashed })
     expect(w.drive.files.get(inner)).toMatchObject({ parents: [sub], explicitlyTrashed: true, trashed: true })
     expect(w.restored).toEqual([])
+  })
+
+  it('review N7: an answer to the restore that names no folder is settled by a look at the item, not called "moved away"', async () => {
+    const w = world()
+    const a = w.file('A', 'a.txt', PHOTOS)
+    w.drive.trash(a)
+    const update = w.api.update.bind(w.api)
+    w.api.update = async (...args) => ({ ...(await update(...args)), parents: [] })
+    const r = await w.bin.restore([a])
+    expect(r).toMatchObject({ failed: 0, restored: [{ id: a, path: '사진/a.txt' }] })
+    expect(w.live(a)).toBe(true)
+    expect(w.drive.writes().length).toBe(1)
+  })
+
+  it('review N4: more lines than one run takes are refused with a sentence that says so, and nothing is sent', async () => {
+    const w = world()
+    const ids = Array.from({ length: 20001 }, (_, i) => did(`M${i}`))
+    for (const run of [w.bin.empty(ids), w.bin.deleteForGood(ids), w.bin.restore(ids)]) {
+      expect((await failure(run)).message).toBe(BIN_ERROR.tooMany)
+    }
+    expect(BIN_ERROR.tooMany).toContain('20,000')
+    expect(w.drive.requests.length).toBe(0)
   })
 
   it('the caller’s rule keeps a restore from starting', async () => {
