@@ -82,11 +82,16 @@ export function formatElapsed(ms: number): string {
   return s < 60 ? `${s}초` : `${Math.floor(s / 60)}분 ${s % 60}초`
 }
 
-/** A step's name with what it counted ('PC 파일 세는 중 1,240개'), else with the seconds it has taken (from 2 s on). */
+/**
+ * A step's name with what it counted ('PC 파일 세는 중 1,240개') and, from 2 s on, the seconds it has taken. The
+ * seconds stay beside a count: one listing call answers at its end, so a count can stand still for a long while
+ * ('보관함 목록 읽는 중 11개 · 4초') and the row must still be seen to move.
+ */
 function stepText(name: string, stage: NonNullable<TransferBatch['stage']>, now: number, unit = '개'): string {
-  if (stage.count !== undefined && stage.count > 0) return `${name} ${formatCount(stage.count)}${unit}`
   const ms = now - stage.since
-  return ms >= 2000 ? `${name} · ${formatElapsed(ms)}` : `${name}…`
+  const took = ms >= 2000 ? ` · ${formatElapsed(ms)}` : ''
+  if (stage.count !== undefined && stage.count > 0) return `${name} ${formatCount(stage.count)}${unit}${took}`
+  return took ? `${name}${took}` : `${name}…`
 }
 
 /** 'scanning' without a comparison: the step the queue is in (P2). No step (restored, or not set yet): the plain text. */

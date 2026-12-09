@@ -183,8 +183,13 @@ describe('statusText', () => {
     })
 
     it('names the sending side and counts what it found (upload: the PC, download: the vault)', () => {
-      expect(statusText(scan('up', stage('source', { count: 1240 })), undefined, at + 9000)).toBe('PC 파일 세는 중 1,240개')
-      expect(statusText(scan('down', stage('source', { count: 1240 })), undefined, at + 9000)).toBe('보관함 목록 읽는 중 1,240개')
+      expect(statusText(scan('up', stage('source', { count: 1240 })), undefined, at + 1000)).toBe('PC 파일 세는 중 1,240개')
+      expect(statusText(scan('down', stage('source', { count: 1240 })), undefined, at + 1000)).toBe('보관함 목록 읽는 중 1,240개')
+    })
+
+    it('keeps the seconds beside a count from 2 s on: a listing answers at its end, the count may stand still', () => {
+      expect(statusText(scan('up', stage('target', { count: 11 })), undefined, at + 4000)).toBe('보관함 목록 읽는 중 11개 · 4초')
+      expect(statusText(scan('down', stage('source', { count: 91811 })), undefined, at + 65_000)).toBe('보관함 목록 읽는 중 91,811개 · 1분 5초')
     })
 
     it('names the receiving side the other way round', () => {
