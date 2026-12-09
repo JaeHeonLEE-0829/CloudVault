@@ -32,7 +32,7 @@ describe('changeRefusal', () => {
       ['../x', free, DELETE_REFUSAL.badPath, DELETE_REFUSAL.badPath],
       ['a', { ...free, migrationBusy: true }, '이전이나 검증이 도는 동안에는 바꿀 수 없습니다.', '이전이나 검증이 도는 동안에는 옮길 수 없습니다.'],
       ['a', { ...free, batches: [upload] }, '전송 중인 항목과 겹칩니다. 전송이 끝난 뒤에 바꿔 주세요.', '전송 중인 항목과 겹칩니다. 전송이 끝난 뒤에 옮겨 주세요.'],
-      ['a', { ...free, restoring: 'a/b' }, '되살리는 중인 항목과 겹칩니다. 끝난 뒤에 바꿔 주세요.', '되살리는 중인 항목과 겹칩니다. 끝난 뒤에 옮겨 주세요.'],
+      ['a', { ...free, restoring: 'a/b' }, '휴지통에서 복원하는 중인 항목과 겹칩니다. 끝난 뒤에 바꿔 주세요.', '휴지통에서 복원하는 중인 항목과 겹칩니다. 끝난 뒤에 옮겨 주세요.'],
       // With the letter X: these are the sentences of v11, character for character.
       ['a', { ...free, xdrive: xd({ queued: ['a/x'] }) }, 'X: 드라이브에서 올리는 중인 파일이 있습니다. 다 올라간 뒤에 바꿔 주세요.', 'X: 드라이브에서 올리는 중인 파일이 있습니다. 다 올라간 뒤에 옮겨 주세요.'],
       ['a', { ...free, xdrive: xd({ mounted: false, leftover: 2 }) }, 'X: 드라이브에 아직 올라가지 않은 파일이 있습니다. X: 를 연결해 다 올린 뒤에 바꿔 주세요.', 'X: 드라이브에 아직 올라가지 않은 파일이 있습니다. X: 를 연결해 다 올린 뒤에 옮겨 주세요.'],
@@ -116,8 +116,8 @@ describe('placeRefusal', () => {
     expect(placeRefusal('a/b', ctx, 'move')).toBe('옮길 곳이 삭제 예정이거나 지우는 중인 항목과 겹칩니다. 끝난 뒤에 옮겨 주세요.')
     expect(placeRefusal('A/B/x', ctx, 'move')).toBe('옮길 곳이 삭제 예정이거나 지우는 중인 항목과 겹칩니다. 끝난 뒤에 옮겨 주세요.')
     expect(placeRefusal('a/b/x', ctx, 'mkdir')).toBe('삭제 예정이거나 지우는 중인 항목과 겹칩니다. 끝난 뒤에 만들어 주세요.')
-    expect(placeRefusal('c/d', ctx, 'move')).toBe('옮길 곳이 되살리는 중인 항목과 겹칩니다. 끝난 뒤에 옮겨 주세요.')
-    expect(placeRefusal('c/d/e', ctx, 'mkdir')).toBe('되살리는 중인 항목과 겹칩니다. 끝난 뒤에 만들어 주세요.')
+    expect(placeRefusal('c/d', ctx, 'move')).toBe('옮길 곳이 휴지통에서 복원하는 중인 항목과 겹칩니다. 끝난 뒤에 옮겨 주세요.')
+    expect(placeRefusal('c/d/e', ctx, 'mkdir')).toBe('휴지통에서 복원하는 중인 항목과 겹칩니다. 끝난 뒤에 만들어 주세요.')
     expect(placeRefusal('a', ctx, 'move')).toBeNull()
     expect(placeRefusal('c', ctx, 'mkdir')).toBeNull()
     expect(placeRefusal('a/bc', ctx, 'move')).toBeNull()
@@ -184,7 +184,7 @@ describe('moveTargetRefusal', () => {
     expect(moveTargetRefusal(['a/x'], 'c/d', { ...free, pendingDeletes: [{ path: 'c' }] })).toBe(
       '옮길 곳이 삭제 예정이거나 지우는 중인 항목과 겹칩니다. 끝난 뒤에 옮겨 주세요.'
     )
-    expect(moveTargetRefusal(['a/x'], 'c/d', { ...free, restoring: 'c/d' })).toBe('옮길 곳이 되살리는 중인 항목과 겹칩니다. 끝난 뒤에 옮겨 주세요.')
+    expect(moveTargetRefusal(['a/x'], 'c/d', { ...free, restoring: 'c/d' })).toBe('옮길 곳이 휴지통에서 복원하는 중인 항목과 겹칩니다. 끝난 뒤에 옮겨 주세요.')
     expect(moveTargetRefusal(['a/x'], 'c', { ...free, pendingDeletes: [{ path: 'c/d' }] })).toBeNull()
   })
 })
@@ -223,7 +223,7 @@ describe('moveProblems', () => {
       { name: 'a', reason: changeRefusal('x/a', { ...free, batches: [upload] }, 'move') }
     ])
     expect(run([{ path: 'x/a', isDir: true }, { path: 'x/b', isDir: false }], 'y', [], { ...free, restoring: 'x/a/q' })).toEqual([
-      { name: 'a', reason: '되살리는 중인 항목과 겹칩니다. 끝난 뒤에 옮겨 주세요.' }
+      { name: 'a', reason: '휴지통에서 복원하는 중인 항목과 겹칩니다. 끝난 뒤에 옮겨 주세요.' }
     ])
     expect(run([{ path: 'x/a', isDir: false }, { path: 'x/b', isDir: false }], 'y', [], { ...free, xdrive: xd({ queued: ['x/b'] }) })).toEqual([
       { name: 'b', reason: 'X: 드라이브에서 올리는 중인 파일이 있습니다. 다 올라간 뒤에 옮겨 주세요.' }

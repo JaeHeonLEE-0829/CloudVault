@@ -104,19 +104,10 @@ import {
 import { deleteInfo, deleteVaultPath, refusal, usesTrash, type DeleteContext } from './vault/remove'
 import { PendingDeletes } from './vault/pendingDeletes'
 import { DeletedLog, deletedRecord } from './vault/deletedLog'
-import {
-  freshNonce,
-  listTrash,
-  liveItem,
-  openTrash,
-  RESTORE_REFUSAL,
-  restoreRefusal,
-  trashSource,
-  trashStatus,
-  type RestoreContext
-} from './vault/trash'
-import { RESTORE_ERROR, screenError, TrashError, TrashRestorer } from './vault/restore'
-import { PURGE_ERROR, PURGE_REFUSAL, purgeRefusal, TrashPurger } from './vault/purge'
+import { freshNonce, liveItem, trashSource, trashStatus, type RestoreContext } from './vault/trash'
+import { DriveApi } from './drive/api'
+import { BinError, RecycleBin, binScreenError } from './vault/recycleBin'
+import { binCreds, binRefusal, binVault } from './vault/recycleBinSource'
 import { CONNECT_REFUSED, driveLetter, driveTakenText, driveTitle, unmountWarning, wakeNotice, xdriveNoticeText } from './vault/xdriveNotice'
 import { stageFs } from './stagefs'
 import { isBusy, quitLines, shouldAutoShow, type Work } from './busy'
@@ -206,10 +197,10 @@ let thumbs: ThumbnailService | undefined
 let thumbStore: ThumbStore | undefined
 /** What the app deleted from the vault lately, and the folder restore that was cut short (deleted.json). */
 let deletedLog: DeletedLog
-/** Restores one thing at a time out of the Google Drive trash. */
-let restorer: TrashRestorer
-/** Deletes chosen lines of the trash view for good (v12.4), one request at a time. */
-let purger: TrashPurger
+/** The bin (v13): the vault's trash on Google Drive as one list, restored and deleted for good by Drive id. */
+let bin: RecycleBin
+/** Ends the reading of the bin that is under way, if any. */
+let binListStop: AbortController | null = null
 /** The name index of the vault (spec 7): made in boot() before any channel is registered. */
 let indexService: IndexService
 /** X: was connected by the app and has not been disconnected by the user since: it comes back with rclone. */
@@ -508,9 +499,7 @@ const QUIET_CHANNELS: readonly string[] = [
   'downloads:for',
   'favorites:info',
   'trash:status',
-  'trash:recent',
-  'trash:running',
-  'trash:purging'
+  'bin:running'
 ]
 
 /** The body of a drag-and-drop or picked upload: refused while quitting or for bad paths (the queue turns the drive top down). */
@@ -748,7 +737,7 @@ function work(): Work {
     migrating: migrationBusy(),
     verifying: verifier.state.running,
     backingUp: backup.state.running,
-    restoring: restorer.running() !== null,
+    restoring: bin.running() !== null,
     // A delete being sent can not be cancelled by quitting: it is not one of those that are dropped.
     pendingDeletes: pendingDeletes.list().filter((d) => !d.sending).length
   }
@@ -783,7 +772,8 @@ const deleteContext = (): DeleteContext => ({
     copying: xdrive.copyingPaths(),
     leftover: xdrive.leftover()
   },
-  restoring: restorer.runningPath()
+  // While lines of the bin are restored nothing in the vault is deleted, moved or made: what comes back is not known by path beforehand.
+  restoring: bin.running()?.kind === 'restore' ? '' : null
 })
 
 /** What a rename, move, new folder or many-delete is checked against: the delete rules plus what is pending. */
@@ -945,14 +935,13 @@ const joinVault = (dir: string, name: string): string => (dir === '' ? name : `$
 /** The X: files whose upload was already told as a change (`at|path`, at most 1,000). */
 const xdriveTold = new Set<string>()
 
-/** What a restore from the Drive trash is checked against (spec 4.3). That another one runs is the restorer's own rule. */
-const restoreContext = (): RestoreContext => ({
+/** What a restore or a delete for good in the bin is checked against (spec 4.3). That one run goes at a time is the bin's own rule. */
+const restoreContext = (): Omit<RestoreContext, 'restoring'> => ({
   migrationBusy: migrationBusy(),
   verifyRunning: verifier.state.running,
   batches: transferQueue.state.batches,
   transfersUnknown: transferQueue.unreadable,
-  pendingDeletes: pendingDeletes.list(),
-  restoring: false
+  pendingDeletes: pendingDeletes.list()
 })
 
 /** The folder a vault path lies in ('' for the root). */
@@ -1016,16 +1005,19 @@ function remoteName(which: 'source' | 'vault'): string {
 const BAD_VAULT_PATH = '보관함 안의 경로가 올바르지 않습니다.'
 
 /**
- * A trash channel's work, every failure of it (the config read included) through screenError: rclone's text and the
- * builders' refusals hold Drive ids, encrypted paths and refused values, and handle() logs what is thrown.
+ * A bin channel's work, every failure of it through binScreenError: rclone's text holds Drive ids and encrypted paths,
+ * and handle() logs what is thrown. Only the bin's and the Drive calls' own fixed sentences pass.
  */
 async function screened<T>(step: () => Promise<T>): Promise<T> {
   try {
     return await step()
   } catch (e) {
-    throw screenError(e)
+    throw binScreenError(e)
   }
 }
+
+/** The ids of bin lines as the window sent them: the bin itself checks each one. */
+const binIds = (a: { ids?: unknown } | undefined): string[] => (Array.isArray(a?.ids) ? (a.ids as string[]) : [])
 
 /** A picker channel that needs rclone or the queues, before boot() has finished. */
 const PREPARING = 'CloudVault 가 아직 준비 중입니다. 잠시 뒤 다시 시도하세요.'
@@ -1631,53 +1623,44 @@ function registerIpc(): void {
   handle('vault:pendingDeletes', () => pendingDeletes.list())
 
   handle('trash:status', () => trashStatus(daemon.rc, settings.vaultRemote))
-  handle('trash:open', (a) =>
-    screened(async () => openTrash(daemon.rc, await trashSource(daemon.rc, settings.vaultRemote), a?.path))
-  )
-  handle('trash:list', (a) =>
-    screened(async () => listTrash(daemon.rc, await trashSource(daemon.rc, settings.vaultRemote), a?.dirId))
-  )
-  handle('trash:recent', () => deletedLog.recent())
-  // The request goes on as it came: the restorer checks it. None is taken while the app quits: rclone's stop would cut
-  // it short unseen (spec 5).
-  handle('trash:restore', (a) =>
+  handle('bin:list', () =>
     screened(async () => {
-      if (quitting) throw new TrashError(RESTORE_ERROR.stopped)
-      const r = await restorer.restore(a)
+      binListStop?.abort()
+      const stop = new AbortController()
+      binListStop = stop
       try {
-        if (r.result === 'restored' || r.result === 'partial') {
-          vaultChanged({
-            kind: 'add',
-            entry: { name: lastPiece(r.path), path: r.path, isDir: a?.isDir === true, size: a?.size ?? 0, modTime: '' }
-          })
-        }
-      } catch {
-        /* a failure here must not turn a finished restore into an error */
+        return await bin.list({ signal: stop.signal, onProgress: (p) => send('bin:progress', p) })
+      } finally {
+        if (binListStop === stop) binListStop = null
       }
-      try {
-        // A restored folder brings what was inside it: read a little later (spec 7).
-        if (r.result === 'restored' || r.result === 'partial') indexService.refreshSubtree(r.path, a?.isDir === true)
-      } catch {
-        /* the same */
-      }
-      return r
     })
   )
-  handle('trash:dropMarker', () => {
-    // Dropped under a running folder restore, the marker could no longer resume it.
-    if (restorer.running() !== null) throw new Error(RESTORE_REFUSAL.running)
-    deletedLog.setRestoring(null)
-    return deletedLog.recent()
+  handle('bin:stopList', () => {
+    binListStop?.abort()
   })
-  handle('trash:running', () => ({ running: restorer.running() }))
-  // Deleting for good (v12.4): the purger checks the request and each line. None is started while the app quits.
-  handle('trash:purge', (a) =>
+  // The ids go on as they came: the bin checks them and each item. No run is started while the app quits.
+  handle('bin:restore', (a) =>
     screened(async () => {
-      if (quitting) throw new TrashError(PURGE_ERROR.stopped)
-      return purger.purge(a)
+      if (quitting) throw new BinError('stopped')
+      return bin.restore(binIds(a))
     })
   )
-  handle('trash:purging', () => ({ running: purger.running() }))
+  handle('bin:delete', (a) =>
+    screened(async () => {
+      if (quitting) throw new BinError('stopped')
+      return bin.deleteForGood(binIds(a))
+    })
+  )
+  handle('bin:empty', (a) =>
+    screened(async () => {
+      if (quitting) throw new BinError('stopped')
+      return bin.empty(binIds(a))
+    })
+  )
+  handle('bin:stop', async () => {
+    await bin.stop()
+  })
+  handle('bin:running', () => ({ running: bin.running() }))
   handle('vault:setAutoMount', async (a) => {
     settings.autoMount = a.enabled
     saveSettings()
@@ -2421,7 +2404,7 @@ function awakeKeeper(): (awake: boolean) => void {
 const keepAwakeForTransfers = awakeKeeper()
 /** X:'s: while files are copied in, wait or upload (spec 5.1). */
 const keepAwakeForXDrive = awakeKeeper()
-/** A restore from the Drive trash, while it runs (spec 4.3). */
+/** A run of the bin (restore, delete for good, empty), while it goes (spec 4.3). */
 const keepAwakeForRestore = awakeKeeper()
 
 /** The quit question that is open (and the shutdown it may lead to), shared by every '종료' meanwhile. */
@@ -2512,11 +2495,9 @@ async function shutdown(): Promise<void> {
   } catch {
     /* the count written at the last change stands */
   }
-  // A restore that runs is stopped; a folder's marker stays, so the next restore of it goes on. Its wait for the job's
-  // end is an rc call without a time limit: 2 s at most.
-  await Promise.race([restorer?.stop(), sleep(2000)]).catch(() => undefined)
-  // A delete for good takes no further line; the one under way gets 5 s to end (a folder is three calls).
-  await Promise.race([purger?.stop(), sleep(5000)]).catch(() => undefined)
+  // A run of the bin takes no further item; the ones under way get 5 s to end. A reading of it is ended.
+  binListStop?.abort()
+  await Promise.race([bin?.stop(), sleep(5000)]).catch(() => undefined)
   // A delete already being sent ends (and is logged) before rclone is stopped; like the transfer queue, 5 s at most.
   await Promise.race([pendingDeletes.idle(), sleep(5000)]).catch(() => undefined)
   // A build of the name index is stopped (its list job too) and a changed index is saved: 3 s at most. After the deletes
@@ -2620,48 +2601,30 @@ async function boot(): Promise<void> {
   pendingDeletes.on('update', (e) => send('vault:deletes', e))
   // Made here, before any channel is registered or any window opens: no call can come before them.
   deletedLog = new DeletedLog(path.join(userData(), 'deleted.json'))
-  restorer = new TrashRestorer({
+  const driveApi = new DriveApi({ creds: () => binCreds(daemon.rc, settings.vaultRemote), log: appLog })
+  bin = new RecycleBin({
+    api: driveApi,
     rc: () => daemon.rc,
-    source: () => trashSource(daemon.rc, settings.vaultRemote),
-    protectedRemotes: protectedNow,
-    // Nothing is restored while lines of the trash are being deleted for good.
-    refusal: (p) => (purger.running() !== null ? PURGE_REFUSAL.running : restoreRefusal(p, restoreContext())),
-    log: deletedLog,
-    forget: (dir) => vault.forget(daemon.rc, settings.vaultRemote, dir),
-    appLog,
-    // The one nonce maker of the process: the batches and delete dialogs draw from it too.
-    nonce: freshNonce
+    vault: () => binVault(daemon.rc, settings.vaultRemote),
+    refusal: (p, what) => binRefusal(p, what, restoreContext()),
+    deletedAt: (id) => deletedLog.atOf(id),
+    onRestored: (r) => {
+      // The folder it is in again is forgotten in the VFS; the list and the name index are told.
+      void vault.forget(daemon.rc, settings.vaultRemote, parentOf(r.path)).catch(() => undefined)
+      vaultChanged({ kind: 'add', entry: { name: r.name, path: r.path, isDir: r.isDir, size: 0, modTime: '' } })
+      // A restored folder brings what was inside it: read a little later (spec 7).
+      indexService.refreshSubtree(r.path, r.isDir)
+      deletedLog.remove(r.id)
+    },
+    onDeleted: (r) => deletedLog.remove(r.id),
+    appLog
   })
-  purger = new TrashPurger({
-    rc: () => daemon.rc,
-    source: () => trashSource(daemon.rc, settings.vaultRemote),
-    protectedRemotes: protectedNow,
-    // The rules of a restore, and no delete for good while something is restored.
-    refusal: (p) => purgeRefusal(p, { ...restoreContext(), restoring: restorer.running() !== null, purging: false }),
-    log: deletedLog,
-    appLog,
-    nonce: freshNonce
-  })
-  purger.on('update', (e: Events['trash:purging']) => {
+  bin.on('update', (e: Events['bin:running']) => {
     try {
-      send('trash:purging', e)
-    } catch {
-      /* a listener's failure must not reach the purger */
-    }
-  })
-  deletedLog.on('update', () => {
-    try {
-      send('trash:recent', deletedLog.recent())
-    } catch {
-      /* must not throw: the restorer writes its marker through the record right before a folder copy is sent */
-    }
-  })
-  restorer.on('update', (e: Events['trash:running']) => {
-    try {
-      send('trash:running', e)
+      send('bin:running', e)
       keepAwakeForRestore(e.running !== null)
     } catch {
-      /* a listener's failure must not reach the restorer */
+      /* a listener's failure must not reach the bin */
     }
   })
 

@@ -3,7 +3,7 @@
 import { describe, expect, it } from 'vitest'
 import type { DriveFile } from '../src/main/drive/api'
 import { encryptedSize } from '../src/main/transfer/counting'
-import { placeOf, plainSize, restoredName, sameRun, writeRefusal, type Chain, type FolderFact } from '../src/main/vault/recycleBinRules'
+import { placeOf, plainSize, restoredName, writeRefusal, type Chain, type FolderFact } from '../src/main/vault/recycleBinRules'
 
 describe('plainSize: the size of a file from the size Drive stores', () => {
   it('turns encryptedSize back, around every block border', () => {
@@ -42,40 +42,6 @@ describe('restoredName: the name a restored item gets when its own is taken', ()
   it('compares names as Windows does: case and the way Hangul is composed do not make two names', () => {
     expect(restoredName('A.txt', ['a.TXT', 'a (복원).txt'])).toBe('A (복원 2).txt')
     expect(restoredName('한.txt', ['한 (복원).txt'.normalize('NFD')])).toBe('한 (복원 2).txt')
-  })
-})
-
-describe('sameRun: which separately deleted items went with the folder', () => {
-  const MIN = 60_000
-  const at = (id: string, minutes: number | null) => ({ id, at: minutes === null ? null : 1_000_000_000 + minutes * MIN })
-  const ids = (xs: { id: string }[]): string[] => xs.map((x) => x.id).sort()
-  const folderAt = 1_000_000_000 + 100 * MIN
-
-  it('walks back from the folder while each gap is five minutes or less, and stops at the first longer one', () => {
-    const items = [at('a', 99), at('b', 95), at('c', 90), at('d', 84), at('e', 83)]
-    expect(ids(sameRun(folderAt, items, 5 * MIN))).toEqual(['a', 'b', 'c'])
-  })
-
-  it('a first gap that is too long leaves everything in the bin', () => {
-    expect(sameRun(folderAt, [at('a', 94), at('b', 93)], 5 * MIN)).toEqual([])
-  })
-
-  it('exactly the gap still belongs; one millisecond more does not', () => {
-    expect(ids(sameRun(folderAt, [at('a', 95)], 5 * MIN))).toEqual(['a'])
-    expect(sameRun(folderAt, [{ id: 'a', at: folderAt - 5 * MIN - 1 }], 5 * MIN)).toEqual([])
-  })
-
-  it('an item without a time counts as in the run and breaks no chain', () => {
-    const items = [at('a', 98), at('n', null), at('old', 10)]
-    expect(ids(sameRun(folderAt, items, 5 * MIN))).toEqual(['a', 'n'])
-  })
-
-  it('an item marked later than the folder (the clocks of two calls) is in the run', () => {
-    expect(ids(sameRun(folderAt, [at('late', 100.01), at('a', 97)], 5 * MIN))).toEqual(['a', 'late'])
-  })
-
-  it('a folder without a time takes everything with it', () => {
-    expect(ids(sameRun(null, [at('a', 1), at('b', null)], 5 * MIN))).toEqual(['a', 'b'])
   })
 })
 
@@ -165,6 +131,16 @@ describe('writeRefusal: the look right before a write', () => {
       expect(writeRefusal(what, VAULT, lying, vault)).toBe('protected')
       expect(writeRefusal(what, 'ROOT', chain(dir('ROOT', 'A', TRASHED), [dir('A', VAULT), vaultDir]), vault)).toBe('protected')
     }
+  })
+
+  it('a new name for an item that came back: only a live item inside the vault with every folder above live', () => {
+    const live = chain(file('X', 'A'), [dir('A', VAULT), vaultDir])
+    expect(writeRefusal('rename', 'X', live, vault)).toBeNull()
+    expect(writeRefusal('rename', 'X', chain(file('X', 'A', TRASHED), [dir('A', VAULT), vaultDir]), vault)).toBe('settling')
+    expect(writeRefusal('rename', 'X', chain(file('X', 'A'), [dir('A', VAULT, { trashed: true }), vaultDir]), vault)).toBe('settling')
+    expect(writeRefusal('rename', 'X', chain(file('X', 'A'), [dir('A', 'OTHER')], false), vault)).toBe('outside')
+    expect(writeRefusal('rename', VAULT, chain(vaultDir, []), vault)).toBe('protected')
+    expect(writeRefusal('rename', 'X', chain(null, []), vault)).toBe('gone')
   })
 
   it('never an item that is live', () => {

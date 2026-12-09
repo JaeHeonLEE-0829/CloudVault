@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest'
 import type { RcCaller } from '../src/main/rclone/client'
 import { BIN_ERROR } from '../src/main/vault/recycleBin'
-import { binCreds, binVault } from '../src/main/vault/recycleBinSource'
+import { BIN_REFUSAL, binCreds, binRefusal, binVault } from '../src/main/vault/recycleBinSource'
 
 const ID = 'VAULTxxxxxxxxxxxxxxxxxxxxxxx'
 function rcOf(over: { crypt?: Record<string, string>; drive?: Record<string, string>; stat?: unknown } = {}): RcCaller {
@@ -43,5 +43,24 @@ describe('binVault', () => {
 
   it('tells when the vault folder is not there', async () => {
     expect(await failure(binVault(rcOf({ stat: { item: null } }), 'gcrypt'))).toBe(BIN_ERROR.noVault)
+  })
+})
+
+describe('binRefusal: the rules of v12.4 in the bin’s words', () => {
+  const quiet = { migrationBusy: false, verifyRunning: false, batches: [], transfersUnknown: false, pendingDeletes: [] }
+  it('nothing in the way', () => {
+    expect(binRefusal('사진/a.jpg', 'restore', quiet)).toBeNull()
+    expect(binRefusal('사진/a.jpg', 'delete', quiet)).toBeNull()
+  })
+
+  it('migration or verification busy, an unreadable transfer list, a pending delete that overlaps, a bad path', () => {
+    expect(binRefusal('a', 'restore', { ...quiet, migrationBusy: true })).toBe(BIN_REFUSAL.restore.busy)
+    expect(binRefusal('a', 'delete', { ...quiet, verifyRunning: true })).toBe(BIN_REFUSAL.delete.busy)
+    expect(binRefusal('a', 'delete', { ...quiet, transfersUnknown: true })).toBe(BIN_REFUSAL.delete.transfersUnknown)
+    const pending = [{ id: 'p1', path: '사진', isDir: true, name: '사진', at: 0, sending: false }]
+    expect(binRefusal('사진/a.jpg', 'restore', { ...quiet, pendingDeletes: pending as never })).toBe(BIN_REFUSAL.restore.pendingDelete)
+    expect(binRefusal('다른/a.jpg', 'restore', { ...quiet, pendingDeletes: pending as never })).toBeNull()
+    expect(binRefusal('../x', 'delete', quiet)).toBe(BIN_REFUSAL.delete.badPath)
+    expect(BIN_REFUSAL.restore.busy).not.toContain('되살')
   })
 })

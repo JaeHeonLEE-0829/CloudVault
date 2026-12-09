@@ -136,8 +136,8 @@ import {
   type DeleteInfo
 } from './vaultView'
 import UndoToast from './UndoToast'
-import TrashBrowser, { useTrashRestores } from './TrashBrowser'
-import { TRASH_BUTTON } from './trashView'
+import RecycleBinScreen from './RecycleBinScreen'
+import { BIN_TITLE } from './recycleBinView'
 import {
   goBack,
   goForward,
@@ -240,7 +240,7 @@ export default function VaultScreen({
   const { listFont } = useUiPrefs()
   // The favourites of this PC (v13 A6): the screen shows them as a place of its own, beside the folders.
   const favorites = useFavorites()
-  // Where the browser is, with the places before and after it; the trash view starts at the folder and sends it back to
+  // Where the browser is, with the places before and after it; the bin starts at the folder and sends it back to
   // a folder of its own.
   const [history, setHistory] = useState<History>(() => startHistory(''))
   const path = placePath(history.here)
@@ -281,27 +281,23 @@ export default function VaultScreen({
     setHistory((h) => (h.here.kind === 'favorites' && h.here.folderId === id ? replaceHere(h, { ...h.here, folderId: null }) : h))
   }, [history.here, favorites])
   // The side menu marks what is on display.
-  const shownView: VaultView = history.here.kind === 'favorites' ? 'favorites' : 'files'
-  useEffect(() => onView(shownView), [shownView, onView])
   const [trashOpen, setTrashOpen] = useState(false)
-  // Whether the trash view can be used (null while it is being asked).
+  const shownView: VaultView = trashOpen ? 'bin' : history.here.kind === 'favorites' ? 'favorites' : 'files'
+  useEffect(() => onView(shownView), [shownView, onView])
+  // Whether the bin can be used (null while it is being asked).
   const [trashStatus, setTrashStatus] = useState<TrashStatus | null>(null)
-  // The answers of the restores asked for in the trash view: kept here, an answer awaited when the view closes outlives
-  // the closing and shows at the next opening.
-  const restores = useTrashRestores()
-  const resetRestores = restores.reset
-  // The side menu asked for the folders or the favourites: the trash view, if open, gives way.
-  const restoresClosed = restores.closed
+  // The side menu asked for the folders, the favourites or the bin: the bin, if open, gives way to the other two.
   useEffect(() => {
     if (view.n === 0) return
+    if (view.want === 'bin') {
+      setTrashOpen(true)
+      return
+    }
     setHistory((h) => {
       if (view.want === 'favorites') return h.here.kind === 'favorites' ? h : visitFavorites(h, null)
       return h.here.kind === 'favorites' ? visit(h, { kind: 'folder', path: h.here.from }) : h
     })
-    setTrashOpen((open) => {
-      if (open) restoresClosed()
-      return false
-    })
+    setTrashOpen(false)
     // Only a new ask does this: `view.want` changes with `view.n`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view.n])
@@ -312,7 +308,6 @@ export default function VaultScreen({
       setHistory(startHistory(''))
       setTrashOpen(false)
       setTrashStatus(null)
-      resetRestores()
       return
     }
     let open = true
@@ -327,7 +322,7 @@ export default function VaultScreen({
     return () => {
       open = false
     }
-  }, [hasVault, resetRestores])
+  }, [hasVault])
 
   let body
   if (!status) {
@@ -341,8 +336,8 @@ export default function VaultScreen({
   } else {
     body = (
       <>
-        {/* Hidden, not taken away, while the trash view is shown: its pending deletes and notices stay. Shown again it
-            reads its folder anew: the one the trash view sends it to, and the same one too (it becomes active again). */}
+        {/* Hidden, not taken away, while the bin is shown: its pending deletes and notices stay. Shown again it
+            reads its folder anew: the one the bin sends it to, and the same one too (it becomes active again). */}
         <Browser
           hidden={trashOpen}
           path={path}
@@ -360,17 +355,7 @@ export default function VaultScreen({
           favorites={favorites}
         />
         {trashOpen && (
-          <TrashBrowser
-            startPath={path}
-            active={active}
-            restores={restores}
-            onClose={(livePath) => {
-              // [보관함으로 돌아가기] and [그 폴더 보기] alike: what the view showed goes with it, unless an answer is awaited.
-              restores.closed()
-              setPath(livePath)
-              setTrashOpen(false)
-            }}
-          />
+          <RecycleBinScreen active={active} onClose={() => setTrashOpen(false)} />
         )}
       </>
     )
@@ -378,7 +363,7 @@ export default function VaultScreen({
 
   // With a vault the screen is the folder area alone, filling the window: no title (the menu and the path say where
   // this is), no card around it. The list font and the row height it gives are for both lists (the vault's and the
-  // trash view's).
+  // bin's).
   if (status?.hasVault === true) {
     const fontPx = LIST_FONT_PX[listFont]
     const rowPx = rowHeightFor(fontPx as 13 | 14 | 16)
@@ -447,9 +432,9 @@ const UNDO_RESULT_MS = 2000
 type Confirming = { entry: DirEntry; info?: DeleteInfo }
 
 type BrowserProps = {
-  /** True while the trash view takes its place. */
+  /** True while the bin takes its place. */
   hidden: boolean
-  /** The folder on display, owned by the vault screen so that the trash view can send the browser to a folder. */
+  /** The folder on display, owned by the vault screen so that the bin can send the browser to a folder. */
   path: string
   setPath: (path: string) => void
   /** Back, forward and up through the places visited, and what is possible now. */
@@ -465,7 +450,7 @@ type BrowserProps = {
     gone: (path: string) => void
     favorites: (folderId: string | null) => void
   }
-  /** Whether the trash view can be used; null while it is being asked (nothing is shown then). */
+  /** Whether the bin can be used; null while it is being asked (nothing is shown then). */
   trashStatus: TrashStatus | null
   onOpenTrash: () => void
   setTransfers: (s: TransferState) => void
@@ -1122,7 +1107,7 @@ function Browser({
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
-  // Back, forward and up: the keys and the mouse's side buttons, while this screen is shown (not the trash view).
+  // Back, forward and up: the keys and the mouse's side buttons, while this screen is shown (not the bin).
   useEffect(() => {
     const allowed = (byKey: boolean, target: EventTarget | null): boolean =>
       navAllowed({
@@ -2110,10 +2095,10 @@ function Browser({
             {trashStatus !== null && (
               <CommandButton
                 icon="trash"
-                label={TRASH_BUTTON}
+                label={BIN_TITLE}
                 className="cmd-trash"
                 disabled={!trashStatus.available}
-                title={trashStatus.available ? TRASH_BUTTON : trashStatus.reason}
+                title={trashStatus.available ? BIN_TITLE : trashStatus.reason}
                 onClick={onOpenTrash}
               />
             )}
@@ -2263,7 +2248,7 @@ function Browser({
           <Notes>
             <ErrorText>{saveView.error}</ErrorText>
             <ErrorText>{saveSort.error}</ErrorText>
-            {/* Why the trash view cannot be opened: a disabled button has no focus, so its title alone is hard to find. */}
+            {/* Why the bin cannot be opened: a disabled button has no focus, so its title alone is hard to find. */}
             {trashStatus !== null && !trashStatus.available && <p className="muted small">{trashStatus.reason}</p>}
             {pending.list.length > 0 && (
               <PendingDeletes pending={pending} undoing={undoing} notes={deleteNotes(trash !== false, megaConnected)} onUndo={(p) => void undo(p)} />

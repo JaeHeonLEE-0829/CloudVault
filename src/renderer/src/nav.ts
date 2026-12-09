@@ -13,14 +13,15 @@ export const MAIN_SCREENS: Entry[] = [
 ]
 
 /** What the vault screen shows: its folders, or one of the views listed under it in the side menu. */
-export type VaultView = 'files' | 'favorites'
+export type VaultView = 'files' | 'favorites' | 'bin'
 
 /**
  * The entries under '보관함' in the side menu: views of the vault screen itself (v13). Each is one line here; the
  * vault screen shows the view when asked and reports the one on display.
  */
 export const VAULT_CHILDREN: { view: Exclude<VaultView, 'files'>; label: string; hint: string }[] = [
-  { view: 'favorites', label: '즐겨찾기', hint: '이 PC에만 저장되는 바로 가기 (보관함의 파일은 바뀌지 않습니다)' }
+  { view: 'favorites', label: '즐겨찾기', hint: '이 PC에만 저장되는 바로 가기 (보관함의 파일은 바뀌지 않습니다)' },
+  { view: 'bin', label: '휴지통', hint: '보관함에서 지운 것 — 복원하거나 완전히 삭제' }
 ]
 
 /**

@@ -16,10 +16,10 @@ export default function UsageCard() {
   useEffect(() => {
     void loadRun()
   }, [loadRun])
-  // A delete for good out of the trash has ended: the space it freed shows without a press of the button.
+  // A run of the bin (a delete for good frees space) has ended: the space it freed shows without a press of the button.
   useEffect(
     () =>
-      subscribe('trash:purging', ({ running }) => {
+      subscribe('bin:running', ({ running }) => {
         if (running === null) void loadRun()
       }),
     [loadRun]

@@ -2199,15 +2199,15 @@ input[type='checkbox'] {
   border-color: var(--accent);
 }
 
-/* The trash view takes the browser's place; the colour of its frame tells it apart. */
-.vault.is-trash .vframe {
+/* The bin takes the browser's place; the colour of its frame tells it apart. */
+.vault.is-bin .vframe {
   border-color: color-mix(in srgb, var(--warn-fill) 70%, var(--border));
 }
 
 /* One line of the list, and the column header above it: the name takes what is left; size and date are numbers set to
    the right; the last column holds the row's two icon buttons. The results have one more column (the folder holding the
-   item), the trash view a wider last one (its button is text): the lines of size and date stay the same. The folder's
-   and the results' have the type before the size (v12.3); the trash view has no type column. */
+   item); the bin has its own five (below): the lines of size and date stay the same. The folder's
+   and the results' have the type before the size (v12.3). */
 .browser-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 88px 84px 124px 116px;
@@ -2221,8 +2221,9 @@ input[type='checkbox'] {
   grid-template-columns: minmax(0, 8fr) minmax(0, 5fr) 88px 84px 124px 116px;
 }
 
-.browser-row.is-trash {
-  grid-template-columns: minmax(0, 1fr) 84px 124px 96px;
+/* The bin: name, the folder it was deleted from, when, size, kind. */
+.browser-row.is-bin {
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) 124px 84px 88px;
 }
 
 /* A narrow list gives up the type column first (the [정렬] menu still orders by type): the results, which have one
@@ -2238,7 +2239,7 @@ input[type='checkbox'] {
 }
 
 @container vault (max-width: 857px) {
-  .browser-row:not(.is-results, .is-trash) {
+  .browser-row:not(.is-results, .is-bin) {
     grid-template-columns: minmax(0, 1fr) 84px 124px 116px;
   }
 
@@ -2748,61 +2749,36 @@ button.browser-name:hover > span:last-child {
   font-size: 13px;
 }
 
-/* The trash view: between its row of controls and the list, what is running and what the app deleted lately. */
+/* The bin (휴지통): one flat list. Between its row of commands and the list, what is running and how the last run ended. */
+.vault.is-bin:focus {
+  outline: none;
+}
 
-.vault.is-trash > .msg,
-.vault.is-trash > .row,
-.vault.is-trash > .trash-recent {
+.vault.is-bin > .msg,
+.vault.is-bin > .row {
   flex: none;
   margin: 4px 0;
 }
 
-.vault.is-trash > .row {
+.vault.is-bin > .row {
   gap: 4px 12px;
 }
 
-.trash-name {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+.bin-title {
+  font-weight: 600;
+}
+
+.bin-count {
+  margin-right: auto;
+}
+
+.bin-folder,
+.bin-kind {
   min-width: 0;
-}
-
-.trash-recent {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 4px;
-}
-
-/* A few lines in view; the rest scrolls inside, so the list below keeps its room. */
-.trash-recent-list {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  width: 100%;
-  max-height: 116px;
-  overflow-y: auto;
-}
-
-.trash-recent-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 26px;
-  font-size: 13px;
-}
-
-.trash-recent-row > .btn {
-  flex: none;
-}
-
-.trash-recent-line {
-  flex: 1 1 auto;
-  min-width: 0;
-  white-space: nowrap;
   overflow: hidden;
+  white-space: nowrap;
   text-overflow: ellipsis;
+  color: var(--muted);
 }
 
 /* ------------------------------------------------------------------ transfers */

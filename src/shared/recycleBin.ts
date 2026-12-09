@@ -28,11 +28,11 @@ export type BinProgress = { scanned: number; lines: number }
 export type BinRunning = { kind: 'restore' | 'delete' | 'empty'; done: number; total: number }
 
 /**
- * One restored line. `name` / `path`: as it is in the vault now (`renamed` when its own name was taken). `came`: what
- * came back with a folder beside the folder itself (things deleted separately in the same run); `left`: such things that
- * stay in the bin (deleted earlier, or not restorable now).
+ * One restored line. `name` / `path`: as it is in the vault now (`renamed` when its own name was taken). A folder
+ * comes back with everything under it, also what was deleted separately (Google Drive does that itself): `came` of
+ * those are back, `left` are still in the bin; `renamedUnder` of them got a (복원) name because theirs was taken.
  */
-export type BinRestored = { id: string; name: string; path: string; isDir: boolean; renamed: boolean; came: number; left: number }
+export type BinRestored = { id: string; name: string; path: string; isDir: boolean; renamed: boolean; came: number; left: number; renamedUnder: number }
 
 /** `stopped`: lines not started because a stop was asked. `reason`: why the first line that did not come back did not. */
 export type BinRestoreResult = { requested: number; restored: BinRestored[]; failed: number; stopped: number; reason?: string }

@@ -12,9 +12,12 @@ export const BIN_EMPTY = '휴지통 비우기'
 export const BIN_REFRESH = '새로 고침'
 export const BIN_CANCEL = '취소'
 export const BIN_NOTHING = '휴지통이 비어 있습니다.'
-export const BIN_NO_DATE = '알 수 없음'
+/** Google Drive gives no time of deletion: only what the app itself deleted has one. */
+export const BIN_NO_DATE = ''
 /** Shown under the list. */
 export const BIN_NOTE = 'Google Drive는 휴지통에 넣은 지 30일이 지난 것을 자동으로 완전히 삭제합니다.'
+export const BIN_DATE_NOTE = '삭제한 날짜는 이 앱에서 지운 것에만 나옵니다. 탐색기(X:)나 Google Drive에서 지운 것은 날짜가 비어 있습니다.'
+export const BIN_STOP = '멈추기'
 
 export type BinColumn = 'name' | 'folder' | 'deletedAt' | 'size' | 'kind'
 export const BIN_COLUMNS: readonly { id: BinColumn; label: string }[] = [
@@ -40,7 +43,7 @@ export function binCells(l: BinLine): Record<BinColumn, string> {
   return {
     name: l.name,
     folder: binLocation(l.folder),
-    deletedAt: l.deletedAt === null ? BIN_NO_DATE : formatDateTime(l.deletedAt) || BIN_NO_DATE,
+    deletedAt: l.deletedAt === null ? BIN_NO_DATE : formatDateTime(l.deletedAt),
     size: l.isDir || l.size === null ? '' : formatBytes(l.size),
     kind: kindOf(l)
   }
@@ -79,7 +82,28 @@ export function binKeyAction(key: string, s: BinState): 'purge' | 'refresh' | nu
 }
 
 /** A question before something that can not be undone: the focus rests on 취소. */
-export type BinDialog = { title: string; body: string; notes: string[]; confirm: string; cancel: string; focus: 'cancel' }
+export type BinDialog = { title: string; body: string; notes: string[]; confirm: string; cancel: string; focus: 'cancel' | 'confirm' }
+
+/** Said before a folder is restored: Google Drive brings back everything under it. */
+export const BIN_FOLDER_RESTORE_NOTE = '폴더는 안에 있던 것이 모두 함께 돌아옵니다. 그 폴더 안에서 따로 지웠던 것도 함께 복원됩니다.'
+
+/** The question before a restore that holds a folder; null when only files are restored (they come back without a question). */
+export function binRestoreDialog(items: readonly { name: string; isDir: boolean }[]): BinDialog | null {
+  if (!items.some((i) => i.isDir)) return null
+  const what = items.length === 1 ? withEul(items[0].name) : `${formatCount(items.length)}개를`
+  return { title: BIN_RESTORE, body: `${what} 복원합니다.`, notes: [BIN_FOLDER_RESTORE_NOTE], confirm: BIN_RESTORE, cancel: BIN_CANCEL, focus: 'confirm' }
+}
+
+/** The context menu: the same four commands as the row of buttons. */
+export function binMenu(s: BinState): { id: 'restore' | 'purge' | 'empty' | 'refresh'; label: string; enabled: boolean }[] {
+  const can = binButtons(s)
+  return [
+    { id: 'restore', label: BIN_RESTORE, enabled: can.restore },
+    { id: 'purge', label: BIN_PURGE, enabled: can.purge },
+    { id: 'empty', label: BIN_EMPTY, enabled: can.empty },
+    { id: 'refresh', label: BIN_REFRESH, enabled: can.refresh }
+  ]
+}
 
 export function binDeleteDialog(items: readonly { name: string; isDir: boolean }[]): BinDialog {
   const what = items.length === 1 ? withEul(items[0].name) : `${formatCount(items.length)}개를`
@@ -119,7 +143,9 @@ export function binRestoreText(r: BinRestoreResult): BinNotice {
     text = one.renamed ? `같은 이름이 있어 ‘${one.name}’ 이름으로 복원했습니다.` : `${withEul(one.name)} 복원했습니다.`
   } else text = `${formatCount(n)}개를 복원했습니다.`
   const left = r.restored.reduce((sum, x) => sum + x.left, 0)
-  if (left > 0) text += ` 먼저 따로 지운 ${formatCount(left)}개는 휴지통에 남아 있습니다.`
+  if (left > 0) text += ` 그 안에 있던 ${formatCount(left)}개는 아직 휴지통에 있습니다.`
+  const doubled = r.restored.reduce((sum, x) => sum + x.renamedUnder, 0)
+  if (doubled > 0) text += ` 이름이 겹친 ${formatCount(doubled)}개에는 ‘(복원)’을 붙였습니다.`
   if (r.failed > 0) text += ` ${formatCount(r.failed)}개는 복원하지 못했습니다${r.reason ? `: ${r.reason}` : '.'}`
   if (r.stopped > 0) text += ` 멈춰서 ${formatCount(r.stopped)}개는 그대로 있습니다.`
   return { tone: r.failed > 0 || r.stopped > 0 ? 'warn' : 'ok', text }

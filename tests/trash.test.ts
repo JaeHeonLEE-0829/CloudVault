@@ -7,11 +7,7 @@ import {
   TRASH_ERROR,
   TRASH_UNAVAILABLE,
   liveItem,
-  listTrash,
-  openTrash,
-  restoreName,
   restoreRefusal,
-  trashEntries,
   trashSource,
   trashStatus,
   vaultRootId
@@ -58,70 +54,6 @@ it('says why the trash view can not be used', async () => {
   expect(await why(dump({ gdrive: { type: 'drive', use_trash: 'true' } }))).toEqual({ available: true })
 })
 
-it('builds the lines: live folders, trashed folders, then files, never merging equal names', () => {
-  const listed = [
-    { ID: 'f1', Name: 'dup.txt', IsDir: false, Size: 3, ModTime: '2026-12-02T07:13:59Z' },
-    { ID: 'f2', Name: 'dup.txt', IsDir: false, Size: 20, ModTime: '2026-12-02T07:14:07Z' },
-    { ID: 'd1', Name: '폴더', IsDir: true, Size: 0, ModTime: '2026-12-02T07:16:42Z' },
-    { ID: 'd2', Name: '폴더', IsDir: true, Size: 0, ModTime: '2026-12-02T07:09:13Z' },
-    { ID: 'd3', Name: '가', IsDir: true, Size: 0, ModTime: '' },
-    { Name: 'no id', IsDir: false },
-    { ID: 'x' }
-  ]
-  expect(trashEntries(listed, new Set(['d1'])).map((e) => [e.id, e.name, e.isDir, e.live])).toEqual([
-    ['d1', '폴더', true, true],
-    ['d3', '가', true, false],
-    ['d2', '폴더', true, false],
-    ['f2', 'dup.txt', false, false],
-    ['f1', 'dup.txt', false, false]
-  ])
-})
-
-describe('listTrash', () => {
-  const ID = '1AbC_def-123'
-  const trashedFs = `gcrypt,remote="gdrive,trashed_only,root_folder_id=${ID}:":`
-  const liveFs = `gcrypt,remote="gdrive,root_folder_id=${ID}:":`
-  const answers = (liveFails = false): Record<string, Answer> => ({
-    'operations/list': (p) => {
-      if (p?.fs === trashedFs) return { list: [{ ID: 'dirDIR01', Name: 'sub', IsDir: true, Size: -1, ModTime: '2026-12-02T00:00:00Z' }, { ID: 'file0001', Name: 'a.txt', IsDir: false, Size: 5, ModTime: '2026-12-01T00:00:00Z' }] }
-      if (p?.fs === liveFs) {
-        if (liveFails) return new Error('live listing failed')
-        return { list: [{ ID: 'dirDIR01', Name: 'sub', IsDir: true }] }
-      }
-      return new Error('unexpected fs ' + String(p?.fs))
-    }
-  })
-
-  it('reads the trash of one folder and the folders that are live in it, by id', async () => {
-    const { rc, calls } = fakeRc(answers())
-    const entries = await listTrash(rc, src, ID)
-    expect(calls).toHaveLength(2)
-    expect(calls).toEqual(
-      expect.arrayContaining([
-        ['operations/list', { fs: trashedFs, remote: '', opt: { noMimeType: true } }],
-        ['operations/list', { fs: liveFs, remote: '', opt: { dirsOnly: true, noMimeType: true, noModTime: true } }]
-      ])
-    )
-    // `sub` is also live, so it is a live folder; the file is in the trash.
-    expect(entries.map((e) => [e.id, e.live, e.isDir, e.size])).toEqual([
-      ['dirDIR01', true, true, 0],
-      ['file0001', false, false, 5]
-    ])
-  })
-
-  it('fails as a whole when either listing fails', async () => {
-    await expect(listTrash(fakeRc(answers(true)).rc, src, ID)).rejects.toThrow('live listing failed')
-    const trashFails = fakeRc({ 'operations/list': (p) => (p?.fs === trashedFs ? new Error('trash listing failed') : { list: [] }) }).rc
-    await expect(listTrash(trashFails, src, ID)).rejects.toThrow('trash listing failed')
-  })
-
-  it('refuses an id that is not a Drive id before asking rclone anything', async () => {
-    const { rc, calls } = fakeRc(answers())
-    await expect(listTrash(rc, src, 'a"b')).rejects.toThrow()
-    expect(calls).toEqual([])
-  })
-})
-
 describe('vaultRootId and liveItem', () => {
   it('reads the id of the vault folder, and refuses anything that is not a folder with an id', async () => {
     const { rc, calls } = fakeRc({ 'operations/stat': { item: { ID: 'ROOTROOT', IsDir: true } } })
@@ -139,51 +71,6 @@ describe('vaultRootId and liveItem', () => {
     expect(await liveItem(rcWith({ 'operations/stat': { item: null } }), 'gcrypt', 'x')).toBeNull()
     expect(await liveItem(rcWith({ 'operations/stat': { item: { IsDir: false } } }), 'gcrypt', 'x')).toBeNull()
   })
-})
-
-describe('openTrash', () => {
-  // stat gdrive:vault -> ROOT, stat gcrypt:사진 -> P1, stat gcrypt:사진/여행 -> P2; every folder lists nothing
-  const rc = fakeRc({
-    'operations/stat': (p) => {
-      const key = `${p?.fs}${p?.remote}`
-      const ids: Record<string, { ID: string; IsDir: boolean }> = {
-        'gdrive:vault': { ID: 'ROOTROOT', IsDir: true },
-        'gcrypt:사진': { ID: 'P1P1P1P1', IsDir: true },
-        'gcrypt:사진/여행': { ID: 'P2P2P2P2', IsDir: true },
-        'gcrypt:사진/a.txt': { ID: 'FILEFILE', IsDir: false }
-      }
-      return { item: ids[key] ?? null }
-    },
-    'operations/list': { list: [] }
-  }).rc
-
-  it('opens the trash view of a folder that is in the vault, with the id of every folder on the way', async () => {
-    expect((await openTrash(rc, src, '사진/여행')).crumbs).toEqual([
-      { id: 'ROOTROOT', name: '보관함', live: true },
-      { id: 'P1P1P1P1', name: '사진', live: true },
-      { id: 'P2P2P2P2', name: '여행', live: true }
-    ])
-  })
-  it('opens the vault top with the vault folder alone, and lists the last folder', async () => {
-    const f = fakeRc({ 'operations/stat': { item: { ID: 'ROOTROOT', IsDir: true } }, 'operations/list': { list: [] } })
-    const r = await openTrash(f.rc, src, '')
-    expect(r).toEqual({ crumbs: [{ id: 'ROOTROOT', name: '보관함', live: true }], entries: [] })
-    expect(f.calls.filter(([p]) => p === 'operations/list').map(([, q]) => q?.fs)).toEqual(
-      expect.arrayContaining(['gcrypt,remote="gdrive,trashed_only,root_folder_id=ROOTROOT:":', 'gcrypt,remote="gdrive,root_folder_id=ROOTROOT:":'])
-    )
-  })
-  it('refuses a path that is gone, a file, a bad path and a vault folder it can not find', async () => {
-    await expect(openTrash(rc, src, '없는 폴더')).rejects.toThrow(TRASH_ERROR.folderGone)
-    await expect(openTrash(rc, src, '사진/a.txt')).rejects.toThrow(TRASH_ERROR.folderGone)
-    await expect(openTrash(rc, src, 'a/../b')).rejects.toThrow(RESTORE_REFUSAL.badPath)
-    await expect(openTrash(rcWith({ 'operations/stat': { item: null } }), src, '')).rejects.toThrow(TRASH_ERROR.noRoot)
-  })
-})
-
-it('finds a free name for a file that is restored beside one of the same name', () => {
-  expect(restoreName('메모.txt', ['메모.txt'])).toBe('메모 (되살림).txt')
-  expect(restoreName('메모.txt', ['메모.txt', '메모 (되살림).TXT', '메모 (되살림 2).txt'])).toBe('메모 (되살림 3).txt')
-  expect([restoreName('README', []), restoreName('.env', []), restoreName('a.tar.gz', [])]).toEqual(['README (되살림)', '.env (되살림)', 'a.tar (되살림).gz'])
 })
 
 it('says why nothing may be restored to a path now', () => {

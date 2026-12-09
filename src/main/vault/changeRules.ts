@@ -62,7 +62,7 @@ export function placeRefusal(folder: string, ctx: Pick<ChangeContext, 'pendingDe
   const where = use === 'move' ? '옮길 곳이 ' : ''
   const after = use === 'move' ? '옮겨' : '만들어'
   if (insideAny(pendingIndex(ctx.pendingDeletes.map((d) => d.path)), folder)) return `${where}삭제 예정이거나 지우는 중인 항목과 겹칩니다. 끝난 뒤에 ${after} 주세요.`
-  if (ctx.restoring != null && isInside(folder, ctx.restoring)) return `${where}되살리는 중인 항목과 겹칩니다. 끝난 뒤에 ${after} 주세요.`
+  if (ctx.restoring != null && isInside(folder, ctx.restoring)) return `${where}휴지통에서 복원하는 중인 항목과 겹칩니다. 끝난 뒤에 ${after} 주세요.`
   return null
 }
 

@@ -90,6 +90,11 @@ export class DeletedLog extends EventEmitter {
     return { items: this.fresh(), restoring: this.restoring }
   }
 
+  /** When the app deleted the item with this Drive id (epoch ms), if it is on record. */
+  atOf(id: string): number | undefined {
+    return this.fresh().find((i) => i.id === id)?.at
+  }
+
   add(item: Omit<DeletedItem, 'at'>): void {
     this.items = [{ ...item, at: this.now() }, ...this.fresh()].slice(0, DELETED_MAX)
     this.changed()

@@ -362,7 +362,7 @@ describe('restore', () => {
     const a = w.file('A', '여름.jpg', PHOTOS)
     w.drive.trash(a)
     const r = await w.bin.restore([a])
-    expect(r).toEqual({ requested: 1, restored: [{ id: a, name: '여름.jpg', path: '사진/여름.jpg', isDir: false, renamed: false, came: 0, left: 0 }], failed: 0, stopped: 0 })
+    expect(r).toEqual({ requested: 1, restored: [{ id: a, name: '여름.jpg', path: '사진/여름.jpg', isDir: false, renamed: false, came: 0, left: 0, renamedUnder: 0 }], failed: 0, stopped: 0 })
     expect(w.live(a)).toBe(true)
     expect(w.restored).toEqual([{ id: a, path: '사진/여름.jpg' }])
     expect(w.asked).toEqual(['restore 사진/여름.jpg'])
@@ -417,17 +417,12 @@ describe('restore', () => {
   })
 
   it('Drive itself brings back everything under a restored folder (measured): counted as back, nothing sent for it, nothing renamed', async () => {
-    const times = new Map<string, number>()
-    const w = world({ deletedAt: (id) => times.get(id) })
+    const w = world()
     w.drive.folderRestoreTakesAll = true
     const tree = w.folder('T', 'tree', PHOTOS)
     const sub = w.folder('TS', 'sub', tree)
     const files = [w.file('T1', '1.txt', tree), w.file('T2', '2.txt', sub), w.file('T3', 'old.txt', sub)]
     for (const id of [...files, sub, tree]) w.drive.trash(id)
-    for (const id of [...files, sub, tree]) delete w.drive.files.get(id)!.trashedTime
-    // Deleted long before the folder: Drive brings it back all the same, and the result says so.
-    times.set(tree, 100 * 60_000)
-    times.set(files[2], 60_000)
     const r = await w.bin.restore([tree])
     expect(r.restored[0]).toMatchObject({ came: 4, left: 0 })
     expect(w.drive.writes().map((q) => q.id)).toEqual([tree])
@@ -468,39 +463,24 @@ describe('restore', () => {
     expect(w.live(f)).toBe(true)
   })
 
-  it('what was deleted long before the folder stays in the bin; what has no time comes back', async () => {
-    const MIN = 60_000
-    const times = new Map<string, number>()
-    const w = world({ deletedAt: (id) => times.get(id) })
+  it('two live items of one name left in a folder by Drive: the one that came back takes the (복원) name', async () => {
+    const w = world()
+    w.drive.folderRestoreTakesAll = true
     const dir = w.folder('D', 'dir', PHOTOS)
-    const old = w.file('OLD', 'old.txt', dir)
-    const near = w.file('NEAR', 'near.txt', dir)
-    const untimed = w.file('UNT', 'untimed.txt', dir)
-    for (const id of [old, near, untimed, dir]) w.drive.trash(id)
-    for (const id of [old, near, untimed, dir]) delete w.drive.files.get(id)!.trashedTime
-    times.set(dir, 100 * MIN)
-    times.set(near, 96 * MIN)
-    times.set(old, 30 * MIN)
-    await w.bin.list()
+    const old = w.file('A1', 'a.txt', dir)
+    w.drive.trash(old)
+    const kept = w.file('A2', 'a.txt', dir)
+    const older = w.file('B1', 'b.txt', dir)
+    const newer = w.file('B2', 'b.txt', dir)
+    for (const id of [older, newer, dir]) w.drive.trash(id)
     const r = await w.bin.restore([dir])
-    expect(r.restored[0]).toMatchObject({ came: 2, left: 1 })
-    expect([w.live(near), w.live(untimed), w.live(old)]).toEqual([true, true, false])
-    // Its folder is live again: now it is a line of its own.
-    expect((await w.bin.list()).lines.map((l) => [l.id, l.folder])).toEqual([[old, '사진/dir']])
-  })
-
-  it('the gap of a run can be set', async () => {
-    const times = new Map<string, number>()
-    const w = world({ deletedAt: (id) => times.get(id), runGapMs: 1000 })
-    const dir = w.folder('D', 'dir', PHOTOS)
-    const inner = w.file('IN', 'inner.txt', dir)
-    w.drive.trash(inner)
-    w.drive.trash(dir)
-    for (const id of [inner, dir]) delete w.drive.files.get(id)!.trashedTime
-    times.set(dir, 50_000)
-    times.set(inner, 44_000)
-    expect((await w.bin.restore([dir])).restored[0]).toMatchObject({ came: 0, left: 1 })
-    expect(w.live(inner)).toBe(false)
+    expect(r.restored[0]).toMatchObject({ came: 3, left: 0, renamedUnder: 2 })
+    expect(w.liveNames(dir)).toEqual(['a (복원).txt', 'a.txt', 'b (복원).txt', 'b.txt'])
+    // The one that was never in the trash keeps its name; only names were changed.
+    expect(w.drive.files.get(kept)?.name).toBe(enc('a.txt'))
+    expect(w.drive.files.get(old)?.name).toBe(enc('a (복원).txt'))
+    expect(w.drive.writes().filter((q) => q.id !== dir).every((q) => q.method === 'PATCH' && q.body.trashed === undefined && typeof q.body.name === 'string')).toBe(true)
+    expect(w.asked).toContain('restore 사진/dir/a (복원).txt')
   })
 
   it('names that clash among what comes back are told apart the same way', async () => {
@@ -515,8 +495,8 @@ describe('restore', () => {
     const r = await w.bin.restore([dir])
     expect(r.restored[0]).toMatchObject({ came: 2 })
     expect(w.liveNames(dir)).toEqual(['a (복원 2).txt', 'a (복원).txt', 'a.txt'])
-    // One look at the folder's children, not one per item.
-    expect(w.drive.requests.filter((q) => (q.query.q ?? '') === `'${dir}' in parents`).length).toBe(1)
+    // One look at the folder's children for the names in use (and one afterwards for doubled names), not one per item.
+    expect(w.drive.requests.filter((q) => (q.query.q ?? '') === `'${dir}' in parents`).length).toBe(2)
   })
 
   it('waits while Google is still taking the folders between out of the trash', async () => {

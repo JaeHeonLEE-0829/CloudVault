@@ -106,7 +106,10 @@ describe('the views under 보관함 (v13)', async () => {
   const { VAULT_CHILDREN, navMarked } = await import('../src/renderer/src/nav')
 
   it('lists the favourites under the vault, and says they are kept on this PC', () => {
-    expect(VAULT_CHILDREN.map((c) => [c.view, c.label])).toEqual([['favorites', '즐겨찾기']])
+    expect(VAULT_CHILDREN.map((c) => [c.view, c.label])).toEqual([
+      ['favorites', '즐겨찾기'],
+      ['bin', '휴지통']
+    ])
     expect(VAULT_CHILDREN[0].hint).toContain('이 PC에만')
   })
 

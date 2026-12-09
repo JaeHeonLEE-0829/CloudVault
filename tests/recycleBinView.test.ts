@@ -14,6 +14,8 @@ import {
   binKeyAction,
   binLoadingText,
   binLocation,
+  binMenu,
+  binRestoreDialog,
   binRestoreText,
   binRunningText,
   binSorted
@@ -26,7 +28,7 @@ describe('columns and cells', () => {
     expect(BIN_COLUMNS.map((c) => c.label)).toEqual(['이름', '원래 위치', '삭제한 날짜', '크기', '종류'])
   })
 
-  it('a line as text: the top of the vault is 보관함, a folder has no size, an unknown date is said', () => {
+  it('a line as text: the top of the vault is 보관함, a folder has no size, an unknown date is blank', () => {
     const at = new Date(2026, 11, 8, 14, 5).getTime()
     expect(binCells(line({ id: 'a', name: '여름.jpg', folder: '사진/2026', deletedAt: at, size: 70000 }))).toEqual({
       name: '여름.jpg',
@@ -35,7 +37,7 @@ describe('columns and cells', () => {
       size: '68.4 KB',
       kind: '사진'
     })
-    expect(binCells(line({ id: 'b', name: '여행', isDir: true, size: null }))).toEqual({ name: '여행', folder: '보관함', deletedAt: '알 수 없음', size: '', kind: '폴더' })
+    expect(binCells(line({ id: 'b', name: '여행', isDir: true, size: null }))).toEqual({ name: '여행', folder: '보관함', deletedAt: '', size: '', kind: '폴더' })
     expect(binCells(line({ id: 'c', size: null })).size).toBe('')
     expect(binLocation('')).toBe('보관함')
   })
@@ -92,6 +94,24 @@ describe('questions and texts', () => {
     expect(many.notes).toContain('폴더는 안에 든 것도 모두 삭제합니다.')
   })
 
+  it('restoring a folder asks first and says that everything in it comes back; files alone are not asked about', () => {
+    expect(binRestoreDialog([line({ id: 'a' }), line({ id: 'b' })])).toBeNull()
+    const d = binRestoreDialog([line({ id: 'a', name: '여행', isDir: true })])
+    expect(d).toMatchObject({ title: '복원', body: `${withEul('여행')} 복원합니다.`, confirm: '복원', cancel: '취소' })
+    expect(d?.notes[0]).toContain('따로 지웠던 것도 함께 복원')
+    expect(binRestoreDialog([line({ id: 'a', isDir: true }), line({ id: 'b' })])?.body).toBe('2개를 복원합니다.')
+  })
+
+  it('the context menu holds the four commands, on and off as the buttons', () => {
+    const m = binMenu({ lines: 3, selected: 0, loading: false, running: false })
+    expect(m.map((x) => [x.id, x.label, x.enabled])).toEqual([
+      ['restore', '복원', false],
+      ['purge', '완전히 삭제', false],
+      ['empty', '휴지통 비우기', true],
+      ['refresh', '새로 고침', true]
+    ])
+  })
+
   it('the question before emptying counts the lines', () => {
     expect(binEmptyDialog(1234)).toMatchObject({ title: '휴지통 비우기', body: '휴지통의 1,234개를 모두 완전히 삭제합니다. 복원할 수 없습니다.', confirm: '휴지통 비우기', cancel: '취소', focus: 'cancel' })
   })
@@ -106,10 +126,11 @@ describe('questions and texts', () => {
   })
 
   it('what a restore came to', () => {
-    const r = (over: object) => ({ id: 'a', name: '여름.jpg', path: '사진/여름.jpg', isDir: false, renamed: false, came: 0, left: 0, ...over })
+    const r = (over: object) => ({ id: 'a', name: '여름.jpg', path: '사진/여름.jpg', isDir: false, renamed: false, came: 0, left: 0, renamedUnder: 0, ...over })
     expect(binRestoreText({ requested: 1, restored: [r({})], failed: 0, stopped: 0 })).toEqual({ tone: 'ok', text: `${withEul('여름.jpg')} 복원했습니다.` })
     expect(binRestoreText({ requested: 1, restored: [r({ name: '여름 (복원).jpg', renamed: true })], failed: 0, stopped: 0 }).text).toBe('같은 이름이 있어 ‘여름 (복원).jpg’ 이름으로 복원했습니다.')
-    expect(binRestoreText({ requested: 1, restored: [r({ isDir: true, name: '여행', left: 2 })], failed: 0, stopped: 0 }).text).toBe(`${withEul('여행')} 복원했습니다. 먼저 따로 지운 2개는 휴지통에 남아 있습니다.`)
+    expect(binRestoreText({ requested: 1, restored: [r({ isDir: true, name: '여행', left: 2 })], failed: 0, stopped: 0 }).text).toBe(`${withEul('여행')} 복원했습니다. 그 안에 있던 2개는 아직 휴지통에 있습니다.`)
+    expect(binRestoreText({ requested: 1, restored: [r({ isDir: true, name: '여행', came: 5, renamedUnder: 1 })], failed: 0, stopped: 0 }).text).toBe(`${withEul('여행')} 복원했습니다. 이름이 겹친 1개에는 ‘(복원)’을 붙였습니다.`)
     expect(binRestoreText({ requested: 3, restored: [r({}), r({})], failed: 1, stopped: 0, reason: '원래 폴더가 휴지통에 있습니다. 그 폴더를 먼저 복원해 주세요.' })).toEqual({
       tone: 'warn',
       text: '2개를 복원했습니다. 1개는 복원하지 못했습니다: 원래 폴더가 휴지통에 있습니다. 그 폴더를 먼저 복원해 주세요.'

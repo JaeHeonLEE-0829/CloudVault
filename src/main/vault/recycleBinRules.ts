@@ -39,27 +39,6 @@ export function restoredName(name: string, taken: Iterable<string>): string {
   }
 }
 
-/** A folder restore also brings back what was deleted separately within this long before it (and before each other). */
-export const RUN_GAP_MS = 5 * 60 * 1000
-
-/**
- * The separately deleted items under a folder that went in the same run of deletes as the folder: walking back from the
- * folder's time, each one while the gap to the one before is `gapMs` or less. One without a time counts as in the run,
- * as does one marked at or after the folder's time; a folder without a time takes all of them.
- */
-export function sameRun<T extends { at: number | null }>(folderAt: number | null, items: readonly T[], gapMs: number): T[] {
-  if (folderAt === null) return [...items]
-  const run = items.filter((i) => i.at === null || i.at >= folderAt)
-  const earlier = items.filter((i): i is T & { at: number } => i.at !== null && i.at < folderAt).sort((a, b) => b.at - a.at)
-  let last = folderAt
-  for (const i of earlier) {
-    if (last - i.at > gapMs) break
-    run.push(i)
-    last = i.at
-  }
-  return run
-}
-
 /** What is known of a folder: its parent (null: none), its stored name and its flags. */
 export type FolderFact = { parent: string | null; name: string; trashed: boolean; explicit: boolean }
 
@@ -103,9 +82,10 @@ export type WriteRefusal = 'protected' | 'gone' | 'outside' | 'notTrashed' | 'pa
  * - 'gone': no such item; 'outside': the look does not prove, link by link, that it lies in the (live) vault folder;
  * - 'notTrashed': it is not in the trash;
  * - a restore also needs every folder above to be live: 'parentTrashed' when one was put in the trash itself, 'settling'
- *   when Google is still taking one (or the item) out of the trash after a folder above came back.
+ *   when Google is still taking one (or the item) out of the trash after a folder above came back;
+ * - 'rename' (the item came back with its folder and its name is taken): the same place, and nothing in the trash.
  */
-export function writeRefusal(what: 'restore' | 'delete', id: string, chain: Chain, vault: { id: string; above: ReadonlySet<string> }): WriteRefusal | null {
+export function writeRefusal(what: 'restore' | 'delete' | 'rename', id: string, chain: Chain, vault: { id: string; above: ReadonlySet<string> }): WriteRefusal | null {
   if (id === vault.id || vault.above.has(id)) return 'protected'
   const { item, above } = chain
   if (item === null) return 'gone'
@@ -119,6 +99,8 @@ export function writeRefusal(what: 'restore' | 'delete', id: string, chain: Chai
   const top = above[above.length - 1]
   if (top.id !== vault.id || top.trashed) return 'outside'
   if (above.slice(0, -1).some((f) => f.id === vault.id)) return 'outside'
+  // A new name for an item that came back with its folder: it and every folder above must be live.
+  if (what === 'rename') return item.trashed || above.some((f) => f.trashed) ? 'settling' : null
   if (!item.trashed) return 'notTrashed'
   if (what === 'delete') return null
   if (above.some((f) => f.explicitlyTrashed)) return 'parentTrashed'

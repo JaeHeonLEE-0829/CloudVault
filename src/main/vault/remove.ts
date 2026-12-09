@@ -15,7 +15,7 @@ export const DELETE_REFUSAL = {
   // delete, a rename and a move (changeRules.ts finds nothing in them to reword).
   transfersUnknown: '전송 목록을 읽지 못해 지금은 할 수 없습니다. 잠시 뒤 다시 해 주세요.',
   transfer: '전송 중인 항목과 겹칩니다. 전송이 끝난 뒤에 지워 주세요.',
-  restoring: '되살리는 중인 항목과 겹칩니다. 끝난 뒤에 지워 주세요.',
+  restoring: '휴지통에서 복원하는 중인 항목과 겹칩니다. 끝난 뒤에 지워 주세요.',
   // The three about the vault's drive name it by its letter as the user knows it ('X:').
   xdrive: (letter: string): string => `${letter} 드라이브에서 올리는 중인 파일이 있습니다. 다 올라간 뒤에 지워 주세요.`,
   // Explorer is still copying a file into the drive at or under the path (spec 3.1 D49). The same words for a delete,

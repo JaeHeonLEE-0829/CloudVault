@@ -45,9 +45,9 @@ describe('work under way when the app is quit, the PC shuts down or sleeps', () 
 
   it('counts a restore from the trash as work under way', () => {
     expect(isBusy({ ...none, restoring: true })).toBe(true)
-    expect(quitLines({ ...none, restoring: true }, 'X:')).toEqual(['되살리는 중입니다. 멈추며, 다시 되살리면 이어서 합니다.'])
+    expect(quitLines({ ...none, restoring: true }, 'X:')).toEqual(['휴지통에서 복원하거나 완전히 삭제하는 중입니다. 하던 항목까지만 하고 멈춥니다.'])
     const all = quitLines({ transfers: 2, xdrivePending: 3, xdriveCopying: 1, migrating: true, verifying: true, backingUp: true, restoring: true, pendingDeletes: 1 }, 'X:')
-    expect(all.slice(-3)).toEqual(['이 PC에 저장하는 중입니다. 멈추며, 같은 폴더를 다시 고르면 이어서 받습니다.', '되살리는 중입니다. 멈추며, 다시 되살리면 이어서 합니다.', '삭제 예정 1개는 취소됩니다 (지워지지 않습니다).'])
+    expect(all.slice(-3)).toEqual(['이 PC에 저장하는 중입니다. 멈추며, 같은 폴더를 다시 고르면 이어서 받습니다.', '휴지통에서 복원하거나 완전히 삭제하는 중입니다. 하던 항목까지만 하고 멈춥니다.', '삭제 예정 1개는 취소됩니다 (지워지지 않습니다).'])
   })
 
   it('opens the transfer window by itself once for each burst of activity', () => {

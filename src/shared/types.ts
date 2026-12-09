@@ -1,6 +1,7 @@
 // IPC contract shared by main, preload and renderer.
 import type { UiPrefs } from './uiPrefs'
 import type { Favorites } from './favorites'
+import type { BinDeleteResult, BinListing, BinProgress, BinRestoreResult, BinRunning } from './recycleBin'
 
 export type RemoteInfo = { name: string; type: string }
 
@@ -386,30 +387,9 @@ export type PendingDelete = { id: string; path: string; name: string; isDir: boo
 export type DeleteOutcome = { path: string; name: string; ok: boolean; error?: string }
 
 export type TrashStatus = { available: true } | { available: false; reason: string }
-/** One line of the trash view. `live`: a folder that is in the vault now (it can only be entered). Every file is in the trash. */
-export type TrashEntry = { id: string; name: string; isDir: boolean; size: number; modTime: string; live: boolean }
-export type TrashCrumb = { id: string; name: string; live: boolean }
 export type DeletedItem = { id?: string; path: string; name: string; isDir: boolean; size?: number; at: number }
 export type RestoreMarker = { id: string; path: string; name: string; at: number }
 export type TrashRecent = { items: DeletedItem[]; restoring: RestoreMarker | null }
-/** `parentId`: the Drive id of the folder whose trash view showed this line (absent for a restore from the list of what the app deleted, or of the marker). */
-export type RestoreRequest = { id: string; isDir: boolean; name: string; dir: string; parentId?: string; size?: number; rename?: boolean }
-export type RestoreResult =
-  | { result: 'restored'; path: string; name: string; files?: number }
-  | { result: 'exists'; path: string; suggested: string }
-  | { result: 'partial'; path: string; done: number; total: number }
-export type TrashRunning = { id: string; name: string; isDir: boolean; done?: number; total?: number }
-/** Deleting for good out of the trash (v12.4): lines of ONE folder's trash view. `parentId`: that folder's Drive id; `dir`: its vault path. */
-export type PurgeItem = { id: string; isDir: boolean; name: string }
-export type PurgeRequest = { parentId: string; dir: string; items: PurgeItem[] }
-/**
- * `doneIds`: what is gone for good. `bytes`: the sizes of the deleted files added up, absent when a folder was among them.
- * `reason`: why the first one that was not deleted was not.
- */
-export type PurgeResult = { requested: number; done: number; failed: number; doneIds: string[]; bytes?: number; reason?: string }
-/** While a delete for good runs: how many of the asked items have been dealt with. */
-export type PurgeRunning = { done: number; total: number }
-
 export type Settings = {
   /** Files migrated at the same time (default 8). */
   transfers?: number
@@ -597,15 +577,20 @@ export type Api = {
   /** What disconnecting X: now would delay or lose (counted afresh); null when nothing, or when X: is not connected. */
   'vault:unmountCheck': [void, { warning: string | null }]
   'trash:status': [void, TrashStatus]
-  'trash:open': [{ path: string }, { crumbs: TrashCrumb[]; entries: TrashEntry[] }]
-  'trash:list': [{ dirId: string }, TrashEntry[]]
-  'trash:recent': [void, TrashRecent]
-  'trash:restore': [RestoreRequest, RestoreResult]
-  'trash:dropMarker': [void, TrashRecent]
-  'trash:running': [void, { running: TrashRunning | null }]
-  /** Deletes the chosen lines of one folder's trash view for good, one after the other. */
-  'trash:purge': [PurgeRequest, PurgeResult]
-  'trash:purging': [void, { running: PurgeRunning | null }]
+  /**
+   * The bin (v13): everything in the vault's trash on Google Drive as one list. While it is read, 'bin:progress' tells
+   * how far it is; 'bin:stopList' ends the reading (the call then fails with the fixed "stopped" sentence).
+   */
+  'bin:list': [void, BinListing]
+  'bin:stopList': [void, void]
+  /** Lines by their ids, as 'bin:list' gave them. One run at a time; 'bin:running' (event) tells how far it is. */
+  'bin:restore': [{ ids: string[] }, BinRestoreResult]
+  'bin:delete': [{ ids: string[] }, BinDeleteResult]
+  /** Deletes for good exactly the lines named (the window passes the lines it shows). */
+  'bin:empty': [{ ids: string[] }, BinDeleteResult]
+  /** Lets the items under way end and starts no further one. */
+  'bin:stop': [void, void]
+  'bin:running': [void, { running: BinRunning | null }]
   /** Opens the transfer window, or brings it to the front. */
   'window:openTransfers': [void, void]
   /** Whether the transfer window opens by itself when a transfer starts. Without `enabled` it only reads the setting. */
@@ -673,9 +658,8 @@ export type Events = {
   'xdrive:update': XDriveState
   /** The pending deletes, and how each delete that ended since the previous event ended (in order). */
   'vault:deletes': { pending: PendingDelete[]; outcomes?: DeleteOutcome[] }
-  'trash:recent': TrashRecent
-  'trash:running': { running: TrashRunning | null }
-  'trash:purging': { running: PurgeRunning | null }
+  'bin:progress': BinProgress
+  'bin:running': { running: BinRunning | null }
   /** The name index changed its state or its count. To the main and the transfer window. */
   'search:update': IndexStatus
   /** Main asks the main window to show a screen (tray menu, a clicked notification). Never sent to the transfer window. */

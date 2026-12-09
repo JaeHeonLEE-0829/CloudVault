@@ -4,7 +4,7 @@ import type { RcCaller } from '../rclone/client'
 import type { DriveCreds } from '../drive/api'
 import { readDriveCreds } from '../drive/creds'
 import { BinError, type BinVault } from './recycleBin'
-import { trashSource, vaultRootId } from './trash'
+import { RESTORE_REFUSAL, restoreRefusal, trashSource, vaultRootId, type RestoreContext } from './trash'
 
 type Dump = Record<string, Record<string, string> | undefined>
 
@@ -42,4 +42,33 @@ export async function binVault(rc: RcCaller, vaultRemote: string): Promise<BinVa
 export async function binCreds(rc: RcCaller, vaultRemote: string): Promise<DriveCreds | null> {
   const src = await trashSource(rc, vaultRemote)
   return readDriveCreds(rc, src.driveRemote)
+}
+
+/** Why a line of the bin may not be restored / deleted for good now: the rules of v12.4, in the bin's words. */
+export const BIN_REFUSAL = {
+  restore: {
+    badPath: '보관함 안의 경로가 올바르지 않습니다.',
+    busy: '이전이나 검증이 도는 동안에는 복원할 수 없습니다.',
+    transfersUnknown: '전송 목록을 읽지 못해 지금은 할 수 없습니다. 잠시 뒤 다시 해 주세요.',
+    transfer: '전송 중인 항목과 겹칩니다. 전송이 끝난 뒤에 복원해 주세요.',
+    pendingDelete: '삭제 예정이거나 지우는 중인 항목과 겹칩니다. 끝난 뒤에 복원해 주세요.'
+  },
+  delete: {
+    badPath: '보관함 안의 경로가 올바르지 않습니다.',
+    busy: '이전이나 검증이 도는 동안에는 완전히 삭제할 수 없습니다.',
+    transfersUnknown: '전송 목록을 읽지 못해 지금은 할 수 없습니다. 잠시 뒤 다시 해 주세요.',
+    transfer: '전송 중인 항목과 겹칩니다. 전송이 끝난 뒤에 삭제해 주세요.',
+    pendingDelete: '삭제 예정이거나 지우는 중인 항목과 겹칩니다. 끝난 뒤에 삭제해 주세요.'
+  }
+} as const
+
+/**
+ * The check the bin asks before each item is changed: migration or verification busy, an unfinished transfer or a
+ * pending delete that overlaps the item's vault path. (That one run goes at a time is the bin's own rule.)
+ */
+export function binRefusal(path: string, what: 'restore' | 'delete', ctx: Omit<RestoreContext, 'restoring'>): string | null {
+  const why = restoreRefusal(path, { ...ctx, restoring: false })
+  if (why === null) return null
+  const key = (Object.keys(BIN_REFUSAL.restore) as (keyof typeof BIN_REFUSAL.restore)[]).find((k) => RESTORE_REFUSAL[k] === why)
+  return BIN_REFUSAL[what][key ?? 'busy']
 }

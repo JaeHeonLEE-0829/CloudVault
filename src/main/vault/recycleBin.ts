@@ -12,7 +12,7 @@ import type { RcCaller } from '../rclone/client'
 import { DriveApi, DriveError, DriveStopped, FOLDER_MIME, isDriveId, type DriveFile } from '../drive/api'
 import type { BinDeleteResult, BinLine, BinListing, BinProgress, BinRestoreResult, BinRestored, BinRunning } from '../../shared/recycleBin'
 import { BinNames } from './recycleBinNames'
-import { RUN_GAP_MS, nameKey, placeOf, plainSize, restoredName, sameRun, writeRefusal, type Chain, type FolderFact, type WriteRefusal } from './recycleBinRules'
+import { nameKey, placeOf, plainSize, restoredName, writeRefusal, type Chain, type FolderFact, type WriteRefusal } from './recycleBinRules'
 
 export const BIN_ERROR = {
   noVault: '보관함 폴더를 Google Drive에서 찾지 못했습니다.',
@@ -65,8 +65,6 @@ export type RecycleBinDeps = {
   sleep?: (ms: number) => Promise<void>
   /** More unknown folders than this are read in one pass over all folders instead of one by one (default 150). */
   lookupLimit?: number
-  /** recycleBinRules RUN_GAP_MS. */
-  runGapMs?: number
   /** Looks, `settleMs` apart, while Google is still taking what is under a restored folder out of the trash (default 10 × 1.5 s). */
   settleTries?: number
   settleMs?: number
@@ -75,7 +73,7 @@ export type RecycleBinDeps = {
 }
 
 type Candidate = { file: DriveFile; at: number | null }
-type Nested = { id: string; parent: string | null; depth: number; at: number | null; explicitFolder: boolean }
+type Nested = { id: string; parent: string | null; depth: number }
 type Scan = { listing: BinListing; nested: Map<string, Nested[]>; known: Map<string, FolderFact | null> }
 type VaultFacts = { vaultRemote: string; id: string; above: Set<string> }
 type Outcome<T> = { ok: T } | { fail: string } | { gone: true }
@@ -264,7 +262,7 @@ export class RecycleBin extends EventEmitter {
       const f = c.file
       if (top !== null) {
         const list = nested.get(top) ?? []
-        list.push({ id: f.id, parent: f.parents[0] ?? null, depth: names.length, at: c.at, explicitFolder: f.isFolder })
+        list.push({ id: f.id, parent: f.parents[0] ?? null, depth: names.length })
         nested.set(top, list)
         continue
       }
@@ -475,42 +473,25 @@ export class RecycleBin extends EventEmitter {
     // A folder: what belongs to it is read BEFORE it comes back (afterwards those are lines of their own).
     const first = await this.deps.api.get(id)
     let nested: Nested[] = []
-    let known: Map<string, FolderFact | null> = new Map()
-    let folderAt: number | null = null
     if (first?.isFolder && first.explicitlyTrashed) {
       run.scan ??= this.scan(run.vault)
-      const scan = await run.scan
-      nested = scan.nested.get(id) ?? []
-      known = scan.known
-      folderAt = first.trashedAt ?? this.deps.deletedAt?.(id) ?? null
+      nested = (await run.scan).nested.get(id) ?? []
     }
     const own = await this.restoreOne(id, run)
     if (!('ok' in own)) return own
-    const line: BinRestored = { ...own.ok, came: 0, left: 0 }
+    const line: BinRestored = { ...own.ok, came: 0, left: 0, renamedUnder: 0 }
     if (nested.length > 0) {
-      // Of those, the ones of the folder's own run of deletes whose folders in between come back too; parents first.
-      const chosen = new Map(sameRun(folderAt, nested, this.deps.runGapMs ?? RUN_GAP_MS).map((n) => [n.id, n]))
-      const byDepth = [...chosen.values()].sort((a, b) => a.depth - b.depth)
-      for (const n of byDepth) {
-        let p = n.parent
-        for (let depth = 0; p !== null && p !== id && depth < DEEPEST; depth++) {
-          const fact = known.get(p)
-          if (!fact || (fact.explicit && !chosen.has(p))) {
-            chosen.delete(n.id)
-            break
-          }
-          p = fact.parent
-        }
-      }
       // Measured 2026-12-09: Google itself brings back everything under a folder that comes back, within seconds and
-      // whenever it was deleted. So: look until each one is settled; what Google leaves in the trash and belongs to
-      // the folder's run, the bin takes out itself (parents first); what is back either way is counted as back.
+      // whenever it was deleted. So: look until each one is settled; what Google still leaves in the trash after a
+      // few looks the bin takes out itself (parents first); what is back either way is counted as back.
       const sleep = this.deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
       const pending = new Map(nested.map((n) => [n.id, n]))
-      const settled = (n: Nested, back: boolean): void => {
+      const back = new Map<string, Nested>()
+      const settled = (n: Nested, isBack: boolean): void => {
         if (!pending.delete(n.id)) return
-        if (back) {
+        if (isBack) {
           line.came++
+          back.set(n.id, n)
           this.touched.set(n.id, (this.deps.now ?? Date.now)())
         }
         this.step()
@@ -530,7 +511,7 @@ export class RecycleBin extends EventEmitter {
                 const now = await this.deps.api.get(n.id)
                 if (now === null) return settled(n, false)
                 if (!now.trashed) return settled(n, true)
-                if (!chosen.has(n.id) || round < grace) return
+                if (round < grace) return
                 const chain = await this.chainOf(n.id, run.vault)
                 const why = writeRefusal('restore', n.id, chain, run.vault)
                 if (why === 'notTrashed') return settled(n, true)
@@ -546,6 +527,11 @@ export class RecycleBin extends EventEmitter {
       }
       for (const n of [...pending.values()]) settled(n, false)
       line.left = nested.length - line.came
+      try {
+        line.renamedUnder = await this.renameDoubles(back, run)
+      } catch (e) {
+        this.failText('restore', e)
+      }
     }
     try {
       this.deps.onRestored?.(line)
@@ -555,8 +541,60 @@ export class RecycleBin extends EventEmitter {
     return { ok: line }
   }
 
+  /**
+   * Google brings back what is under a restored folder under the names it had: where that leaves two live items of
+   * one name in a folder, those that came back (after the first holder of the name) get the (복원) name. Each rename
+   * behind its own look: the item live, inside the vault, every folder above live.
+   */
+  private async renameDoubles(back: ReadonlyMap<string, Nested>, run: RestoreRun): Promise<number> {
+    const api = this.deps.api
+    const names = this.namesOf(run.vault.vaultRemote)
+    let renamed = 0
+    const folders = new Set<string>()
+    for (const n of back.values()) if (n.parent !== null) folders.add(n.parent)
+    for (const folder of folders) {
+      if (this.stopAsked) break
+      // Flags of a listing lag; its names do not. Live here: not put in the trash itself, or just come back.
+      const live: { id: string; name: string }[] = []
+      let token: string | undefined
+      do {
+        const page = await api.list({ q: `'${folder}' in parents`, pageToken: token })
+        for (const f of page.files) if (!f.explicitlyTrashed || back.has(f.id)) live.push({ id: f.id, name: f.name })
+        token = page.nextPageToken
+      } while (token !== undefined)
+      const plain = await names.decode(live.map((f) => f.name))
+      const holders = new Map<string, string[]>()
+      // Those that never were in the trash first: they keep their names.
+      for (const f of [...live.filter((x) => !back.has(x.id)), ...live.filter((x) => back.has(x.id))]) {
+        const n = plain.get(f.name) ?? null
+        if (n !== null) holders.set(nameKey(n), [...(holders.get(nameKey(n)) ?? []), f.id])
+      }
+      for (const [key, ids] of [...holders]) {
+        for (const id of ids.slice(1)) {
+          if (!back.has(id)) continue
+          const chain = await this.chainOf(id, run.vault)
+          const why = writeRefusal('rename', id, chain, run.vault)
+          if (why !== null || chain.item === null || chain.above[0]?.id !== folder) {
+            this.log(`bin restore: a doubled name was left (${why ?? 'moved'})`)
+            continue
+          }
+          const was = await this.plainOf(chain, run.vault)
+          if (was === null || nameKey(was.name) !== key) continue
+          const name = restoredName(was.name, holders.keys())
+          const path = was.folder === '' ? name : `${was.folder}/${name}`
+          if (this.asked(path, 'restore') !== null) continue
+          holders.set(nameKey(name), [id])
+          await api.update(id, { name: await names.encode(name) })
+          renamed++
+        }
+      }
+    }
+    if (renamed > 0) this.log(`bin restore: doubled names given a new name ${renamed}`)
+    return renamed
+  }
+
   /** One item out of the trash, where it was; under a new name when its own is taken there. */
-  private async restoreOne(id: string, run: RestoreRun): Promise<Outcome<Omit<BinRestored, 'came' | 'left'>>> {
+  private async restoreOne(id: string, run: RestoreRun): Promise<Outcome<Omit<BinRestored, 'came' | 'left' | 'renamedUnder'>>> {
     const api = this.deps.api
     const now = this.deps.now ?? Date.now
     const sleep = this.deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))

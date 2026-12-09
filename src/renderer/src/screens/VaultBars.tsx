@@ -266,14 +266,14 @@ export function ListHeader({
   inUse = true,
   onSort
 }: {
-  kind: 'folder' | 'results' | 'trash'
+  kind: 'folder' | 'results'
   sort?: Sort
   /** False while the list is not in that order (results still as found): no column is marked. */
   inUse?: boolean
   onSort?: (key: SortKey) => void
 }) {
-  const cls = cx('browser-row browser-header', kind === 'results' && 'is-results', kind === 'trash' && 'is-trash')
-  if (sort === undefined || kind === 'trash') {
+  const cls = cx('browser-row browser-header', kind === 'results' && 'is-results')
+  if (sort === undefined) {
     return (
       <div className={cls} aria-hidden="true">
         <span>이름</span>
