@@ -237,6 +237,18 @@ describe('transfer state', () => {
     expect(resetInterrupted(s).batches[0].stopping).toBeUndefined()
   })
 
+  it('v13.3 P2: the step a batch is in is never written, and a restart drops it', () => {
+    const file = path.join(dir, 'transfers.json')
+    const s = stateOf({ ...batch('a', 'scanning'), stage: { kind: 'source', since: 5, count: 7 } })
+
+    saveTransferState(file, s)
+
+    expect(readFileSync(file, 'utf8')).not.toContain('stage')
+    expect(s.batches[0].stage).toBeDefined()
+    expect(resetInterrupted(s).batches[0].stage).toBeUndefined()
+    expect(resetInterrupted(s).batches[0].status).toBe('waiting')
+  })
+
   it('saving flushes the temporary file to disk before it takes the place of the state file', () => {
     const file = path.join(dir, 'transfers.json')
     const tmp = file + '.tmp'

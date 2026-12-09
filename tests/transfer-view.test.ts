@@ -147,16 +147,16 @@ describe('statusText', () => {
   })
 
   it('counts the content check while scanning', () => {
-    expect(statusText(batch({ status: 'scanning', checking: { done: 3, total: 40 } }))).toBe('확인 중 3 / 40')
+    expect(statusText(batch({ status: 'scanning', checking: { done: 3, total: 40 } }))).toBe('비교 중 3 / 40')
   })
 
   it('v13 B1: the content check shows its time left, counted down by the row', () => {
     const b = batch({ status: 'scanning', checking: { done: 1200, total: 3400, eta: 130 } })
-    expect(statusText(b)).toBe('확인 중 1,200 / 3,400 · 약 2분 10초')
-    expect(statusText(b, 45.4)).toBe('확인 중 1,200 / 3,400 · 약 45초')
-    expect(statusText(b, null)).toBe('확인 중 1,200 / 3,400')
+    expect(statusText(b)).toBe('비교 중 1,200 / 3,400 · 약 2분 10초')
+    expect(statusText(b, 45.4)).toBe('비교 중 1,200 / 3,400 · 약 45초')
+    expect(statusText(b, null)).toBe('비교 중 1,200 / 3,400')
     // Nothing is left when all are compared.
-    expect(statusText(batch({ status: 'scanning', checking: { done: 40, total: 40, eta: 0 } }))).toBe('확인 중 40 / 40')
+    expect(statusText(batch({ status: 'scanning', checking: { done: 40, total: 40, eta: 0 } }))).toBe('비교 중 40 / 40')
   })
 
   it('v13 B3: a batch that asks about dates says so', () => {
@@ -165,6 +165,69 @@ describe('statusText', () => {
 
   it('says only that it checks before the content check starts', () => {
     expect(statusText(batch({ status: 'scanning' }))).toBe('확인 중…')
+  })
+
+  describe('v13.3 P2: the step the queue is in', () => {
+    const at = 1_000_000
+    const stage = (kind: 'prepare' | 'source' | 'target' | 'send' | 'folders', over: Record<string, number> = {}) => ({
+      kind,
+      since: at,
+      ...over
+    })
+    const scan = (direction: 'up' | 'down', st: ReturnType<typeof stage> | undefined) =>
+      batch({ status: 'scanning', direction, ...(st ? { stage: st } : {}) })
+
+    it('says it prepares while it waits for rclone, with the seconds once they are worth saying', () => {
+      expect(statusText(scan('up', stage('prepare')), undefined, at + 500)).toBe('준비 중…')
+      expect(statusText(scan('down', stage('prepare')), undefined, at + 7000)).toBe('준비 중 · 7초')
+    })
+
+    it('names the sending side and counts what it found (upload: the PC, download: the vault)', () => {
+      expect(statusText(scan('up', stage('source', { count: 1240 })), undefined, at + 9000)).toBe('PC 파일 세는 중 1,240개')
+      expect(statusText(scan('down', stage('source', { count: 1240 })), undefined, at + 9000)).toBe('보관함 목록 읽는 중 1,240개')
+    })
+
+    it('names the receiving side the other way round', () => {
+      expect(statusText(scan('up', stage('target', { count: 3 })), undefined, at)).toBe('보관함 목록 읽는 중 3개')
+      expect(statusText(scan('down', stage('target', { count: 3 })), undefined, at)).toBe('PC 목록 읽는 중 3개')
+    })
+
+    it('with nothing counted yet it shows the seconds the step has taken (a count of 0 is nothing)', () => {
+      expect(statusText(scan('up', stage('source')), undefined, at + 1000)).toBe('PC 파일 세는 중…')
+      expect(statusText(scan('up', stage('source')), undefined, at + 65_000)).toBe('PC 파일 세는 중 · 1분 5초')
+      expect(statusText(scan('down', stage('target', { count: 0 })), undefined, at + 4000)).toBe('PC 목록 읽는 중 · 4초')
+    })
+
+    it('the comparison says 비교 중 and wins over a step left in the batch', () => {
+      const b = batch({ status: 'scanning', stage: stage('source', { count: 5 }), checking: { done: 2, total: 9, eta: 30 } })
+      expect(statusText(b)).toBe('비교 중 2 / 9 · 약 30초')
+    })
+
+    it('a scanning batch without a step (restored) says the plain 확인 중…', () => {
+      expect(statusText(scan('up', undefined))).toBe('확인 중…')
+      expect(statusText(scan('up', stage('send')))).toBe('확인 중…')
+    })
+
+    it('sending: encryption on the way up, decryption on the way down; no step: the plain 진행 중', () => {
+      expect(statusText(batch({ status: 'running', direction: 'up', stage: stage('send') }))).toBe('암호화하며 올리는 중')
+      expect(statusText(batch({ status: 'running', direction: 'down', stage: stage('send') }))).toBe('받으며 복호화하는 중')
+      expect(statusText(batch({ status: 'running', direction: 'up' }))).toBe('진행 중')
+    })
+
+    it('the closing step counts the empty folders it makes', () => {
+      expect(statusText(batch({ status: 'running', stage: stage('folders', { count: 2, total: 1200 }) }))).toBe('빈 폴더 만드는 중 2 / 1,200')
+    })
+
+    it('cancelling, waiting, asking, done, failed and cancelled keep their texts whatever step is left', () => {
+      const st = stage('send')
+      expect(statusText(batch({ status: 'running', stopping: true, stage: st }))).toBe('취소하는 중…')
+      expect(statusText(batch({ status: 'scanning', stopping: true, stage: stage('source', { count: 4 }) }))).toBe('취소하는 중…')
+      expect(statusText(batch({ status: 'waiting', stage: st }))).toBe('대기 중')
+      expect(statusText(batch({ status: 'asking', conflicts: ['a'], stage: st }))).toBe('답 필요: 같은 이름 1개')
+      expect(statusText(batch({ status: 'done', stage: st }))).toBe('완료')
+      expect(statusText(batch({ status: 'failed', stage: st }))).toBe('실패')
+      expect(statusText(batch({ status: 'cancelled', stage: st }))).toBe('취소됨')
+    })
   })
 
   it('counts the names waiting for an answer', () => {

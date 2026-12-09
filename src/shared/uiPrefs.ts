@@ -64,6 +64,19 @@ export function previewBucket(css: number): number {
   return PREVIEW_BUCKETS.find((b) => b >= css) ?? PREVIEW_BUCKETS[PREVIEW_BUCKETS.length - 1]
 }
 
+/** v13.3 P1: the long side of the big stored picture, made for previews that need more than the 512 px master. */
+export const BIG_PREVIEW_PX = 1024
+
+/**
+ * The device pixels a hover preview of `css` css px needs on a display of `scale` (devicePixelRatio, the zoom included):
+ * its bucket × the scale (clamped to 1…4), at most BIG_PREVIEW_PX. 0 when the preview is off. 768 css at 125 % → 960.
+ */
+export function previewNeedPx(css: number, scale: number): number {
+  if (!(css > 0)) return 0
+  const s = Number.isFinite(scale) ? Math.min(4, Math.max(1, scale)) : 1
+  return Math.min(BIG_PREVIEW_PX, Math.round(previewBucket(css) * s))
+}
+
 /** A slider value → a whole step inside the range; null when it is not a finite number. */
 export function clampPreviewPx(v: unknown): number | null {
   if (typeof v !== 'number' || !Number.isFinite(v)) return null

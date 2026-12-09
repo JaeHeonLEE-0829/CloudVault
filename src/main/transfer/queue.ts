@@ -117,6 +117,8 @@ export const STATE_UNREADABLE = '전송 목록 파일을 읽지 못해 받을 �
 
 /** Progress numbers are saved at most this often; status changes are saved at once. */
 const PROGRESS_SAVE_MS = 5000
+/** A step's count (files found, entries read) reaches the window at most this often; a change of step at once (P2). */
+export const STAGE_EMIT_MS = 500
 /** How often a state file that could not be read is read again. */
 const REREAD_MS = 30_000
 /** As the migration queue: the daily limit is tried again every hour until it has passed. */
@@ -158,6 +160,8 @@ export class TransferQueue extends EventEmitter {
   private abandonedChecks = new Set<Promise<void>>()
   /** Running batches the user cancelled; their runs end at their next look. */
   private cancelling = new Set<string>()
+  /** When a batch's step count was last shown (P2: thinned to STAGE_EMIT_MS). */
+  private stageShown = new WeakMap<TransferBatch, number>()
   /**
    * How many runs in a row of each batch rclone's going away cut off. A run of the batch that ends any other way (done,
    * failed, asking, cancelled, cut) clears it. Kept in memory only.
@@ -615,6 +619,25 @@ export class TransferQueue extends EventEmitter {
     }
   }
 
+  /**
+   * P2: the batch is in step `kind` of its pre-check, with `count` found so far (absent: nothing counted yet, the row
+   * shows the seconds). A new step is shown at once; a new count at most every STAGE_EMIT_MS, and the one that
+   * was held back is shown with the next.
+   */
+  private setStage(batch: TransferBatch, kind: 'target' | 'source', count?: number): void {
+    const now = Date.now()
+    const was = batch.stage
+    if (was && was.kind === kind) {
+      if (count === undefined || count === was.count) return
+      was.count = count
+      if (now - (this.stageShown.get(batch) ?? 0) < STAGE_EMIT_MS) return
+    } else {
+      batch.stage = { kind, since: now, ...(count !== undefined ? { count } : {}) }
+    }
+    this.stageShown.set(batch, now)
+    this.progressed()
+  }
+
   /** A line for app.log. */
   private log(line: string): void {
     try {
@@ -666,6 +689,7 @@ export class TransferQueue extends EventEmitter {
       batch.eta = null
       batch.finishedAt = Date.now()
       delete batch.checking
+      delete batch.stage
       delete batch.stopping
       notSending(batch)
       this.ended(batch)
@@ -727,6 +751,7 @@ export class TransferQueue extends EventEmitter {
    */
   private async run(batch: TransferBatch): Promise<void> {
     batch.status = 'scanning'
+    batch.stage = { kind: 'prepare', since: Date.now() }
     batch.startedAt ??= Date.now()
     delete batch.error
     this.changed()
@@ -778,7 +803,10 @@ export class TransferQueue extends EventEmitter {
                 this.progressed()
               },
               unwanted,
-              timing
+              timing,
+              (kind, count) => {
+                if (!unwanted()) this.setStage(batch, kind, count)
+              }
             )
       const scan = check && (await this.waits.unlessHalted(check, () => this.halted(batch)))
       // This run's check alone (the batch's earlier runs are in timing.checkMs with it).
@@ -791,9 +819,11 @@ export class TransferQueue extends EventEmitter {
       } else if (scan.dateOnlyAsk) {
         // Nothing is sorted, planned or sent until the user answers (answerDates()).
         delete batch.checking
+        delete batch.stage
         askDates = scan.dateOnlyAsk
       } else {
         delete batch.checking
+        delete batch.stage
         plan(batch, scan)
         if (scan.conflicts.length && !batch.policy) {
           // Nothing of the batch is sent until the user answers (answer()).
@@ -919,12 +949,14 @@ export class TransferQueue extends EventEmitter {
     batch: TransferBatch,
     onChecking: (done: number, total: number) => void,
     shouldStop: () => boolean,
-    timing: BatchTiming
+    timing: BatchTiming,
+    onStage: (kind: 'target' | 'source', count?: number) => void
   ): Promise<ScanResult> {
     const folderFs = this.deps.folderFs ? await this.deps.folderFs().catch(() => undefined) : undefined
     // With the batch's verdicts: everything is listed and stat-ed again, and only a pair whose sizes or times differ
     // from those its verdict was made for is compared again (scan.ts).
     return scanBatch(this.rc, this.deps.vaultRemote, batch, this.deps.check, onChecking, folderFs, shouldStop, timing.verdicts, {
+      stage: onStage,
       store: this.deps.compared,
       // The batch's own answer holds for all its runs; without one the app's setting decides (and may ask).
       dateOnly: (found) => batch.dateOnlyAnswer ?? this.dateOnlyOf(found)
@@ -1035,6 +1067,7 @@ export class TransferQueue extends EventEmitter {
     batch.speed = 0
     batch.eta = null
     delete batch.checking
+    delete batch.stage
     delete batch.stopping
     notSending(batch)
     this.changed()
@@ -1049,6 +1082,7 @@ export class TransferQueue extends EventEmitter {
     batch.speed = 0
     batch.eta = null
     delete batch.checking
+    delete batch.stage
     delete batch.stopping
     notSending(batch)
     // Only a batch that asks about dates carries that question.

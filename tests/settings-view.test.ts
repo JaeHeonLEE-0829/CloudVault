@@ -95,6 +95,8 @@ describe('the thumbnail store line', () => {
     expect(THUMB_LIMIT_CHOICES.map((c) => [c.value, c.label])).toEqual([[1, '1GB'], [2, '2GB'], [4, '4GB'], [8, '8GB']])
     expect(THUMB_LIMIT_CHOICES.some((c) => c.value === DEFAULT_UI_PREFS.thumbStoreGB)).toBe(true)
     expect(THUMB_LIMIT_HELP).toContain('가장 오래 보지 않은 썸네일부터')
+    // v13.3 P1: one short line that bigger previews take more room.
+    expect(THUMB_LIMIT_HELP).toContain('미리보기를 크게 하면 자리를 더 차지합니다.')
   })
   it('has the button and the help of the design, which says the pictures are not encrypted', () => {
     expect(THUMB_CLEAR_BUTTON).toBe('썸네일 비우기')

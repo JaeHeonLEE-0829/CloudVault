@@ -526,6 +526,18 @@ function useCountdown(value: number | null | undefined): number | null {
   return countedDown(value, performance.now() - got.current.at)
 }
 
+/** P2: the clock, once a second while `active` (a step with no count shows the seconds it has taken). */
+function useNow(active: boolean): number {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    if (!active) return
+    setNow(Date.now())
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [active])
+  return active ? now : Date.now()
+}
+
 function BatchRow({
   batch,
   isFront,
@@ -564,6 +576,7 @@ function BatchRow({
   // v13 B1: counted down between the reads, for the send and for the check before it.
   const left = useCountdown(running ? batch.eta : null)
   const checkLeft = useCountdown(batch.status === 'scanning' ? batch.checking?.eta : null)
+  const now = useNow(batch.status === 'scanning' && !batch.checking && !!batch.stage)
 
   return (
     // Focusable by script only: the focus lands here when the row's conflict dialog was answered (see afterDialog).
@@ -577,7 +590,7 @@ function BatchRow({
           {batch.name}
         </span>
         <div className="tr-info">
-          <span className={cx('tr-status', `tone-${tone}`)}>{statusText(batch, checkLeft)}</span>
+          <span className={cx('tr-status', `tone-${tone}`)}>{statusText(batch, checkLeft, now)}</span>
           {showsBar(batch) && (
             <>
               <span className="tr-bar">

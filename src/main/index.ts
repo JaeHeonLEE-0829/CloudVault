@@ -64,7 +64,7 @@ import { moveClashes, moveFailed, moveVaultItems, renameFailed, renameVaultItem,
 import { limiter } from './vault/limiter'
 import { RecentChanges, type VaultChange } from './vault/recentChanges'
 import { IndexService } from './search/indexService'
-import { menuPoint, mergeUiPrefs, thumbStoreBytes, uiPrefsOf, type UiPrefs } from '../shared/uiPrefs'
+import { menuPoint, mergeUiPrefs, previewCssOf, thumbStoreBytes, uiPrefsOf, type UiPrefs } from '../shared/uiPrefs'
 import { evaluate, LocalBackup, nextMorning, recordQuota, warningText, daysUntil } from './subscription'
 import { KeptRecent } from './keepRecent'
 import { STATE_UNREADABLE, TransferQueue } from './transfer/queue'
@@ -509,6 +509,8 @@ const QUIET_CHANNELS: readonly string[] = [
   'vault:menu',
   'vault:wantThumbnails',
   'vault:largeThumbnail',
+  'vault:previewStored',
+  'vault:dropPreview',
   'vault:unmountCheck',
   'vault:folderPreviews',
   'downloads:for',
@@ -1992,8 +1994,16 @@ function registerIpc(): void {
   handle('vault:largeThumbnail', (a) => {
     if (!thumbs || !isVaultPath(a?.folder) || !thumbItemOk(a.item)) return null
     if (a.css !== undefined && !previewCssOk(a.css)) return null
-    return thumbs.large(a.folder, a.scale, { path: a.item.path, size: a.item.size, modTime: a.item.modTime }, a.css)
+    const group = typeof a.group === 'number' && Number.isFinite(a.group) ? a.group : undefined
+    return thumbs.large(a.folder, a.scale, { path: a.item.path, size: a.item.size, modTime: a.item.modTime }, a.css, group)
   })
+  // v13.3 P1: the stored picture shown at once while the sharp one comes, and the drop when the pointer left.
+  handle('vault:previewStored', (a) => {
+    if (!thumbs || !thumbItemOk(a?.item)) return { url: null, sharp: true }
+    if (a.css !== undefined && !previewCssOk(a.css)) return { url: null, sharp: true }
+    return thumbs.previewStored(a.scale, { path: a.item.path, size: a.item.size, modTime: a.item.modTime }, a.css)
+  })
+  handle('vault:dropPreview', () => thumbs?.dropPreview())
   handle('thumbs:usage', async () => (await thumbStore?.stats()) ?? { count: 0, bytes: 0 })
   handle('thumbs:clear', async () => (await thumbStore?.clear()) ?? { count: 0, bytes: 0 })
   handle('vault:menu', (a) => {
@@ -2743,6 +2753,8 @@ async function boot(): Promise<void> {
     // Followed at once when the level changes (rclone's Drive pacer only from the next start).
     rate: () => thumbRate(uiPrefs().perf),
     readLocal: readThumbSource,
+    // v13.3 P1: read live, so a change of the preview size applies at once (every read then makes the big picture too).
+    previewCss: () => previewCssOf(uiPrefs()),
     disk: thumbStore,
     backgroundHeld: thumbsHeld
   })

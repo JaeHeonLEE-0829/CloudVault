@@ -3,6 +3,7 @@
 // and the URL that reads one (T1), what a refusal by Google looks like, and a picture's pixel size from its first bytes.
 import type { Picture } from '../../shared/thumbContract'
 import type { ThumbItem } from '../../shared/types'
+import { BIG_PREVIEW_PX, previewBucket, previewNeedPx } from '../../shared/uiPrefs'
 import { IMAGE_EXTENSIONS, extensionOf } from '../../shared/vaultNames'
 
 /**
@@ -12,15 +13,46 @@ import { IMAGE_EXTENSIONS, extensionOf } from '../../shared/vaultNames'
  */
 export const RENDITIONS: readonly number[] = [64, 256, 512]
 export const MASTER_PX = 512
-/** Hover previews of up to this css size are answered from RENDITIONS; a bigger one reads the file again at its size. */
-export const PREVIEW_FROM_RENDITIONS_CSS = 512
+/**
+ * v13.3 P1: the big picture, long side ≤ 1024 (never scaled up), made in the same read as the others while the preview
+ * setting needs more than the master (bigNeeded), and by any hover that needs it and has to read the file.
+ */
+export const BIG_PX = BIG_PREVIEW_PX
 /** WebP quality of every stored picture (0…1). */
 export const WEBP_QUALITY = 0.8
 
-/** What a picture is kept as: `r<px>` one of RENDITIONS, `l<px>` a big preview made at its own size. */
+/**
+ * What a picture is kept as: `r<px>` one of RENDITIONS or the big one (`r1024`); `l<px>` a big preview v13.2 made at its
+ * own size (still read: a file previewed in v13.2 shows sharp at once).
+ */
 export type RenditionName = `r${number}` | `l${number}`
 export const renditionName = (px: number): RenditionName => `r${px}`
 export const largeName = (px: number): RenditionName => `l${px}`
+
+/** The sizes one read makes: the renditions, and the big one when `big`. */
+export const sizesOf = (big: boolean): number[] => (big ? [...RENDITIONS, BIG_PX] : [...RENDITIONS])
+
+/** Whether the preview setting (`css`, 0 = off) on a display of `scale` needs more than the master: then every read makes the big one too. */
+export const bigNeeded = (css: number, scale: number): boolean => previewNeedPx(css, scale) > MASTER_PX
+
+/**
+ * What answers a hover preview of `css` css px on a display of `scale` (v13.3 P1): the smallest rendition of at least
+ * the pixels it needs, or the big one above the master (768 and 1024 css; 512 css on a scaled display too). `legacy`:
+ * the name v13.2 kept such a preview under (`l<px>`), looked at when the big one is not stored.
+ */
+export function previewRendition(css: number, scale: number): { px: number; legacy: RenditionName | null } {
+  const need = previewNeedPx(css, scale)
+  if (need <= MASTER_PX) return { px: renditionFor(need), legacy: null }
+  // v13.2 read a preview above 512 css again at bucket × scale (≤ 1024) and kept it as l<px>.
+  return { px: BIG_PX, legacy: previewBucket(css) > MASTER_PX ? largeName(need) : null }
+}
+
+/** The stored pictures a preview may show at once while the sharp one comes, best first (the big ones only when it needs one). */
+export function previewFallbacks(px: number, legacy: RenditionName | null): RenditionName[] {
+  const out: RenditionName[] = px === BIG_PX ? [renditionName(BIG_PX), ...(legacy ? [legacy] : [])] : []
+  for (const r of [...RENDITIONS].reverse()) out.push(renditionName(r))
+  return out
+}
 
 /** The smallest rendition whose long side is at least `px`; the master for anything bigger. */
 export function renditionFor(px: number): number {
@@ -33,15 +65,6 @@ export function pictureFor(pictures: readonly Picture[], px: number): Picture | 
   if (exact) return exact
   const sorted = [...pictures].sort((a, b) => a.px - b.px)
   return sorted.find((p) => p.px >= px) ?? sorted[sorted.length - 1] ?? null
-}
-
-/**
- * What answers a hover preview of `css` css px needing `px` device px: one of the renditions up to
- * PREVIEW_FROM_RENDITIONS_CSS (shown a little soft on a scaled display rather than read again), else a picture of its own.
- */
-export function previewSource(css: number, px: number): { large: false; px: number } | { large: true; px: number } {
-  if (css <= PREVIEW_FROM_RENDITIONS_CSS) return { large: false, px: renditionFor(Math.min(px, MASTER_PX)) }
-  return { large: true, px }
 }
 
 const RFC3339 = /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:([Zz])|([+-])(\d{2}):?(\d{2}))$/

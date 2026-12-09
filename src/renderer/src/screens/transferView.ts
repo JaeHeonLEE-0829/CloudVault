@@ -76,28 +76,76 @@ export function countedDown(value: number | null | undefined, elapsedMs: number)
   return Math.max(0, value - passed / 1000)
 }
 
+/** How long a step has lasted, as the row says it: '5초', '1분 5초'. */
+export function formatElapsed(ms: number): string {
+  const s = Math.max(0, Math.floor((Number.isFinite(ms) ? ms : 0) / 1000))
+  return s < 60 ? `${s}초` : `${Math.floor(s / 60)}분 ${s % 60}초`
+}
+
+/** A step's name with what it counted ('PC 파일 세는 중 1,240개'), else with the seconds it has taken (from 2 s on). */
+function stepText(name: string, stage: NonNullable<TransferBatch['stage']>, now: number, unit = '개'): string {
+  if (stage.count !== undefined && stage.count > 0) return `${name} ${formatCount(stage.count)}${unit}`
+  const ms = now - stage.since
+  return ms >= 2000 ? `${name} · ${formatElapsed(ms)}` : `${name}…`
+}
+
+/** 'scanning' without a comparison: the step the queue is in (P2). No step (restored, or not set yet): the plain text. */
+function scanStageText(b: TransferBatch, now: number): string {
+  const stage = b.stage
+  if (!stage) return '확인 중…'
+  const up = b.direction === 'up'
+  switch (stage.kind) {
+    case 'prepare':
+      return stepText('준비 중', stage, now)
+    case 'source':
+      return stepText(up ? 'PC 파일 세는 중' : '보관함 목록 읽는 중', stage, now)
+    case 'target':
+      return stepText(up ? '보관함 목록 읽는 중' : 'PC 목록 읽는 중', stage, now)
+    default:
+      return '확인 중…'
+  }
+}
+
+/** 'running': where the vault's encryption is in the path (every file of a batch goes through it), and the closing step. */
+function sendStageText(b: TransferBatch, now: number): string {
+  const stage = b.stage
+  if (stage?.kind === 'send') return b.direction === 'up' ? '암호화하며 올리는 중' : '받으며 복호화하는 중'
+  if (stage?.kind === 'folders') {
+    return stage.total
+      ? `빈 폴더 만드는 중 ${formatCount(stage.count ?? 0)} / ${formatCount(stage.total)}`
+      : stepText('빈 폴더 만드는 중', stage, now)
+  }
+  return '진행 중'
+}
+
 /**
  * `checkLeft`: the seconds left of the content comparison as the row counts them down (the batch's own value when
  * none is given).
  */
-export function statusText(b: TransferBatch, checkLeft: number | null | undefined = b.checking?.eta): string {
+export function statusText(
+  b: TransferBatch,
+  checkLeft: number | null | undefined = b.checking?.eta,
+  now: number = Date.now()
+): string {
   // [취소] was pressed and the job has not stopped yet: said at once, as stopping can take seconds.
   if (b.stopping && (b.status === 'scanning' || b.status === 'running')) return '취소하는 중…'
   switch (b.status) {
     case 'waiting':
       return '대기 중'
     case 'scanning':
-      // v13 B1: the comparison shows its own time left ('확인 중 1,200 / 3,400 · 약 2분 10초').
-      if (!b.checking) return '확인 중…'
-      return (
-        `확인 중 ${formatCount(b.checking.done)} / ${formatCount(b.checking.total)}` +
-        (checkLeft != null && b.checking.done < b.checking.total ? ` · ${formatTimeLeft(checkLeft)}` : '')
-      )
+      // v13 B1: the comparison shows its own time left ('비교 중 1,200 / 3,400 · 약 2분 10초').
+      if (b.checking) {
+        return (
+          `비교 중 ${formatCount(b.checking.done)} / ${formatCount(b.checking.total)}` +
+          (checkLeft != null && b.checking.done < b.checking.total ? ` · ${formatTimeLeft(checkLeft)}` : '')
+        )
+      }
+      return scanStageText(b, now)
     case 'asking':
       if (b.dateOnly) return `답 필요: 날짜만 다른 파일 ${formatCount(b.dateOnly.count)}개`
       return `답 필요: 같은 이름 ${formatCount(b.conflicts?.length ?? 0)}개`
     case 'running':
-      return '진행 중'
+      return sendStageText(b, now)
     case 'done':
       return allSkipped(b) ? `${formatCount(b.skipped)}개 모두 이미 있어 건너뜀` : '완료'
     case 'failed': {

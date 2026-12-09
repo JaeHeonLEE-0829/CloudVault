@@ -34,7 +34,6 @@ import {
 import { Icon } from '../icons'
 import { ClashDialog, DeleteDialog, ManyDeleteDialog, NewFolderBox, MoveDialog, RenameDialog } from './BrowserDialogs'
 import {
-  HOVER_MS,
   folderPreviewMark,
   folderWheel,
   itemsLabel,
@@ -42,6 +41,7 @@ import {
   listScrollTarget,
   partialMoveLine,
   previewEntries,
+  previewBox,
   previewPlace,
   previewShown,
   rowHeightFor,
@@ -51,6 +51,7 @@ import {
   thumbKey
 } from './browserView'
 import { useThumbnails } from './useThumbnails'
+import { HoverPreview, decodedSize } from './hoverPreview'
 import { ThumbProgressLine } from './ThumbProgressLine'
 import { receivedFolder, useDownloadMarks, useFavoriteInfo, useFavorites, useFolderPreviews } from './useVaultExtras'
 import { useDriveLetter } from '../useDriveLetter'
@@ -906,7 +907,7 @@ function Browser({
   // The tag of the requests is the folder on display, and in a search the folder it started from: one tag for the whole
   // search, though its results lie in many folders (the main process drops what waits when the tag changes, and
   // makes a thumbnail for any vault path whatever the tag).
-  const { small, large, progress, pausedUntil } = useThumbnails({
+  const { small, large, stored, dropLarge, progress, pausedUntil } = useThumbnails({
     folder: path,
     visible: visibleRows,
     // v13.2: pictures are read straight from rclone and need no drive; the kinds that do (videos, …) are asked for only while it is connected.
@@ -917,48 +918,77 @@ function Browser({
     range,
     ...(tile === undefined ? {} : { tile })
   })
-  // `size`: the css size the picture is shown at (the chosen one, scaled down to fit the window). `folder`: set for a
-  // folder's preview, which has up to four pictures to step through with the wheel.
+  // `size`: the css size the picture is shown at (the chosen one, scaled down to fit the window); `width` × `height`: its
+  // box inside that, in its own shape (the sharp picture that takes the place of the stored one keeps the box: no jump).
+  // `folder`: set for a folder's preview, which has up to four pictures to step through with the wheel.
   const [preview, setPreview] = useState<{
     url: string
     left: number
     top: number
     size: number
+    width: number
+    height: number
     folder?: { index: number; count: number }
   } | null>(null)
-  // The pictures of the folder whose preview shows, the one shown, and the step being loaded (only the latest counts).
-  const folderPic = useRef<{ items: readonly ThumbItem[]; index: number; seq: number; at: number } | null>(null)
-  // `entry` is the item under the mouse even before it has a thumbnail; `armed` is true once its hover time was started.
-  // `visit` counts the times the mouse came onto or left an item: a large thumbnail asked for in one visit is never
-  // shown in a later one (leaving a row and coming back to it starts its hover time again).
-  const hover = useRef<{
-    path: string | null
-    entry: DirEntry | null
-    armed: boolean
-    visit: number
-    timer: ReturnType<typeof setTimeout> | null
-    x: number
-    y: number
-  }>({
+  const previewNow = useRef(preview)
+  previewNow.current = preview
+  // The wheel over a folder's preview: one step each 120 ms.
+  const folderPic = useRef<{ at: number } | null>(null)
+  // `entry` is the item under the mouse even before it has a thumbnail; `armed` is true once its preview was started;
+  // `folder`: the item is a folder (its pictures step with the wheel).
+  const hover = useRef<{ path: string | null; entry: DirEntry | null; armed: boolean; folder: boolean; x: number; y: number }>({
     path: null,
     entry: null,
     armed: false,
-    visit: 0,
-    timer: null,
+    folder: false,
     x: 0,
     y: 0
   })
+  // v13.3 P1: the hover's timing (hoverPreview.ts): the sharp picture asked for after a short rest, the stored one shown
+  // at once after the rest time and replaced in place by the sharp one when it comes. The calls read the latest
+  // functions and size through refs: the controller lives as long as the screen.
+  const previewCssNow = useRef(previewCss)
+  previewCssNow.current = previewCss
+  const previewCalls = useRef({ large, stored, dropLarge })
+  previewCalls.current = { large, stored, dropLarge }
+  const hoverer = useMemo(
+    () =>
+      new HoverPreview({
+        stored: (item) => previewCalls.current.stored(item, previewBucket(previewCssNow.current)),
+        sharp: (item, group) => previewCalls.current.large(item, previewBucket(previewCssNow.current), group),
+        drop: () => previewCalls.current.dropLarge(),
+        ready: decodedSize,
+        show: (s) => {
+          if (!alive.current) return
+          setPreview((p) => {
+            // The sharp one in the place of the stored one: same box, same place.
+            if (s.replace && p !== null) return { ...p, url: s.url }
+            const view = { width: window.innerWidth, height: window.innerHeight }
+            const size = p?.size ?? previewShown(previewCssNow.current, view)
+            const at = p !== null ? { left: p.left, top: p.top } : previewPlace({ x: hover.current.x, y: hover.current.y }, view, size + 8)
+            return {
+              url: s.url,
+              ...at,
+              size,
+              ...previewBox(s.width, s.height, size),
+              ...(hover.current.folder ? { folder: { index: s.index, count: s.count } } : {})
+            }
+          })
+        }
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  )
   const hidePreview = useCallback(() => {
+    hoverer.leave()
     const h = hover.current
-    if (h.timer !== null) clearTimeout(h.timer)
-    h.timer = null
     h.path = null
     h.entry = null
     h.armed = false
-    h.visit++
+    h.folder = false
     folderPic.current = null
     setPreview((p) => (p === null ? p : null))
-  }, [])
+  }, [hoverer])
   const onRange = useCallback(
     (first: number, last: number) => setRange((r) => (r[0] === first && r[1] === last ? r : [first, last])),
     []
@@ -974,29 +1004,11 @@ function Browser({
     armPreview(entry)
   }
   const armPreview = (entry: DirEntry): void => {
-    const h = hover.current
-    h.armed = true
-    const visit = h.visit
-    h.timer = setTimeout(() => {
-      h.timer = null
-      void large(entry, previewBucket(previewCss)).then((url) => {
-        if (url === null || !alive.current || hover.current.visit !== visit || hover.current.path !== entry.path) return
-        const view = { width: window.innerWidth, height: window.innerHeight }
-        const size = previewShown(previewCss, view)
-        const at = previewPlace({ x: hover.current.x, y: hover.current.y }, view, size + 8)
-        setPreview({ url, ...at, size })
-      })
-    }, HOVER_MS)
+    hover.current.armed = true
+    hoverer.enter([entry])
   }
-  // The first picture of `items` from `from` on (in the direction `dir`) that has a thumbnail.
-  const loadPic = async (items: readonly ThumbItem[], from: number, dir: 1 | -1): Promise<{ index: number; url: string } | null> => {
-    for (let i = from; i >= 0 && i < items.length; i += dir) {
-      const url = await large(items[i], previewBucket(previewCss))
-      if (url !== null) return { index: i, url }
-    }
-    return null
-  }
-  // A folder's tile (large-icon view): after the same hover time, its first picture; the wheel steps through the others.
+  // A folder's tile (large-icon view): its pictures (up to four) are asked for together; the first shows after the same
+  // rest time, the wheel steps through the others at once.
   const startFolderHover = (entry: DirEntry, x: number, y: number): void => {
     hidePreview()
     const h = hover.current
@@ -1007,18 +1019,9 @@ function Browser({
     const items = previews.get(entry.path)
     if (previewCss === 0 || !iconView || !ui.folderPreviews || items === undefined || items.length === 0) return
     h.armed = true
-    const visit = h.visit
-    h.timer = setTimeout(() => {
-      h.timer = null
-      void loadPic(items, 0, 1).then((first) => {
-        if (first === null || !alive.current || hover.current.visit !== visit || hover.current.path !== entry.path) return
-        const view = { width: window.innerWidth, height: window.innerHeight }
-        const size = previewShown(previewCss, view)
-        const at = previewPlace({ x: hover.current.x, y: hover.current.y }, view, size + 8)
-        folderPic.current = { items, index: first.index, seq: 0, at: 0 }
-        setPreview({ url: first.url, ...at, size, folder: { index: first.index, count: items.length } })
-      })
-    }, HOVER_MS)
+    h.folder = true
+    folderPic.current = { at: 0 }
+    hoverer.enter(items)
   }
   const folderPreviewOn = preview?.folder !== undefined
   // While a folder's preview shows, the wheel over the window steps through its pictures instead of scrolling the list.
@@ -1027,9 +1030,10 @@ function Browser({
     if (!folderPreviewOn) return
     const onWheel = (e: WheelEvent): void => {
       const pic = folderPic.current
+      const shown = previewNow.current?.folder
       const t = e.target
-      if (pic === null || !(t instanceof Node) || section.current?.contains(t) !== true) return
-      const step = folderWheel(pic.index, pic.items.length, e.deltaY)
+      if (pic === null || shown === undefined || !(t instanceof Node) || section.current?.contains(t) !== true) return
+      const step = folderWheel(shown.index, shown.count, e.deltaY)
       if (step === 'pass') return
       e.preventDefault()
       if (step === 'close') return hidePreview()
@@ -1039,18 +1043,13 @@ function Browser({
       if (now - pic.at < 120) return
       pic.at = now
       const dir = step === 'next' ? 1 : -1
-      const seq = ++pic.seq
-      void loadPic(pic.items, pic.index + dir, dir).then((r) => {
-        if (!alive.current || folderPic.current !== pic || pic.seq !== seq) return
-        if (r === null) return dir > 0 ? hidePreview() : undefined
-        pic.index = r.index
-        setPreview((p) => (p === null || p.folder === undefined ? p : { ...p, url: r.url, folder: { ...p.folder, index: r.index } }))
+      void hoverer.step(dir).then((r) => {
+        if (r === 'none' && dir > 0 && alive.current && folderPic.current === pic) hidePreview()
       })
     }
     window.addEventListener('wheel', onWheel, { passive: false, capture: true })
     return () => window.removeEventListener('wheel', onWheel, { capture: true })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [folderPreviewOn, previewCss, large])
+  }, [folderPreviewOn, hoverer, hidePreview])
   // A thumbnail that arrives for the item the mouse already rests on starts its hover time then.
   useEffect(() => {
     const h = hover.current
@@ -2442,7 +2441,12 @@ function Browser({
 
         {preview !== null && (
           <div className="browser-preview" style={{ left: preview.left, top: preview.top }}>
-            <img src={preview.url} alt="" draggable={false} style={{ maxWidth: preview.size, maxHeight: preview.size }} />
+            <img
+              src={preview.url}
+              alt=""
+              draggable={false}
+              style={{ width: preview.width, height: preview.height, maxWidth: 'none', maxHeight: 'none' }}
+            />
             {preview.folder !== undefined && folderPreviewMark(preview.folder.index, preview.folder.count) !== null && (
               <span className="browser-preview-mark">{folderPreviewMark(preview.folder.index, preview.folder.count)}</span>
             )}

@@ -27,7 +27,9 @@ export function useThumbnails(o: {
   range?: readonly [number, number]
 }): {
   small: ReadonlyMap<string, string | null>
-  large: (entry: ThumbItem, css?: number) => Promise<string | null>
+  large: (entry: ThumbItem, css?: number, group?: number) => Promise<string | null>
+  stored: (entry: ThumbItem, css?: number) => Promise<{ url: string | null; sharp: boolean }>
+  dropLarge: () => void
   /** What was asked for and answered, for the progress line and its log (v13.1 A3). */
   progress: ThumbProgress
   /** v13.2: until when (epoch ms) thumbnail reads are stopped after Google refused them; null when they are not. */
@@ -174,16 +176,29 @@ export function useThumbnails(o: {
     }
   }, [folder, enabled, tile, visible, mounted, bgSig, bgTick, put])
 
+  // The sharp preview (may read the file; the calls of one hover share `group`), the stored one shown at once meanwhile
+  // (v13.3 P1, never a read), and the drop of what was asked for when the pointer left.
   const large = useCallback(
-    (entry: ThumbItem, css?: number): Promise<string | null> =>
+    (entry: ThumbItem, css?: number, group?: number): Promise<string | null> =>
       call('vault:largeThumbnail', {
         folder,
         scale: scaleNow(),
         item: { path: entry.path, size: entry.size, modTime: entry.modTime },
-        ...(css === undefined ? {} : { css })
+        ...(css === undefined ? {} : { css }),
+        ...(group === undefined ? {} : { group })
       }).catch(() => null),
     [folder]
   )
+  const stored = useCallback(
+    (entry: ThumbItem, css?: number): Promise<{ url: string | null; sharp: boolean }> =>
+      call('vault:previewStored', {
+        scale: scaleNow(),
+        item: { path: entry.path, size: entry.size, modTime: entry.modTime },
+        ...(css === undefined ? {} : { css })
+      }).catch(() => ({ url: null, sharp: false })),
+    []
+  )
+  const dropLarge = useCallback((): void => void call('vault:dropPreview').catch(() => undefined), [])
 
-  return { small, large, progress, pausedUntil }
+  return { small, large, stored, dropLarge, progress, pausedUntil }
 }

@@ -62,8 +62,20 @@ export function partialMoveLine(r: Required<MoveResult>): string {
   return `${formatCount(r.total)}개 중 ${formatCount(r.moved)}개를 옮겼습니다. 옮기지 못한 것: ${r.failed.name} — ${r.failed.error}`
 }
 
-/** How long the mouse stays on a row before its large thumbnail is asked for. */
-export const HOVER_MS = 400
+/** How long the mouse rests on an item before its preview shows (v13.3 P1: 400 → 150; the stored picture shows at once). */
+export const HOVER_MS = 150
+/**
+ * How long it rests before the sharp picture is asked for (v13.3 P1): a pointer sweeping over tiles faster than this
+ * starts no Drive read; a request whose item was left before it started is dropped (hoverPreview.ts).
+ */
+export const SHARP_AFTER_MS = 100
+
+/** The css box of a picture of `width` × `height` shown at a preview of `size`: its long side `size`, its shape kept. */
+export function previewBox(width: number, height: number, size: number): { width: number; height: number } {
+  if (!(width > 0) || !(height > 0)) return { width: size, height: size }
+  const f = size / Math.max(width, height)
+  return { width: Math.max(1, Math.round(width * f)), height: Math.max(1, Math.round(height * f)) }
+}
 /** A pause in scrolling before the rows then in view are asked for thumbnails. */
 export const THUMB_WANT_DELAY_MS = 150
 

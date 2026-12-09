@@ -36,7 +36,7 @@ function setup(over: Partial<ThumbDeps> = {}) {
   const pauses: (number | null)[] = []
   const reads: string[] = []
   const bg: ThumbBackgroundBatch[] = []
-  const state = { mounted: true, ready: true, rate: { ...FREE }, held: false, decoderResets: 0 }
+  const state = { mounted: true, ready: true, rate: { ...FREE }, held: false, decoderResets: 0, previewCss: 0 }
   const svc = new ThumbnailService({
     shell: {
       make: (slot, path, sizes) => new Promise((resolve, reject) => void shells.push({ slot, path, sizes, resolve, reject })),
@@ -57,6 +57,7 @@ function setup(over: Partial<ThumbDeps> = {}) {
     onPause: (u) => void pauses.push(u),
     rate: () => state.rate,
     backgroundHeld: () => state.held,
+    previewCss: () => state.previewCss,
     readLocal: async (p) => {
       reads.push(p)
       return p.endsWith('unreadable.png') ? null : Buffer.from(`local ${p}`)
@@ -364,10 +365,10 @@ describe('T2: one read, every size', () => {
     ] as const) {
       expect(await r.svc.wantStored('f', scale, [item('f/a.jpg')], tile)).toMatchObject([{ url: url('A', px), css: tile, outcome: 'stored' }])
     }
-    // Hover previews of 256, 384 and 512.
+    // Hover previews of 256, 384 and 512 (on a display of 100 %; v13.3: 512 css on a scaled display needs the big one).
     await expect(r.svc.large('f', 1, item('f/a.jpg'), 256)).resolves.toBe(url('A', 256))
     await expect(r.svc.large('f', 1, item('f/a.jpg'), 384)).resolves.toBe(url('A', 512))
-    await expect(r.svc.large('f', 2, item('f/a.jpg'), 512)).resolves.toBe(url('A', 512))
+    await expect(r.svc.large('f', 1, item('f/a.jpg'), 512)).resolves.toBe(url('A', 512))
     expect(r.fetches).toHaveLength(1)
     expect(r.shells).toEqual([])
   })
@@ -380,19 +381,27 @@ describe('T2: one read, every size', () => {
     expect(r.fetches).toHaveLength(1)
   })
 
-  it('a preview above 512 reads the file once more at its own size (kept as a big one), and makes the renditions too', async () => {
+  it('v13.3 P1: a preview above 512 that has to read the file makes the big one (1024) with the others; never read again for it', async () => {
     const r = diskSetup()
     const big = r.svc.large('f', 1, item('f/a.jpg'), 768)
     await flush()
     expect(r.fetches).toHaveLength(1)
     r.fetches[0].resolve(ok('B'))
     await flush()
-    expect(r.decodes[0].sizes).toEqual([768, 64, 256, 512])
-    r.decodes[0].resolve(pics('B', [768, 64, 256, 512]))
-    await expect(big).resolves.toBe(url('B', 768))
-    expect(r.puts.map((k) => k.rendition)).toEqual(['l768', 'r64', 'r256', 'r512'])
-    await expect(r.svc.large('f', 1, item('f/a.jpg'), 768)).resolves.toBe(url('B', 768))
+    expect(r.decodes[0].sizes).toEqual([64, 256, 512, 1024])
+    r.decodes[0].resolve(pics('B', [64, 256, 512, 1024]))
+    await expect(big).resolves.toBe(url('B', 1024))
+    expect(r.puts.map((k) => k.rendition)).toEqual(['r64', 'r256', 'r512', 'r1024'])
+    // 768 and 1024 css, at 100 % and at 125 %: all from the big one, no read.
+    for (const [css, scale] of [[768, 1], [768, 1.25], [1024, 1], [512, 1.5]] as const) {
+      await expect(r.svc.large('f', scale, item('f/a.jpg'), css)).resolves.toBe(url('B', 1024))
+    }
+    // After a restart: from the disk.
+    const next = diskSetup()
+    for (const [k, v] of r.stored) next.stored.set(k, v)
+    await expect(next.svc.large('f', 1.25, item('f/a.jpg'), 768)).resolves.toBe(url('B', 1024))
     expect(r.fetches).toHaveLength(1)
+    expect(next.fetches).toEqual([])
   })
 
   it('a picture made from a file with more fraction digits in its time is found under the listed time', async () => {
@@ -1018,5 +1027,138 @@ describe('T4: made at upload (entry points for stage 2)', () => {
     void r.svc.makeFromLocal(item('f/u.png'), 'C:\\u.png')
     await flush()
     expect(r.decodes).toHaveLength(1)
+  })
+})
+
+describe('v13.3 P1: the hover preview at once', () => {
+  const BIG = [64, 256, 512, 1024]
+
+  it('while the preview needs more than the master, every read makes the big one too: direct, Windows way, PC copy, drive, background', async () => {
+    const r = setup({ shellSlots: 4 })
+    r.state.previewCss = 768
+    r.svc.want('f', 1.25, [item('f/a.jpg'), item('f/v.mp4')], undefined, [item('f/b.jpg')])
+    r.fetches[0].resolve(ok('A'))
+    r.fetches[1].resolve(ok('B'))
+    await flush()
+    expect(r.decodes.map((d) => d.sizes)).toEqual([BIG, BIG])
+    expect(r.shells.map((x) => x.sizes)).toEqual([BIG])
+    // (The PC copy's size is not known from its first bytes here: it is decoded alone, after these two.)
+    for (const d of r.decodes) d.resolve(pics('x', d.sizes))
+    await flush()
+    void r.svc.makeFromLocal(item('f/up.png'), 'C:\\up.png')
+    void r.svc.makeFromLocal(item('f/up.mp4'), 'C:\\up.mp4')
+    void r.svc.makeFromDrive(item('f/x.heic'))
+    await flush()
+    expect(r.decodes[2].sizes).toEqual(BIG)
+    expect(r.shells.slice(1).map((x) => [x.path, x.sizes])).toEqual([['C:\\up.mp4', BIG]])
+    // Two uploads at a time: the drive's one starts when the PC picture is done.
+    r.decodes[2].resolve(pics('u', BIG))
+    await flush()
+    expect(r.shells.slice(2).map((x) => [x.path, x.sizes])).toEqual([['X:\\f\\x.heic', BIG]])
+  })
+
+  it('a setting at or under 512 makes none; a change of the setting applies to the next read at once', async () => {
+    const r = setup()
+    r.state.previewCss = 512
+    r.svc.want('f', 1, [item('f/a.jpg')])
+    r.fetches[0].resolve(ok())
+    await flush()
+    expect(r.decodes[0].sizes).toEqual([64, 256, 512])
+    r.state.previewCss = 768
+    r.svc.want('f', 1, [item('f/a.jpg'), item('f/b.jpg')])
+    r.fetches[1].resolve(ok())
+    await flush()
+    expect(r.decodes[1].sizes).toEqual(BIG)
+    // Off: none.
+    r.state.previewCss = 0
+    r.svc.want('f', 1, [item('f/c.jpg')])
+    r.fetches[2].resolve(ok())
+    await flush()
+    expect(r.decodes[2].sizes).toEqual([64, 256, 512])
+  })
+
+  it('never reads a file again only to add the big one: rows and background answer from 64 / 256 / 512', async () => {
+    const r = diskSetup()
+    r.state.previewCss = 768
+    for (const n of ['a', 'b']) r.stored.set(keyText({ path: `f/${n}.jpg`, size: 10, modTime: MOD, rendition: 'r64' }), url(n, 64))
+    expect(await r.svc.wantStored('f', 1.25, [item('f/a.jpg')], undefined, [item('f/b.jpg')])).toMatchObject([{ outcome: 'stored' }])
+    await vi.advanceTimersByTimeAsync(THUMB_BG_BATCH_MS)
+    expect(r.bgDone()).toBe(1)
+    expect(r.fetches).toEqual([])
+  })
+
+  it('a file with 64 / 256 / 512 but no big one: the 512 shows at once (not sharp); its first hover reads it once, then never again', async () => {
+    const r = diskSetup()
+    r.state.previewCss = 768
+    for (const px of [64, 256, 512]) r.stored.set(keyText({ path: 'f/a.jpg', size: 10, modTime: MOD, rendition: `r${px}` }), url('old', px))
+    expect(await r.svc.previewStored(1.25, item('f/a.jpg'), 768)).toEqual({ url: url('old', 512), sharp: false })
+    expect(r.fetches).toEqual([])
+    const sharp = r.svc.large('f', 1.25, item('f/a.jpg'), 768)
+    await flush()
+    expect(r.fetches).toHaveLength(1)
+    r.fetches[0].resolve(ok('N'))
+    await flush()
+    expect(r.decodes[0].sizes).toEqual(BIG)
+    r.decodes[0].resolve(pics('N', BIG))
+    await expect(sharp).resolves.toBe(url('N', 1024))
+    expect(r.puts.find((k) => k.rendition === 'r1024')).toEqual({ path: 'f/a.jpg', size: 10, modTime: MOD, rendition: 'r1024' })
+    expect(await r.svc.previewStored(1.25, item('f/a.jpg'), 768)).toEqual({ url: url('N', 1024), sharp: true })
+    await expect(r.svc.large('f', 1.25, item('f/a.jpg'), 768)).resolves.toBe(url('N', 1024))
+    expect(r.fetches).toHaveLength(1)
+  })
+
+  it('a preview v13.2 kept (l960 for 768 css at 125 %) shows sharp at once, no read', async () => {
+    const r = diskSetup()
+    r.stored.set(keyText({ path: 'f/a.jpg', size: 10, modTime: MOD, rendition: 'l960' }), url('v132', 960))
+    expect(await r.svc.previewStored(1.25, item('f/a.jpg'), 768)).toEqual({ url: url('v132', 960), sharp: true })
+    await expect(r.svc.large('f', 1.25, item('f/a.jpg'), 768)).resolves.toBe(url('v132', 960))
+    expect(r.fetches).toEqual([])
+  })
+
+  it('the stored picture never reads: nothing stored gives null; a file with no thumbnail needs no sharp call', async () => {
+    const r = diskSetup()
+    expect(await r.svc.previewStored(1, item('f/a.jpg'), 768)).toEqual({ url: null, sharp: false })
+    expect(await r.svc.previewStored(1, item('f/a.txt'), 768)).toEqual({ url: null, sharp: true })
+    expect(r.fetches).toEqual([])
+    expect(r.shells).toEqual([])
+  })
+
+  it("a folder's pictures are asked for together (one group) and do not drop one another; another hover or leaving drops what has not started", async () => {
+    const r = setup()
+    r.state.rate = { atOnce: 1, perSecond: 1000, burst: 1000 }
+    const pics4 = [1, 2, 3, 4].map((n) => r.svc.large('f', 1, item(`f/d/p${n}.jpg`), 768, 7))
+    await flush()
+    // In the order asked; one read at a time here, the others wait (none dropped).
+    expect(r.fetches.map((f) => f.path)).toEqual(['f/d/p1.jpg'])
+    await serve(r, 0, 'p1')
+    await expect(pics4[0]).resolves.toBe(url('p1', 1024))
+    expect(r.fetches.map((f) => f.path)).toEqual(['f/d/p1.jpg', 'f/d/p2.jpg'])
+    // Another hover (group 8): what the folder still waits for gets null; p2 is being read and is kept.
+    const other = r.svc.large('f', 1, item('f/x.jpg'), 768, 8)
+    await expect(pics4[2]).resolves.toBeNull()
+    await expect(pics4[3]).resolves.toBeNull()
+    // The pointer left: the waiting request is dropped.
+    r.svc.dropPreview()
+    await expect(other).resolves.toBeNull()
+    await serve(r, 1, 'p2')
+    await expect(pics4[1]).resolves.toBe(url('p2', 1024))
+    expect(r.fetches.map((f) => f.path)).toEqual(['f/d/p1.jpg', 'f/d/p2.jpg'])
+  })
+
+  it('a hover that joined a read begun without the big one (the setting changed) gets it from one more read', async () => {
+    const r = setup()
+    r.state.previewCss = 256
+    r.svc.want('f', 1, [item('f/a.jpg')])
+    r.state.previewCss = 768
+    const sharp = r.svc.large('f', 1, item('f/a.jpg'), 768)
+    r.fetches[0].resolve(ok('A'))
+    await flush()
+    expect(r.decodes[0].sizes).toEqual([64, 256, 512])
+    r.decodes[0].resolve(pics('A', [64, 256, 512]))
+    await flush()
+    expect(r.made.map((m) => m.url)).toEqual([url('A', 64)])
+    expect(r.fetches).toHaveLength(2)
+    await serve(r, 1, 'B')
+    await expect(sharp).resolves.toBe(url('B', 1024))
   })
 })

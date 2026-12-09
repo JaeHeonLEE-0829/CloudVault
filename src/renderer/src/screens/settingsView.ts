@@ -71,7 +71,7 @@ export const THUMB_CLEAR_BUTTON = '썸네일 비우기'
 /** v13.2: how much room the kept thumbnails may take. */
 export const THUMB_LIMIT_LABEL = '썸네일 보관 한도'
 export const THUMB_LIMIT_CHOICES: readonly ChoiceItem<number>[] = THUMB_STORE_GB_CHOICES.map((gb) => ({ value: gb, label: `${gb}GB` }))
-export const THUMB_LIMIT_HELP = '넘으면 가장 오래 보지 않은 썸네일부터 지웁니다.'
+export const THUMB_LIMIT_HELP = '넘으면 가장 오래 보지 않은 썸네일부터 지웁니다. 미리보기를 크게 하면 자리를 더 차지합니다.'
 
 /** The line beside [썸네일 비우기]: how many thumbnails are kept on this PC. `null`: not counted yet. */
 export function thumbLine(usage: ThumbUsage | null): string {

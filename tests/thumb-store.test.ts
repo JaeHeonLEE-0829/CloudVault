@@ -70,6 +70,16 @@ describe('the file name of a stored picture', () => {
     expect(thumbFileName(key({ modTime: '2026-07-01T10:00:01.000Z' }))).not.toBe(listed)
   })
 
+  it('v13.3 P1: the files of v13.2 keep their names (same key text); the big picture is a file of its own', () => {
+    const { createHash } = require('node:crypto') as typeof import('node:crypto')
+    const v132 = (rendition: string): string =>
+      `${createHash('sha256').update(JSON.stringify([key().path, key().size, '2026-07-01T10:00:00Z', rendition]), 'utf8').digest('hex')}.webp`
+    for (const r of ['r64', 'r256', 'r512', 'l960'] as const) expect(thumbFileName(key({ rendition: r }))).toBe(v132(r))
+    const big = thumbFileName(key({ rendition: 'r1024' }))
+    expect(big).toBe(v132('r1024'))
+    expect(new Set(['r64', 'r256', 'r512', 'r1024', 'l960'].map((r) => thumbFileName(key({ rendition: r as 'r64' })))).size).toBe(5)
+  })
+
   it('the default limit is 2 GB', () => {
     expect(THUMB_STORE_MAX_BYTES).toBe(2 * 1024 * 1024 * 1024)
   })

@@ -83,7 +83,7 @@ export function saveTransferState(file: string, s: TransferState): void {
   const tmp = file + '.tmp'
   const fd = openSync(tmp, 'w')
   const { offline: _offline, unreadable: _unreadable, ...rest } = s
-  const batches = s.batches.map(({ current: _current, currentMore: _currentMore, stopping: _stopping, ...b }) => b)
+  const batches = s.batches.map(({ current: _current, currentMore: _currentMore, stopping: _stopping, stage: _stage, ...b }) => b)
   try {
     writeFileSync(fd, JSON.stringify({ ...rest, batches }, null, 2))
     fsyncSync(fd)
@@ -99,7 +99,7 @@ export function resetInterrupted(s: TransferState): TransferState {
     ...s,
     batches: s.batches.map((b) => {
       if (b.status !== 'running' && b.status !== 'scanning') return b
-      const { checking: _checking, current: _current, currentMore: _currentMore, stopping: _stopping, ...rest } = b
+      const { checking: _checking, current: _current, currentMore: _currentMore, stopping: _stopping, stage: _stage, ...rest } = b
       return { ...rest, status: 'waiting', speed: 0, eta: null }
     })
   }

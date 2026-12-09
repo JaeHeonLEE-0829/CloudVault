@@ -11,6 +11,8 @@ import {
   PREVIEW_PX,
   previewBucket,
   previewCssOf,
+  previewNeedPx,
+  BIG_PREVIEW_PX,
   THUMB_STORE_GB_CHOICES,
   thumbStoreBytes,
   uiPrefsOf
@@ -185,5 +187,20 @@ describe('preview size (v13.1 A1)', () => {
 
   it('picks the smallest bucket that is at least the size', () => {
     expect([200, 256, 257, 384, 400, 512, 700, 768, 769, 1000, 1024].map(previewBucket)).toEqual([256, 256, 384, 384, 512, 512, 768, 768, 1024, 1024, 1024])
+  })
+})
+
+describe('v13.3 P1: the pixels a preview needs', () => {
+  it('is its bucket times the display scale (the zoom included), at most 1024; 0 while off', () => {
+    expect(BIG_PREVIEW_PX).toBe(1024)
+    expect(previewNeedPx(768, 1.25)).toBe(960)
+    expect(previewNeedPx(768, 1)).toBe(768)
+    expect(previewNeedPx(1000, 1)).toBe(1024)
+    expect(previewNeedPx(1024, 2)).toBe(1024)
+    expect(previewNeedPx(256, 1.5)).toBe(384)
+    expect(previewNeedPx(300, 1)).toBe(384) // its bucket
+    expect(previewNeedPx(256, 0.5)).toBe(256)
+    expect(previewNeedPx(256, NaN)).toBe(256)
+    expect(previewNeedPx(0, 2)).toBe(0)
   })
 })

@@ -99,6 +99,8 @@ export async function sendRouted(
   run.pace = ctx.pace?.()
 
   batch.status = 'running'
+  // P2: files go through the vault's crypt remote in both directions; with none to copy the row says the folders only.
+  if (sends.length) batch.stage = { kind: 'send', since: Date.now() }
   // Saved before anything is sent, with the names 'keepBoth' chose.
   ctx.changed()
   const protectedRemotes = await ctx.protectedRemotes()
@@ -145,14 +147,25 @@ export async function sendRouted(
       if (result === 'failed' || run.transfers === before) addFailedName(run, f.rel)
     }
   }
+  const folders = scan.groups.reduce((n, g) => n + g.emptyDirs.length, 0)
+  let made = 0
+  let shown = 0
   for (const g of scan.groups) {
     for (const dir of g.emptyDirs) {
       if (ctx.halted()) {
         run.cut = true
         return
       }
+      // P2: the closing step this queue really has; its count is thinned to twice a second (the first is shown at once).
+      if (!batch.stage || batch.stage.kind !== 'folders') batch.stage = { kind: 'folders', since: Date.now(), count: made, total: folders }
+      else batch.stage.count = made
+      if (Date.now() - shown >= 500) {
+        shown = Date.now()
+        ctx.progressed()
+      }
       const cmd = buildMkdir({ fs: g.dstFs, remote: dir, protectedRemotes })
       await ctx.rc(cmd.path, cmd.params)
+      made++
     }
   }
 }

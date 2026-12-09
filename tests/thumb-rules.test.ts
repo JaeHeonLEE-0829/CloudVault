@@ -15,7 +15,11 @@ import {
   pictureFor,
   pictureMime,
   pictureUrl,
-  previewSource,
+  BIG_PX,
+  bigNeeded,
+  previewFallbacks,
+  previewRendition,
+  sizesOf,
   renditionFor,
   servePath,
   servedMatches
@@ -42,14 +46,38 @@ describe('renditions (T2)', () => {
     expect(renditionFor(192 * 1.5)).toBe(512)
   })
 
-  it('previews up to 512 css px come from the renditions (never read again); bigger ones are a picture of their own', () => {
-    expect(previewSource(256, 256)).toEqual({ large: false, px: 256 })
-    expect(previewSource(256, 384)).toEqual({ large: false, px: 512 })
-    expect(previewSource(384, 384)).toEqual({ large: false, px: 512 })
-    // A 512 preview on a 150 % display is shown from the master, a little soft, rather than read again.
-    expect(previewSource(512, 768)).toEqual({ large: false, px: 512 })
-    expect(previewSource(768, 768)).toEqual({ large: true, px: 768 })
-    expect(previewSource(1024, 1024)).toEqual({ large: true, px: 1024 })
+  it('v13.3 P1: a preview is answered by the smallest rendition of the pixels it needs, the big one (1024) above the master', () => {
+    expect(BIG_PX).toBe(1024)
+    expect(previewRendition(256, 1)).toEqual({ px: 256, legacy: null })
+    expect(previewRendition(256, 1.5)).toEqual({ px: 512, legacy: null })
+    expect(previewRendition(384, 1)).toEqual({ px: 512, legacy: null })
+    expect(previewRendition(512, 1)).toEqual({ px: 512, legacy: null })
+    // 512 css on a 125 % display needs 640 px: the big one (no v13.2 picture of that kind existed).
+    expect(previewRendition(512, 1.25)).toEqual({ px: 1024, legacy: null })
+    // The user's 768 css at 125 %: 960 px; v13.2 kept such a preview as l960.
+    expect(previewRendition(768, 1.25)).toEqual({ px: 1024, legacy: 'l960' })
+    expect(previewRendition(768, 1)).toEqual({ px: 1024, legacy: 'l768' })
+    expect(previewRendition(1000, 2)).toEqual({ px: 1024, legacy: 'l1024' })
+    // A slider value between buckets goes to its bucket.
+    expect(previewRendition(600, 1)).toEqual({ px: 1024, legacy: 'l768' })
+  })
+
+  it('v13.3 P1: every read makes the big one only while the preview setting needs more than the master', () => {
+    expect(bigNeeded(768, 1.25)).toBe(true)
+    expect(bigNeeded(768, 1)).toBe(true)
+    expect(bigNeeded(512, 1.25)).toBe(true)
+    expect(bigNeeded(512, 1)).toBe(false)
+    expect(bigNeeded(256, 2)).toBe(false)
+    expect(bigNeeded(384, 1.5)).toBe(true)
+    expect(bigNeeded(0, 2)).toBe(false) // preview off
+    expect(sizesOf(false)).toEqual([64, 256, 512])
+    expect(sizesOf(true)).toEqual([64, 256, 512, 1024])
+  })
+
+  it('v13.3 P1: the stored pictures a preview may show at once, best first', () => {
+    expect(previewFallbacks(1024, 'l960')).toEqual(['r1024', 'l960', 'r512', 'r256', 'r64'])
+    expect(previewFallbacks(1024, null)).toEqual(['r1024', 'r512', 'r256', 'r64'])
+    expect(previewFallbacks(256, null)).toEqual(['r512', 'r256', 'r64'])
   })
 
   it('picks the picture made for a size, else the next bigger, else the biggest', () => {

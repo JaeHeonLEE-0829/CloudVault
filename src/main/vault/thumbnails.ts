@@ -1,6 +1,8 @@
 // Thumbnail scheduling for the vault screen (pure: no Electron). v13.2: one read of a file makes all its pictures at
 // once (64 / 256 / 512 px, thumbRules.ts), so a list row, a tile of any size and a hover preview up to 512 css px are
-// all answered from them, from memory or from the store on the disk, without reading the file again.
+// all answered from them, from memory or from the store on the disk, without reading the file again. v13.3 P1: while the
+// preview setting needs more than 512 px (css × scale), every read makes a 1024 px picture too, and so does a hover
+// that has to read the file; `previewStored` gives the best stored picture at once, never reading.
 //
 // A file is read one of two ways. Pictures Chromium decodes (png, jpg, webp, gif, bmp, avif; up to 48 MB) are read
 // whole straight from rclone (--rc-serve, thumbFetch.ts) and decoded in a hidden window (`decoder`): many at a time,
@@ -21,16 +23,18 @@ import { RefusalBackoff, TokenBucket } from './thumbRate'
 import {
   DIRECT_EXTENSIONS,
   DIRECT_MAX_BYTES,
-  RENDITIONS,
+  BIG_PX,
+  bigNeeded,
+  sizesOf,
   decodable,
   directKind,
   fileKey,
   imageSize,
-  largeName,
   mimeOf,
   pictureFor,
   pictureUrl,
-  previewSource,
+  previewFallbacks,
+  previewRendition,
   renditionFor,
   renditionName,
   servedMatches,
@@ -135,6 +139,8 @@ export type ThumbDeps = {
   onPause?: (until: number | null) => void
   /** The rate of the performance level now (default 빠르게's). */
   rate?: () => ThumbRate
+  /** v13.3 P1: the hover preview's css size now (0: off); with the screen's scale it says whether every read makes the big picture. */
+  previewCss?: () => number
   /** A transfer batch or a bin run is under way: background work waits (T3). */
   backgroundHeld?: () => boolean
   /** Reads a PC file whole (T4), null when it can not be read or is bigger than `maxBytes`. */
@@ -159,8 +165,8 @@ const LANES: readonly Lane[] = ['hover', 'view', 'upload', 'background']
  * row names it (its time text may differ from the job's, review S3): the answer goes back under it.
  */
 type ViewAsk = { to: 'view' | 'background'; folder: string; css: number; px: number; round: number; item: ThumbItem }
-/** The hover preview: a rendition of `px`, or (large) a picture made at `px` itself. */
-type HoverAsk = { to: 'hover'; folder: string; px: number; large: boolean; resolve: (url: string | null) => void }
+/** The hover preview: the rendition of `px` (BIG_PX: the big one) of file `fk`; asks of one `group` (one hover) go together. */
+type HoverAsk = { to: 'hover'; folder: string; px: number; group: number; fk: string; resolve: (url: string | null) => void }
 /** A file just uploaded (T4): true when its pictures were kept. */
 type UploadAsk = { to: 'upload'; resolve: (ok: boolean) => void }
 type Ask = ViewAsk | HoverAsk | UploadAsk
@@ -172,9 +178,8 @@ type Job = {
   key: string
   item: ThumbItem
   name: string
-  /** The long sides to make: RENDITIONS, with a big preview's own size first. */
+  /** The long sides to make: RENDITIONS, and the big one (set when the read starts: the setting may change meanwhile). */
   sizes: number[]
-  largePx: number | null
   asks: Ask[]
   /** The lane it waits in (when `queued`), and which entry there is its own. */
   lane: Lane
@@ -307,7 +312,13 @@ export class ThumbnailService {
   /** Counts the view and background lists: an ask of an older list is not read again after a failed try. */
   private viewRound = 0
   private bgRound = 0
-  private hover: { job: Job; ask: HoverAsk } | null = null
+  /** The hover asks of the hover on now (a folder's: up to four), waiting or being read. */
+  private readonly hovers = new Set<HoverAsk>()
+  /** The group of the latest hover call; calls without one get a group of their own (negative numbers). */
+  private latestGroup = 0
+  private autoGroup = 0
+  /** The display scale the screen asks with (devicePixelRatio, the zoom included). */
+  private scale = 1
   private readonly bucket: TokenBucket
   private readonly bgBucket: TokenBucket
   private readonly backoff = new RefusalBackoff()
@@ -353,6 +364,7 @@ export class ThumbnailService {
     background?: readonly ThumbItem[]
   ): Promise<ThumbResult[]> {
     const seq = ++this.wantSeq
+    this.noteScale(scale)
     const disk = this.deps.disk
     if (!disk) return this.want(folder, scale, items, tile, background)
     const px = this.viewPx(scale, tile)
@@ -400,6 +412,7 @@ export class ThumbnailService {
     background: readonly ThumbItem[] | undefined,
     seq: number
   ): ThumbResult[] {
+    this.noteScale(scale)
     this.enter(folder)
     const css = tile ?? THUMB_SMALL_CSS
     const px = this.viewPx(scale, tile)
@@ -437,61 +450,121 @@ export class ThumbnailService {
   }
 
   /**
-   * The hover preview of `item` at `css` (256 by default): up to 512 css px one of the renditions, above that a picture
-   * of its own (read again). With a disk store the disk is looked at first, as in wantStored; a hover that moved on to
-   * another file meanwhile gets what is known and starts nothing.
+   * The sharp hover preview of `item` at `css` (256 by default) on a display of `scale` (v13.3 P1): the rendition of at
+   * least the pixels it needs, the big one (1024) above the master. From memory, then the disk (a v13.2 `l<px>` picture
+   * too), else the file is read (the big one made with the others). `group`: the calls of one hover (a folder's up to
+   * four pictures) do not drop one another; a call of another group drops what an older one still waits for. A hover
+   * that moved on while the disk was read gets what is known and starts nothing.
    */
-  large(folder: string, scale: number, item: ThumbItem, css: number = THUMB_LARGE_CSS): Promise<string | null> {
-    const seq = ++this.largeSeq
+  large(folder: string, scale: number, item: ThumbItem, css: number = THUMB_LARGE_CSS, group?: number): Promise<string | null> {
+    this.noteScale(scale)
+    const g = group ?? --this.autoGroup
+    this.latestGroup = g
+    const { px, legacy } = previewRendition(css, scale)
+    const fk = fileKey(item)
     const disk = this.deps.disk
-    const src = previewSource(css, thumbPx('large', scale, css))
-    const name = src.large ? largeName(src.px) : renditionName(src.px)
-    const mem = src.large ? this.largeMem : this.mem
-    const key = src.large ? `L${src.px}|${fileKey(item)}` : fileKey(item)
     const lookable =
       disk !== undefined &&
       this.route(item) === 'ok' &&
-      mem.get(`${name}|${fileKey(item)}`) === undefined &&
-      !this.none.has(fileKey(item)) &&
-      !this.running.has(key) &&
-      this.hover?.job.key !== key
-    if (!lookable) return this.largeNow(folder, item, src)
-    return this.fromDisk(disk, item, name, mem).then(() => {
-      if (seq === this.largeSeq) return this.largeNow(folder, item, src)
-      return mem.get(`${name}|${fileKey(item)}`) ?? null
-    })
+      this.sharpKnown(px, legacy, item, fk) === undefined &&
+      !this.running.has(fk) &&
+      ![...this.hovers].some((a) => a.fk === fk)
+    if (!lookable) return this.largeNow(folder, item, px, legacy, g)
+    return (async () => {
+      await this.fromDisk(disk, item, renditionName(px), px === BIG_PX ? this.largeMem : this.mem)
+      if (legacy !== null && this.largeMem.get(`${renditionName(px)}|${fk}`) === undefined) await this.fromDisk(disk, item, legacy, this.largeMem)
+      if (g === this.latestGroup) return this.largeNow(folder, item, px, legacy, g)
+      return this.sharpKnown(px, legacy, item, fk) ?? null
+    })()
   }
 
-  private largeNow(folder: string, item: ThumbItem, src: { large: boolean; px: number }): Promise<string | null> {
+  private largeNow(folder: string, item: ThumbItem, px: number, legacy: RenditionName | null, group: number): Promise<string | null> {
     this.enter(folder)
     if (this.route(item) !== 'ok') return Promise.resolve(null)
     const fk = fileKey(item)
-    if (src.large) {
-      const url = this.largeMem.get(`${largeName(src.px)}|${fk}`)
-      if (url !== undefined) return Promise.resolve(url)
-      if (this.none.has(fk)) return Promise.resolve(null)
-    } else {
-      const k = this.known(src.px, item)
-      if (k) return Promise.resolve(k.url)
-    }
-    // While Google refuses, a preview is not waited for (it would be a minute).
+    const k = this.sharpKnown(px, legacy, item, fk)
+    if (k !== undefined) return Promise.resolve(k)
+    // While Google refuses, a preview is not waited for (it would be a minute; the stored picture shows meanwhile).
     if (this.pausedNow(Date.now()) !== null) return Promise.resolve(null)
-    const key = src.large ? `L${src.px}|${fk}` : fk
     return new Promise<string | null>((resolve) => {
-      const ask: HoverAsk = { to: 'hover', folder, px: src.px, large: src.large, resolve }
-      this.dropHover()
-      const job = this.running.get(key)?.job ?? this.waiting.get(key) ?? this.newJob(key, item, src.large ? src.px : null)
+      const ask: HoverAsk = { to: 'hover', folder, px, group, fk, resolve }
+      this.dropHover(group)
+      const job = this.running.get(fk)?.job ?? this.waiting.get(fk) ?? this.newJob(fk, item)
       job.asks.push(ask)
-      this.hover = { job, ask }
-      if (this.waiting.get(key) === job) this.queue(job, true)
+      this.hovers.add(ask)
+      // In the order asked (a folder's pictures), all before the rows in view.
+      if (this.waiting.get(fk) === job) this.queue(job, false)
       this.pump()
     })
+  }
+
+  /** The sharp picture memory knows for a preview: a data URL, null when the file has none, undefined when only a read can tell. */
+  private sharpKnown(px: number, legacy: RenditionName | null, item: ThumbItem, fk: string): string | null | undefined {
+    if (px !== BIG_PX) {
+      const k = this.known(px, item, fk)
+      return k ? k.url : undefined
+    }
+    const url = this.largeMem.get(`${renditionName(BIG_PX)}|${fk}`) ?? (legacy !== null ? this.largeMem.get(`${legacy}|${fk}`) : undefined)
+    if (url !== undefined) return url
+    return this.none.has(fk) ? null : undefined
+  }
+
+  /**
+   * v13.3 P1: the best picture of `item` stored now for a preview of `css` (memory, then the disk; never a read), to show
+   * at once while the sharp one comes. `sharp`: it is already the one the preview needs (no sharp call is needed).
+   */
+  async previewStored(scale: number, item: ThumbItem, css: number = THUMB_LARGE_CSS): Promise<{ url: string | null; sharp: boolean }> {
+    this.noteScale(scale)
+    const { px, legacy } = previewRendition(css, scale)
+    const fk = fileKey(item)
+    if (this.route(item) !== 'ok' || this.none.has(fk)) return { url: null, sharp: true }
+    const names = previewFallbacks(px, legacy)
+    const sharpName = (n: RenditionName): boolean => n === renditionName(px) || n === legacy
+    const memOf = (n: RenditionName): ByteLru => (n === renditionName(BIG_PX) || n.startsWith('l') ? this.largeMem : this.mem)
+    for (const n of names) {
+      const url = memOf(n).get(`${n}|${fk}`)
+      if (url !== undefined) return { url, sharp: sharpName(n) }
+    }
+    const disk = this.deps.disk
+    if (disk) {
+      for (const n of names) {
+        await this.fromDisk(disk, item, n, memOf(n))
+        const url = memOf(n).get(`${n}|${fk}`)
+        if (url !== undefined) return { url, sharp: sharpName(n) }
+      }
+    }
+    return { url: null, sharp: false }
+  }
+
+  /**
+   * v13.3 P1: the pointer left the item: a sharp request that has not started is dropped (null); one being read goes on
+   * and is kept for next time. A disk look still under way starts nothing afterwards.
+   */
+  dropPreview(): void {
+    this.latestGroup = --this.autoGroup
+    this.dropHover(this.latestGroup)
+  }
+
+  /** The display scale the screen asks with (the zoom included): with the preview setting it says whether the big one is needed. */
+  private noteScale(scale: number): void {
+    if (Number.isFinite(scale) && scale > 0) this.scale = scale
+  }
+
+  /** Whether a read now makes the big picture too: the preview setting needs more than the master. */
+  private bigNow(): boolean {
+    let css = 0
+    try {
+      css = this.deps.previewCss?.() ?? 0
+    } catch {
+      css = 0
+    }
+    return bigNeeded(css, this.scale)
   }
 
   /** X: went away: everything waiting is dropped (the hover gets null), and the give-ups are forgotten. */
   dropAll(): void {
     for (const job of [...this.waiting.values()]) this.dropAsks(job, (a) => a.to !== 'upload')
-    this.hover = null
+    this.hovers.clear()
     this.gaveUp.clear()
     this.generation++
     this.viewRound++
@@ -610,7 +683,7 @@ export class ThumbnailService {
       answered.push({ ...base, url: k.url, outcome: k.outcome })
       return null
     }
-    const job = this.running.get(key)?.job ?? this.waiting.get(key) ?? this.newJob(key, item, null)
+    const job = this.running.get(key)?.job ?? this.waiting.get(key) ?? this.newJob(key, item)
     const same = job.asks.find(
       (a): a is ViewAsk =>
         (a.to === 'view' || a.to === 'background') && a.to === ask.to && a.folder === ask.folder && a.css === ask.css && a.px === ask.px
@@ -622,19 +695,18 @@ export class ThumbnailService {
     return this.waiting.get(key) === job ? job : null
   }
 
-  private newJob(key: string, item: ThumbItem, largePx: number | null): Job {
+  private newJob(key: string, item: ThumbItem): Job {
     const job: Job = {
       key,
       item,
       name: baseName(item.path),
-      sizes: largePx === null ? [...RENDITIONS] : [largePx, ...RENDITIONS],
-      largePx,
+      sizes: sizesOf(false),
       asks: [],
       lane: 'view',
       queued: false,
       place: 0,
       // A file whose direct read failed for good this session goes the Windows way at once.
-      windowsOnly: largePx === null ? this.directFailed.has(key) : this.directFailed.has(key.slice(key.indexOf('|') + 1)),
+      windowsOnly: this.directFailed.has(key),
       local: null,
       viaMount: false,
       tries: 0,
@@ -655,7 +727,7 @@ export class ThumbnailService {
         run.job.asks.push(ask)
         return
       }
-      const job = this.waiting.get(key) ?? this.newJob(key, item, null)
+      const job = this.waiting.get(key) ?? this.newJob(key, item)
       // A file waiting to be read from Drive is made from the PC copy instead.
       if (localPath !== null) job.local = localPath
       else if (job.local === null) job.viaMount = true
@@ -806,27 +878,34 @@ export class ThumbnailService {
     if (gone.length === 0) return
     job.asks = job.asks.filter((a) => !drop(a))
     for (const a of gone) {
-      if (a.to === 'hover') a.resolve(null)
+      if (a.to === 'hover') {
+        this.hovers.delete(a)
+        a.resolve(null)
+      }
       if (a.to === 'upload') a.resolve(false)
     }
-    if (this.hover && gone.includes(this.hover.ask)) this.hover = null
     if (job.asks.length === 0) this.unqueue(job)
     else if (this.laneOf(job) !== job.lane) this.queue(job, true)
   }
 
-  /** The waiting hover ask (an older hover) gets null; one whose file is being read keeps its answer. */
-  private dropHover(): void {
-    const h = this.hover
-    this.hover = null
-    if (!h || this.waiting.get(h.job.key) !== h.job) return
-    this.dropAsks(h.job, (a) => a === h.ask)
+  /**
+   * The hover asks of other groups than `keep` (an older hover): those still waiting get null; those whose file is
+   * being read keep their answer (and the pictures are kept), but are no longer the hover's.
+   */
+  private dropHover(keep: number): void {
+    for (const a of [...this.hovers]) {
+      if (a.group === keep) continue
+      this.hovers.delete(a)
+      const job = this.waiting.get(a.fk)
+      if (job && job.asks.includes(a)) this.dropAsks(job, (x) => x === a)
+    }
   }
 
   /** Another folder on display: everything waiting for the old one is dropped (T4 work stays). */
   private enter(folder: string): void {
     if (this.folder !== null && this.folder !== folder) {
       for (const job of [...this.waiting.values()]) this.dropAsks(job, (a) => a.to !== 'upload')
-      this.hover = null
+      this.hovers.clear()
       this.viewRound++
       this.bgRound++
       // Background answers of the old folder are no one's any more.
@@ -1072,6 +1151,7 @@ export class ThumbnailService {
 
   private start(job: Job, way: Way, lane: Lane, now: number): void {
     this.unqueue(job)
+    job.sizes = this.sizesFor(job)
     const r: Running = {
       job,
       way,
@@ -1301,7 +1381,7 @@ export class ThumbnailService {
   private requeue(job: Job): void {
     const stale = (a: Ask): boolean => {
       if (a.to === 'upload') return false
-      if (a.to === 'hover') return this.hover?.ask !== a
+      if (a.to === 'hover') return !this.hovers.has(a)
       if (a.folder !== this.folder) return true
       return a.round !== (a.to === 'view' ? this.viewRound : this.bgRound)
     }
@@ -1312,7 +1392,6 @@ export class ThumbnailService {
     const other = this.running.get(job.key)?.job ?? this.waiting.get(job.key)
     if (other && other !== job) {
       other.asks.push(...job.asks)
-      if (this.hover && job.asks.includes(this.hover.ask)) this.hover = { job: other, ask: this.hover.ask }
       if (this.waiting.get(other.key) === other) this.queue(other, true)
       return
     }
@@ -1419,8 +1498,16 @@ export class ThumbnailService {
 
   /** A hover preview is never remembered as given up on (v13.1): it was asked for by hand, the next hover tries again. */
   private rememberGiveUp(job: Job): void {
-    if (job.asks.some((a) => a.to === 'hover' || a.to === 'upload') || job.largePx !== null) return
+    if (job.asks.some((a) => a.to === 'hover' || a.to === 'upload')) return
     remember(this.gaveUp, job.key, THUMB_GIVE_UP_MEMORY)
+  }
+
+  /**
+   * The sizes a read makes, set when it starts (v13.3 P1): the renditions, and the big one when the preview setting
+   * needs it now or a hover waiting for this file does. Never a read only to add the big one, except for a hover.
+   */
+  private sizesFor(job: Job): number[] {
+    return sizesOf(this.bigNow() || job.asks.some((a) => a.to === 'hover' && a.px === BIG_PX))
   }
 
   /** The pictures of a job: every one goes to the disk, the asked ones to memory and to their askers. */
@@ -1432,18 +1519,23 @@ export class ThumbnailService {
       for (const px of job.sizes) {
         const p = pictures.find((x) => x.px === px)
         if (!p) continue
-        const name = px === job.largePx ? largeName(px) : renditionName(px)
         try {
-          void Promise.resolve(disk.put(storeKey(job.item, name), p.data)).catch(() => undefined)
+          void Promise.resolve(disk.put(storeKey(job.item, renditionName(px)), p.data)).catch(() => undefined)
         } catch {
           // Not kept: it is made again another time. A disk that can not be written never stops a thumbnail.
         }
       }
     }
     const fk = fileKey(job.item)
+    const again: HoverAsk[] = []
     for (const a of job.asks) {
       if (a.to === 'upload') {
         a.resolve(true)
+        continue
+      }
+      // A hover that needs the big one joined a read that began without it (the setting changed): read again for it.
+      if (a.to === 'hover' && !pictures.some((x) => x.px === a.px)) {
+        again.push(a)
         continue
       }
       const p = pictureFor(pictures, a.px)
@@ -1452,11 +1544,20 @@ export class ThumbnailService {
         this.tell(job, a, null, 'failed', ms)
         continue
       }
-      if (a.to === 'hover' && a.large) this.largeMem.set(`${largeName(a.px)}|${fk}`, url)
-      else this.mem.set(`${renditionName(a.px)}|${fk}`, url)
+      ;(a.px === BIG_PX ? this.largeMem : this.mem).set(`${renditionName(a.px)}|${fk}`, url)
       this.tell(job, a, url, 'made', ms)
     }
     job.asks = []
+    for (const a of again) {
+      if (!this.hovers.has(a) || this.running.has(fk)) {
+        this.hovers.delete(a)
+        a.resolve(null)
+        continue
+      }
+      const next = this.waiting.get(fk) ?? this.newJob(fk, job.item)
+      next.asks.push(a)
+      this.queue(next, false)
+    }
   }
 
   /** Every ask of a job that ends without pictures. */
@@ -1466,7 +1567,6 @@ export class ThumbnailService {
       else this.tell(job, a, url, outcome, ms)
     }
     job.asks = []
-    if (this.hover?.job === job) this.hover = null
   }
 
   /**
@@ -1475,7 +1575,7 @@ export class ThumbnailService {
    */
   private tell(job: Job, a: ViewAsk | HoverAsk, url: string | null, outcome: ThumbOutcome, ms?: number): void {
     if (a.to === 'hover') {
-      if (this.hover?.ask === a) this.hover = null
+      this.hovers.delete(a)
       a.resolve(a.folder === this.folder ? url : null)
       return
     }

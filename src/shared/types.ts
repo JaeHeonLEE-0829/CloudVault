@@ -258,6 +258,14 @@ export type TransferBatch = {
    */
   checking?: { done: number; total: number; eta?: number | null }
   /**
+   * v13.3 P2. The step the queue is in while 'scanning' or 'running'; never saved (a batch restored after a restart has
+   * none and shows the plain status). `since`: when the step began (ms, Date.now()). `count`: what the step has
+   * honestly counted so far, absent while nothing is (then the row shows the seconds); `total` only for 'folders'.
+   * prepare: waiting for rclone · source: listing the sending side (files counted) · target: listing the receiving
+   * side (entries read) · send: copying · folders: making the empty folders at the end of a send (made of total).
+   */
+  stage?: { kind: 'prepare' | 'source' | 'target' | 'send' | 'folders'; since: number; count?: number; total?: number }
+  /**
    * Only while 'running', and never saved: the files the batch is sending right now (at most 32, `percent` from
    * 0 to 100; since v13 with each file's size, the bytes of it that are sent and its speed in bytes a second), and
    * how many more are on their way beside them (absent when there are none).
@@ -673,8 +681,18 @@ export type Api = {
   'vault:menu': [{ items: MenuChoice[]; x?: number; y?: number }, string | null]
   /** The rows in view that may have thumbnails: answers those known now; the rest come as 'vault:thumbnail'. */
   'vault:wantThumbnails': [ThumbWant, ThumbResult[]]
-  /** The hover (large) thumbnail of one item; `null`: none. */
-  'vault:largeThumbnail': [{ folder: string; scale: number; item: ThumbItem; css?: number }, string | null]
+  /**
+   * The sharp hover preview of one item (may read the file); `null`: none. `group` (v13.3 P1): the calls of one hover
+   * (a folder's pictures) do not drop one another; a call of another group drops what an older one still waits for.
+   */
+  'vault:largeThumbnail': [{ folder: string; scale: number; item: ThumbItem; css?: number; group?: number }, string | null]
+  /**
+   * v13.3 P1: the best picture of one item stored now for its preview (memory or disk; never a read), shown at once
+   * while the sharp one comes. `sharp`: it already is the one the preview needs.
+   */
+  'vault:previewStored': [{ scale: number; item: ThumbItem; css?: number }, { url: string | null; sharp: boolean }]
+  /** v13.3 P1: the pointer left the item: a sharp preview request that has not started is dropped. */
+  'vault:dropPreview': [void, void]
   /** The thumbnails kept on this PC (the thumbs folder): how many, and their size in bytes. */
   'thumbs:usage': [void, ThumbUsage]
   /** Removes them all; resolves to what is left (nothing). Throws when a file can not be removed. */

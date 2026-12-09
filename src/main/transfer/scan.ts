@@ -62,6 +62,12 @@ export type DateOnlyQuestion = { count: number; seconds: number }
 export type ScanExtras = {
   store?: VerdictStore
   dateOnly?: (found: { pairs: number; bytes: number }) => 'compare' | 'same' | { ask: DateOnlyQuestion }
+  /**
+   * v13.3 P2: the step the scan is in, with what it has counted so far (no count: nothing is known yet). 'target': the
+   * receiving side's entries read; 'source': the sending side's files found. Called after every listing it makes, so
+   * the caller thins it out.
+   */
+  stage?: (kind: 'target' | 'source', count?: number) => void
 }
 
 /**
@@ -277,6 +283,7 @@ export async function scanBatch(
 
   // Receiving side: the folder's own entries, plus the contents of every folder that pairs with a picked one
   // (the receiving side can hold two spellings of one folder name).
+  extras.stage?.('target')
   const top = await receivingEntries(rc, vaultRemote, batch, dstFs)
   const received: ScanFile[] = []
   const receivedDirs: string[] = []
@@ -290,6 +297,11 @@ export async function scanBatch(
     if (e.IsDir) pushTo(topDirsByKey, pairKey(e.Path), e.Path)
   }
   const listedDirs = new Set<string>()
+  const targetCount = (): number => received.length + receivedDirs.length
+  extras.stage?.('target', targetCount())
+  /** Files found on the sending side so far. */
+  let found = 0
+  extras.stage?.('source')
 
   const scanned: { group: ScanGroup; picked: string[]; empty: string[] }[] = []
   const missing: string[] = []
@@ -307,16 +319,20 @@ export async function scanBatch(
       s.picked.push(name)
       if (!item.IsDir) {
         s.group.files.push(toFile(item))
+        extras.stage?.('source', ++found)
         continue
       }
       // Loops rather than push(...list): a folder can hold more files than a call takes arguments.
       const entries = await list(rc, srcFs, name, true)
       for (const e of entries) if (!e.IsDir) s.group.files.push(toFile(e))
+      for (const e of entries) if (!e.IsDir) found++
+      extras.stage?.('source', found)
       for (const d of emptyFolders(name, entries)) s.empty.push(d)
       for (const peer of topDirsByKey.get(pairKey(name)) ?? []) {
         if (listedDirs.has(peer)) continue
         listedDirs.add(peer)
         for (const e of await list(rc, dstFs, peer, true)) addReceived(e)
+        extras.stage?.('target', targetCount())
       }
     }
     // A group whose picks are all gone has nothing to send.
