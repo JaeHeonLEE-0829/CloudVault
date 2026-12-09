@@ -479,12 +479,28 @@ export type UploadView = {
 
 /** One file the vault screen wants a thumbnail of (the key of a made one is its path, size and modTime). */
 export type ThumbItem = { path: string; size: number; modTime: string }
-/** The answer for a ThumbItem in `folder`: a PNG data URL, or null when it has no thumbnail. */
-/** `css`: the css size the thumbnail was made for (32 in the list, the tile size in the icon view). */
+/** The answer for a ThumbItem in `folder`: a picture data URL (WebP since v13.2), or null when it has no thumbnail. */
+/** `css`: the css size the thumbnail was asked for (32 in the list, the tile size in the icon view). */
 /** How a thumbnail came about (v13.1 A3): made now, taken from memory or the disk, none exists, given up on after the time limit, or the worker died. */
 export type ThumbOutcome = 'made' | 'stored' | 'none' | 'timeout' | 'failed'
-/** `outcome` and `ms` (how long making it took, when it was made or given up on) are for the progress log only. */
-export type ThumbResult = ThumbItem & { folder: string; url: string | null; css: number; outcome?: ThumbOutcome; ms?: number }
+/**
+ * `outcome` and `ms` (how long making it took, when it was made or given up on) are for the progress log only.
+ * `background` (v13.2): the answer to an item of the want's `background` list, not to a row in view.
+ */
+export type ThumbResult = ThumbItem & {
+  folder: string
+  url: string | null
+  css: number
+  outcome?: ThumbOutcome
+  ms?: number
+  background?: true
+}
+/**
+ * A request for thumbnails (v13.2). `items`: the rows in view (they replace what waited before). `background`: the rest
+ * of the folder in the order to make it (from the view outward); it replaces the earlier list, `[]` drops it, left out
+ * it stays as it was. Its answers come as 'vault:thumbnail' with `background: true`, at a lower rate, after the rows in view.
+ */
+export type ThumbWant = { folder: string; scale: number; items: ThumbItem[]; tile?: number; background?: ThumbItem[] }
 /** The thumbnails kept on this PC: how many files, and their size together. */
 export type ThumbUsage = { count: number; bytes: number }
 
@@ -648,7 +664,7 @@ export type Api = {
   /** Pops a native menu; resolves with the chosen item's id, or `null` when it closed without a choice. */
   'vault:menu': [{ items: MenuChoice[]; x?: number; y?: number }, string | null]
   /** The rows in view that may have thumbnails: answers those known now; the rest come as 'vault:thumbnail'. */
-  'vault:wantThumbnails': [{ folder: string; scale: number; items: ThumbItem[]; tile?: number }, ThumbResult[]]
+  'vault:wantThumbnails': [ThumbWant, ThumbResult[]]
   /** The hover (large) thumbnail of one item; `null`: none. */
   'vault:largeThumbnail': [{ folder: string; scale: number; item: ThumbItem; css?: number }, string | null]
   /** The thumbnails kept on this PC (the thumbs folder): how many, and their size in bytes. */
@@ -700,6 +716,11 @@ export type Events = {
   'upload:changed': { id: string }
   /** A small thumbnail made for the folder on display. Only to the main window. */
   'vault:thumbnail': ThumbResult
+  /**
+   * v13.2: Google refused thumbnail reads three times in a row, so none are read until `until` (epoch ms); null when
+   * reading goes on again. Only to the main window.
+   */
+  'vault:thumbPause': { until: number | null }
   /**
    * How far a 'vault:move' of two or more items is: sent after each item that went (`done` of `total` picked items),
    * only to the window that asked for the move. A move with a choice (v13.1) is told after every file or folder that

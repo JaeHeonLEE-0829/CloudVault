@@ -1,15 +1,19 @@
-// The hidden worker windows (one per slot, THUMB_CONCURRENCY of them) that make Windows thumbnails:
-// createThumbnailFromPath blocks its thread, so it runs in their renderers only (preload worker mode). A window is made
-// when its slot first needs it and closed after idleMs without work. A crashed or given-up worker is replaced; a late
-// answer from a dead one is never used.
+// The hidden worker windows that make thumbnail pictures (preload worker mode, src/preload/thumbWorker.ts):
+// - the Windows way (`createThumbWorkers`): one window per slot, THUMB_SHELL_SLOTS of them, each making Windows'
+//   thumbnail of a path (createThumbnailFromPath blocks its thread, so it runs in their renderers only);
+// - the decode window (`createThumbDecoder`, v13.2): one window that decodes the bytes of picture files read straight
+//   from rclone, several at a time. It gets bytes only, never a URL or the rc credentials.
+// Both make the same pictures (WebP, the sizes asked). A window is made when it is first needed and closed after idleMs
+// without work. A crashed or given-up window is replaced; a late answer from a dead one is never used.
 import { BrowserWindow, ipcMain } from 'electron'
-import { THUMB_MADE, THUMB_MAKE, THUMB_WORKER_ARG, type ThumbDone, type ThumbJob } from '../shared/thumbContract'
-import { THUMB_CONCURRENCY, type ThumbMaker } from './vault/thumbnails'
+import { THUMB_DECODE, THUMB_MADE, THUMB_MAKE, THUMB_WORKER_ARG, type Picture, type ThumbDone } from '../shared/thumbContract'
+import { THUMB_SHELL_SLOTS, type Decoder, type ShellMaker } from './vault/thumbnails'
+import { WEBP_QUALITY } from './vault/thumbRules'
 
 export const THUMB_IDLE_MS = 60_000
 const PAGE = 'data:text/html,<!doctype html><title>thumbs</title>'
 
-type Pending = { resolve: (url: string | null) => void; reject: (e: Error) => void }
+type Pending = { resolve: (done: ThumbDone) => void; reject: (e: Error) => void }
 
 type Slot = {
   win: BrowserWindow | null
@@ -18,15 +22,14 @@ type Slot = {
   idle: ReturnType<typeof setTimeout> | null
 }
 
-export function createThumbWorkers(o: { preload: string; idleMs?: number; count?: number }): ThumbMaker & { closeAll(): void } {
+/** `count` worker windows; request() sends one job to one of them and resolves with its answer (rejects when it died). */
+function createPool(o: { preload: string; idleMs?: number; count: number }): {
+  request(slot: number, channel: string, job: Record<string, unknown>): Promise<ThumbDone>
+  discard(slot: number, why: string, crash: boolean): void
+  closeAll(): void
+} {
   const idleMs = o.idleMs ?? THUMB_IDLE_MS
-  // One window for each thumbnail the scheduler makes at a time: with fewer, its later slots would have no worker.
-  const slots: Slot[] = Array.from({ length: o.count ?? THUMB_CONCURRENCY }, () => ({
-    win: null,
-    ready: null,
-    pending: new Map(),
-    idle: null
-  }))
+  const slots: Slot[] = Array.from({ length: o.count }, () => ({ win: null, ready: null, pending: new Map(), idle: null }))
   let nextId = 1
 
   const clearIdle = (s: Slot): void => {
@@ -119,19 +122,19 @@ export function createThumbWorkers(o: { preload: string; idleMs?: number; count?
       const p = s.pending.get(done.id)
       if (!p) return
       s.pending.delete(done.id)
-      p.resolve(typeof done.url === 'string' ? done.url : null)
+      p.resolve(done)
       if (s.pending.size === 0) armIdle(s)
       return
     }
   })
 
   return {
-    make(slot, xPath, px) {
+    request(slot, channel, job) {
       const s = slots[slot]
       if (!s) return Promise.reject(new Error('no such thumbnail worker'))
       clearIdle(s)
       const id = nextId++
-      return new Promise<string | null>((resolve, reject) => {
+      return new Promise<ThumbDone>((resolve, reject) => {
         s.pending.set(id, { resolve, reject })
         let ready: Promise<void>
         try {
@@ -145,12 +148,11 @@ export function createThumbWorkers(o: { preload: string; idleMs?: number; count?
         ready.then(
           () => {
             if (s.win !== win || !win || win.isDestroyed() || !s.pending.has(id)) return
-            const job: ThumbJob = { id, path: xPath, px }
             try {
-              win.webContents.send(THUMB_MAKE, job)
+              win.webContents.send(channel, { ...job, id })
             } catch (err) {
               s.pending.delete(id)
-              // make() stopped the idle clock for this job; with nothing else waiting the window is idle again.
+              // request() stopped the idle clock for this job; with nothing else waiting the window is idle again.
               if (s.pending.size === 0) armIdle(s)
               reject(err instanceof Error ? err : new Error(String(err)))
             }
@@ -162,12 +164,50 @@ export function createThumbWorkers(o: { preload: string; idleMs?: number; count?
         )
       })
     },
-    reset(slot) {
+    discard(slot, why, crash) {
       const s = slots[slot]
-      if (s) discard(s, 'thumbnail worker was reset', true)
+      if (s) discard(s, why, crash)
     },
     closeAll() {
       for (const s of slots) discard(s, 'thumbnail workers closed', false)
     }
+  }
+}
+
+/** Only what a worker sent that is really a picture list: anything else is no answer. */
+function picturesOf(done: ThumbDone): Picture[] | null {
+  if (!Array.isArray(done.pictures)) return null
+  return done.pictures.filter(
+    (p): p is Picture =>
+      !!p && typeof p.px === 'number' && typeof p.width === 'number' && typeof p.height === 'number' && p.data instanceof Uint8Array && p.data.length > 0
+  )
+}
+
+/** The Windows way: Windows' thumbnail of a path on window `slot`, made into pictures of `sizes`. */
+export function createThumbWorkers(o: { preload: string; idleMs?: number; count?: number }): ShellMaker & { closeAll(): void } {
+  // One window for each thumbnail the scheduler makes at a time: with fewer, its later slots would have no worker.
+  const pool = createPool({ preload: o.preload, idleMs: o.idleMs, count: o.count ?? THUMB_SHELL_SLOTS })
+  return {
+    make: (slot, path, sizes) =>
+      pool.request(slot, THUMB_MAKE, { path, sizes: [...sizes], quality: WEBP_QUALITY }).then((done) => {
+        if (done.error) throw new Error('thumbnail could not be made into pictures')
+        return picturesOf(done)
+      }),
+    reset: (slot) => pool.discard(slot, 'thumbnail worker was reset', true),
+    closeAll: () => pool.closeAll()
+  }
+}
+
+/** The decode window: the bytes of a picture file (read straight from rclone, or a PC copy) made into pictures of `sizes`. */
+export function createThumbDecoder(o: { preload: string; idleMs?: number }): Decoder & { closeAll(): void } {
+  const pool = createPool({ preload: o.preload, idleMs: o.idleMs, count: 1 })
+  return {
+    decode: (bytes, type, sizes) =>
+      pool.request(0, THUMB_DECODE, { bytes, type, sizes: [...sizes], quality: WEBP_QUALITY }).then((done) => {
+        const p = picturesOf(done)
+        return p === null || p.length === 0 ? null : p
+      }),
+    reset: () => pool.discard(0, 'decode worker was reset', true),
+    closeAll: () => pool.closeAll()
   }
 }

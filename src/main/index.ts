@@ -64,7 +64,7 @@ import { moveClashes, moveFailed, moveVaultItems, renameFailed, renameVaultItem,
 import { limiter } from './vault/limiter'
 import { RecentChanges, type VaultChange } from './vault/recentChanges'
 import { IndexService } from './search/indexService'
-import { menuPoint, mergeUiPrefs, uiPrefsOf, type UiPrefs } from '../shared/uiPrefs'
+import { menuPoint, mergeUiPrefs, thumbStoreBytes, uiPrefsOf, type UiPrefs } from '../shared/uiPrefs'
 import { evaluate, LocalBackup, nextMorning, recordQuota, warningText, daysUntil } from './subscription'
 import { KeptRecent } from './keepRecent'
 import { STATE_UNREADABLE, TransferQueue } from './transfer/queue'
@@ -73,7 +73,7 @@ import { cryptcheckChecker } from './transfer/scan'
 import { stopLeftoverChecks } from './transfer/leftoverChecks'
 import { applyBwLimit, effectiveLimits } from './transfer/bwlimit'
 import { ComparedStore } from './transfer/compared'
-import { comparePairsPerSecond, cryptcheckFlags, daemonPacerEnv, dateOnlyDecision, newBurstBudget, thumbConcurrency } from './transfer/perf'
+import { comparePairsPerSecond, cryptcheckFlags, daemonPacerEnv, dateOnlyDecision, newBurstBudget, thumbRate } from './transfer/perf'
 import { pickedSourceDir, pickerStartFolder, uploadDialogStart } from './upload/place'
 import { stat } from 'node:fs/promises'
 import { downloadChoice, INSIDE_MOUNT, insideMount } from './transfer/downloadTarget'
@@ -90,7 +90,8 @@ import { listFailed, mkdirFailed, withoutIds } from './upload/pickerErrors'
 import { XDriveWatcher } from './vault/xdrive'
 import { ThumbnailService, previewCssOk, tileCssOk } from './vault/thumbnails'
 import { ThumbStore } from './vault/thumbStore'
-import { createThumbWorkers } from './thumbWorkers'
+import { createServeFetcher, readThumbSource } from './vault/thumbFetch'
+import { createThumbDecoder, createThumbWorkers } from './thumbWorkers'
 import { xPathOf } from '../shared/vaultNames'
 import {
   cacheDirs,
@@ -195,8 +196,13 @@ let backup: LocalBackup
 let quitting = false
 let blockerId: number | undefined
 let xdrive: XDriveWatcher
-/** Windows thumbnails of the vault screen: made in hidden worker windows, and kept in the thumbs folder (thumbStore). */
+/**
+ * Thumbnails of the vault screen (v13.2): read straight from rclone (--rc-serve) and decoded in a hidden window, or
+ * Windows' own through the drive in hidden worker windows; kept in the thumbs folder (thumbStore).
+ */
 let thumbWorkers: ReturnType<typeof createThumbWorkers> | undefined
+let thumbDecoder: ReturnType<typeof createThumbDecoder> | undefined
+let thumbFetcher: ReturnType<typeof createServeFetcher> | undefined
 let thumbs: ThumbnailService | undefined
 let thumbStore: ThumbStore | undefined
 /** What the app deleted from the vault lately, and the folder restore that was cut short (deleted.json). */
@@ -462,13 +468,14 @@ function applyUiPrefs(): void {
 
 /**
  * To the main and the transfer window; 'app:navigate' only to the main window (the transfer window has no screens);
- * 'vault:thumbnail' only to the main window; 'upload:changed' only to the picker window of that request. A window that is closing is skipped, and nothing throws
+ * 'vault:thumbnail' and 'vault:thumbPause' only to the main window; 'upload:changed' only to the picker window of that request. A window that is closing is skipped, and nothing throws
  * out of here: listeners of the queues call this.
  */
 function send<K extends keyof Events>(event: K, payload: Events[K]): void {
   const targets =
     event === 'app:navigate' ||
     event === 'vault:thumbnail' ||
+    event === 'vault:thumbPause' ||
     event === 'vault:changed' ||
     event === 'downloads:changed' ||
     event === 'favorites:changed'
@@ -519,6 +526,9 @@ function enqueueUploadChecked(localPaths: unknown, vaultFolder: unknown): { coun
 function stringsOf(list: unknown): string[] {
   return Array.isArray(list) ? list.filter((x): x is string => typeof x === 'string') : []
 }
+
+/** How many files one want may name for background work (v13.2 T3). */
+const THUMB_BACKGROUND_MAX = 30_000
 
 /** A thumbnail request item: a vault path below the top, a finite size >= 0, a modTime of at most 64 characters. */
 function thumbItemOk(it: unknown): it is ThumbItem {
@@ -1941,8 +1951,16 @@ function registerIpc(): void {
     }
     // A tile size outside the allowed set is refused like a bad item.
     if (a.tile !== undefined && !tileCssOk(a.tile)) return []
-    // The thumbs folder is looked at before Windows is asked: what it holds is shown without reading X:.
-    return thumbs.wantStored(a.folder, a.scale, items, a.tile)
+    // v13.2 T3: the rest of the folder, to make in the background (the largest vault folder holds ~21,500 pictures).
+    let background: ThumbItem[] | undefined
+    if (Array.isArray(a.background)) {
+      background = []
+      for (const it of a.background.slice(0, THUMB_BACKGROUND_MAX)) {
+        if (thumbItemOk(it)) background.push({ path: it.path, size: it.size, modTime: it.modTime })
+      }
+    }
+    // The thumbs folder is looked at before the file is read: what it holds is shown without reading it.
+    return thumbs.wantStored(a.folder, a.scale, items, a.tile, background)
   })
   handle('vault:largeThumbnail', (a) => {
     if (!thumbs || !isVaultPath(a?.folder) || !thumbItemOk(a.item)) return null
@@ -1983,6 +2001,8 @@ function registerIpc(): void {
     settings.ui = mergeUiPrefs(uiPrefs(), patch)
     saveSettings()
     applyUiPrefs()
+    // A smaller limit prunes the thumbs folder at once (v13.2).
+    void thumbStore?.setLimit(thumbStoreBytes(uiPrefs().thumbStoreGB))
     const next = uiPrefs()
     send('ui:changed', next)
     return next
@@ -2554,6 +2574,8 @@ const SHUTDOWN_STEP_MS = 5000
 async function shutdown(): Promise<void> {
   thumbs?.dropAll()
   thumbWorkers?.closeAll()
+  thumbDecoder?.closeAll()
+  thumbFetcher?.close()
   // The picker windows and their requests are not work under way: they simply go (spec 7).
   try {
     for (const id of [...pickers.keys()]) closePicker(id)
@@ -2664,19 +2686,33 @@ async function boot(): Promise<void> {
       /* a listener's failure must not reach the watcher, nor the connect that told it about interrupted copies */
     }
   })
-  // The number made at a time follows the performance level as it is at this start (like the Drive pacer).
-  const thumbSlots = thumbConcurrency(uiPrefs().perf)
-  thumbWorkers = createThumbWorkers({ preload: path.join(__dirname, '../preload/index.js'), count: thumbSlots })
-  // Counted and pruned once now, in the background: the first thumbnails wait for neither.
-  thumbStore = new ThumbStore(path.join(userData(), 'thumbs'))
+  // v13.2 T1: Windows' thumbnails through the drive in four windows (more did not help: measured), pictures read
+  // straight from rclone decoded in one more. The rc credentials stay here: the windows get paths or bytes only.
+  const thumbPreload = path.join(__dirname, '../preload/index.js')
+  thumbWorkers = createThumbWorkers({ preload: thumbPreload })
+  thumbDecoder = createThumbDecoder({ preload: thumbPreload })
+  thumbFetcher = createServeFetcher(() => {
+    const base = daemon.serveBase()
+    return base ? { ...base, fs: `${settings.vaultRemote}:` } : null
+  })
+  // Counted and pruned once now (the PNG files of v13.1 removed), in the background: the first thumbnails wait for neither.
+  thumbStore = new ThumbStore(path.join(userData(), 'thumbs'), { maxBytes: thumbStoreBytes(uiPrefs().thumbStoreGB) })
   void thumbStore.start()
   thumbs = new ThumbnailService({
-    maker: thumbWorkers,
+    shell: thumbWorkers,
+    decoder: thumbDecoder,
+    fetcher: thumbFetcher,
     xPath: (p) => xPathOf(settings.mountPoint, p),
-    usable: () => xdrive.state.mounted,
+    mounted: () => xdrive.state.mounted,
     onMade: (r) => send('vault:thumbnail', r),
-    disk: thumbStore,
-    concurrency: thumbSlots
+    onPause: (until) => {
+      send('vault:thumbPause', { until })
+      if (until !== null) appLog('썸네일: Google 이 요청을 거절해 1분 동안 읽지 않음')
+    },
+    // Followed at once when the level changes (rclone's Drive pacer only from the next start).
+    rate: () => thumbRate(uiPrefs().perf),
+    readLocal: readThumbSource,
+    disk: thumbStore
   })
   pendingDeletes.on('update', (e) => send('vault:deletes', e))
   // Made here, before any channel is registered or any window opens: no call can come before them.

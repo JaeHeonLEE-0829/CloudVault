@@ -904,7 +904,7 @@ function Browser({
   // The tag of the requests is the folder on display, and in a search the folder it started from: one tag for the whole
   // search, though its results lie in many folders (the main process drops what waits when the tag changes, and
   // makes a thumbnail for any vault path whatever the tag).
-  const { small, large, progress } = useThumbnails({
+  const { small, large, progress, pausedUntil } = useThumbnails({
     folder: path,
     visible: visibleRows,
     enabled: !hidden && active && thumbsOn && xdrive?.mounted === true,
@@ -2418,7 +2418,7 @@ function Browser({
             }
             hint={fav ? FAV_LOCAL_NOTE : UPLOAD_HINT_SHORT}
             hintTitle={fav ? FAV_LOCAL_NOTE : uploadHintText(folderLabel(path))}
-            extra={<ThumbProgressLine progress={progress} />}
+            extra={<ThumbProgressLine progress={progress} pausedUntil={pausedUntil} />}
           />
 
           {/* While files are dragged over the window: the whole list area lights up and says where they would go. */}

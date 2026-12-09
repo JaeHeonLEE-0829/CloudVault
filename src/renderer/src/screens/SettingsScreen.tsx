@@ -33,6 +33,9 @@ import {
   THEME_CHOICES,
   THUMB_CLEAR_BUTTON,
   THUMB_HELP,
+  THUMB_LIMIT_CHOICES,
+  THUMB_LIMIT_HELP,
+  THUMB_LIMIT_LABEL,
   UNDO_TIME_CHOICES,
   VIEW_CHOICES,
   ZOOM_HELP,
@@ -150,6 +153,16 @@ export default function SettingsScreen({ transfers, active, status, subscription
         </Row>
         {hasVault && <IndexRow />}
         {hasVault && <ThumbRow active={active} />}
+        {hasVault && (
+          <Row label={THUMB_LIMIT_LABEL} help={THUMB_LIMIT_HELP}>
+            <Choice
+              label={THUMB_LIMIT_LABEL}
+              value={prefs.thumbStoreGB}
+              choices={THUMB_LIMIT_CHOICES}
+              onChange={(thumbStoreGB) => void save.run({ thumbStoreGB })}
+            />
+          </Row>
+        )}
       </section>
 
       <section className="card">

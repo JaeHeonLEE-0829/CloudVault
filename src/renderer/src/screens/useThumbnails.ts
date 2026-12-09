@@ -19,10 +19,14 @@ export function useThumbnails(o: {
   large: (entry: ThumbItem, css?: number) => Promise<string | null>
   /** What was asked for and answered, for the progress line and its log (v13.1 A3). */
   progress: ThumbProgress
+  /** v13.2: until when (epoch ms) thumbnail reads are stopped after Google refused them; null when they are not. */
+  pausedUntil: number | null
 } {
   const { folder, visible, enabled, tile } = o
   const [small, setSmall] = useState<ReadonlyMap<string, string | null>>(() => new Map())
   const [progress, setProgress] = useState<ThumbProgress>(NO_PROGRESS)
+  const [pausedUntil, setPausedUntil] = useState<number | null>(null)
+  useEffect(() => subscribe('vault:thumbPause', (p) => setPausedUntil(p.until)), [])
   const known = useRef<ReadonlyMap<string, string | null>>(small)
   known.current = small
   // Bumped whenever the answers on display stop being valid (another folder, another tile size, or switched off).
@@ -123,5 +127,5 @@ export function useThumbnails(o: {
     [folder]
   )
 
-  return { small, large, progress }
+  return { small, large, progress, pausedUntil }
 }

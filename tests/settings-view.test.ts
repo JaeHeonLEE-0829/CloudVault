@@ -12,6 +12,9 @@ import {
   ZOOM_TEXT_CHOICES,
   THUMB_CLEAR_BUTTON,
   THUMB_HELP,
+  THUMB_LIMIT_CHOICES,
+  THUMB_LIMIT_HELP,
+  THUMB_LIMIT_LABEL,
   downloadLine,
   limitHelp,
   thumbLine
@@ -86,6 +89,12 @@ describe('the thumbnail store line', () => {
   })
   it('is empty until the count is known', () => {
     expect(thumbLine(null)).toBe('')
+  })
+  it('v13.2: offers 1 / 2 / 4 / 8 GB as the limit, 2 GB by default, and says what goes first', () => {
+    expect(THUMB_LIMIT_LABEL).toBe('썸네일 보관 한도')
+    expect(THUMB_LIMIT_CHOICES.map((c) => [c.value, c.label])).toEqual([[1, '1GB'], [2, '2GB'], [4, '4GB'], [8, '8GB']])
+    expect(THUMB_LIMIT_CHOICES.some((c) => c.value === DEFAULT_UI_PREFS.thumbStoreGB)).toBe(true)
+    expect(THUMB_LIMIT_HELP).toContain('가장 오래 보지 않은 썸네일부터')
   })
   it('has the button and the help of the design, which says the pictures are not encrypted', () => {
     expect(THUMB_CLEAR_BUTTON).toBe('썸네일 비우기')
@@ -163,9 +172,9 @@ describe('preview size row (v13.1 A1)', () => {
     expect(values).not.toContain(previewChoiceOf({ preview: 'large', previewPx: 440 }))
     expect(previewSliderText(512)).toBe('512 px')
   })
-  it('says that the number of thumbnails made at a time applies from the next start', async () => {
+  it('v13.2: says that the thumbnail reads at a time apply at once, the Drive pacer from the next start', async () => {
     const { PERF_NOTE } = await import('../src/renderer/src/screens/settingsView')
-    expect(PERF_NOTE).toContain('썸네일을 한 번에 만드는 수(4 · 6 · 8개)')
-    expect(PERF_NOTE).toContain('앱을 다시 켠 뒤부터')
+    expect(PERF_NOTE).toContain('썸네일을 한 번에 읽는 수(16 · 32 · 48개)는 바로 적용')
+    expect(PERF_NOTE).toContain('Google 요청 간격(보통 ↔ 빠르게·최대)은 앱을 다시 켠 뒤부터')
   })
 })

@@ -35,6 +35,8 @@ export type UiPrefs = {
   dateOnly: DateOnlyChoice
   /** Whether the upload dialogs open where the last upload was picked, and the right-click picker at the last vault folder. */
   rememberUploadPlace: boolean
+  /** How much room the thumbnails kept on this PC may take, in GB (v13.2), one of THUMB_STORE_GB_CHOICES. */
+  thumbStoreGB: number
 }
 
 export const SORT_KEYS: readonly SortKey[] = ['name', 'modTime', 'type', 'size']
@@ -42,6 +44,9 @@ export const SORT_DIRS: readonly SortDir[] = ['asc', 'desc']
 export const PERF_LEVELS: readonly PerfLevel[] = ['normal', 'fast', 'max']
 export const DATE_ONLY_CHOICES: readonly DateOnlyChoice[] = ['ask', 'compare', 'same']
 export const ZOOM_CHOICES = [90, 100, 110, 125, 150] as const
+/** The room the stored thumbnails may take (설정 > 보관함 > 썸네일), in GB. */
+export const THUMB_STORE_GB_CHOICES = [1, 2, 4, 8] as const
+export const thumbStoreBytes = (gb: number): number => gb * 1024 * 1024 * 1024
 export const UNDO_CHOICES = [5, 10, 20, 30] as const
 export const LIST_FONT_PX: Record<ListFont, number> = { small: 13, normal: 14, large: 16 }
 export const ICON_SIZE_PX: Record<IconSize, number> = { medium: 96, large: 128, xlarge: 192 }
@@ -87,7 +92,8 @@ export const DEFAULT_UI_PREFS: UiPrefs = {
   folderPreviews: true,
   perf: 'fast',
   dateOnly: 'compare',
-  rememberUploadPlace: true
+  rememberUploadPlace: true,
+  thumbStoreGB: 2
 }
 
 const THEMES: readonly string[] = ['system', 'light', 'dark']
@@ -126,6 +132,7 @@ export function mergeUiPrefs(current: UiPrefs, patch: unknown): UiPrefs {
   if (oneOf<PerfLevel>(PERF_LEVELS, patch.perf)) next.perf = patch.perf
   if (oneOf<DateOnlyChoice>(DATE_ONLY_CHOICES, patch.dateOnly)) next.dateOnly = patch.dateOnly
   if (typeof patch.rememberUploadPlace === 'boolean') next.rememberUploadPlace = patch.rememberUploadPlace
+  if (numOf(THUMB_STORE_GB_CHOICES, patch.thumbStoreGB)) next.thumbStoreGB = patch.thumbStoreGB
   return next
 }
 

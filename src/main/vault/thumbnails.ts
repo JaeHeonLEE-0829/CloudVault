@@ -1,21 +1,72 @@
-// Thumbnail scheduling for the vault screen (pure: no Electron). Which requests go to the hidden worker windows and in
-// what order: the hover (large) one first, then the small ones of the rows in view, at most THUMB_CONCURRENCY at a time
-// (one per worker slot), each given up on after THUMB_GIVE_UP_MS. Made thumbnails are kept in a size-split LRU, and
-// (v12.2) in a store on the disk that is asked after the LRU and before Windows: a thumbnail found there is shown
-// without the file being read through X: at all.
-import { ICON_SIZE_PX, PREVIEW_BUCKETS } from '../../shared/uiPrefs'
-import { THUMB_LARGE_CSS, THUMB_SMALL_CSS, thumbKind } from '../../shared/vaultNames'
+// Thumbnail scheduling for the vault screen (pure: no Electron). v13.2: one read of a file makes all its pictures at
+// once (64 / 256 / 512 px, thumbRules.ts), so a list row, a tile of any size and a hover preview up to 512 css px are
+// all answered from them, from memory or from the store on the disk, without reading the file again.
+//
+// A file is read one of two ways. Pictures Chromium decodes (png, jpg, webp, gif, bmp, avif; up to 48 MB) are read
+// whole straight from rclone (--rc-serve, thumbFetch.ts) and decoded in a hidden window (`decoder`): many at a time,
+// within the token bucket of the performance level (thumbRate.ts), which all Drive reads for thumbnails share. Everything
+// else, and any file whose direct read or decode failed for another reason than Google refusing, goes the Windows way:
+// Windows' own thumbnail of the file on the mounted drive (`shell`, four hidden windows), made into the same pictures.
+//
+// Order: the hover preview, then the rows in view, then files just uploaded (T4, at most two at a time, no Drive read),
+// then background work (the rest of the folder, T3) at half the rate and not while `backgroundHeld()`. Three reads in a
+// row that look like Google refusing stop every Drive read for thumbnails for a minute (`onPause`).
+import type { Picture } from '../../shared/thumbContract'
 import type { ThumbItem, ThumbOutcome, ThumbResult } from '../../shared/types'
+import { ICON_SIZE_PX, PREVIEW_BUCKETS } from '../../shared/uiPrefs'
+import { THUMB_LARGE_CSS, THUMB_SMALL_CSS, extensionOf, thumbKind } from '../../shared/vaultNames'
+import type { ThumbRate } from '../transfer/perf'
+import type { Fetcher, FetchResult } from './thumbFetch'
+import { RefusalBackoff, TokenBucket } from './thumbRate'
+import {
+  DIRECT_EXTENSIONS,
+  DIRECT_MAX_BYTES,
+  RENDITIONS,
+  decodable,
+  directKind,
+  fileKey,
+  imageSize,
+  largeName,
+  mimeOf,
+  pictureFor,
+  pictureUrl,
+  previewSource,
+  renditionFor,
+  renditionName,
+  servedMatches,
+  type RenditionName
+} from './thumbRules'
 import type { ThumbStoreKey } from './thumbStore'
 
-/** Making one waits mostly for Google Drive, not for this PC: four at a time (two until v12.1). thumbWorkers.ts has a window for each. */
-export const THUMB_CONCURRENCY = 4
+/** Windows' thumbnail waits mostly for Google Drive, and Windows starts only ~4 file reads a second: four windows (v13.2: more did not help). */
+export const THUMB_SHELL_SLOTS = 4
+/** A Windows thumbnail is given up on after this long. */
 export const THUMB_GIVE_UP_MS = 15_000
-export const THUMB_CACHE = { small: 4000, large: 100, tile: 600 } as const
-/** The large ones are PNG data URLs of up to 1024 px: their memory is bounded by size as well as by count (about 64 MB). */
+/** A direct read (and its decode) is given up on after this long, plus a second for every MB of the file. */
+export const THUMB_DIRECT_GIVE_UP_MS = 30_000
+/** A decode that takes longer than this hangs: the decode window is replaced. */
+export const THUMB_DECODE_HANG_MS = 20_000
+/** Decodes at a time, and the pixels they may hold together (a 12 MP photo is 48 MB decoded; one bigger goes alone). */
+export const THUMB_DECODE_AT_ONCE = 3
+export const THUMB_DECODE_PIXELS = 120_000_000
+/** Pixels assumed for a picture whose size its first bytes do not tell. */
+const UNKNOWN_PIXELS = 12_000_000
+/** Bytes of read files held at once (waiting for or in their decode); one file alone may always be held. */
+export const THUMB_BYTES_IN_FLIGHT = 192 * 1024 * 1024
+/** Files just uploaded (T4) made at a time. */
+export const THUMB_UPLOAD_AT_ONCE = 2
+/** Looks at the disk at a time for background work (before its file is read). */
+const DISK_LOOKS_AT_ONCE = 8
+/** While background work is held (a transfer batch or a bin run), how often the scheduler looks again. */
+export const THUMB_HOLD_POLL_MS = 2000
+/** Direct reads of one file that may be refused or time out before it counts as given up on. */
+export const THUMB_MAX_TRIES = 3
+/** Memory of made pictures, by the length of their data URLs (about bytes): the renditions, and the big previews. */
+export const THUMB_MEMORY_BYTES = 48 * 1024 * 1024
 export const THUMB_LARGE_MAX_BYTES = 64 * 1024 * 1024
-/** How many given-up job keys are remembered (the oldest drops out first). */
+/** How many given-up and "no thumbnail" files are remembered (the oldest drops out first). */
 export const THUMB_GIVE_UP_MEMORY = 2000
+export const THUMB_NONE_MEMORY = 4000
 
 /** The css sizes a tile (large-icon view) and a hover preview may be asked for. */
 export const TILE_CSS: readonly number[] = Object.values(ICON_SIZE_PX)
@@ -25,398 +76,1208 @@ export const previewCssOk = (v: unknown): v is number => typeof v === 'number' &
 
 export type ThumbSize = 'small' | 'large' | 'tile'
 
-/** Windows is never asked for more: larger thumbnails are not sure to exist, and a refusal would be remembered as "none". */
+/** No picture is made bigger than this: a big preview on a scaled display is then shown a little soft. */
 export const THUMB_MAX_PX = 1024
 
 /**
- * css × scale, scale clamped to 1…4 (not finite → 1), rounded, at most THUMB_MAX_PX (a big preview on a scaled display
- * is then shown a little soft rather than not at all). css is 32 (small) / 256 (large) unless given (a tile, or a bigger preview).
+ * css × scale, scale clamped to 1…4 (not finite → 1), rounded, at most THUMB_MAX_PX. css is 32 (small) / 256 (large)
+ * unless given (a tile, or a bigger preview).
  */
 export function thumbPx(size: ThumbSize, scale: number, css?: number): number {
   const s = Number.isFinite(scale) ? Math.min(4, Math.max(1, scale)) : 1
   return Math.min(THUMB_MAX_PX, Math.round((css ?? (size === 'large' ? THUMB_LARGE_CSS : THUMB_SMALL_CSS)) * s))
 }
 
-export type ThumbMaker = {
-  /** Windows' thumbnail of `xPath` at `px` on worker `slot` (0 … THUMB_CONCURRENCY - 1): a PNG data URL, or null when it has none. Rejects when the worker died. */
-  make(slot: number, xPath: string, px: number): Promise<string | null>
-  /** `slot` was given up on: its worker is replaced; a late answer from it is never used. */
+/** The Windows way: Windows' thumbnail of a path, made into pictures of `sizes`, on window `slot`. null: it has none. Rejects when the window died. */
+export type ShellMaker = {
+  make(slot: number, path: string, sizes: readonly number[]): Promise<Picture[] | null>
+  /** `slot` was given up on: its window is replaced; a late answer from it is never used. */
   reset(slot: number): void
 }
 
+/** The decode window: the bytes of a picture file made into pictures of `sizes`. null: they could not be decoded. Rejects when the window died. */
+export type Decoder = {
+  decode(bytes: Uint8Array, type: string, sizes: readonly number[]): Promise<Picture[] | null>
+  /** A decode hangs: the window is replaced (what it still had rejects). */
+  reset(): void
+}
+
 /**
- * The thumbnails kept on this PC (thumbStore.ts). `get` gives the stored data URL or null; a failure of either call
+ * The pictures kept on this PC (thumbStore.ts). `get` gives the stored data URL or null; a failure of either call
  * counts as "not stored" and is never the thumbnail's.
  */
 export type ThumbDisk = {
   get(key: ThumbStoreKey): Promise<string | null>
-  put(key: ThumbStoreKey, url: string): unknown
+  put(key: ThumbStoreKey, data: Uint8Array): unknown
 }
 
 export type ThumbDeps = {
-  maker: ThumbMaker
+  shell: ShellMaker
+  decoder: Decoder
+  /** The direct read through rclone; without it every file goes the Windows way. */
+  fetcher?: Fetcher
   xPath: (vaultPath: string) => string | null
-  /** X: is this app's mount right now. */
-  usable: () => boolean
-  /** A small one made for the folder on display (not those want() answered itself). */
+  /** X: is this app's mount right now (the Windows way needs it; the direct read does not). */
+  mounted: () => boolean
+  /** A result for the folder on display (not those want() answered itself). */
   onMade: (r: ThumbResult) => void
-  giveUpMs?: number
-  cache?: { small: number; large: number; tile?: number; largeBytes?: number }
-  /** Without it nothing is kept on the disk (thumbnails are made as before). */
+  /** Reads were stopped until `until` after Google refused (null: they go on again). */
+  onPause?: (until: number | null) => void
+  /** The rate of the performance level now (default 빠르게's). */
+  rate?: () => ThumbRate
+  /** A transfer batch or a bin run is under way: background work waits (T3). */
+  backgroundHeld?: () => boolean
+  /** Reads a PC file whole (T4), null when it can not be read or is bigger than `maxBytes`. */
+  readLocal?: (path: string, maxBytes: number) => Promise<Uint8Array | null>
+  /** Without it nothing is kept on the disk. */
   disk?: ThumbDisk
-  /** How many are made at a time (default THUMB_CONCURRENCY); the maker has a worker for each. */
-  concurrency?: number
+  giveUpMs?: number
+  directGiveUpMs?: number
+  memoryBytes?: number
+  largeBytes?: number
+  /** Windows-way windows (default THUMB_SHELL_SLOTS); the shell maker has one for each. */
+  shellSlots?: number
 }
 
-type Request = {
+const DEFAULT_RATE: ThumbRate = { atOnce: 32, perSecond: 10, burst: 60 }
+
+type Lane = 'hover' | 'view' | 'upload' | 'background'
+const LANES: readonly Lane[] = ['hover', 'view', 'upload', 'background']
+
+/** A row in view (or of the background list) waiting for the picture of `px` px, shown at `css`. */
+type ViewAsk = { to: 'view' | 'background'; folder: string; css: number; px: number; round: number }
+/** The hover preview: a rendition of `px`, or (large) a picture made at `px` itself. */
+type HoverAsk = { to: 'hover'; folder: string; px: number; large: boolean; resolve: (url: string | null) => void }
+/** A file just uploaded (T4): true when its pictures were kept. */
+type UploadAsk = { to: 'upload'; resolve: (ok: boolean) => void }
+type Ask = ViewAsk | HoverAsk | UploadAsk
+
+const ASK_LANE: Record<Ask['to'], Lane> = { hover: 'hover', view: 'view', upload: 'upload', background: 'background' }
+
+type Job = {
+  /** fileKey, or `L<px>|fileKey` for a big preview. */
   key: string
-  size: ThumbSize
-  folder: string
   item: ThumbItem
-  xPath: string
-  px: number
-  /** The css size asked for (px before the scale). */
-  css: number
-  /** Only a large request has waiters: the hover calls waiting for its answer. */
-  waiters: Array<(url: string | null) => void>
+  name: string
+  /** The long sides to make: RENDITIONS, with a big preview's own size first. */
+  sizes: number[]
+  largePx: number | null
+  asks: Ask[]
+  /** The lane it waits in (when `queued`), and which entry there is its own. */
+  lane: Lane
+  queued: boolean
+  place: number
+  /** The direct read failed for another reason than a refusal (or the bytes did not decode): the Windows way now. */
+  windowsOnly: boolean
+  /** T4 (a): the PC copy it is made from. */
+  local: string | null
+  /** T4 (b): made through the drive (the file it just uploaded). */
+  viaMount: boolean
+  /** Direct reads refused or timed out so far. */
+  tries: number
+  /** Background: the disk was looked at (or is being looked at) before reading the file. */
+  diskLooked: boolean
+  looking: boolean
 }
 
-type Running = Request & { timer: ReturnType<typeof setTimeout>; over: boolean; generation: number; startedAt: number }
+/**
+ * A lane: jobs put at the front (`head`, newest last) and the list (`tail`). An entry whose job moved, started or was
+ * dropped is left where it is (dead) and skipped; they are cleaned out once many - a background list may hold a whole
+ * folder, and nothing is ever searched for in it.
+ */
+type Entry = { job: Job; place: number }
+type LaneList = { head: Entry[]; tail: Entry[]; dead: number }
 
-class Lru {
-  private readonly map = new Map<string, string | null>()
+type Way = 'direct' | 'windows' | 'local-decode' | 'local-shell' | 'mount-shell'
+
+type Running = {
+  job: Job
+  way: Way
+  lane: Lane
+  slot: number | null
+  over: boolean
+  generation: number
+  startedAt: number
+  timer: ReturnType<typeof setTimeout> | null
+  abort: AbortController | null
+  /** Bytes of the read file this run holds (THUMB_BYTES_IN_FLIGHT). */
+  holding: number
+  /** The direct read has its bytes (what runs now is the decode). */
+  fetchDone: boolean
+}
+
+/** Values (data URLs) kept by the length of their text; the least recently used go first (the newest always stays). */
+class ByteLru {
+  private readonly map = new Map<string, string>()
   private bytes = 0
-  /** `maxBytes`: the values' lengths together stay within it too (the newest is always kept). */
-  constructor(
-    private readonly capacity: number,
-    private readonly maxBytes: number = Infinity
-  ) {}
-  has(key: string): boolean {
-    return this.map.has(key)
-  }
-  get(key: string): string | null | undefined {
-    if (!this.map.has(key)) return undefined
-    const v = this.map.get(key) as string | null
+  constructor(private readonly maxBytes: number) {}
+  get(key: string): string | undefined {
+    const v = this.map.get(key)
+    if (v === undefined) return undefined
     this.map.delete(key)
     this.map.set(key, v)
     return v
   }
-  set(key: string, value: string | null): void {
+  set(key: string, value: string): void {
     this.drop(key)
     this.map.set(key, value)
-    this.bytes += value?.length ?? 0
-    while (this.map.size > this.capacity || (this.bytes > this.maxBytes && this.map.size > 1)) {
-      this.drop(this.map.keys().next().value as string)
-    }
+    this.bytes += value.length
+    while (this.bytes > this.maxBytes && this.map.size > 1) this.drop(this.map.keys().next().value as string)
   }
   private drop(key: string): void {
-    if (!this.map.has(key)) return
-    this.bytes -= this.map.get(key)?.length ?? 0
+    const v = this.map.get(key)
+    if (v === undefined) return
+    this.bytes -= v.length
     this.map.delete(key)
   }
 }
 
+/** A set that forgets its oldest member past `max`. */
+function remember(set: Set<string>, key: string, max: number): void {
+  set.delete(key)
+  set.add(key)
+  while (set.size > max) set.delete(set.values().next().value as string)
+}
+
+const baseName = (path: string): string => path.slice(path.lastIndexOf('/') + 1)
+const storeKey = (item: ThumbItem, rendition: RenditionName): ThumbStoreKey => ({
+  path: item.path,
+  size: item.size,
+  modTime: item.modTime,
+  rendition
+})
+
 export class ThumbnailService {
   private readonly giveUpMs: number
-  private readonly caches: Record<ThumbSize, Lru>
-  private readonly running: Array<Running | null>
+  private readonly directGiveUpMs: number
+  /** `r<px>|fileKey` → data URL. */
+  private readonly mem: ByteLru
+  /** `l<px>|fileKey` → data URL. */
+  private readonly largeMem: ByteLru
+  /** fileKeys Windows had no thumbnail for. */
+  private readonly none = new Set<string>()
+  /**
+   * Job keys given up on: answered "timeout" without reading them again. A changed file has another key. A dead
+   * worker, X: gone, another mount and hover previews are never remembered. Insertion order = age.
+   */
+  private readonly gaveUp = new Set<string>()
+  private readonly lanes: Record<Lane, LaneList> = {
+    hover: { head: [], tail: [], dead: 0 },
+    view: { head: [], tail: [], dead: 0 },
+    upload: { head: [], tail: [], dead: 0 },
+    background: { head: [], tail: [], dead: 0 }
+  }
+  private places = 0
+  private readonly waiting = new Map<string, Job>()
+  private readonly running = new Map<string, Running>()
+  private readonly slots: Array<Running | null>
+  private folder: string | null = null
+  /** Bumped by dropAll (the mount went away): a Windows job of an older generation is never remembered. */
+  private generation = 0
   /** Counts the calls of wantStored and of large: one whose look at the disk ends after a newer call began is stale. */
   private wantSeq = 0
   private largeSeq = 0
-  private waitingSmall: Request[] = []
-  private waitingLarge: Request | null = null
-  private folder: string | null = null
-  /**
-   * Keys (size class, px, path, size, modTime) of jobs given up on after giveUpMs: answered "none" without making them
-   * again. A changed file has another key. A dead worker, X: gone or another mount are never remembered. Insertion order = age.
-   */
-  private readonly gaveUp = new Set<string>()
-  /** Bumped by dropAll (the mount went away): a job of an older generation never gets remembered. */
-  private generation = 0
+  /** Counts the view and background lists: an ask of an older list is not read again after a failed try. */
+  private viewRound = 0
+  private bgRound = 0
+  private hover: { job: Job; ask: HoverAsk } | null = null
+  private readonly bucket: TokenBucket
+  private readonly bgBucket: TokenBucket
+  private readonly backoff = new RefusalBackoff()
+  private pauseTold: number | null = null
+  private fetching = 0
+  private bytesHeld = 0
+  private bgRunning = 0
+  private bgShell = 0
+  private uploadRunning = 0
+  private decodes = 0
+  private decodePixels = 0
+  private readonly decodeQueue: Array<{ pixels: number; go: () => void }> = []
+  private diskLooks = 0
+  private wake: ReturnType<typeof setTimeout> | null = null
+  private wakeAt = Infinity
 
   constructor(private readonly deps: ThumbDeps) {
     this.giveUpMs = deps.giveUpMs ?? THUMB_GIVE_UP_MS
-    const c: { small: number; large: number; tile?: number; largeBytes?: number } = deps.cache ?? THUMB_CACHE
-    this.caches = { small: new Lru(c.small), large: new Lru(c.large, c.largeBytes ?? THUMB_LARGE_MAX_BYTES), tile: new Lru(c.tile ?? THUMB_CACHE.tile) }
-    this.running = Array.from({ length: deps.concurrency ?? THUMB_CONCURRENCY }, () => null)
+    this.directGiveUpMs = deps.directGiveUpMs ?? THUMB_DIRECT_GIVE_UP_MS
+    this.mem = new ByteLru(deps.memoryBytes ?? THUMB_MEMORY_BYTES)
+    this.largeMem = new ByteLru(deps.largeBytes ?? THUMB_LARGE_MAX_BYTES)
+    this.slots = Array.from({ length: deps.shellSlots ?? THUMB_SHELL_SLOTS }, () => null)
+    const r = this.rate()
+    const now = Date.now()
+    this.bucket = new TokenBucket(r.perSecond, r.burst, now)
+    this.bgBucket = new TokenBucket(r.perSecond / 2, bgBurst(r), now)
   }
 
+  // ---------------------------------------------------------------------------------------------------------------
+  // Requests of the vault screen
+  // ---------------------------------------------------------------------------------------------------------------
+
   /**
-   * want(), after a look at the disk for what memory does not hold: a thumbnail found there is put into memory, so that
-   * want() answers it at once and Windows is asked only for the rest (X: is not read for it). When a newer call began
-   * while the disk was read, this one is stale: it leaves the waiting list alone and answers only what is known.
+   * want(), after a look at the disk for what memory does not hold: a picture found there is put into memory, so that
+   * want() answers it at once and only the rest is read. When a newer call began while the disk was read, this one is
+   * stale: it leaves the waiting lists alone and answers only what is known.
    */
-  async wantStored(folder: string, scale: number, items: readonly ThumbItem[], tile?: number): Promise<ThumbResult[]> {
+  async wantStored(
+    folder: string,
+    scale: number,
+    items: readonly ThumbItem[],
+    tile?: number,
+    background?: readonly ThumbItem[]
+  ): Promise<ThumbResult[]> {
     const seq = ++this.wantSeq
     const disk = this.deps.disk
-    if (!disk || !this.deps.usable()) return this.want(folder, scale, items, tile)
-    const size: ThumbSize = tile === undefined ? 'small' : 'tile'
-    const px = thumbPx(size, scale, tile)
+    if (!disk) return this.want(folder, scale, items, tile, background)
+    const px = this.viewPx(scale, tile)
     const looks: Promise<void>[] = []
     const looked = new Set<string>()
     for (const item of items) {
-      const key = keyOf(size, px, item)
-      if (looked.has(key) || !this.unknown(size, key, item)) continue
-      looked.add(key)
-      looks.push(this.fromDisk(disk, size, px, key, item))
+      const fk = fileKey(item)
+      if (looked.has(fk) || this.route(item) !== 'ok' || this.known(px, item) || this.running.has(fk)) continue
+      looked.add(fk)
+      looks.push(this.fromDisk(disk, item, renditionName(px), this.mem))
     }
     await Promise.all(looks)
-    if (seq === this.wantSeq) return this.want(folder, scale, items, tile)
+    if (seq === this.wantSeq) return this.want(folder, scale, items, tile, background)
     // Stale: the rows of a newer call are the ones in view now. What is known is still answered (the caller drops
     // answers that are no longer its own).
     const css = tile ?? THUMB_SMALL_CSS
     const answered: ThumbResult[] = []
     for (const item of items) {
-      const cached = this.caches[size].get(keyOf(size, px, item))
-      if (cached !== undefined) answered.push({ ...item, folder, url: cached, css, outcome: cached === null ? 'none' : 'stored' })
+      const k = this.known(px, item)
+      if (k) answered.push({ ...item, folder, url: k.url, css, outcome: k.outcome })
     }
     return answered
   }
 
-  /** Whether only the disk or Windows can answer for `item`: it can have a thumbnail, and none is in memory, given up on or being made. */
-  private unknown(size: ThumbSize, key: string, item: ThumbItem): boolean {
-    if (!thumbKind(baseName(item.path)) || this.deps.xPath(item.path) === null) return false
-    if (this.caches[size].has(key) || this.gaveUp.has(key)) return false
-    return !this.running.some((r) => r !== null && r.key === key)
-  }
-
-  /** Reads one thumbnail from the disk into memory. Whatever fails there, it is simply not stored. */
-  private async fromDisk(disk: ThumbDisk, size: ThumbSize, px: number, key: string, item: ThumbItem): Promise<void> {
-    let url: string | null = null
-    try {
-      url = await disk.get(diskKey(size, px, item))
-    } catch {
-      url = null
-    }
-    if (typeof url === 'string' && url !== '' && !this.caches[size].has(key)) this.caches[size].set(key, url)
-  }
-
-  /** `tile`: the css size of a large-icon tile (validated by the caller); without it the 32 px list thumbnails. */
-  want(folder: string, scale: number, items: readonly ThumbItem[], tile?: number): ThumbResult[] {
+  /**
+   * The rows in view (`tile`: the css size of a large-icon tile, validated by the caller; without it the 32 px list
+   * thumbnails) replace those asked for before. What is known is answered now, the rest comes through onMade.
+   * `background` (T3): the rest of the folder in the order to make it; replaces the earlier list, left out it stays.
+   */
+  want(folder: string, scale: number, items: readonly ThumbItem[], tile?: number, background?: readonly ThumbItem[]): ThumbResult[] {
     this.enter(folder)
-    if (!this.deps.usable()) {
-      this.dropWaiting()
-      return []
-    }
-    const answered: ThumbResult[] = []
-    const waiting: Request[] = []
-    const seen = new Set<string>()
-    const size: ThumbSize = tile === undefined ? 'small' : 'tile'
     const css = tile ?? THUMB_SMALL_CSS
-    const px = thumbPx(size, scale, tile)
+    const px = this.viewPx(scale, tile)
+    const answered: ThumbResult[] = []
+    const round = ++this.viewRound
+    const named = new Set<Job>()
     for (const item of items) {
-      const xPath = thumbKind(baseName(item.path)) ? this.deps.xPath(item.path) : null
-      if (xPath === null) {
-        answered.push({ ...item, folder, url: null, css, outcome: 'none' })
-        continue
-      }
-      const key = keyOf(size, px, item)
-      const cached = this.caches[size].get(key)
-      if (cached !== undefined) {
-        answered.push({ ...item, folder, url: cached, css, outcome: cached === null ? 'none' : 'stored' })
-        continue
-      }
-      if (this.gaveUp.has(key)) {
-        answered.push({ ...item, folder, url: null, css, outcome: 'timeout' })
-        continue
-      }
-      const running = this.running.find((r) => r !== null && r.key === key)
-      if (running) {
-        // Still being made: it belongs to the folder on display now.
-        running.folder = folder
-        continue
-      }
-      if (seen.has(key)) continue
-      seen.add(key)
-      waiting.push({ key, size, folder, item, xPath, px, css, waiters: [] })
+      const job = this.ask(item, { to: 'view', folder, css, px, round }, answered)
+      if (job) named.add(job)
     }
-    this.waitingSmall = waiting
+    // The rows in view now replace those before: a job only rows no longer in view asked for is dropped.
+    for (const job of this.jobsIn('view')) if (!named.has(job)) this.dropAsks(job, (a) => a.to === 'view')
+    this.relane('view', named)
+    if (background !== undefined) {
+      const bgRound = ++this.bgRound
+      const listed = new Set<Job>()
+      for (const item of background) {
+        const job = this.ask(item, { to: 'background', folder, css, px, round: bgRound }, answered)
+        if (job) listed.add(job)
+      }
+      for (const job of this.jobsIn('background')) if (!listed.has(job)) this.dropAsks(job, (a) => a.to === 'background')
+      this.relane('background', listed)
+    }
     this.pump()
     return answered
   }
 
   /**
-   * `css`: the preview's css size (256 by default). With a disk store the disk is looked at first, as in wantStored;
-   * a hover that moved on to another file meanwhile gets what is known and starts nothing.
+   * The hover preview of `item` at `css` (256 by default): up to 512 css px one of the renditions, above that a picture
+   * of its own (read again). With a disk store the disk is looked at first, as in wantStored; a hover that moved on to
+   * another file meanwhile gets what is known and starts nothing.
    */
   large(folder: string, scale: number, item: ThumbItem, css: number = THUMB_LARGE_CSS): Promise<string | null> {
     const seq = ++this.largeSeq
     const disk = this.deps.disk
-    if (!disk || !this.deps.usable()) return this.largeNow(folder, scale, item, css)
-    const px = thumbPx('large', scale, css)
-    const key = keyOf('large', px, item)
-    if (!this.unknown('large', key, item) || this.waitingLarge?.key === key) return this.largeNow(folder, scale, item, css)
-    return this.fromDisk(disk, 'large', px, key, item).then(() => {
-      if (seq === this.largeSeq) return this.largeNow(folder, scale, item, css)
-      return this.caches.large.get(key) ?? null
+    const src = previewSource(css, thumbPx('large', scale, css))
+    const name = src.large ? largeName(src.px) : renditionName(src.px)
+    const mem = src.large ? this.largeMem : this.mem
+    const key = src.large ? `L${src.px}|${fileKey(item)}` : fileKey(item)
+    const lookable =
+      disk !== undefined &&
+      this.route(item) === 'ok' &&
+      mem.get(`${name}|${fileKey(item)}`) === undefined &&
+      !this.none.has(fileKey(item)) &&
+      !this.running.has(key) &&
+      this.hover?.job.key !== key
+    if (!lookable) return this.largeNow(folder, item, src)
+    return this.fromDisk(disk, item, name, mem).then(() => {
+      if (seq === this.largeSeq) return this.largeNow(folder, item, src)
+      return mem.get(`${name}|${fileKey(item)}`) ?? null
     })
   }
 
-  private largeNow(folder: string, scale: number, item: ThumbItem, css: number): Promise<string | null> {
+  private largeNow(folder: string, item: ThumbItem, src: { large: boolean; px: number }): Promise<string | null> {
     this.enter(folder)
-    if (!this.deps.usable()) {
-      this.dropWaiting()
-      return Promise.resolve(null)
+    if (this.route(item) !== 'ok') return Promise.resolve(null)
+    const fk = fileKey(item)
+    if (src.large) {
+      const url = this.largeMem.get(`${largeName(src.px)}|${fk}`)
+      if (url !== undefined) return Promise.resolve(url)
+      if (this.none.has(fk)) return Promise.resolve(null)
+    } else {
+      const k = this.known(src.px, item)
+      if (k) return Promise.resolve(k.url)
     }
-    const xPath = thumbKind(baseName(item.path)) ? this.deps.xPath(item.path) : null
-    if (xPath === null) return Promise.resolve(null)
-    const px = thumbPx('large', scale, css)
-    const key = keyOf('large', px, item)
-    const cached = this.caches.large.get(key)
-    if (cached !== undefined) return Promise.resolve(cached)
-    if (this.gaveUp.has(key)) return Promise.resolve(null)
+    // While Google refuses, a preview is not waited for (it would be a minute).
+    if (this.pausedNow(Date.now()) !== null) return Promise.resolve(null)
+    const key = src.large ? `L${src.px}|${fk}` : fk
     return new Promise<string | null>((resolve) => {
-      const running = this.running.find((r) => r !== null && r.key === key)
-      if (running) {
-        running.folder = folder
-        running.waiters.push(resolve)
-        return
-      }
-      if (this.waitingLarge && this.waitingLarge.key === key) {
-        this.waitingLarge.waiters.push(resolve)
-        return
-      }
-      this.settleWaiters(this.waitingLarge, null)
-      this.waitingLarge = { key, size: 'large', folder, item, xPath, px, css, waiters: [resolve] }
+      const ask: HoverAsk = { to: 'hover', folder, px: src.px, large: src.large, resolve }
+      this.dropHover()
+      const job = this.running.get(key)?.job ?? this.waiting.get(key) ?? this.newJob(key, item, src.large ? src.px : null)
+      job.asks.push(ask)
+      this.hover = { job, ask }
+      if (this.waiting.get(key) === job) this.queue(job, true)
       this.pump()
     })
   }
 
+  /** X: went away: everything waiting is dropped (the hover gets null), and the give-ups are forgotten. */
   dropAll(): void {
-    this.dropWaiting()
+    for (const job of [...this.waiting.values()]) this.dropAsks(job, (a) => a.to !== 'upload')
+    this.hover = null
     this.gaveUp.clear()
     this.generation++
+    this.viewRound++
+    this.bgRound++
   }
 
-  /** Another folder on display: everything waiting belongs to the old one. */
+  // ---------------------------------------------------------------------------------------------------------------
+  // For stage 2 (T3, T4): entry points not yet called by the app
+  // ---------------------------------------------------------------------------------------------------------------
+
+  /**
+   * T4 (a): makes and keeps the pictures of vault entry `item` from its PC copy `localPath` (just uploaded), under the
+   * key the listing will give it (the modified time to the second). No Drive read: pictures Chromium decodes are read
+   * from the PC (not over 48 MB), anything else (videos, heic, …) by Windows' shell thumbnail of the PC copy. At most
+   * THUMB_UPLOAD_AT_ONCE at a time, after the hover and the rows in view. Resolves true when they were kept; any
+   * failure is silent (false).
+   */
+  makeFromLocal(item: ThumbItem, localPath: string): Promise<boolean> {
+    const kind = thumbKind(baseName(item.path))
+    if (kind === null || typeof localPath !== 'string' || localPath === '') return Promise.resolve(false)
+    if (kind === 'image' && !(item.size <= DIRECT_MAX_BYTES)) return Promise.resolve(false)
+    return this.uploadJob(item, localPath)
+  }
+
+  /**
+   * T4 (b): the same through the Windows way on the mounted drive, for a file the drive just uploaded (rclone still
+   * holds it locally, so Drive is not read). False at once when X: is not this app's mount or the path has no name there.
+   */
+  makeFromDrive(item: ThumbItem): Promise<boolean> {
+    if (thumbKind(baseName(item.path)) === null || this.deps.xPath(item.path) === null || !this.deps.mounted()) return Promise.resolve(false)
+    return this.uploadJob(item, null)
+  }
+
+  /** T3: drops the background list (of `folder` only, when given): its files are no longer read. */
+  dropBackground(folder?: string): void {
+    this.bgRound++
+    for (const job of [...this.waiting.values()]) this.dropAsks(job, (a) => a.to === 'background' && (folder === undefined || a.folder === folder))
+  }
+
+  /** T3: looks at the lists again now (call it when a transfer batch or a bin run ended, instead of waiting for the next look). */
+  poke(): void {
+    this.pump()
+  }
+
+  /** When reads go on again after Google refused (null: they are not stopped). */
+  pausedUntil(): number | null {
+    return this.backoff.pausedUntil(Date.now())
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // What is known, and the asks of the jobs
+  // ---------------------------------------------------------------------------------------------------------------
+
+  private rate(): ThumbRate {
+    try {
+      return this.deps.rate?.() ?? DEFAULT_RATE
+    } catch {
+      return DEFAULT_RATE
+    }
+  }
+
+  private viewPx(scale: number, tile?: number): number {
+    return renditionFor(thumbPx(tile === undefined ? 'small' : 'tile', scale, tile))
+  }
+
+  /**
+   * 'none': it has no thumbnail (not a picture or video, or the Windows way is its only way and the path has no name on
+   * the drive); 'skip': only the Windows way could make it and X: is not this app's mount now; 'ok'.
+   */
+  private route(item: ThumbItem): 'none' | 'skip' | 'ok' {
+    const name = baseName(item.path)
+    if (thumbKind(name) === null) return 'none'
+    if (this.deps.fetcher !== undefined && directKind(name, item.size)) return 'ok'
+    if (this.deps.xPath(item.path) === null) return 'none'
+    return this.deps.mounted() ? 'ok' : 'skip'
+  }
+
+  /** The answer memory holds for the rendition of `px` of `item`; undefined when only a read can tell. */
+  private known(px: number, item: ThumbItem, fk: string = fileKey(item)): { url: string | null; outcome: ThumbOutcome } | undefined {
+    const url = this.mem.get(`${renditionName(px)}|${fk}`)
+    if (url !== undefined) return { url, outcome: 'stored' }
+    if (this.none.has(fk)) return { url: null, outcome: 'none' }
+    if (this.gaveUp.has(fk)) return { url: null, outcome: 'timeout' }
+    return undefined
+  }
+
+  /** Reads one picture from the disk into memory. Whatever fails there, it is simply not stored. */
+  private async fromDisk(disk: ThumbDisk, item: ThumbItem, name: RenditionName, mem: ByteLru): Promise<void> {
+    const memKey = `${name}|${fileKey(item)}`
+    let url: string | null = null
+    try {
+      url = await disk.get(storeKey(item, name))
+    } catch {
+      url = null
+    }
+    if (typeof url === 'string' && url !== '' && mem.get(memKey) === undefined) mem.set(memKey, url)
+  }
+
+  /**
+   * A row's ask: answered now (into `answered`) when known, else added to the job of its file (running, waiting or new).
+   * Returns the job when it waits.
+   */
+  private ask(item: ThumbItem, ask: ViewAsk, answered: ThumbResult[]): Job | null {
+    const base = { ...item, folder: ask.folder, css: ask.css, ...(ask.to === 'background' ? { background: true as const } : {}) }
+    const route = this.route(item)
+    if (route === 'none') {
+      answered.push({ ...base, url: null, outcome: 'none' })
+      return null
+    }
+    if (route === 'skip') return null
+    const key = fileKey(item)
+    const k = this.known(ask.px, item, key)
+    if (k) {
+      answered.push({ ...base, url: k.url, outcome: k.outcome })
+      return null
+    }
+    const job = this.running.get(key)?.job ?? this.waiting.get(key) ?? this.newJob(key, item, null)
+    const same = job.asks.find(
+      (a): a is ViewAsk =>
+        (a.to === 'view' || a.to === 'background') && a.to === ask.to && a.folder === ask.folder && a.css === ask.css && a.px === ask.px
+    )
+    if (same) same.round = ask.round
+    else job.asks.push(ask)
+    return this.waiting.get(key) === job ? job : null
+  }
+
+  private newJob(key: string, item: ThumbItem, largePx: number | null): Job {
+    const job: Job = {
+      key,
+      item,
+      name: baseName(item.path),
+      sizes: largePx === null ? [...RENDITIONS] : [largePx, ...RENDITIONS],
+      largePx,
+      asks: [],
+      lane: 'view',
+      queued: false,
+      place: 0,
+      windowsOnly: false,
+      local: null,
+      viaMount: false,
+      tries: 0,
+      diskLooked: false,
+      looking: false
+    }
+    this.waiting.set(key, job)
+    return job
+  }
+
+  private uploadJob(item: ThumbItem, localPath: string | null): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      const key = fileKey(item)
+      const ask: UploadAsk = { to: 'upload', resolve }
+      const run = this.running.get(key)
+      if (run) {
+        run.job.asks.push(ask)
+        return
+      }
+      const job = this.waiting.get(key) ?? this.newJob(key, item, null)
+      // A file waiting to be read from Drive is made from the PC copy instead.
+      if (localPath !== null) job.local = localPath
+      else if (job.local === null) job.viaMount = true
+      job.asks.push(ask)
+      this.queue(job, false)
+      this.pump()
+    })
+  }
+
+  /** The lane a waiting job belongs in: a T4 job's own, else that of its most urgent ask. */
+  private laneOf(job: Job): Lane {
+    if (job.local !== null || job.viaMount) return 'upload'
+    let best = LANES.length
+    for (const a of job.asks) best = Math.min(best, LANES.indexOf(ASK_LANE[a.to]))
+    return LANES[best] ?? 'background'
+  }
+
+  /** Whether an entry of `lane` still stands for its job (one that moved, started or was dropped leaves a dead entry). */
+  private live(e: Entry, lane: Lane): boolean {
+    return e.job.queued && e.job.lane === lane && e.job.place === e.place && this.waiting.get(e.job.key) === e.job
+  }
+
+  /** The jobs waiting in `lane`, in order: those put at the front (newest first), then the list. */
+  private *walk(lane: Lane): Generator<Job> {
+    const l = this.lanes[lane]
+    for (let i = l.head.length - 1; i >= 0; i--) if (this.live(l.head[i], lane)) yield l.head[i].job
+    for (const e of l.tail) if (this.live(e, lane)) yield e.job
+  }
+
+  private jobsIn(lane: Lane): Job[] {
+    return [...this.walk(lane)]
+  }
+
+  /** A job leaves its place: its entry is dead from now on, and the lane is cleaned once dead entries are many. */
+  private leave(job: Job): void {
+    if (!job.queued) return
+    job.queued = false
+    const l = this.lanes[job.lane]
+    l.dead++
+    if (l.dead > 256 && l.dead * 2 > l.head.length + l.tail.length) {
+      const lane = job.lane
+      l.head = l.head.filter((e) => this.live(e, lane))
+      l.tail = l.tail.filter((e) => this.live(e, lane))
+      l.dead = 0
+    }
+  }
+
+  /** Puts a waiting job into the lane it belongs in (at the front or the back), out of the one it was in. */
+  private queue(job: Job, front: boolean): void {
+    this.leave(job)
+    job.lane = this.laneOf(job)
+    job.queued = true
+    job.place = ++this.places
+    const e = { job, place: job.place }
+    if (front) this.lanes[job.lane].head.push(e)
+    else this.lanes[job.lane].tail.push(e)
+  }
+
+  /** Out of the waiting lists altogether. */
+  private unqueue(job: Job): void {
+    this.leave(job)
+    if (this.waiting.get(job.key) === job) this.waiting.delete(job.key)
+  }
+
+  /** The `lane` list becomes the jobs of `order` that belong in it, in that order. */
+  private relane(lane: Lane, order: ReadonlySet<Job>): void {
+    const old = this.jobsIn(lane)
+    const next: Entry[] = []
+    for (const job of order) {
+      if (this.waiting.get(job.key) !== job || this.laneOf(job) !== lane) continue
+      if (job.queued && job.lane !== lane) this.leave(job)
+      job.lane = lane
+      job.queued = true
+      job.place = ++this.places
+      next.push({ job, place: job.place })
+    }
+    this.lanes[lane] = { head: [], tail: next, dead: 0 }
+    // One that is still waiting in this lane but was not named (none should be) is kept, at the back.
+    for (const job of old) {
+      if (this.waiting.get(job.key) !== job || !job.queued || job.lane !== lane || order.has(job)) continue
+      job.queued = false
+      this.queue(job, false)
+    }
+  }
+
+  /** Removes the asks `drop` picks from a waiting job (a hover one gets null); a job left without asks is dropped. */
+  private dropAsks(job: Job, drop: (a: Ask) => boolean): void {
+    if (this.waiting.get(job.key) !== job) return
+    const gone = job.asks.filter(drop)
+    if (gone.length === 0) return
+    job.asks = job.asks.filter((a) => !drop(a))
+    for (const a of gone) {
+      if (a.to === 'hover') a.resolve(null)
+      if (a.to === 'upload') a.resolve(false)
+    }
+    if (this.hover && gone.includes(this.hover.ask)) this.hover = null
+    if (job.asks.length === 0) this.unqueue(job)
+    else if (this.laneOf(job) !== job.lane) this.queue(job, true)
+  }
+
+  /** The waiting hover ask (an older hover) gets null; one whose file is being read keeps its answer. */
+  private dropHover(): void {
+    const h = this.hover
+    this.hover = null
+    if (!h || this.waiting.get(h.job.key) !== h.job) return
+    this.dropAsks(h.job, (a) => a === h.ask)
+  }
+
+  /** Another folder on display: everything waiting for the old one is dropped (T4 work stays). */
   private enter(folder: string): void {
-    if (this.folder !== null && this.folder !== folder) this.dropWaiting()
+    if (this.folder !== null && this.folder !== folder) {
+      for (const job of [...this.waiting.values()]) this.dropAsks(job, (a) => a.to !== 'upload')
+      this.hover = null
+      this.viewRound++
+      this.bgRound++
+    }
     this.folder = folder
   }
 
-  private dropWaiting(): void {
-    this.waitingSmall = []
-    const large = this.waitingLarge
-    this.waitingLarge = null
-    this.settleWaiters(large, null)
-  }
+  // ---------------------------------------------------------------------------------------------------------------
+  // Starting work
+  // ---------------------------------------------------------------------------------------------------------------
 
-  private settleWaiters(r: Request | null, url: string | null): void {
-    if (!r) return
-    const waiters = r.waiters.splice(0)
-    for (const w of waiters) w(url)
-  }
-
-  private pump(): void {
-    for (let slot = 0; slot < this.running.length; slot++) {
-      if (this.running[slot] !== null) continue
-      if (!this.deps.usable()) {
-        this.dropWaiting()
-        return
-      }
-      const next = this.waitingLarge ?? this.waitingSmall.shift() ?? null
-      if (next === null) return
-      if (next === this.waitingLarge) this.waitingLarge = null
-      this.start(slot, next)
+  private held(): boolean {
+    try {
+      return this.deps.backgroundHeld?.() === true
+    } catch {
+      return false
     }
   }
 
-  private start(slot: number, req: Request): void {
-    const job: Running = {
-      ...req,
+  /** Whether reads are stopped after refusals; tells onPause when that changed. */
+  private pausedNow(now: number): number | null {
+    const until = this.backoff.pausedUntil(now)
+    if (until !== this.pauseTold) {
+      this.pauseTold = until
+      try {
+        this.deps.onPause?.(until)
+      } catch {
+        /* a failing listener must not stop the queue */
+      }
+    }
+    return until
+  }
+
+  /** How a job is made now; null when no way is open (the Windows way is its only one and X: is not there). */
+  private wayOf(job: Job): Way | null {
+    if (job.local !== null) {
+      return !job.windowsOnly && DIRECT_EXTENSIONS.includes(extensionOf(job.name)) && this.deps.readLocal ? 'local-decode' : 'local-shell'
+    }
+    const mounted = this.deps.mounted() && this.deps.xPath(job.item.path) !== null
+    if (job.viaMount) return mounted ? 'mount-shell' : null
+    if (!job.windowsOnly && this.deps.fetcher?.ready() && directKind(job.name, job.item.size)) return 'direct'
+    return mounted ? 'windows' : null
+  }
+
+  private freeSlot(): number {
+    return this.slots.findIndex((s) => s === null)
+  }
+
+  private room(job: Job, way: Way, lane: Lane, rate: ThumbRate): boolean {
+    const shell = way === 'windows' || way === 'local-shell' || way === 'mount-shell'
+    if (shell && this.freeSlot() < 0) return false
+    if (lane === 'upload' && this.uploadRunning >= THUMB_UPLOAD_AT_ONCE) return false
+    if (lane === 'background') {
+      if (this.bgRunning >= Math.max(1, Math.floor(rate.atOnce / 2))) return false
+      if (shell && this.bgShell >= Math.max(1, Math.floor(this.slots.length / 2))) return false
+    }
+    if (way === 'direct') {
+      if (this.fetching >= rate.atOnce) return false
+      if (this.bytesHeld > 0 && this.bytesHeld + job.item.size > THUMB_BYTES_IN_FLIGHT) return false
+    }
+    return true
+  }
+
+  /** Takes a token for a Drive read of `lane`: background only from its own half, and never the shared burst's lower half. */
+  private token(lane: Lane, now: number, rate: ThumbRate): boolean {
+    if (lane !== 'background') return this.bucket.take(now)
+    if (this.bgBucket.available(now) < 1 - 1e-9) return false
+    if (!this.bucket.take(now, Math.floor(rate.burst / 2))) return false
+    return this.bgBucket.take(now)
+  }
+
+  private tokenWait(lane: Lane, now: number, rate: ThumbRate): number {
+    if (lane !== 'background') return this.bucket.waitMs(now)
+    return Math.max(this.bgBucket.waitMs(now), this.bucket.waitMs(now, Math.floor(rate.burst / 2)))
+  }
+
+  /** Starts what can start, in the order of the lanes, and sets the timer for what waits for a token or a pause. */
+  private pump(): void {
+    const now = Date.now()
+    const rate = this.rate()
+    this.bucket.set(rate.perSecond, rate.burst, now)
+    this.bgBucket.set(rate.perSecond / 2, bgBurst(rate), now)
+    const paused = this.pausedNow(now)
+    let wakeAt = paused ?? Infinity
+    let poll = false
+    let noTokens = false
+    for (const lane of LANES) {
+      if (lane === 'background' && this.held()) {
+        if (!this.walk('background').next().done) poll = true
+        continue
+      }
+      // What can not start in this lane any more this time: the jobs after one that could not start the same way wait
+      // too (the background list may hold a whole folder; it is not walked to its end for nothing).
+      const blocked = new Set<'direct' | 'shell' | 'local'>()
+      for (const job of this.walk(lane)) {
+        if (job.looking) continue
+        if (lane === 'background') {
+          // Background work looks at the disk first, in the list's order: what is behind one that waits for its look waits too.
+          if (this.deps.disk && !job.diskLooked) {
+            if (this.diskLooks >= DISK_LOOKS_AT_ONCE) break
+            this.lookFirst(job)
+            continue
+          }
+          if (blocked.has('direct') && blocked.has('shell')) break
+        }
+        const way = this.wayOf(job)
+        if (way === null) {
+          this.unqueue(job)
+          this.finish(job, null, 'failed', 0)
+          continue
+        }
+        const drive = way === 'direct' || way === 'windows'
+        const kind = way === 'direct' ? 'direct' : way === 'local-decode' ? 'local' : 'shell'
+        if (blocked.has(kind)) continue
+        if (drive && (paused !== null || noTokens)) {
+          blocked.add(kind)
+          continue
+        }
+        if (!this.room(job, way, lane, rate)) {
+          blocked.add(kind)
+          continue
+        }
+        if (drive && !this.token(lane, now, rate)) {
+          wakeAt = Math.min(wakeAt, now + this.tokenWait(lane, now, rate))
+          if (lane !== 'background') noTokens = true
+          blocked.add('direct')
+          blocked.add('shell')
+          continue
+        }
+        this.start(job, way, lane, now)
+      }
+    }
+    this.arm(Math.min(wakeAt, poll ? now + THUMB_HOLD_POLL_MS : Infinity), now)
+  }
+
+  private arm(at: number, now: number): void {
+    if (!Number.isFinite(at)) return
+    if (this.wake !== null && this.wakeAt <= at) return
+    if (this.wake !== null) clearTimeout(this.wake)
+    this.wakeAt = at
+    this.wake = setTimeout(
+      () => {
+        this.wake = null
+        this.wakeAt = Infinity
+        this.pump()
+      },
+      Math.max(0, at - now)
+    )
+    // A timer must never keep the process alive.
+    ;(this.wake as { unref?: () => void }).unref?.()
+  }
+
+  /** Background work: is the picture already on the disk? Then it is answered from there and the file is not read. */
+  private lookFirst(job: Job): void {
+    const disk = this.deps.disk
+    const ask = job.asks.find((a): a is ViewAsk => a.to === 'background')
+    job.diskLooked = true
+    if (!disk || !ask) return
+    job.looking = true
+    this.diskLooks++
+    void this.fromDisk(disk, job.item, renditionName(ask.px), this.mem).then(() => {
+      this.diskLooks--
+      job.looking = false
+      if (this.waiting.get(job.key) === job) this.answerKnown(job)
+      this.pump()
+    })
+  }
+
+  /** Answers the asks of a waiting job that memory can answer now. */
+  private answerKnown(job: Job): void {
+    const answered = new Set<Ask>()
+    for (const a of job.asks) {
+      if (a.to !== 'view' && a.to !== 'background') continue
+      const k = this.known(a.px, job.item)
+      if (!k || k.url === null) continue
+      answered.add(a)
+      this.tell(job, a, k.url, 'stored')
+    }
+    if (answered.size > 0) this.dropAsks(job, (a) => answered.has(a))
+  }
+
+  private start(job: Job, way: Way, lane: Lane, now: number): void {
+    this.unqueue(job)
+    const r: Running = {
+      job,
+      way,
+      lane,
+      slot: null,
       over: false,
       generation: this.generation,
-      startedAt: Date.now(),
-      timer: setTimeout(() => this.giveUp(slot, job), this.giveUpMs)
+      startedAt: now,
+      timer: null,
+      abort: null,
+      holding: 0,
+      fetchDone: false
     }
-    // A timer must never keep the process alive.
-    ;(job.timer as { unref?: () => void }).unref?.()
-    this.running[slot] = job
-    let made: Promise<string | null>
+    this.running.set(job.key, r)
+    if (lane === 'background') this.bgRunning++
+    if (lane === 'upload') this.uploadRunning++
+    if (way === 'direct') return this.startDirect(r)
+    if (way === 'local-decode') return this.startLocal(r)
+    const path = way === 'local-shell' ? (job.local as string) : this.deps.xPath(job.item.path)
+    if (path === null) {
+      this.endRun(r)
+      return this.finish(job, null, 'failed', 0)
+    }
+    this.startShell(r, this.freeSlot(), path)
+  }
+
+  /** The run is no longer counted as running (its bytes and its request are released on their own). */
+  private endRun(r: Running): void {
+    if (r.timer !== null) clearTimeout(r.timer)
+    r.timer = null
+    if (this.running.get(r.job.key) === r) this.running.delete(r.job.key)
+    if (r.slot !== null && this.slots[r.slot] === r) {
+      this.slots[r.slot] = null
+      if (r.lane === 'background') this.bgShell--
+    }
+    if (r.lane === 'background') this.bgRunning--
+    if (r.lane === 'upload') this.uploadRunning--
+    r.lane = 'view' // counted out once
+  }
+
+  private release(r: Running): void {
+    this.bytesHeld -= r.holding
+    r.holding = 0
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // The direct read
+  // ---------------------------------------------------------------------------------------------------------------
+
+  private startDirect(r: Running): void {
+    const fetcher = this.deps.fetcher as Fetcher
+    const size = r.job.item.size
+    this.fetching++
+    r.holding = size
+    this.bytesHeld += size
+    r.abort = new AbortController()
+    r.timer = setTimeout(() => this.directTimedOut(r), this.directGiveUpMs + Math.ceil(size / (1024 * 1024)) * 1000)
+    ;(r.timer as { unref?: () => void }).unref?.()
+    let read: Promise<FetchResult>
     try {
-      made = this.deps.maker.make(slot, job.xPath, job.px)
+      read = fetcher.get(r.job.item.path, { maxBytes: DIRECT_MAX_BYTES, signal: r.abort.signal })
+    } catch (e) {
+      read = Promise.resolve({ ok: false, refused: false, status: 0, why: String(e) })
+    }
+    read.then(
+      (res) => this.fetched(r, res),
+      (e: unknown) => this.fetched(r, { ok: false, refused: false, status: 0, why: String(e) })
+    )
+  }
+
+  private fetched(r: Running, res: FetchResult): void {
+    this.fetching--
+    r.fetchDone = true
+    if (r.over || !res.ok) {
+      this.release(r)
+      if (!r.over && !res.ok) {
+        if (res.refused) this.refused(r)
+        else this.windowsWay(r)
+      }
+      this.pump()
+      return
+    }
+    this.backoff.ok()
+    if (!servedMatches(r.job.item, res.length, res.lastModified)) {
+      // The file changed since the listing: nothing is made under its old key (the next listing has the new one), and
+      // the old key is not read again (remembered as given up on).
+      this.release(r)
+      r.over = true
+      this.endRun(r)
+      this.rememberGiveUp(r.job)
+      this.finish(r.job, null, 'failed', Date.now() - r.startedAt)
+      this.pump()
+      return
+    }
+    if (!decodable(res.bytes)) {
+      this.release(r)
+      this.windowsWay(r)
+      this.pump()
+      return
+    }
+    this.decode(r, res.bytes)
+  }
+
+  /** Decodes read bytes in the decode window, within THUMB_DECODE_AT_ONCE and THUMB_DECODE_PIXELS. */
+  private decode(r: Running, bytes: Uint8Array): void {
+    const size = imageSize(bytes)
+    const pixels = size ? size.width * size.height : UNKNOWN_PIXELS
+    const go = (): void => {
+      this.decodes++
+      this.decodePixels += pixels
+      const hang = setTimeout(() => {
+        try {
+          this.deps.decoder.reset()
+        } catch {
+          /* replaced by the decoder itself */
+        }
+      }, THUMB_DECODE_HANG_MS)
+      ;(hang as { unref?: () => void }).unref?.()
+      let made: Promise<Picture[] | null>
+      try {
+        made = this.deps.decoder.decode(bytes, mimeOf(r.job.name), r.job.sizes)
+      } catch (e) {
+        made = Promise.reject(e)
+      }
+      const end = (pictures: Picture[] | null): void => {
+        clearTimeout(hang)
+        this.decodes--
+        this.decodePixels -= pixels
+        this.release(r)
+        this.nextDecode()
+        this.decoded(r, pictures)
+      }
+      made.then(
+        (p) => end(Array.isArray(p) && p.length > 0 ? p : null),
+        () => end(null)
+      )
+    }
+    if (this.decodeFits(pixels)) go()
+    else this.decodeQueue.push({ pixels, go })
+  }
+
+  private decodeFits(pixels: number): boolean {
+    return this.decodes === 0 || (this.decodes < THUMB_DECODE_AT_ONCE && this.decodePixels + pixels <= THUMB_DECODE_PIXELS)
+  }
+
+  private nextDecode(): void {
+    while (this.decodeQueue.length > 0 && this.decodeFits(this.decodeQueue[0].pixels)) this.decodeQueue.shift()?.go()
+  }
+
+  private decoded(r: Running, pictures: Picture[] | null): void {
+    if (r.over) return this.pump()
+    if (pictures === null) this.windowsWay(r)
+    else {
+      r.over = true
+      this.endRun(r)
+      this.made(r, pictures)
+    }
+    this.pump()
+  }
+
+  /** A direct read that did not answer in time: it counts as a refusal (Google's refusals make rclone wait and retry). */
+  private directTimedOut(r: Running): void {
+    if (r.over) return
+    // Read but not decoded in time: the decode window is at fault, not Google (it is replaced when the decode hangs).
+    if (r.fetchDone) this.windowsWay(r)
+    else {
+      r.abort?.abort()
+      this.refused(r, true)
+    }
+    this.pump()
+  }
+
+  /** Refused (or timed out): read again later, up to THUMB_MAX_TRIES; three in a row stop all reads for a minute. */
+  private refused(r: Running, timedOut = false): void {
+    r.over = true
+    this.endRun(r)
+    const job = r.job
+    this.backoff.refused(Date.now())
+    this.pausedNow(Date.now())
+    job.tries++
+    if (job.tries < THUMB_MAX_TRIES) return this.requeue(job)
+    if (timedOut) this.rememberGiveUp(job)
+    this.finish(job, null, timedOut ? 'timeout' : 'failed', Date.now() - r.startedAt)
+  }
+
+  /** The direct read or its decode failed (not a refusal): the Windows way, when there is one. */
+  private windowsWay(r: Running): void {
+    r.over = true
+    this.endRun(r)
+    r.job.windowsOnly = true
+    this.requeue(r.job)
+  }
+
+  /** A job tried again: back to the front of its lane, with only the asks still wanted (a newer list or hover drops the rest). */
+  private requeue(job: Job): void {
+    const stale = (a: Ask): boolean => {
+      if (a.to === 'upload') return false
+      if (a.to === 'hover') return this.hover?.ask !== a
+      if (a.folder !== this.folder) return true
+      return a.round !== (a.to === 'view' ? this.viewRound : this.bgRound)
+    }
+    for (const a of job.asks.filter(stale)) if (a.to === 'hover') a.resolve(null)
+    job.asks = job.asks.filter((a) => !stale(a))
+    if (job.asks.length === 0) return
+    // Another job of the same key came meanwhile: the asks go with it.
+    const other = this.running.get(job.key)?.job ?? this.waiting.get(job.key)
+    if (other && other !== job) {
+      other.asks.push(...job.asks)
+      if (this.hover && job.asks.includes(this.hover.ask)) this.hover = { job: other, ask: this.hover.ask }
+      if (this.waiting.get(other.key) === other) this.queue(other, true)
+      return
+    }
+    this.waiting.set(job.key, job)
+    job.queued = false
+    this.queue(job, true)
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // The PC copy (T4 a) and the Windows way
+  // ---------------------------------------------------------------------------------------------------------------
+
+  private startLocal(r: Running): void {
+    const read = this.deps.readLocal as NonNullable<ThumbDeps['readLocal']>
+    r.timer = setTimeout(() => {
+      if (r.over) return
+      r.over = true
+      this.endRun(r)
+      this.finish(r.job, null, 'timeout', Date.now() - r.startedAt)
+      this.pump()
+    }, this.directGiveUpMs)
+    ;(r.timer as { unref?: () => void }).unref?.()
+    let bytes: Promise<Uint8Array | null>
+    try {
+      bytes = read(r.job.local as string, DIRECT_MAX_BYTES)
+    } catch {
+      bytes = Promise.resolve(null)
+    }
+    bytes.then(
+      (b) => {
+        if (r.over) return
+        if (b === null || b.length === 0 || !decodable(b)) {
+          this.windowsWay(r)
+          this.pump()
+          return
+        }
+        this.decode(r, b)
+      },
+      () => {
+        if (r.over) return
+        this.windowsWay(r)
+        this.pump()
+      }
+    )
+  }
+
+  private startShell(r: Running, slot: number, path: string): void {
+    this.slots[slot] = r
+    r.slot = slot
+    if (r.lane === 'background') this.bgShell++
+    r.timer = setTimeout(() => this.shellGaveUp(r), this.giveUpMs)
+    ;(r.timer as { unref?: () => void }).unref?.()
+    let made: Promise<Picture[] | null>
+    try {
+      made = this.deps.shell.make(slot, path, r.job.sizes)
     } catch (e) {
       made = Promise.reject(e)
     }
     made.then(
-      (url) => this.finish(slot, job, url, true),
-      () => this.finish(slot, job, null, false)
+      (p) => this.shellDone(r, p, true),
+      () => this.shellDone(r, null, false)
     )
   }
 
-  private giveUp(slot: number, job: Running): void {
-    if (job.over) return
-    job.over = true
-    this.running[slot] = null
+  private shellGaveUp(r: Running): void {
+    if (r.over) return
+    r.over = true
+    const slot = r.slot
     // Only while X: is this app's mount: a give-up caused by X: going away says nothing about the file.
-    // A large one (a hover preview) is not remembered (v13.1): it was asked for by hand and is often late only because
-    // the small ones of a big folder were being made; the next hover tries again.
-    if (job.size !== 'large' && job.generation === this.generation && this.deps.usable()) {
-      this.gaveUp.delete(job.key)
-      this.gaveUp.add(job.key)
-      while (this.gaveUp.size > THUMB_GIVE_UP_MEMORY) this.gaveUp.delete(this.gaveUp.values().next().value as string)
-    }
+    const remembered = r.way !== 'local-shell' && r.generation === this.generation && this.deps.mounted()
+    this.endRun(r)
+    if (remembered) this.rememberGiveUp(r.job)
     try {
-      this.deps.maker.reset(slot)
+      if (slot !== null) this.deps.shell.reset(slot)
     } catch {
-      // The worker is replaced by the maker itself; nothing more to do here.
+      // The window is replaced by the maker itself; nothing more to do here.
     }
-    this.settleWaiters(job, null)
-    // The rows in view are told it was given up on (the progress counts it as answered).
-    if (job.size !== 'large' && job.folder === this.folder && this.deps.usable()) this.tell(job, null, 'timeout')
+    this.finish(r.job, null, 'timeout', Date.now() - r.startedAt)
     this.pump()
   }
 
-  /** `answered`: Windows answered (a URL or "none"); false when the worker died. */
-  private finish(slot: number, job: Running, url: string | null, answered: boolean): void {
-    if (job.over) return // given up on: a late answer is never used
-    job.over = true
-    clearTimeout(job.timer)
-    this.running[slot] = null
-    const usable = this.deps.usable()
-    if (answered && usable) this.caches[job.size].set(job.key, url)
-    // Only a thumbnail Windows really made goes to the disk: "none" may be a file that was not readable just then.
-    if (answered && usable && url !== null) this.keep(job, url)
-    const onDisplay = job.folder === this.folder
-    if (job.size === 'large') {
-      this.settleWaiters(job, answered && usable && onDisplay ? url : null)
-    } else if (usable && onDisplay) {
-      // A dead worker is told too (outcome 'failed'), so that the progress ends; the screen does not keep it as "none".
-      this.tell(job, answered ? url : null, answered ? (url === null ? 'none' : 'made') : 'failed')
-    }
+  /** `answered`: Windows answered (pictures, or null for "none"); false when its window died. */
+  private shellDone(r: Running, pictures: Picture[] | null, answered: boolean): void {
+    if (r.over) return // given up on: a late answer is never used
+    r.over = true
+    this.endRun(r)
+    // An answer through the drive counts only while it is still this app's mount: else it may be a failure of the drive.
+    const ok = answered && (r.way === 'local-shell' || this.deps.mounted())
+    const ms = Date.now() - r.startedAt
+    if (!ok) this.finish(r.job, null, 'failed', ms)
+    else if (pictures === null || pictures.length === 0) {
+      if (!r.job.asks.every((a) => a.to === 'upload')) remember(this.none, fileKey(r.job.item), THUMB_NONE_MEMORY)
+      this.finish(r.job, null, 'none', ms)
+    } else this.made(r, pictures)
     this.pump()
   }
 
-  private tell(job: Running, url: string | null, outcome: ThumbOutcome): void {
+  // ---------------------------------------------------------------------------------------------------------------
+  // Results
+  // ---------------------------------------------------------------------------------------------------------------
+
+  /** A hover preview is never remembered as given up on (v13.1): it was asked for by hand, the next hover tries again. */
+  private rememberGiveUp(job: Job): void {
+    if (job.asks.some((a) => a.to === 'hover' || a.to === 'upload') || job.largePx !== null) return
+    remember(this.gaveUp, job.key, THUMB_GIVE_UP_MEMORY)
+  }
+
+  /** The pictures of a job: every one goes to the disk, the asked ones to memory and to their askers. */
+  private made(r: Running, pictures: Picture[]): void {
+    const job = r.job
+    const ms = Date.now() - r.startedAt
+    const disk = this.deps.disk
+    if (disk) {
+      for (const px of job.sizes) {
+        const p = pictures.find((x) => x.px === px)
+        if (!p) continue
+        const name = px === job.largePx ? largeName(px) : renditionName(px)
+        try {
+          void Promise.resolve(disk.put(storeKey(job.item, name), p.data)).catch(() => undefined)
+        } catch {
+          // Not kept: it is made again another time. A disk that can not be written never stops a thumbnail.
+        }
+      }
+    }
+    const fk = fileKey(job.item)
+    for (const a of job.asks) {
+      if (a.to === 'upload') {
+        a.resolve(true)
+        continue
+      }
+      const p = pictureFor(pictures, a.px)
+      const url = p ? pictureUrl(p.data) : null
+      if (url === null) {
+        this.tell(job, a, null, 'failed', ms)
+        continue
+      }
+      if (a.to === 'hover' && a.large) this.largeMem.set(`${largeName(a.px)}|${fk}`, url)
+      else this.mem.set(`${renditionName(a.px)}|${fk}`, url)
+      this.tell(job, a, url, 'made', ms)
+    }
+    job.asks = []
+  }
+
+  /** Every ask of a job that ends without pictures. */
+  private finish(job: Job, url: string | null, outcome: ThumbOutcome, ms: number): void {
+    for (const a of job.asks) {
+      if (a.to === 'upload') a.resolve(false)
+      else this.tell(job, a, url, outcome, ms)
+    }
+    job.asks = []
+    if (this.hover?.job === job) this.hover = null
+  }
+
+  /** Tells an asker: a row of the folder on display through onMade, the hover by its promise (null when it left the folder). */
+  private tell(job: Job, a: ViewAsk | HoverAsk, url: string | null, outcome: ThumbOutcome, ms?: number): void {
+    if (a.to === 'hover') {
+      if (this.hover?.ask === a) this.hover = null
+      a.resolve(a.folder === this.folder ? url : null)
+      return
+    }
+    if (a.folder !== this.folder) return
     try {
-      this.deps.onMade({ ...job.item, folder: job.folder, url, css: job.css, outcome, ms: Date.now() - job.startedAt })
+      this.deps.onMade({
+        ...job.item,
+        folder: a.folder,
+        url,
+        css: a.css,
+        outcome,
+        ...(ms === undefined ? {} : { ms }),
+        ...(a.to === 'background' ? { background: true as const } : {})
+      })
     } catch {
       // A failing listener must not stop the queue.
     }
   }
-
-  /** Puts a made thumbnail on the disk. A disk that can not be written never stops the thumbnail from showing. */
-  private keep(job: Running, url: string): void {
-    const disk = this.deps.disk
-    if (!disk) return
-    try {
-      void Promise.resolve(disk.put(diskKey(job.size, job.px, job.item), url)).catch(() => undefined)
-    } catch {
-      // Not kept: it is made again another time.
-    }
-  }
 }
 
-/** Job key: the size class too, so a tile and a preview of the same pixel size never share a running job. */
-function keyOf(size: ThumbSize, px: number, item: ThumbItem): string {
-  return `${size}|${px}|${item.path}|${item.size}|${item.modTime}`
-}
-
-/** What a stored thumbnail is found by: the same five values as the job key. */
-function diskKey(size: ThumbSize, px: number, item: ThumbItem): ThumbStoreKey {
-  return { path: item.path, size: item.size, modTime: item.modTime, kind: size, px }
-}
-
-function baseName(path: string): string {
-  return path.slice(path.lastIndexOf('/') + 1)
+function bgBurst(r: ThumbRate): number {
+  return Math.max(1, Math.ceil(r.perSecond / 2))
 }

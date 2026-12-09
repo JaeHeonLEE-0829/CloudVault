@@ -135,12 +135,16 @@ describe('download streams', () => {
   })
 })
 
-describe('how many thumbnails are made at a time (v13.1 A3)', () => {
-  it('follows the level: 보통 4, 빠르게 6, 최대 8', async () => {
-    const { thumbConcurrency } = await import('../src/main/transfer/perf')
-    expect(thumbConcurrency('normal')).toBe(4)
-    expect(thumbConcurrency('fast')).toBe(6)
-    expect(thumbConcurrency('max')).toBe(8)
-    expect(thumbConcurrency('other' as never)).toBe(4)
+describe('how fast thumbnails read from Drive (v13.2 T1)', () => {
+  it('보통 16 at a time; 빠르게 32, 10 a second, burst 60; 최대 48, 14 a second, burst 80', async () => {
+    const { thumbRate } = await import('../src/main/transfer/perf')
+    expect(thumbRate('normal').atOnce).toBe(16)
+    expect(thumbRate('fast')).toEqual({ atOnce: 32, perSecond: 10, burst: 60 })
+    expect(thumbRate('max')).toEqual({ atOnce: 48, perSecond: 14, burst: 80 })
+    expect(thumbRate('other' as never)).toEqual(thumbRate('normal'))
+  })
+  it('never lets the sustained rate reach the ~16 a second Google allowed over minutes', async () => {
+    const { THUMB_RATE_BY_LEVEL } = await import('../src/main/transfer/perf')
+    for (const r of Object.values(THUMB_RATE_BY_LEVEL)) expect(r.perSecond).toBeLessThanOrEqual(15)
   })
 })

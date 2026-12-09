@@ -2,12 +2,14 @@
 // view are being made; a click unfolds a small log of the last finished ones (window only, never written to app.log).
 import { useEffect, useRef, useState } from 'react'
 import { cx } from '../ui'
-import { logLineText, progressRatio, progressText, progressVisible, type ThumbProgress } from './thumbProgress'
+import { PAUSE_TEXT, logLineText, pauseShown, progressRatio, progressText, progressVisible, type ThumbProgress } from './thumbProgress'
 
-export function ThumbProgressLine({ progress }: { progress: ThumbProgress }) {
+/** `pausedUntil` (v13.2): reads are stopped after Google refused them until then (epoch ms); the line says so. */
+export function ThumbProgressLine({ progress, pausedUntil = null }: { progress: ThumbProgress; pausedUntil?: number | null }) {
   const [open, setOpen] = useState(false)
   const box = useRef<HTMLDivElement>(null)
   const visible = progressVisible(progress)
+  const paused = pauseShown(progress, pausedUntil, Date.now())
   // Gone with the progress: the log closes too.
   useEffect(() => {
     if (!visible) setOpen(false)
@@ -42,6 +44,7 @@ export function ThumbProgressLine({ progress }: { progress: ThumbProgress }) {
         <span className="thumb-progress-bar" aria-hidden="true">
           <span className="thumb-progress-fill" style={{ width: `${Math.round(progressRatio(progress) * 100)}%` }} />
         </span>
+        {paused && <span className="thumb-progress-text">{PAUSE_TEXT}</span>}
       </button>
       {open && (
         <div className="thumb-log" ref={box} role="log" aria-label="썸네일 기록">

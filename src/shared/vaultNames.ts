@@ -9,7 +9,8 @@ export const EXECUTABLE_EXTENSIONS: readonly string[] = [
   'hta', 'cpl', 'lnk', 'url', 'reg', 'jar', 'appref-ms', 'msix', 'msixbundle', 'appx', 'appxbundle', 'appinstaller', 'application',
   'chm', 'msc', 'diagcab'
 ]
-export const IMAGE_EXTENSIONS: readonly string[] = ['jpg', 'jpeg', 'jfif', 'png', 'gif', 'bmp', 'webp', 'tif', 'tiff', 'heic']
+/** avif (v13.2): Chromium decodes it, so its thumbnail is made in the app (thumbRules.ts DIRECT_EXTENSIONS). */
+export const IMAGE_EXTENSIONS: readonly string[] = ['jpg', 'jpeg', 'jfif', 'png', 'gif', 'bmp', 'webp', 'avif', 'tif', 'tiff', 'heic']
 export const VIDEO_EXTENSIONS: readonly string[] = ['mp4', 'm4v', 'mkv', 'avi', 'mov', 'wmv', 'webm']
 
 /** Lower-cased text after the last '.' ('' when there is none or it ends the name): 'a.JPG' → 'jpg', '.exe' → 'exe'. */

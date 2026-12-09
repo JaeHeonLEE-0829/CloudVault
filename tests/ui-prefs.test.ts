@@ -11,6 +11,8 @@ import {
   PREVIEW_PX,
   previewBucket,
   previewCssOf,
+  THUMB_STORE_GB_CHOICES,
+  thumbStoreBytes,
   uiPrefsOf
 } from '../src/shared/uiPrefs'
 
@@ -30,7 +32,8 @@ it('has the documented defaults and pixel tables', () => {
     folderPreviews: true,
     perf: 'fast',
     dateOnly: 'compare',
-    rememberUploadPlace: true
+    rememberUploadPlace: true,
+    thumbStoreGB: 2
   })
   expect(LIST_FONT_PX).toEqual({ small: 13, normal: 14, large: 16 })
   expect(ICON_SIZE_PX).toEqual({ medium: 96, large: 128, xlarge: 192 })
@@ -125,6 +128,14 @@ it('v13 B4: rememberUploadPlace is on unless turned off; only a boolean changes 
   expect(uiPrefsOf({}).rememberUploadPlace).toBe(true)
   expect(mergeUiPrefs(DEFAULT_UI_PREFS, { rememberUploadPlace: false }).rememberUploadPlace).toBe(false)
   expect(mergeUiPrefs({ ...DEFAULT_UI_PREFS, rememberUploadPlace: false }, { rememberUploadPlace: 'yes' }).rememberUploadPlace).toBe(false)
+})
+
+it('v13.2: the thumbnail store takes 2 GB unless set to 1, 2, 4 or 8', () => {
+  expect(uiPrefsOf({}).thumbStoreGB).toBe(2)
+  for (const gb of [1, 2, 4, 8]) expect(mergeUiPrefs(DEFAULT_UI_PREFS, { thumbStoreGB: gb }).thumbStoreGB).toBe(gb)
+  for (const bad of [0, 3, 16, '4', null, -1]) expect(mergeUiPrefs({ ...DEFAULT_UI_PREFS, thumbStoreGB: 4 }, { thumbStoreGB: bad }).thumbStoreGB).toBe(4)
+  expect(thumbStoreBytes(2)).toBe(2 * 1024 ** 3)
+  expect([...THUMB_STORE_GB_CHOICES]).toEqual([1, 2, 4, 8])
 })
 
 it('a settings file of v12.4 (none of the new keys) reads as the defaults, and the old keys are kept', () => {

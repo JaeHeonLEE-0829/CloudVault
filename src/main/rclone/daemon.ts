@@ -79,6 +79,8 @@ export class RcloneDaemon {
   rc!: RcCaller
   rclonePath: string
   url = ''
+  /** The Authorization header of this run's rc credentials. Main-process only: never sent to a window. */
+  private auth = ''
   private child?: ChildProcess
   private stopping = false
   /** The stderr of an rclone that never answered was logged, and none has come up since (see logStderr). */
@@ -90,6 +92,14 @@ export class RcloneDaemon {
 
   get running(): boolean {
     return !!this.child && this.child.exitCode === null
+  }
+
+  /**
+   * Where rclone serves the remotes' files (v13.2, `--rc-serve`: GET `<url>/[remote:]/path`) and the Authorization
+   * header it wants; null while rclone is not running. For the thumbnail reads of the main process only.
+   */
+  serveBase(): { url: string; auth: string } | null {
+    return this.running && this.url !== '' && this.auth !== '' ? { url: this.url, auth: this.auth } : null
   }
 
   async start(): Promise<void> {
@@ -130,7 +140,9 @@ export class RcloneDaemon {
   private async launch(port: number): Promise<boolean> {
     const user = 'cv'
     const pass = randomBytes(24).toString('hex')
-    const args = ['rcd', '--rc-addr', `127.0.0.1:${port}`, '--log-level', 'INFO']
+    // --rc-serve (v13.2): the files of the remotes are served too (GET, behind the same credentials), so that a
+    // thumbnail can be read without the drive letter.
+    const args = ['rcd', '--rc-addr', `127.0.0.1:${port}`, '--rc-serve', '--log-level', 'INFO']
     if (this.opts.configPath) args.push('--config', this.opts.configPath)
     // Every copied file is one log line: 500k files would otherwise grow the log without bound.
     if (this.opts.logFile) {
@@ -187,6 +199,7 @@ export class RcloneDaemon {
     })
     this.url = `http://127.0.0.1:${port}`
     this.rc = createClient({ url: this.url, user, pass })
+    this.auth = 'Basic ' + Buffer.from(`${user}:${pass}`).toString('base64')
     const deadline = Date.now() + 20000
     try {
       for (;;) {

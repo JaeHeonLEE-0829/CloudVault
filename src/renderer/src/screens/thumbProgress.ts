@@ -54,6 +54,11 @@ export const progressVisible = (p: ThumbProgress): boolean => p.pending.size > 0
 export const progressRatio = (p: ThumbProgress): number => (progressTotal(p) === 0 ? 0 : p.done / progressTotal(p))
 export const progressText = (p: ThumbProgress): string => `썸네일 ${p.done} / ${progressTotal(p)}`
 
+/** v13.2: Google refused thumbnail reads three times in a row and none are read for a minute (vault:thumbPause). */
+export const PAUSE_TEXT = 'Google 이 요청을 잠시 막아 1분 뒤 이어 만듭니다.'
+/** Whether the pause sentence shows: reads are stopped (`until` still ahead) while thumbnails are being waited for. */
+export const pauseShown = (p: ThumbProgress, until: number | null, now: number): boolean => progressVisible(p) && until !== null && until > now
+
 export const OUTCOME_TEXT: Record<ThumbOutcome, string> = {
   made: '만듦',
   stored: '저장된 것',

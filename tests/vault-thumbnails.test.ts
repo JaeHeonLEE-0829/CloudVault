@@ -1,71 +1,118 @@
-// The thumbnail scheduler (no Electron): fake maker whose every call can be answered from outside, fake timers.
+// The thumbnail scheduler (no Electron), v13.2: fake direct reads, decode window and Windows windows whose every call
+// can be answered from outside; fake timers (and with them the clock of the token bucket).
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { FetchResult } from '../src/main/vault/thumbFetch'
 import {
-  THUMB_CACHE,
-  THUMB_CONCURRENCY,
+  THUMB_DIRECT_GIVE_UP_MS,
   THUMB_GIVE_UP_MS,
+  THUMB_HOLD_POLL_MS,
+  THUMB_SHELL_SLOTS,
+  THUMB_UPLOAD_AT_ONCE,
   ThumbnailService,
   previewCssOk,
   thumbPx,
   tileCssOk,
   type ThumbDeps,
-  type ThumbDisk,
-  type ThumbMaker
+  type ThumbDisk
 } from '../src/main/vault/thumbnails'
 import type { ThumbStoreKey } from '../src/main/vault/thumbStore'
+import { modSecond } from '../src/main/vault/thumbRules'
+import type { Picture } from '../src/shared/thumbContract'
 import type { ThumbItem, ThumbResult } from '../src/shared/types'
 
-type Call = { slot: number; xPath: string; px: number; resolve: (v: string | null) => void; reject: (e: Error) => void }
+type ShellCall = { slot: number; path: string; sizes: readonly number[]; resolve: (p: Picture[] | null) => void; reject: (e: Error) => void }
+type DecodeCall = { bytes: Uint8Array; type: string; sizes: readonly number[]; resolve: (p: Picture[] | null) => void; reject: (e: Error) => void }
+type FetchCall = { path: string; signal: AbortSignal; resolve: (r: FetchResult) => void }
+
+const FREE = { atOnce: 8, perSecond: 1000, burst: 1000 }
 
 function setup(over: Partial<ThumbDeps> = {}) {
-  const calls: Call[] = []
+  const shells: ShellCall[] = []
+  const decodes: DecodeCall[] = []
+  const fetches: FetchCall[] = []
   const resets: number[] = []
   const made: ThumbResult[] = []
-  const state = { usable: true }
-  const maker: ThumbMaker = {
-    make: (slot, xPath, px) =>
-      new Promise((resolve, reject) => {
-        calls.push({ slot, xPath, px, resolve, reject })
-      }),
-    reset: (slot) => {
-      resets.push(slot)
-    }
-  }
+  const pauses: (number | null)[] = []
+  const reads: string[] = []
+  const state = { mounted: true, ready: true, rate: { ...FREE }, held: false, decoderResets: 0 }
   const svc = new ThumbnailService({
-    maker,
+    shell: {
+      make: (slot, path, sizes) => new Promise((resolve, reject) => void shells.push({ slot, path, sizes, resolve, reject })),
+      reset: (slot) => void resets.push(slot)
+    },
+    decoder: {
+      decode: (bytes, type, sizes) => new Promise((resolve, reject) => void decodes.push({ bytes, type, sizes, resolve, reject })),
+      reset: () => void state.decoderResets++
+    },
+    fetcher: {
+      ready: () => state.ready,
+      get: (path, o) => new Promise((resolve) => void fetches.push({ path, signal: o.signal, resolve }))
+    },
     xPath: (p) => (p.includes(':') ? null : `X:\\${p.replace(/\//g, '\\')}`),
-    usable: () => state.usable,
-    onMade: (r) => made.push(r),
-    // The scheduling rules below are told with two workers (v12.2 B made the app's own number four; see 'four at a time').
-    concurrency: 2,
+    mounted: () => state.mounted,
+    onMade: (r) => void made.push(r),
+    onPause: (u) => void pauses.push(u),
+    rate: () => state.rate,
+    backgroundHeld: () => state.held,
+    readLocal: async (p) => {
+      reads.push(p)
+      return p.endsWith('unreadable.png') ? null : Buffer.from(`local ${p}`)
+    },
+    shellSlots: 2,
     ...over
   })
-  return { svc, calls, resets, made, state }
+  return { svc, shells, decodes, fetches, resets, made, pauses, reads, state }
 }
 
-const keyText = (k: ThumbStoreKey): string => JSON.stringify([k.path, k.size, k.modTime, k.kind, k.px])
-
-/** A service with a disk store: `stored` is what the disk holds, `gets` and `puts` every call made to it. */
+/** A disk store in memory: `stored` by key text, every get and put recorded. */
 function diskSetup(over: Partial<ThumbDeps> = {}) {
   const stored = new Map<string, string>()
   const gets: ThumbStoreKey[] = []
-  const puts: [ThumbStoreKey, string][] = []
+  const puts: ThumbStoreKey[] = []
   const disk: ThumbDisk = {
     get: async (k) => {
       gets.push(k)
       return stored.get(keyText(k)) ?? null
     },
-    put: (k, url) => {
-      puts.push([k, url])
-      stored.set(keyText(k), url)
+    put: (k, data) => {
+      puts.push(k)
+      stored.set(keyText(k), `data:image/webp;base64,${Buffer.from(data).toString('base64')}`)
     }
   }
   return { ...setup({ disk, ...over }), stored, gets, puts }
 }
 
-const item = (path: string, size = 10, modTime = 't1'): ThumbItem => ({ path, size, modTime })
+const keyText = (k: ThumbStoreKey): string => JSON.stringify([k.path, k.size, modSecond(k.modTime), k.rendition])
+const MOD = '2026-12-09T14:58:32.123Z'
+const item = (path: string, size = 10, modTime = MOD): ThumbItem => ({ path, size, modTime })
+
+const webp = (tag: string): Uint8Array => {
+  const b = Buffer.alloc(12 + Buffer.byteLength(tag))
+  b.write('RIFF', 0, 'latin1')
+  b.write('WEBP', 8, 'latin1')
+  b.write(tag, 12)
+  return new Uint8Array(b)
+}
+const pics = (tag: string, sizes: readonly number[]): Picture[] =>
+  sizes.map((px) => ({ px, width: px, height: px, type: 'image/webp', data: webp(`${tag}@${px}`) }))
+const url = (tag: string, px: number): string => `data:image/webp;base64,${Buffer.from(webp(`${tag}@${px}`)).toString('base64')}`
+const ok = (text = 'bytes'): FetchResult => ({ ok: true, bytes: Buffer.from(text), length: null, lastModified: null })
+const refused: FetchResult = { ok: false, refused: true, status: 500, why: 'HTTP 500' }
+const notFound: FetchResult = { ok: false, refused: false, status: 404, why: 'HTTP 404' }
+
 const flush = async (): Promise<void> => {
-  for (let i = 0; i < 5; i++) await Promise.resolve()
+  for (let i = 0; i < 10; i++) await Promise.resolve()
+}
+
+/** Answers read `i` and then its decode with the pictures of `tag`. */
+async function serve(r: ReturnType<typeof setup>, i: number, tag: string): Promise<void> {
+  const before = r.decodes.length
+  r.fetches[i].resolve(ok(tag))
+  await flush()
+  const d = r.decodes[before]
+  if (!d) throw new Error('no decode started')
+  d.resolve(pics(tag, d.sizes))
+  await flush()
 }
 
 beforeEach(() => {
@@ -75,439 +122,19 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-describe('thumbPx', () => {
-  it('is css × clamped scale, rounded', () => {
+describe('sizes', () => {
+  it('thumbPx is css × clamped scale, rounded, at most 1024', () => {
     expect(thumbPx('small', 1.5)).toBe(48)
     expect(thumbPx('large', 2)).toBe(512)
     expect(thumbPx('small', NaN)).toBe(32)
     expect(thumbPx('large', 10)).toBe(1024)
-    expect(thumbPx('small', 0.2)).toBe(32)
-    expect(thumbPx('tile', 1, 128)).toBe(128)
     expect(thumbPx('tile', 2, 128)).toBe(256)
-    expect(thumbPx('large', 1, 384)).toBe(384)
   })
-  it('has the specified constants', () => {
-    expect(THUMB_CONCURRENCY).toBe(4)
+
+  it('has the specified constants: four Windows windows (v13.1 6 / 8 by level is gone), 15 s, two uploads at a time', () => {
+    expect(THUMB_SHELL_SLOTS).toBe(4)
     expect(THUMB_GIVE_UP_MS).toBe(15_000)
-    expect(THUMB_CACHE).toEqual({ small: 4000, large: 100, tile: 600 })
-  })
-})
-
-describe('ThumbnailService', () => {
-  it('answers what is not a picture or video, or whose X: path is null, with null at once and never makes it', async () => {
-    const { svc, calls } = setup()
-    const r = svc.want('f', 1, [item('f/a.txt'), item('f/b:c.jpg'), item('f/c.exe')])
-    expect(r.map((x) => [x.path, x.url, x.folder])).toEqual([
-      ['f/a.txt', null, 'f'],
-      ['f/b:c.jpg', null, 'f'],
-      ['f/c.exe', null, 'f']
-    ])
-    await expect(svc.large('f', 1, item('f/a.txt'))).resolves.toBeNull()
-    await expect(svc.large('f', 1, item('f/b:c.jpg'))).resolves.toBeNull()
-    await flush()
-    expect(calls).toHaveLength(0)
-  })
-
-  it('makes at most two at a time, in the order asked', async () => {
-    const { svc, calls } = setup()
-    svc.want('f', 1, [1, 2, 3, 4, 5].map((n) => item(`f/${n}.jpg`)))
-    expect(calls.map((c) => c.xPath)).toEqual(['X:\\f\\1.jpg', 'X:\\f\\2.jpg'])
-    expect(calls.map((c) => c.slot)).toEqual([0, 1])
-    calls[1].resolve('data:2')
-    await flush()
-    expect(calls).toHaveLength(3)
-    expect(calls[2].xPath).toBe('X:\\f\\3.jpg')
-    expect(calls[2].slot).toBe(1)
-    calls[0].resolve('data:1')
-    await flush()
-    expect(calls).toHaveLength(4)
-    expect(calls[3].slot).toBe(0)
-    expect(calls.length - 2).toBeLessThanOrEqual(2)
-  })
-
-  it('a hover request is made before the waiting small ones, at 256 × scale', async () => {
-    const { svc, calls } = setup()
-    svc.want('f', 2, [1, 2, 3, 4].map((n) => item(`f/${n}.jpg`)))
-    const big = svc.large('f', 2, item('f/9.mp4'))
-    calls[0].resolve('data:1')
-    await flush()
-    expect(calls[2].xPath).toBe('X:\\f\\9.mp4')
-    expect(calls[2].px).toBe(512)
-    expect(calls[0].px).toBe(64)
-    calls[2].resolve('data:big')
-    await expect(big).resolves.toBe('data:big')
-  })
-
-  it('a newer hover request answers the waiting older one with null', async () => {
-    const { svc, calls } = setup()
-    svc.want('f', 1, [item('f/1.jpg'), item('f/2.jpg')])
-    const a = svc.large('f', 1, item('f/a.jpg'))
-    const b = svc.large('f', 1, item('f/b.jpg'))
-    await expect(a).resolves.toBeNull()
-    calls[0].resolve('x')
-    await flush()
-    expect(calls[2].xPath).toBe('X:\\f\\b.jpg')
-    calls[2].resolve('data:b')
-    await expect(b).resolves.toBe('data:b')
-  })
-
-  it('want() keeps only what it names: a waiting item not named again is never made', async () => {
-    const { svc, calls } = setup()
-    svc.want('f', 1, [1, 2, 3, 4].map((n) => item(`f/${n}.jpg`)))
-    svc.want('f', 1, [item('f/4.jpg'), item('f/5.jpg')])
-    calls[0].resolve('a')
-    calls[1].resolve('b')
-    await flush()
-    expect(calls.slice(2).map((c) => c.xPath)).toEqual(['X:\\f\\4.jpg', 'X:\\f\\5.jpg'])
-  })
-
-  it('does not queue a key that is already running', async () => {
-    const { svc, calls } = setup()
-    svc.want('f', 1, [item('f/1.jpg')])
-    svc.want('f', 1, [item('f/1.jpg')])
-    await flush()
-    expect(calls).toHaveLength(1)
-  })
-
-  it("a want for another folder drops the old folder's waiting requests (the hover one gets null); what was running is remembered but not sent", async () => {
-    const { svc, calls, made } = setup()
-    svc.want('f', 1, [1, 2, 3].map((n) => item(`f/${n}.jpg`)))
-    const hover = svc.large('f', 1, item('f/h.jpg'))
-    svc.want('g', 1, [])
-    await expect(hover).resolves.toBeNull()
-    calls[0].resolve('data:1')
-    calls[1].resolve('data:2')
-    await flush()
-    expect(calls).toHaveLength(2)
-    expect(made).toEqual([])
-    // remembered: answered at once when asked again
-    const r = svc.want('f', 1, [item('f/1.jpg')])
-    expect(r[0].url).toBe('data:1')
-  })
-
-  it('a large request for another folder also drops waiting work', async () => {
-    const { svc, calls } = setup()
-    svc.want('f', 1, [1, 2, 3].map((n) => item(`f/${n}.jpg`)))
-    void svc.large('g', 1, item('g/x.jpg'))
-    calls[0].resolve('a')
-    await flush()
-    expect(calls[2].xPath).toBe('X:\\g\\x.jpg')
-    expect(calls).toHaveLength(3)
-  })
-
-  it('onMade is sent for a small one of the folder on display only', async () => {
-    const { svc, calls, made } = setup()
-    svc.want('f', 1, [item('f/1.jpg'), item('f/2.jpg')])
-    svc.large('f', 1, item('f/3.jpg'))
-    calls[0].resolve('data:1')
-    await flush()
-    expect(made).toMatchObject([{ path: 'f/1.jpg', size: 10, modTime: 't1', folder: 'f', url: 'data:1', css: 32 }])
-    calls[1].resolve('data:2')
-    await flush()
-    expect(made).toHaveLength(2)
-    calls[2].resolve('data:3')
-    await flush()
-    expect(made).toHaveLength(2)
-  })
-
-  it('gives up after 15 s: null, the slot reset, the next started; the late answer is ignored', async () => {
-    const { svc, calls, resets, made } = setup()
-    svc.want('f', 1, [item('f/1.jpg'), item('f/2.jpg'), item('f/3.jpg')])
-    const hover = svc.large('f', 1, item('f/h.jpg'))
-    expect(calls).toHaveLength(2)
-    await vi.advanceTimersByTimeAsync(14_999)
-    expect(resets).toEqual([])
-    await vi.advanceTimersByTimeAsync(1)
-    expect(resets.sort()).toEqual([0, 1])
-    // both slots restarted: hover first, then the third small
-    expect(calls).toHaveLength(4)
-    expect(calls[2].xPath).toBe('X:\\f\\h.jpg')
-    calls[0].resolve('late')
-    await flush()
-    // Given up on: told once as 'timeout' (the progress counts it), and the late answer adds nothing.
-    expect(made.map((m) => m.outcome)).toEqual(['timeout', 'timeout'])
-    // 1.jpg was given up on: remembered, answered "none" without making it again
-    expect(svc.want('f', 1, [item('f/1.jpg')])).toMatchObject([{ path: 'f/1.jpg', size: 10, modTime: 't1', folder: 'f', url: null, css: 32 }])
-    expect(calls).toHaveLength(4)
-    calls[2].resolve('data:h')
-    await expect(hover).resolves.toBe('data:h')
-  })
-
-  it('a given-up hover request answers null', async () => {
-    const { svc, calls } = setup()
-    const p = svc.large('f', 1, item('f/h.jpg'))
-    await vi.advanceTimersByTimeAsync(15_000)
-    await expect(p).resolves.toBeNull()
-    calls[0].resolve('late')
-    await flush()
-    // the hover job (large key) was given up on; a small one of the same file is another key and is made
-    expect(svc.want('f', 1, [item('f/h.jpg')])).toEqual([])
-    // v13.1: a given-up hover is not remembered; the next hover makes it again
-    const again = svc.large('f', 1, item('f/h.jpg'))
-    await flush()
-    expect(calls).toHaveLength(3)
-    calls[2].resolve('second')
-    await expect(again).resolves.toBe('second')
-  })
-
-  it('uses giveUpMs when given', async () => {
-    const { svc, resets } = setup({ giveUpMs: 100 })
-    void svc.large('f', 1, item('f/h.jpg'))
-    await vi.advanceTimersByTimeAsync(100)
-    expect(resets).toEqual([0])
-  })
-
-  it('answers from memory when path, size and modTime match; another modTime or scale makes it again', async () => {
-    const { svc, calls } = setup()
-    svc.want('f', 1, [item('f/1.jpg')])
-    calls[0].resolve('data:1')
-    await flush()
-    expect(svc.want('f', 1, [item('f/1.jpg')])[0].url).toBe('data:1')
-    expect(calls).toHaveLength(1)
-    expect(svc.want('f', 1, [item('f/1.jpg', 10, 't2')])).toEqual([])
-    expect(svc.want('f', 1, [item('f/1.jpg', 11, 't1')])).toEqual([])
-    expect(calls).toHaveLength(3)
-    calls[1].resolve('t2')
-    calls[2].resolve('s11')
-    await flush()
-    svc.want('f', 2, [item('f/1.jpg')])
-    expect(calls).toHaveLength(4)
-    expect(calls[3].px).toBe(64)
-    calls[3].resolve('d64')
-    await flush()
-    // a large one answers from memory at once
-    const big = svc.large('f', 1, item('f/1.jpg'))
-    expect(calls).toHaveLength(5)
-    calls[4].resolve('data:L')
-    await expect(big).resolves.toBe('data:L')
-    await expect(svc.large('f', 1, item('f/1.jpg'))).resolves.toBe('data:L')
-    expect(calls).toHaveLength(5)
-  })
-
-  it('remembers Windows\' "none" but not a dead worker or an answer that came while X: was away', async () => {
-    const { svc, calls, state } = setup({ giveUpMs: 100 })
-    svc.want('f', 1, [item('f/none.mp4'), item('f/dead.jpg')])
-    calls[0].resolve(null)
-    calls[1].reject(new Error('worker died'))
-    await flush()
-    expect(svc.want('f', 1, [item('f/none.mp4')])).toMatchObject([
-      { path: 'f/none.mp4', size: 10, modTime: 't1', folder: 'f', url: null, css: 32 }
-    ])
-    expect(svc.want('f', 1, [item('f/dead.jpg')])).toEqual([])
-    expect(calls).toHaveLength(3)
-    // the dead worker's answer was not remembered (made again above); the give-up of that new job is (task 2)
-    await vi.advanceTimersByTimeAsync(100)
-    expect(svc.want('f', 1, [item('f/dead.jpg')])).toMatchObject([{ path: 'f/dead.jpg', size: 10, modTime: 't1', folder: 'f', url: null, css: 32 }])
-    expect(calls).toHaveLength(3)
-    // an answer that comes while X: is away
-    svc.want('f', 1, [item('f/away.jpg')])
-    const c = calls[calls.length - 1]
-    state.usable = false
-    c.resolve('data:away')
-    await flush()
-    state.usable = true
-    expect(svc.want('f', 1, [item('f/away.jpg')])).toEqual([])
-  })
-
-  it('nothing is made while X: is not usable; when it goes away what waits is dropped', async () => {
-    const { svc, calls, state } = setup()
-    state.usable = false
-    expect(svc.want('f', 1, [item('f/1.jpg')])).toEqual([])
-    await expect(svc.large('f', 1, item('f/2.jpg'))).resolves.toBeNull()
-    expect(calls).toHaveLength(0)
-    state.usable = true
-    svc.want('f', 1, [1, 2, 3, 4].map((n) => item(`f/${n}.jpg`)))
-    const hover = svc.large('f', 1, item('f/h.jpg'))
-    expect(calls).toHaveLength(2)
-    state.usable = false
-    calls[0].resolve('a')
-    await flush()
-    await expect(hover).resolves.toBeNull()
-    state.usable = true
-    calls[1].resolve('b')
-    await flush()
-    expect(calls).toHaveLength(2)
-  })
-
-  describe('remembering give-ups', () => {
-    const none = (path: string, size = 10, modTime = 't1'): ThumbResult => ({ path, size, modTime, folder: 'f', url: null, css: 32 })
-
-    it('does not make a given-up item again; another size or modTime, or a new scale, is made', async () => {
-      const { svc, calls } = setup({ giveUpMs: 100 })
-      svc.want('f', 1, [item('f/slow.jpg')])
-      await vi.advanceTimersByTimeAsync(100)
-      expect(calls).toHaveLength(1)
-      expect(svc.want('f', 1, [item('f/slow.jpg')])).toMatchObject([none('f/slow.jpg')])
-      expect(calls).toHaveLength(1)
-      expect(svc.want('f', 1, [item('f/slow.jpg', 11, 't1')])).toEqual([])
-      expect(svc.want('f', 1, [item('f/slow.jpg', 10, 't2')])).toEqual([])
-      expect(svc.want('f', 2, [item('f/slow.jpg')])).toEqual([])
-      // the first give-up call + two slots busy with the size and modTime changes; the new scale waits for a slot
-      expect(calls).toHaveLength(3)
-      expect(calls[1].px).toBe(32)
-      calls[1].resolve('a')
-      await flush()
-      expect(calls).toHaveLength(4)
-      expect(calls[3].px).toBe(64)
-    })
-
-    it('a given-up hover preview is tried again at the next hover (v13.1: only the small ones are remembered)', async () => {
-      const { svc, calls } = setup({ giveUpMs: 100 })
-      const p = svc.large('f', 1, item('f/h.jpg'))
-      await vi.advanceTimersByTimeAsync(100)
-      await expect(p).resolves.toBeNull()
-      void svc.large('f', 1, item('f/h.jpg'))
-      await flush()
-      expect(calls).toHaveLength(2)
-    })
-
-    it('remembers at most 2,000: the oldest drops out on the 2,001st', async () => {
-      const { svc, calls } = setup({ giveUpMs: 10 })
-      const all = Array.from({ length: 2001 }, (_, i) => item(`f/${i}.jpg`))
-      svc.want('f', 1, all)
-      await vi.advanceTimersByTimeAsync(10 * 1100)
-      expect(calls).toHaveLength(2001)
-      expect(svc.want('f', 1, [item('f/2000.jpg')])).toMatchObject([none('f/2000.jpg')])
-      expect(svc.want('f', 1, [item('f/1.jpg')])).toMatchObject([none('f/1.jpg')])
-      expect(calls).toHaveLength(2001)
-      expect(svc.want('f', 1, [item('f/0.jpg')])).toEqual([]) // the oldest was forgotten: made again
-      expect(calls).toHaveLength(2002)
-    })
-
-    it('dropAll (X: disconnected) forgets them', async () => {
-      const { svc, calls } = setup({ giveUpMs: 100 })
-      svc.want('f', 1, [item('f/slow.jpg')])
-      await vi.advanceTimersByTimeAsync(100)
-      svc.dropAll()
-      expect(svc.want('f', 1, [item('f/slow.jpg')])).toEqual([])
-      expect(calls).toHaveLength(2)
-    })
-
-    it('a job that started before an X: blip and gives up after X: is back is not remembered', async () => {
-      const { svc, calls } = setup({ giveUpMs: 100 })
-      svc.want('f', 1, [item('f/blip.jpg')])
-      expect(calls).toHaveLength(1)
-      await vi.advanceTimersByTimeAsync(50)
-      svc.dropAll() // the unmount; X: is usable again by the time the job gives up
-      await vi.advanceTimersByTimeAsync(50)
-      expect(svc.want('f', 1, [item('f/blip.jpg')])).toEqual([])
-      expect(calls).toHaveLength(2)
-    })
-
-    it('a give-up while X: is not usable is not remembered', async () => {
-      const { svc, calls, state } = setup({ giveUpMs: 100 })
-      svc.want('f', 1, [item('f/away.jpg')])
-      state.usable = false
-      await vi.advanceTimersByTimeAsync(100)
-      state.usable = true
-      expect(svc.want('f', 1, [item('f/away.jpg')])).toEqual([])
-      expect(calls).toHaveLength(2)
-    })
-
-    it('a dead worker is not remembered', async () => {
-      const { svc, calls } = setup()
-      svc.want('f', 1, [item('f/d.jpg')])
-      calls[0].reject(new Error('died'))
-      await flush()
-      expect(svc.want('f', 1, [item('f/d.jpg')])).toEqual([])
-      expect(calls).toHaveLength(2)
-    })
-  })
-
-  it('memory keeps the most recently used', async () => {
-    const { svc, calls } = setup({ cache: { small: 2, large: 1 } })
-    for (const n of [1, 2]) {
-      svc.want('f', 1, [item(`f/${n}.jpg`)])
-      calls[calls.length - 1].resolve(`d${n}`)
-      await flush()
-    }
-    expect(svc.want('f', 1, [item('f/1.jpg')])[0].url).toBe('d1') // 1 is now the newest
-    svc.want('f', 1, [item('f/3.jpg')])
-    calls[calls.length - 1].resolve('d3')
-    await flush()
-    expect(svc.want('f', 1, [item('f/1.jpg')])[0].url).toBe('d1')
-    expect(svc.want('f', 1, [item('f/2.jpg')])).toEqual([]) // evicted
-    // large has its own capacity
-    const a = svc.large('f', 1, item('f/a.jpg'))
-    calls[calls.length - 1].resolve('A')
-    await a
-    const b = svc.large('f', 1, item('f/b.jpg'))
-    calls[calls.length - 1].resolve('B')
-    await b
-    const n = calls.length
-    await expect(svc.large('f', 1, item('f/b.jpg'))).resolves.toBe('B')
-    void svc.large('f', 1, item('f/a.jpg'))
-    expect(calls).toHaveLength(n + 1)
-  })
-
-  it('dropAll answers the waiting hover with null and starts nothing new', async () => {
-    const { svc, calls } = setup()
-    svc.want('f', 1, [1, 2, 3].map((n) => item(`f/${n}.jpg`)))
-    const hover = svc.large('f', 1, item('f/h.jpg'))
-    svc.dropAll()
-    await expect(hover).resolves.toBeNull()
-    calls[0].resolve('a')
-    calls[1].resolve('b')
-    await flush()
-    expect(calls).toHaveLength(2)
-  })
-})
-
-describe('tile and preview sizes', () => {
-  it('makes tile thumbnails at the tile size times the scale', () => {
-    const { svc, calls } = setup()
-    svc.want('f', 1, [item('f/a.jpg')], 128)
-    expect(calls[0].px).toBe(128)
-    svc.want('f', 2, [item('f/b.jpg')], 128)
-    expect(calls[1].px).toBe(256)
-  })
-
-  it('keeps tiles in their own memory (600), apart from the small ones', async () => {
-    const { svc, calls } = setup({ cache: { small: 4, large: 1, tile: 2 } })
-    for (const n of [1, 2, 3]) {
-      svc.want('f', 1, [item(`f/${n}.jpg`)], 96)
-      calls[calls.length - 1].resolve(`t${n}`)
-      await flush()
-    }
-    expect(svc.want('f', 1, [item('f/3.jpg')], 96)[0].url).toBe('t3')
-    expect(svc.want('f', 1, [item('f/1.jpg')], 96)).toEqual([]) // the oldest tile fell out
-    // a tile is not an answer for the list's 32 px thumbnail, nor the other way round
-    expect(svc.want('f', 1, [item('f/3.jpg')])).toEqual([])
-    calls[calls.length - 1].resolve('s3')
-    await flush()
-    expect(svc.want('f', 1, [item('f/3.jpg')])[0].url).toBe('s3')
-    expect(svc.want('f', 1, [item('f/3.jpg')], 96)[0].url).toBe('t3')
-  })
-
-  it('a tile and a preview of the same pixel size never share a job or a cached answer', async () => {
-    const { svc, calls } = setup()
-    svc.want('f', 1, [item('f/a.jpg')], 192)
-    const big = svc.large('f', 1, item('f/a.jpg'), 192)
-    await flush()
-    // two jobs: the tile one running is not the preview's answer
-    expect(calls).toHaveLength(2)
-    calls[0].resolve('tile-url')
-    calls[1].resolve('large-url')
-    await expect(big).resolves.toBe('large-url')
-    expect(svc.want('f', 1, [item('f/a.jpg')], 192)[0].url).toBe('tile-url')
-  })
-
-  it('says which css size each result was made for (made later, from memory, or "none")', async () => {
-    const { svc, calls, made } = setup()
-    svc.want('f', 2, [item('f/1.jpg')], 96)
-    calls[0].resolve('t')
-    await flush()
-    expect(made.map((r) => r.css)).toEqual([96])
-    expect(svc.want('f', 2, [item('f/1.jpg'), item('f/n.txt')], 96).map((r) => r.css)).toEqual([96, 96])
-    expect(svc.want('f', 2, [item('f/n.txt')]).map((r) => r.css)).toEqual([32])
-  })
-
-  it('makes a 384 preview at 384 px (256 by default)', () => {
-    const { svc, calls } = setup()
-    void svc.large('f', 1, item('f/a.jpg'), 384)
-    expect(calls[0].px).toBe(384)
-    void svc.large('f', 1, item('f/b.jpg'))
-    expect(calls[1].px).toBe(256)
+    expect(THUMB_UPLOAD_AT_ONCE).toBe(2)
   })
 
   it('accepts only the allowed tile and preview sizes', () => {
@@ -518,257 +145,638 @@ describe('tile and preview sizes', () => {
   })
 })
 
-describe('v12.2 B: four at a time', () => {
-  it('the app makes four thumbnails at a time, one on each worker', async () => {
-    const { svc, calls } = setup({ concurrency: undefined })
-    svc.want('f', 1, [1, 2, 3, 4, 5, 6].map((n) => item(`f/${n}.jpg`)))
-    expect(calls.map((c) => c.xPath)).toEqual(['X:\\f\\1.jpg', 'X:\\f\\2.jpg', 'X:\\f\\3.jpg', 'X:\\f\\4.jpg'])
-    expect(calls.map((c) => c.slot)).toEqual([0, 1, 2, 3])
-    calls[2].resolve('data:3')
+describe('T1: the direct read and the Windows way', () => {
+  it('reads a picture directly, decodes it into 64 / 256 / 512 and tells the 64 for a list row', async () => {
+    const r = setup()
+    expect(r.svc.want('f', 1, [item('f/a.jpg')])).toEqual([])
+    expect(r.fetches.map((f) => f.path)).toEqual(['f/a.jpg'])
+    expect(r.shells).toEqual([])
+    r.fetches[0].resolve(ok('A'))
     await flush()
-    expect(calls).toHaveLength(5)
-    expect([calls[4].xPath, calls[4].slot]).toEqual(['X:\\f\\5.jpg', 2])
+    expect(r.decodes).toHaveLength(1)
+    expect(r.decodes[0].type).toBe('image/jpeg')
+    expect(r.decodes[0].sizes).toEqual([64, 256, 512])
+    expect(Buffer.from(r.decodes[0].bytes).toString()).toBe('A')
+    r.decodes[0].resolve(pics('A', [64, 256, 512]))
+    await flush()
+    expect(r.made).toMatchObject([{ path: 'f/a.jpg', folder: 'f', url: url('A', 64), css: 32, outcome: 'made' }])
+  })
+
+  it('videos, heic, tif and pictures over 48 MB go the Windows way, at 64 / 256 / 512 too', () => {
+    const r = setup({ shellSlots: 4 })
+    r.svc.want('f', 1, [item('f/v.mp4'), item('f/h.heic'), item('f/t.tif'), item('f/big.png', 49 * 1024 * 1024)])
+    expect(r.fetches).toEqual([])
+    expect(r.shells.map((s) => [s.path, s.sizes])).toEqual([
+      ['X:\\f\\v.mp4', [64, 256, 512]],
+      ['X:\\f\\h.heic', [64, 256, 512]],
+      ['X:\\f\\t.tif', [64, 256, 512]],
+      ['X:\\f\\big.png', [64, 256, 512]]
+    ])
+  })
+
+  it('a direct read that fails for another reason than a refusal, or bytes that do not decode, go the Windows way', async () => {
+    const r = setup()
+    r.svc.want('f', 1, [item('f/gone.png'), item('f/odd.png'), item('f/dead.png')])
+    r.fetches[0].resolve(notFound)
+    r.fetches[1].resolve(ok())
+    r.fetches[2].resolve(ok())
+    await flush()
+    // odd.png's bytes do not decode; dead.png's decode window died.
+    r.decodes[0].resolve(null)
+    r.decodes[1].reject(new Error('decode window died'))
+    await flush()
+    // Two Windows windows: the third waits for one.
+    expect(r.shells.map((s) => s.path)).toEqual(['X:\\f\\gone.png', 'X:\\f\\odd.png'])
+    r.shells[0].resolve(pics('W', [64, 256, 512]))
+    r.shells[1].resolve(pics('W2', [64, 256, 512]))
+    await flush()
+    expect(r.shells.map((s) => s.path)).toContain('X:\\f\\dead.png')
+    expect(r.made.map((m) => m.outcome)).toEqual(['made', 'made'])
+    expect(r.pauses).toEqual([])
+  })
+
+  it('without rclone running the Windows way is taken; without X: as well, the direct read still works', async () => {
+    const r = setup()
+    r.state.ready = false
+    r.svc.want('f', 1, [item('f/a.jpg')])
+    expect(r.shells.map((s) => s.path)).toEqual(['X:\\f\\a.jpg'])
+    const s = setup()
+    s.state.mounted = false
+    // A video can only go the Windows way: not asked while X: is away; a picture is read directly.
+    expect(s.svc.want('f', 1, [item('f/a.jpg'), item('f/v.mp4')])).toEqual([])
+    expect(s.fetches.map((f) => f.path)).toEqual(['f/a.jpg'])
+    expect(s.shells).toEqual([])
+  })
+
+  it('answers what is not a picture or video, or a Windows-only file without a name on X:, with none at once', async () => {
+    const r = setup()
+    const res = r.svc.want('f', 1, [item('f/a.txt'), item('f/b:c.mp4'), item('f/c.exe')])
+    expect(res.map((x) => [x.path, x.url, x.outcome])).toEqual([
+      ['f/a.txt', null, 'none'],
+      ['f/b:c.mp4', null, 'none'],
+      ['f/c.exe', null, 'none']
+    ])
+    // A picture without a name on X: is still read directly.
+    r.svc.want('f', 1, [item('f/b:c.jpg')])
+    expect(r.fetches.map((f) => f.path)).toEqual(['f/b:c.jpg'])
+    await expect(r.svc.large('f', 1, item('f/a.txt'))).resolves.toBeNull()
+  })
+
+  it('a file that changed since the listing (another length or time) is not made under its old key, nor read again', async () => {
+    const r = diskSetup()
+    await r.svc.wantStored('f', 1, [item('f/a.jpg', 10)])
+    r.fetches[0].resolve({ ok: true, bytes: Buffer.from('x'.repeat(12)), length: 12, lastModified: null })
+    await flush()
+    expect(r.decodes).toEqual([])
+    expect(r.puts).toEqual([])
+    expect(r.made.map((m) => m.outcome)).toEqual(['failed'])
+    expect(r.svc.want('f', 1, [item('f/a.jpg', 10)])).toMatchObject([{ outcome: 'timeout', url: null }])
+    expect(r.fetches).toHaveLength(1)
+  })
+
+  it('Windows has none: remembered as "none"; a dead Windows window: failed, not remembered', async () => {
+    const r = setup()
+    r.svc.want('f', 1, [item('f/none.mp4'), item('f/dead.mp4')])
+    r.shells[0].resolve(null)
+    r.shells[1].reject(new Error('worker died'))
+    await flush()
+    expect(r.made.map((m) => [m.path, m.outcome])).toEqual([
+      ['f/none.mp4', 'none'],
+      ['f/dead.mp4', 'failed']
+    ])
+    expect(r.svc.want('f', 1, [item('f/none.mp4')])).toMatchObject([{ url: null, outcome: 'none' }])
+    expect(r.svc.want('f', 1, [item('f/dead.mp4')])).toEqual([])
+    expect(r.shells).toHaveLength(3)
+  })
+
+  it('a Windows thumbnail is given up on after 15 s: the window reset, told as timeout, remembered; a late answer is ignored', async () => {
+    const r = setup()
+    r.svc.want('f', 1, [item('f/a.mp4'), item('f/b.mp4'), item('f/c.mp4')])
+    expect(r.shells).toHaveLength(2)
+    await vi.advanceTimersByTimeAsync(14_999)
+    expect(r.resets).toEqual([])
+    await vi.advanceTimersByTimeAsync(1)
+    expect(r.resets.sort()).toEqual([0, 1])
+    expect(r.shells).toHaveLength(3)
+    r.shells[0].resolve(pics('late', [64]))
+    await flush()
+    expect(r.made.map((m) => m.outcome)).toEqual(['timeout', 'timeout'])
+    expect(r.svc.want('f', 1, [item('f/a.mp4')])).toMatchObject([{ url: null, outcome: 'timeout' }])
+  })
+
+  it('a Windows answer that came while X: was away is not used; dropAll forgets the give-ups', async () => {
+    const r = setup({ giveUpMs: 100 })
+    r.svc.want('f', 1, [item('f/away.mp4'), item('f/slow.mp4')])
+    r.state.mounted = false
+    r.shells[0].resolve(pics('A', [64, 256, 512]))
+    await flush()
+    expect(r.made.map((m) => m.outcome)).toEqual(['failed'])
+    r.state.mounted = true
+    await vi.advanceTimersByTimeAsync(100)
+    r.svc.dropAll()
+    expect(r.svc.want('f', 1, [item('f/slow.mp4')])).toEqual([])
   })
 })
 
-describe('v12.2 B: the thumbnails kept on disk', () => {
-  const tileKey = (path: string): ThumbStoreKey => ({ path, size: 10, modTime: 't1', kind: 'tile', px: 128 })
-
-  it('a thumbnail on the disk is answered at once and Windows is not asked: X: is not read', async () => {
-    const { svc, calls, stored, made } = diskSetup()
-    stored.set(keyText(tileKey('f/a.jpg')), 'data:disk-a')
-    const answered = await svc.wantStored('f', 1, [item('f/a.jpg'), item('f/b.jpg')], 128)
-    expect(answered).toMatchObject([{ path: 'f/a.jpg', size: 10, modTime: 't1', folder: 'f', url: 'data:disk-a', css: 128 }])
-    // Only the one the disk does not hold is made.
-    expect(calls.map((c) => c.xPath)).toEqual(['X:\\f\\b.jpg'])
-    expect(made).toEqual([])
+describe('T2: one read, every size', () => {
+  it('every picture goes to the disk under its rendition; switching to tiles or a preview up to 512 reads nothing again', async () => {
+    const r = diskSetup()
+    await r.svc.wantStored('f', 1, [item('f/a.jpg')])
+    await serve(r, 0, 'A')
+    expect(r.puts.map((k) => k.rendition)).toEqual(['r64', 'r256', 'r512'])
+    expect(r.puts[0]).toEqual({ path: 'f/a.jpg', size: 10, modTime: MOD, rendition: 'r64' })
+    // Tiles of every size, on scale 1 and 2.
+    for (const [scale, tile, px] of [
+      [1, 96, 256],
+      [1, 128, 256],
+      [1, 192, 256],
+      [2, 128, 256],
+      [2, 192, 512]
+    ] as const) {
+      expect(await r.svc.wantStored('f', scale, [item('f/a.jpg')], tile)).toMatchObject([{ url: url('A', px), css: tile, outcome: 'stored' }])
+    }
+    // Hover previews of 256, 384 and 512.
+    await expect(r.svc.large('f', 1, item('f/a.jpg'), 256)).resolves.toBe(url('A', 256))
+    await expect(r.svc.large('f', 1, item('f/a.jpg'), 384)).resolves.toBe(url('A', 512))
+    await expect(r.svc.large('f', 2, item('f/a.jpg'), 512)).resolves.toBe(url('A', 512))
+    expect(r.fetches).toHaveLength(1)
+    expect(r.shells).toEqual([])
   })
 
-  it('the disk is asked before Windows, and memory before the disk', async () => {
-    const { svc, calls, stored, gets } = diskSetup()
-    stored.set(keyText(tileKey('f/a.jpg')), 'data:disk-a')
-    await svc.wantStored('f', 1, [item('f/a.jpg')], 128)
-    expect(gets).toEqual([tileKey('f/a.jpg')])
-    // Now in memory: the disk is not read again for it.
-    expect((await svc.wantStored('f', 1, [item('f/a.jpg')], 128)).map((r) => r.url)).toEqual(['data:disk-a'])
-    expect(gets).toHaveLength(1)
-    expect(calls).toEqual([])
+  it('without a disk, the asked sizes come from memory; a size not asked is read again', async () => {
+    const r = setup()
+    r.svc.want('f', 1, [item('f/a.jpg')])
+    await serve(r, 0, 'A')
+    expect(r.svc.want('f', 1, [item('f/a.jpg')])).toMatchObject([{ url: url('A', 64), outcome: 'stored' }])
+    expect(r.fetches).toHaveLength(1)
   })
 
-  it('a made thumbnail is put on the disk under its file, size class and pixel size; the next start of the app finds it', async () => {
-    const { svc, calls, puts, stored, made } = diskSetup()
-    await svc.wantStored('f', 2, [item('f/a.jpg')], 128)
-    await svc.wantStored('f', 2, [item('f/a.jpg'), item('f/b.jpg')])
-    expect(puts).toEqual([])
-    calls[0].resolve('data:tile-a')
-    calls[1].resolve('data:small-a')
+  it('a preview above 512 reads the file once more at its own size (kept as a big one), and makes the renditions too', async () => {
+    const r = diskSetup()
+    const big = r.svc.large('f', 1, item('f/a.jpg'), 768)
     await flush()
-    expect(puts).toEqual([
-      [{ path: 'f/a.jpg', size: 10, modTime: 't1', kind: 'tile', px: 256 }, 'data:tile-a'],
-      [{ path: 'f/a.jpg', size: 10, modTime: 't1', kind: 'small', px: 64 }, 'data:small-a']
-    ])
-    // Shown as before (the small one is of the list on display).
-    expect(made.map((r) => r.url)).toContain('data:small-a')
-    // Another service on the same disk (the app started again): nothing is made.
+    expect(r.fetches).toHaveLength(1)
+    r.fetches[0].resolve(ok('B'))
+    await flush()
+    expect(r.decodes[0].sizes).toEqual([768, 64, 256, 512])
+    r.decodes[0].resolve(pics('B', [768, 64, 256, 512]))
+    await expect(big).resolves.toBe(url('B', 768))
+    expect(r.puts.map((k) => k.rendition)).toEqual(['l768', 'r64', 'r256', 'r512'])
+    await expect(r.svc.large('f', 1, item('f/a.jpg'), 768)).resolves.toBe(url('B', 768))
+    expect(r.fetches).toHaveLength(1)
+  })
+
+  it('a picture made from a file with more fraction digits in its time is found under the listed time', async () => {
+    const r = diskSetup()
+    await r.svc.wantStored('f', 1, [item('f/a.jpg', 10, '2026-12-09T23:58:32.999999+09:00')])
+    await serve(r, 0, 'A')
     const next = diskSetup()
-    for (const [k, v] of stored) next.stored.set(k, v)
-    expect((await next.svc.wantStored('f', 2, [item('f/a.jpg')], 128)).map((r) => r.url)).toEqual(['data:tile-a'])
-    expect(next.calls).toEqual([])
+    for (const [k, v] of r.stored) next.stored.set(k, v)
+    expect(await next.svc.wantStored('f', 1, [item('f/a.jpg', 10, '2026-12-09T14:58:32Z')])).toMatchObject([{ outcome: 'stored', url: url('A', 64) }])
+    expect(next.fetches).toEqual([])
   })
 
-  it('a changed file (another size or modified time), another tile size or another scale is not the stored one', async () => {
-    const { svc, calls, stored } = diskSetup()
-    stored.set(keyText(tileKey('f/a.jpg')), 'data:disk-a')
-    expect(await svc.wantStored('f', 1, [item('f/a.jpg', 11)], 128)).toEqual([])
-    expect(await svc.wantStored('f', 1, [item('f/a.jpg', 10, 't2')], 128)).toEqual([])
-    expect(await svc.wantStored('f', 1, [item('f/a.jpg')], 192)).toEqual([])
-    expect(await svc.wantStored('f', 2, [item('f/a.jpg')], 128)).toEqual([])
-    expect(await svc.wantStored('f', 1, [item('f/a.jpg')])).toEqual([])
-    expect(calls.length).toBeGreaterThan(0)
+  it('memory is bounded by bytes: the least recently used picture goes', async () => {
+    const r = setup({ memoryBytes: url('A', 64).length * 2 + 10 })
+    r.svc.want('f', 1, [item('f/a.jpg'), item('f/b.jpg'), item('f/c.jpg')])
+    await serve(r, 0, 'A')
+    await serve(r, 1, 'B')
+    // a is used again, so b is the oldest when c comes.
+    expect(r.svc.want('f', 1, [item('f/a.jpg')])).toHaveLength(1)
+    r.svc.want('f', 1, [item('f/c.jpg')])
+    await serve(r, 2, 'C')
+    expect(r.svc.want('f', 1, [item('f/a.jpg'), item('f/c.jpg')]).map((x) => x.url)).toEqual([url('A', 64), url('C', 64)])
+    expect(r.svc.want('f', 1, [item('f/b.jpg')])).toEqual([])
   })
 
-  it('"none", a dead worker and an answer that came while X: was away are not put on the disk', async () => {
-    const { svc, calls, puts, state } = diskSetup()
-    await svc.wantStored('f', 1, [item('f/none.mp4'), item('f/dead.jpg')])
-    calls[0].resolve(null)
-    calls[1].reject(new Error('worker died'))
+  it('a disk that can not be read or written never stops a thumbnail', async () => {
+    const r = setup({ disk: { get: () => Promise.reject(new Error('EIO')), put: () => { throw new Error('ENOSPC') } } })
+    expect(await r.svc.wantStored('f', 1, [item('f/a.jpg')])).toEqual([])
+    await serve(r, 0, 'A')
+    expect(r.made.map((m) => m.url)).toEqual([url('A', 64)])
+  })
+})
+
+describe('order, rate and refusals', () => {
+  it('reads at most `atOnce` at a time, the next when one is answered', async () => {
+    const r = setup()
+    r.state.rate = { atOnce: 2, perSecond: 1000, burst: 1000 }
+    r.svc.want('f', 1, [1, 2, 3, 4].map((n) => item(`f/${n}.jpg`)))
+    expect(r.fetches.map((f) => f.path)).toEqual(['f/1.jpg', 'f/2.jpg'])
+    await serve(r, 1, 'two')
+    expect(r.fetches.map((f) => f.path)).toEqual(['f/1.jpg', 'f/2.jpg', 'f/3.jpg'])
+  })
+
+  it('the token bucket: a burst at once, then the sustained rate', async () => {
+    const r = setup()
+    r.state.rate = { atOnce: 100, perSecond: 2, burst: 3 }
+    r.svc.want('f', 1, Array.from({ length: 10 }, (_, n) => item(`f/${n}.jpg`)))
+    expect(r.fetches).toHaveLength(3)
+    await vi.advanceTimersByTimeAsync(499)
+    expect(r.fetches).toHaveLength(3)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(r.fetches).toHaveLength(4)
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(r.fetches).toHaveLength(8)
+  })
+
+  it('the Windows way takes tokens too (it reads Drive through the drive)', () => {
+    const r = setup({ shellSlots: 4 })
+    r.state.rate = { atOnce: 100, perSecond: 1, burst: 1 }
+    r.svc.want('f', 1, [item('f/a.jpg'), item('f/v.mp4')])
+    expect(r.fetches).toHaveLength(1)
+    expect(r.shells).toHaveLength(0)
+  })
+
+  it('holds at most 192 MB of read files at once (one bigger file alone is fine)', async () => {
+    const r = setup()
+    const mb = 1024 * 1024
+    r.svc.want('f', 1, [item('f/a.png', 40 * mb), item('f/b.png', 40 * mb), item('f/c.png', 40 * mb), item('f/d.png', 40 * mb), item('f/e.png', 40 * mb)])
+    expect(r.fetches).toHaveLength(4)
+    await serve(r, 0, 'A')
+    expect(r.fetches).toHaveLength(5)
+  })
+
+  it('the hover first, then the rows in view, then uploaded files, then background', async () => {
+    const r = setup()
+    r.state.rate = { atOnce: 1, perSecond: 1000, burst: 1000 }
+    r.svc.want('f', 1, [item('f/busy.jpg')])
+    r.svc.want('f', 1, [item('f/busy.jpg'), item('f/view.jpg')], undefined, [item('f/bg.jpg')])
+    const hover = r.svc.large('f', 1, item('f/hover.jpg'))
+    await serve(r, 0, 'busy')
+    expect(r.fetches.map((f) => f.path)).toEqual(['f/busy.jpg', 'f/hover.jpg'])
+    await serve(r, 1, 'H')
+    await expect(hover).resolves.toBe(url('H', 256))
+    expect(r.fetches[2].path).toBe('f/view.jpg')
+    await serve(r, 2, 'V')
+    expect(r.fetches[3].path).toBe('f/bg.jpg')
+  })
+
+  it('three refusals in a row stop every read for a minute; the refused files are read again after it', async () => {
+    const r = setup()
+    r.state.rate = { atOnce: 3, perSecond: 1000, burst: 1000 }
+    r.svc.want('f', 1, [1, 2, 3, 4, 5].map((n) => item(`f/${n}.jpg`)))
+    expect(r.fetches).toHaveLength(3)
+    r.fetches[0].resolve(refused)
     await flush()
-    await svc.wantStored('f', 1, [item('f/away.jpg')])
-    state.usable = false
-    calls[2].resolve('data:away')
+    // One refusal: the file goes back to the front, another read starts.
+    expect(r.fetches.map((f) => f.path)).toEqual(['f/1.jpg', 'f/2.jpg', 'f/3.jpg', 'f/1.jpg'])
+    r.fetches[1].resolve(refused)
+    r.fetches[2].resolve(refused)
     await flush()
-    expect(puts).toEqual([])
+    expect(r.pauses).toHaveLength(1)
+    const until = r.pauses[0] as number
+    expect(until - Date.now()).toBe(60_000)
+    expect(r.svc.pausedUntil()).toBe(until)
+    const n = r.fetches.length
+    // A video waits too (the Windows way reads Drive), and a hover is not waited for.
+    r.svc.want('f', 1, [1, 2, 3, 4, 5].map((k) => item(`f/${k}.jpg`)).concat([item('f/v.mp4')]))
+    await expect(r.svc.large('f', 1, item('f/9.jpg'))).resolves.toBeNull()
+    await vi.advanceTimersByTimeAsync(59_999)
+    expect(r.fetches).toHaveLength(n)
+    expect(r.shells).toEqual([])
+    await vi.advanceTimersByTimeAsync(1)
+    expect(r.pauses).toEqual([until, null])
+    expect(r.fetches.length).toBeGreaterThan(n)
+    expect(r.fetches.slice(n).map((f) => f.path)).toContain('f/2.jpg')
   })
 
-  it('a disk that can not be read is as if it held nothing: the thumbnail is made', async () => {
-    const { svc, calls, made } = diskSetup({
-      disk: { get: () => Promise.reject(new Error('EIO')), put: () => { throw new Error('ENOSPC') } }
-    })
-    expect(await svc.wantStored('f', 1, [item('f/a.jpg')])).toEqual([])
-    expect(calls).toHaveLength(1)
-    // And a disk that can not be written does not stop the thumbnail from showing.
-    calls[0].resolve('data:a')
+  it('a read that went through ends the row of refusals', async () => {
+    const r = setup()
+    r.state.rate = { atOnce: 3, perSecond: 1000, burst: 1000 }
+    r.svc.want('f', 1, [1, 2, 3].map((n) => item(`f/${n}.jpg`)))
+    r.fetches[0].resolve(refused)
+    r.fetches[1].resolve(refused)
     await flush()
-    expect(made.map((r) => r.url)).toEqual(['data:a'])
-    expect(svc.want('f', 1, [item('f/a.jpg')])[0].url).toBe('data:a')
+    await serve(r, 2, 'ok')
+    r.fetches[3].resolve(refused)
+    await flush()
+    expect(r.pauses).toEqual([])
   })
 
-  it('what has no thumbnail anyway, and everything while X: is away, never reaches the disk', async () => {
-    const { svc, gets, state } = diskSetup()
-    expect((await svc.wantStored('f', 1, [item('f/a.txt'), item('f/b:c.jpg')])).map((r) => r.url)).toEqual([null, null])
-    state.usable = false
-    expect(await svc.wantStored('f', 1, [item('f/a.jpg')])).toEqual([])
-    expect(gets).toEqual([])
+  it('a direct read that does not answer in time is aborted and counts as a refusal; after three tries it is given up on', async () => {
+    const r = setup({ directGiveUpMs: 1000 })
+    r.svc.want('f', 1, [item('f/slow.jpg')])
+    expect(r.fetches).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(2000) // 1 s + 1 s for its (first) MB
+    expect(r.fetches[0].signal.aborted).toBe(true)
+    r.fetches[0].resolve({ ok: false, refused: false, status: 0, why: 'aborted' })
+    await flush()
+    expect(r.fetches).toHaveLength(2)
+    await vi.advanceTimersByTimeAsync(2000)
+    r.fetches[1].resolve({ ok: false, refused: false, status: 0, why: 'aborted' })
+    // The third time-out in a row: a pause, and the file is given up on.
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(r.pauses).toHaveLength(1)
+    expect(r.made.map((m) => m.outcome)).toEqual(['timeout'])
+    expect(r.svc.want('f', 1, [item('f/slow.jpg')])).toMatchObject([{ outcome: 'timeout' }])
   })
 
-  it('an older want whose look at the disk ends after a newer one does not bring its rows back', async () => {
+  it('a decode that hangs replaces the decode window; the file then goes the Windows way', async () => {
+    const r = setup({ directGiveUpMs: 60_000 })
+    r.svc.want('f', 1, [item('f/a.jpg')])
+    r.fetches[0].resolve(ok())
+    await flush()
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(r.state.decoderResets).toBe(1)
+    r.decodes[0].reject(new Error('decode worker was reset'))
+    await flush()
+    expect(r.shells.map((s) => s.path)).toEqual(['X:\\f\\a.jpg'])
+    expect(r.pauses).toEqual([])
+  })
+
+  it('follows a change of the performance level at once', () => {
+    const r = setup()
+    r.state.rate = { atOnce: 1, perSecond: 1000, burst: 1000 }
+    r.svc.want('f', 1, [1, 2, 3].map((n) => item(`f/${n}.jpg`)))
+    expect(r.fetches).toHaveLength(1)
+    r.state.rate = { atOnce: 3, perSecond: 1000, burst: 1000 }
+    r.svc.poke()
+    expect(r.fetches).toHaveLength(3)
+  })
+})
+
+describe('the rows in view, the hover and the folder (as before v13.2)', () => {
+  it('want() keeps only what it names: a waiting row not named again is never read', async () => {
+    const r = setup()
+    r.state.rate = { atOnce: 2, perSecond: 1000, burst: 1000 }
+    r.svc.want('f', 1, [1, 2, 3, 4].map((n) => item(`f/${n}.jpg`)))
+    r.svc.want('f', 1, [item('f/4.jpg'), item('f/5.jpg')])
+    await serve(r, 0, 'a')
+    await serve(r, 1, 'b')
+    expect(r.fetches.slice(2).map((f) => f.path)).toEqual(['f/4.jpg', 'f/5.jpg'])
+  })
+
+  it('does not read a file twice at once, and a list row and a tile of it share one read', async () => {
+    const r = setup()
+    r.svc.want('f', 1, [item('f/1.jpg')])
+    r.svc.want('f', 1, [item('f/1.jpg')], 128)
+    expect(r.fetches).toHaveLength(1)
+    await serve(r, 0, 'one')
+    expect(r.made.map((m) => [m.css, m.url])).toEqual([
+      [32, url('one', 64)],
+      [128, url('one', 256)]
+    ])
+  })
+
+  it("another folder drops the old folder's waiting rows (the hover gets null); what was running is kept but not told", async () => {
+    const r = setup()
+    r.state.rate = { atOnce: 1, perSecond: 1000, burst: 1000 }
+    r.svc.want('f', 1, [1, 2, 3].map((n) => item(`f/${n}.jpg`)))
+    const hover = r.svc.large('f', 1, item('f/h.jpg'))
+    r.svc.want('g', 1, [])
+    await expect(hover).resolves.toBeNull()
+    await serve(r, 0, 'one')
+    expect(r.fetches).toHaveLength(1)
+    expect(r.made).toEqual([])
+    expect(r.svc.want('f', 1, [item('f/1.jpg')])).toMatchObject([{ url: url('one', 64), outcome: 'stored' }])
+  })
+
+  it('a newer hover answers the waiting older one with null', async () => {
+    const r = setup()
+    r.state.rate = { atOnce: 1, perSecond: 1000, burst: 1000 }
+    r.svc.want('f', 1, [item('f/1.jpg')])
+    const a = r.svc.large('f', 1, item('f/a.jpg'))
+    const b = r.svc.large('f', 1, item('f/b.jpg'))
+    await expect(a).resolves.toBeNull()
+    await serve(r, 0, 'one')
+    expect(r.fetches[1].path).toBe('f/b.jpg')
+    await serve(r, 1, 'B')
+    await expect(b).resolves.toBe(url('B', 256))
+  })
+
+  it('a given-up hover is not remembered (v13.1): the next hover tries again', async () => {
+    const r = setup({ giveUpMs: 100 })
+    const p = r.svc.large('f', 1, item('f/h.mp4'))
+    await vi.advanceTimersByTimeAsync(100)
+    await expect(p).resolves.toBeNull()
+    void r.svc.large('f', 1, item('f/h.mp4'))
+    await flush()
+    expect(r.shells).toHaveLength(2)
+  })
+
+  it('remembers at most 2,000 given-up files: the oldest drops out', async () => {
+    const r = setup({ giveUpMs: 10, shellSlots: 4 })
+    const all = Array.from({ length: 2001 }, (_, i) => item(`f/${i}.mp4`))
+    r.svc.want('f', 1, all)
+    await vi.advanceTimersByTimeAsync(10 * 600)
+    expect(r.shells).toHaveLength(2001)
+    expect(r.svc.want('f', 1, [item('f/2000.mp4')])).toMatchObject([{ outcome: 'timeout' }])
+    expect(r.svc.want('f', 1, [item('f/0.mp4')])).toEqual([])
+  })
+
+  it('the stale want: one whose look at the disk ends after a newer one does not bring its rows back', async () => {
     const waiting: Array<() => void> = []
-    const { svc, calls } = diskSetup({
-      disk: {
-        // Every look at the disk ends when the test lets it.
-        get: () => new Promise<string | null>((resolve) => waiting.push(() => resolve(null))),
-        put: () => undefined
-      }
-    })
-    const older = svc.wantStored('f', 1, [1, 2, 3].map((n) => item(`f/${n}.jpg`)))
-    const newer = svc.wantStored('f', 1, [7, 8, 9].map((n) => item(`f/${n}.jpg`)))
-    // The newer want's looks end first, then the older one's.
+    const r = setup({ disk: { get: () => new Promise<string | null>((resolve) => waiting.push(() => resolve(null))), put: () => undefined } })
+    r.state.rate = { atOnce: 2, perSecond: 1000, burst: 1000 }
+    const older = r.svc.wantStored('f', 1, [1, 2, 3].map((n) => item(`f/${n}.jpg`)))
+    const newer = r.svc.wantStored('f', 1, [7, 8, 9].map((n) => item(`f/${n}.jpg`)))
     for (const done of waiting.splice(3)) done()
     await newer
     for (const done of waiting.splice(0)) done()
     await older
-    expect(calls.map((c) => c.xPath)).toEqual(['X:\\f\\7.jpg', 'X:\\f\\8.jpg'])
-    calls[0].resolve('data:7')
-    await flush()
-    // The rows scrolled away from are not made: the next is the newer want's third.
-    expect(calls[2].xPath).toBe('X:\\f\\9.jpg')
+    expect(r.fetches.map((f) => f.path)).toEqual(['f/7.jpg', 'f/8.jpg'])
   })
 
-  it('an empty want (the rows in view need nothing) drops the waiting rows, also of a want still looking at the disk', async () => {
+  it('the hover preview comes from the disk too; a hover that moved on while the disk was read gets null', async () => {
     const waiting: Array<() => void> = []
-    const { svc, calls } = diskSetup({
-      disk: { get: () => new Promise<string | null>((resolve) => waiting.push(() => resolve(null))), put: () => undefined }
-    })
-    const older = svc.wantStored('f', 1, [item('f/1.jpg')])
-    expect(await svc.wantStored('f', 1, [])).toEqual([])
-    for (const done of waiting.splice(0)) done()
-    await older
-    expect(calls).toEqual([])
-  })
-
-  it('the hover preview comes from the disk too, and a made one is put there', async () => {
-    const { svc, calls, stored, puts } = diskSetup()
-    stored.set(keyText({ path: 'f/a.jpg', size: 10, modTime: 't1', kind: 'large', px: 256 }), 'data:disk-large')
-    await expect(svc.large('f', 1, item('f/a.jpg'))).resolves.toBe('data:disk-large')
-    expect(calls).toEqual([])
-    const made = svc.large('f', 1, item('f/b.jpg'), 384)
-    await flush()
-    expect(calls.map((c) => [c.xPath, c.px])).toEqual([['X:\\f\\b.jpg', 384]])
-    calls[0].resolve('data:made-large')
-    await expect(made).resolves.toBe('data:made-large')
-    expect(puts).toEqual([[{ path: 'f/b.jpg', size: 10, modTime: 't1', kind: 'large', px: 384 }, 'data:made-large']])
-  })
-
-  it('a hover that moved on while the disk was read is answered with null, and the newer one is made', async () => {
-    const waiting: Array<() => void> = []
-    const { svc, calls } = diskSetup({
-      disk: { get: () => new Promise<string | null>((resolve) => waiting.push(() => resolve(null))), put: () => undefined }
-    })
-    const a = svc.large('f', 1, item('f/a.jpg'))
-    const b = svc.large('f', 1, item('f/b.jpg'))
-    // The newer look ends first.
+    const r = setup({ disk: { get: () => new Promise<string | null>((resolve) => waiting.push(() => resolve(null))), put: () => undefined } })
+    const a = r.svc.large('f', 1, item('f/a.jpg'))
+    const b = r.svc.large('f', 1, item('f/b.jpg'))
     waiting[1]()
     await flush()
     waiting[0]()
     await expect(a).resolves.toBeNull()
-    expect(calls.map((c) => c.xPath)).toEqual(['X:\\f\\b.jpg'])
-    calls[0].resolve('data:b')
-    await expect(b).resolves.toBe('data:b')
-  })
-
-  it('without a disk store wantStored is want', async () => {
-    const { svc, calls } = setup()
-    expect(await svc.wantStored('f', 1, [item('f/a.jpg'), item('f/n.txt')])).toMatchObject([
-      { path: 'f/n.txt', size: 10, modTime: 't1', folder: 'f', url: null, css: 32 }
-    ])
-    expect(calls).toHaveLength(1)
+    expect(r.fetches.map((f) => f.path)).toEqual(['f/b.jpg'])
   })
 })
 
-describe('v13.1 A3: outcome and time of each answer', () => {
-  it('tells made / none / failed with the time it took, and a given-up one as timeout', async () => {
-    const { svc, calls, made } = setup({ giveUpMs: 1000 })
-    svc.want('f', 1, [item('f/a.jpg'), item('f/b.mp4')])
-    await vi.advanceTimersByTimeAsync(250)
-    calls[0].resolve('data:a')
-    calls[1].resolve(null)
+describe('T3: background work (entry points for stage 2)', () => {
+  it('after the rows in view, at half the rate and half the reads at a time; results say background', async () => {
+    const r = setup()
+    r.state.rate = { atOnce: 4, perSecond: 1000, burst: 1000 }
+    r.svc.want('f', 1, [item('f/v.jpg')], undefined, [1, 2, 3, 4, 5].map((n) => item(`f/b${n}.jpg`)))
+    expect(r.fetches.map((f) => f.path)).toEqual(['f/v.jpg', 'f/b1.jpg', 'f/b2.jpg'])
+    await serve(r, 1, 'b1')
+    expect(r.made).toMatchObject([{ path: 'f/b1.jpg', background: true, outcome: 'made', css: 32 }])
+    expect(r.fetches).toHaveLength(4)
+  })
+
+  it('background takes at most half the sustained rate and never the lower half of the burst', async () => {
+    const r = setup()
+    r.state.rate = { atOnce: 100, perSecond: 4, burst: 4 }
+    r.svc.want('f', 1, [], undefined, Array.from({ length: 20 }, (_, n) => item(`f/b${n}.jpg`)))
+    // 4 tokens, 2 kept back for the rows in view; background's own bucket holds 2.
+    expect(r.fetches).toHaveLength(2)
+    await vi.advanceTimersByTimeAsync(10_000)
+    // ~2 a second over 10 s (its own half), not 4.
+    expect(r.fetches.length).toBeGreaterThanOrEqual(20)
+    const s = setup()
+    s.state.rate = { atOnce: 100, perSecond: 4, burst: 4 }
+    s.svc.want('f', 1, [], undefined, Array.from({ length: 100 }, (_, n) => item(`f/b${n}.jpg`)))
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(s.fetches.length).toBeLessThanOrEqual(2 + 2 * 10 + 1)
+    expect(s.fetches.length).toBeGreaterThanOrEqual(18)
+  })
+
+  it('waits while a transfer batch or a bin run is under way, and goes on when told or at the next look', async () => {
+    const r = setup()
+    r.state.held = true
+    r.svc.want('f', 1, [item('f/v.jpg')], undefined, [item('f/b.jpg')])
+    expect(r.fetches.map((f) => f.path)).toEqual(['f/v.jpg'])
+    r.state.held = false
+    r.svc.poke()
+    expect(r.fetches.map((f) => f.path)).toEqual(['f/v.jpg', 'f/b.jpg'])
+    const s = setup()
+    s.state.held = true
+    s.svc.want('f', 1, [], undefined, [item('f/b.jpg')])
+    s.state.held = false
+    await vi.advanceTimersByTimeAsync(THUMB_HOLD_POLL_MS)
+    expect(s.fetches.map((f) => f.path)).toEqual(['f/b.jpg'])
+  })
+
+  it('is dropped when the folder is left, by dropBackground, or by a new list; a list left out keeps it', () => {
+    const r = setup()
+    r.state.held = true
+    r.svc.want('f', 1, [], undefined, [item('f/b1.jpg'), item('f/b2.jpg')])
+    r.svc.want('f', 1, [])
+    r.svc.want('g', 1, [])
+    r.state.held = false
+    r.svc.poke()
+    expect(r.fetches).toEqual([])
+    r.state.held = true
+    r.svc.want('g', 1, [], undefined, [item('g/b1.jpg')])
+    r.svc.want('g', 1, [], undefined, [item('g/b2.jpg')])
+    r.svc.want('g', 1, [])
+    r.state.held = false
+    r.svc.poke()
+    expect(r.fetches.map((f) => f.path)).toEqual(['g/b2.jpg'])
+    r.state.held = true
+    r.svc.want('g', 1, [], undefined, [item('g/b3.jpg')])
+    r.svc.dropBackground('g')
+    r.state.held = false
+    r.svc.poke()
+    expect(r.fetches.map((f) => f.path)).toEqual(['g/b2.jpg'])
+  })
+
+  it('looks at the disk first: what is stored is answered from there, without reading the file', async () => {
+    const r = diskSetup()
+    r.stored.set(keyText({ path: 'f/b1.jpg', size: 10, modTime: MOD, rendition: 'r64' }), url('disk', 64))
+    r.svc.want('f', 1, [], undefined, [item('f/b1.jpg'), item('f/b2.jpg')])
     await flush()
-    expect(made.map((m) => [m.path, m.outcome, m.ms])).toEqual([
-      ['f/a.jpg', 'made', 250],
-      ['f/b.mp4', 'none', 250]
-    ])
-    made.length = 0
-    svc.want('f', 1, [item('f/c.jpg'), item('f/d.jpg')])
-    calls[2].reject(new Error('worker died'))
-    await vi.advanceTimersByTimeAsync(1000)
-    expect(made.map((m) => [m.path, m.outcome, m.url])).toEqual([
-      ['f/c.jpg', 'failed', null],
-      ['f/d.jpg', 'timeout', null]
-    ])
+    expect(r.made).toMatchObject([{ path: 'f/b1.jpg', url: url('disk', 64), outcome: 'stored', background: true }])
+    expect(r.fetches.map((f) => f.path)).toEqual(['f/b2.jpg'])
   })
 
-  it('answers what is known at once with its outcome: stored, none, or timeout', async () => {
-    const { svc, calls } = setup({ giveUpMs: 100 })
-    svc.want('f', 1, [item('f/a.jpg'), item('f/n.mp4'), item('f/slow.jpg')])
-    calls[0].resolve('data:a')
-    calls[1].resolve(null)
-    await vi.advanceTimersByTimeAsync(100)
-    const again = svc.want('f', 1, [item('f/a.jpg'), item('f/n.mp4'), item('f/slow.jpg'), item('f/x.txt')])
-    expect(again.map((r) => [r.path, r.outcome])).toEqual([
-      ['f/a.jpg', 'stored'],
-      ['f/n.mp4', 'none'],
-      ['f/slow.jpg', 'timeout'],
-      ['f/x.txt', 'none']
-    ])
-  })
-
-  it('does not tell a result of another folder', async () => {
-    const { svc, calls, made } = setup({ giveUpMs: 100 })
-    svc.want('f', 1, [item('f/a.jpg')])
-    svc.want('g', 1, [])
-    await vi.advanceTimersByTimeAsync(100)
-    calls[0].resolve('late')
-    await flush()
-    expect(made).toEqual([])
-  })
-})
-
-describe('v13.1 A1: large ones are kept within a size', () => {
-  it('drops the oldest large thumbnail when the bytes together pass the limit', async () => {
-    const { svc, calls } = setup({ cache: { small: 10, large: 100, tile: 10, largeBytes: 25 } })
-    const ask = async (name: string, data: string): Promise<void> => {
-      const p = svc.large('f', 1, item(`f/${name}.jpg`))
-      calls[calls.length - 1].resolve(data)
-      await p
+  it('a list of a whole big folder (21,500 files) is not walked to its end at every step', async () => {
+    const r = diskSetup()
+    r.state.rate = { atOnce: 32, perSecond: 10, burst: 60 }
+    const all = Array.from({ length: 21_500 }, (_, n) => item(`f/b${n}.jpg`))
+    const t0 = process.hrtime.bigint()
+    r.svc.want('f', 1, [], undefined, all)
+    for (let i = 0; i < 200; i++) {
+      await flush()
+      r.svc.poke()
     }
-    await ask('a', 'x'.repeat(10))
-    await ask('b', 'x'.repeat(10))
-    expect(calls).toHaveLength(2)
-    await ask('c', 'x'.repeat(10)) // 30 > 25: a goes
-    expect(calls).toHaveLength(3)
-    void svc.large('f', 1, item('f/b.jpg'))
-    void svc.large('f', 1, item('f/c.jpg'))
-    expect(calls).toHaveLength(3) // b and c are still in memory
-    void svc.large('f', 1, item('f/a.jpg'))
-    expect(calls).toHaveLength(4) // a is made again
+    const ms = Number(process.hrtime.bigint() - t0) / 1e6
+    expect(ms).toBeLessThan(2000)
+    // Looked at the disk 8 at a time, in the list's order; read within background's share.
+    expect(r.gets.slice(0, 3).map((k) => k.path)).toEqual(['f/b0.jpg', 'f/b1.jpg', 'f/b2.jpg'])
+    expect(r.fetches.length).toBeLessThanOrEqual(16)
+    expect(r.fetches.length).toBeGreaterThan(0)
   })
 
-  it('keeps one that is bigger than the limit by itself', async () => {
-    const { svc, calls } = setup({ cache: { small: 10, large: 100, tile: 10, largeBytes: 5 } })
-    const p = svc.large('f', 1, item('f/a.jpg'))
-    calls[0].resolve('x'.repeat(50))
-    await p
-    await expect(svc.large('f', 1, item('f/a.jpg'))).resolves.toHaveLength(50)
-    expect(calls).toHaveLength(1)
+  it('what memory knows is answered at once, marked background', async () => {
+    const r = setup()
+    r.svc.want('f', 1, [item('f/a.jpg')])
+    await serve(r, 0, 'A')
+    const res = r.svc.want('f', 1, [], undefined, [item('f/a.jpg'), item('f/n.txt')])
+    expect(res).toMatchObject([
+      { path: 'f/a.jpg', outcome: 'stored', background: true },
+      { path: 'f/n.txt', outcome: 'none', background: true }
+    ])
+  })
+})
+
+describe('T4: made at upload (entry points for stage 2)', () => {
+  it('a picture from the PC copy: read from the PC, decoded, kept under the key of the vault entry; no Drive read', async () => {
+    const r = diskSetup()
+    const done = r.svc.makeFromLocal(item('f/new.jpg', 10, '2026-12-09T14:58:32.4567Z'), 'C:\\pics\\new.jpg')
+    await flush()
+    expect(r.reads).toEqual(['C:\\pics\\new.jpg'])
+    expect(r.fetches).toEqual([])
+    r.decodes[0].resolve(pics('N', r.decodes[0].sizes))
+    await expect(done).resolves.toBe(true)
+    expect(r.puts.map((k) => k.rendition)).toEqual(['r64', 'r256', 'r512'])
+    // The listing later says .123: the same second.
+    expect(await r.svc.wantStored('f', 1, [item('f/new.jpg', 10, '2026-12-09T14:58:32.123Z')])).toMatchObject([{ outcome: 'stored' }])
+    expect(r.fetches).toEqual([])
+  })
+
+  it('a video by Windows on the PC copy; a picture over 48 MB, a file of no kind: false at once', async () => {
+    const r = setup()
+    r.state.mounted = false
+    const v = r.svc.makeFromLocal(item('f/clip.mp4', 900 * 1024 * 1024), 'C:\\v\\clip.mp4')
+    expect(r.shells.map((s) => [s.path, s.sizes])).toEqual([['C:\\v\\clip.mp4', [64, 256, 512]]])
+    r.shells[0].resolve(pics('V', [64, 256, 512]))
+    await expect(v).resolves.toBe(true)
+    await expect(r.svc.makeFromLocal(item('f/huge.png', 49 * 1024 * 1024), 'C:\\huge.png')).resolves.toBe(false)
+    await expect(r.svc.makeFromLocal(item('f/a.txt'), 'C:\\a.txt')).resolves.toBe(false)
+  })
+
+  it('a PC copy that can not be read or decoded goes to Windows on the PC copy; a failure is silent (false)', async () => {
+    const r = setup()
+    const a = r.svc.makeFromLocal(item('f/unreadable.png'), 'C:\\unreadable.png')
+    await flush()
+    expect(r.shells.map((s) => s.path)).toEqual(['C:\\unreadable.png'])
+    r.shells[0].resolve(null)
+    await expect(a).resolves.toBe(false)
+    // "none" of an upload is not remembered for the file.
+    r.svc.want('f', 1, [item('f/unreadable.png')])
+    expect(r.fetches).toHaveLength(1)
+  })
+
+  it('at most two at a time, and none starts before the rows in view', async () => {
+    const r = setup({ shellSlots: 4 })
+    r.state.rate = { atOnce: 1, perSecond: 1000, burst: 1000 }
+    const ups = [1, 2, 3].map((n) => r.svc.makeFromLocal(item(`f/u${n}.mp4`), `C:\\u${n}.mp4`))
+    expect(r.shells.map((s) => s.path)).toEqual(['C:\\u1.mp4', 'C:\\u2.mp4'])
+    r.shells[0].resolve(pics('u1', [64, 256, 512]))
+    await expect(ups[0]).resolves.toBe(true)
+    expect(r.shells.map((s) => s.path)).toEqual(['C:\\u1.mp4', 'C:\\u2.mp4', 'C:\\u3.mp4'])
+  })
+
+  it('through the drive for a file it just uploaded (Windows on X:), not while X: is away', async () => {
+    const r = setup()
+    const d = r.svc.makeFromDrive(item('f/x.heic'))
+    expect(r.shells.map((s) => s.path)).toEqual(['X:\\f\\x.heic'])
+    expect(r.fetches).toEqual([])
+    r.shells[0].resolve(pics('X', [64, 256, 512]))
+    await expect(d).resolves.toBe(true)
+    r.state.mounted = false
+    await expect(r.svc.makeFromDrive(item('f/y.heic'))).resolves.toBe(false)
+  })
+
+  it('a row in view of a file being made from its PC copy waits for that, and is not read from Drive', async () => {
+    const r = setup()
+    const up = r.svc.makeFromLocal(item('f/new.png'), 'C:\\new.png')
+    await flush()
+    r.svc.want('f', 1, [item('f/new.png')])
+    expect(r.fetches).toEqual([])
+    r.decodes[0].resolve(pics('N', r.decodes[0].sizes))
+    await expect(up).resolves.toBe(true)
+    expect(r.made).toMatchObject([{ path: 'f/new.png', url: url('N', 64), outcome: 'made' }])
+  })
+
+  it('is not stopped by a refusal pause (no Drive read)', async () => {
+    const r = setup()
+    r.state.rate = { atOnce: 3, perSecond: 1000, burst: 1000 }
+    r.svc.want('f', 1, [1, 2, 3].map((n) => item(`f/${n}.jpg`)))
+    for (const f of r.fetches.slice(0, 3)) f.resolve(refused)
+    await flush()
+    expect(r.pauses).toHaveLength(1)
+    void r.svc.makeFromLocal(item('f/u.png'), 'C:\\u.png')
+    await flush()
+    expect(r.decodes).toHaveLength(1)
   })
 })

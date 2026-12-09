@@ -125,6 +125,18 @@ export function downloadStreams(level: PerfLevel, direction: TransferDirection):
   return { streams: 4, cutoffBytes: 64 * 1024 * 1024 }
 }
 
-/** How many thumbnails are made at a time at each level (v13.1 A3). Read once at start, like the Drive pacer: a change shows at the next start of the app. */
-export const THUMB_CONCURRENCY_BY_LEVEL: Record<PerfLevel, number> = { normal: 4, fast: 6, max: 8 }
-export const thumbConcurrency = (level: PerfLevel): number => THUMB_CONCURRENCY_BY_LEVEL[level] ?? THUMB_CONCURRENCY_BY_LEVEL.normal
+/**
+ * How fast thumbnails read from Drive at each level (v13.2 T1; raw\2026-12-09-v13.2\measure-report.md): `atOnce`
+ * reads at a time, at most `perSecond` started a second over time, `burst` at once after a quiet while. One read costs
+ * three Drive calls (a lookup, the metadata, the download). 보통 keeps rclone's own pacer, which holds it to about 4-5
+ * a second whatever the number; 빠르게 and 최대 stay below the ~16 a second Google allowed over minutes (33 a second
+ * were refused after one). Followed at once when the level changes (the pacer itself only from the next start).
+ * Background work gets half of `perSecond` and of `atOnce` at most (thumbnails.ts).
+ */
+export type ThumbRate = { atOnce: number; perSecond: number; burst: number }
+export const THUMB_RATE_BY_LEVEL: Record<PerfLevel, ThumbRate> = {
+  normal: { atOnce: 16, perSecond: 5, burst: 30 },
+  fast: { atOnce: 32, perSecond: 10, burst: 60 },
+  max: { atOnce: 48, perSecond: 14, burst: 80 }
+}
+export const thumbRate = (level: PerfLevel): ThumbRate => THUMB_RATE_BY_LEVEL[level] ?? THUMB_RATE_BY_LEVEL.normal

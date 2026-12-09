@@ -16,7 +16,7 @@ export const KIND_EXTENSIONS: Readonly<Record<Exclude<FileKind, 'unknown'>, read
   app: [...EXECUTABLE_EXTENSIONS, 'apk', 'dll', 'sys', 'deb', 'rpm', 'app', 'ipa'],
   image: [
     ...IMAGE_EXTENSIONS,
-    'heif', 'avif', 'svg', 'ico', 'psd', 'ai', 'raw', 'cr2', 'cr3', 'nef', 'arw', 'dng', 'orf', 'rw2', 'tga', 'dds', 'exr', 'hdr', 'clip', 'kra', 'xcf'
+    'heif', 'svg', 'ico', 'psd', 'ai', 'raw', 'cr2', 'cr3', 'nef', 'arw', 'dng', 'orf', 'rw2', 'tga', 'dds', 'exr', 'hdr', 'clip', 'kra', 'xcf'
   ],
   video: [...VIDEO_EXTENSIONS, 'flv', 'mpg', 'mpeg', 'm2ts', 'mts', '3gp', 'ogv', 'vob', 'rm', 'rmvb', 'asf', 'divx', 'f4v'],
   audio: ['mp3', 'wav', 'flac', 'aac', 'm4a', 'ogg', 'oga', 'opus', 'wma', 'aiff', 'aif', 'ape', 'mid', 'midi', 'amr', 'mka', 'cue'],

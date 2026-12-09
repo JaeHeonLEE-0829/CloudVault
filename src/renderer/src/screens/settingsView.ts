@@ -2,7 +2,7 @@
 // Pure, so it can be tested without a window; SettingsScreen.tsx draws it.
 import { formatBytes } from '../../../shared/formatBytes'
 import type { ThumbUsage } from '../../../shared/types'
-import type { DateOnlyChoice, IconSize, ListFont, PerfLevel, ThemeChoice, UiPrefs, ViewMode } from '../../../shared/uiPrefs'
+import { THUMB_STORE_GB_CHOICES, type DateOnlyChoice, type IconSize, type ListFont, type PerfLevel, type ThemeChoice, type UiPrefs, type ViewMode } from '../../../shared/uiPrefs'
 
 export type ChoiceItem<T> = { value: T; label: string }
 
@@ -68,6 +68,11 @@ export const THUMB_HELP =
   '한 번 본 그림의 작은 미리보기를 이 PC 에 저장해 다음에는 바로 보여 줍니다. 암호화되지 않은 채로 저장됩니다.'
 export const THUMB_CLEAR_BUTTON = '썸네일 비우기'
 
+/** v13.2: how much room the kept thumbnails may take. */
+export const THUMB_LIMIT_LABEL = '썸네일 보관 한도'
+export const THUMB_LIMIT_CHOICES: readonly ChoiceItem<number>[] = THUMB_STORE_GB_CHOICES.map((gb) => ({ value: gb, label: `${gb}GB` }))
+export const THUMB_LIMIT_HELP = '넘으면 가장 오래 보지 않은 썸네일부터 지웁니다.'
+
 /** The line beside [썸네일 비우기]: how many thumbnails are kept on this PC. `null`: not counted yet. */
 export function thumbLine(usage: ThumbUsage | null): string {
   if (!usage) return ''
@@ -115,7 +120,7 @@ export function perfHelp(level: PerfLevel, letter: string | null): string {
 }
 
 export const PERF_NOTE =
-  '8MB 이상인 파일은 어느 단계에서나 4개씩 보냅니다. 바꾼 단계는 다음 전송부터 적용되며, Google 요청 간격(보통 ↔ 빠르게·최대)과 썸네일을 한 번에 만드는 수(4 · 6 · 8개)는 앱을 다시 켠 뒤부터 적용됩니다.'
+  '8MB 이상인 파일은 어느 단계에서나 4개씩 보냅니다. 바꾼 단계는 다음 전송부터, 썸네일을 한 번에 읽는 수(16 · 32 · 48개)는 바로 적용되며, Google 요청 간격(보통 ↔ 빠르게·최대)은 앱을 다시 켠 뒤부터 적용됩니다.'
 
 /** 날짜만 다른 파일 (v13 B3). */
 export const DATE_ONLY_LABEL = '날짜만 다른 파일'

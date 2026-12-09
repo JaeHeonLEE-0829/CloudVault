@@ -2,6 +2,8 @@
 import { describe, expect, it } from 'vitest'
 import {
   NO_PROGRESS,
+  PAUSE_TEXT,
+  pauseShown,
   THUMB_LOG_MAX,
   logLineText,
   progressAnswer,
@@ -65,5 +67,16 @@ describe('thumb progress', () => {
     expect(logLineText({ id: 3, name: 'c.mp4', outcome: 'none', ms: 2000 })).toBe('c.mp4 — 없음 · 2.0초')
     expect(logLineText({ id: 4, name: 'd.mp4', outcome: 'timeout', ms: 15000 })).toBe('d.mp4 — 시간 초과 · 15.0초')
     expect(thumbName('사진/여행/a.jpg')).toBe('a.jpg')
+  })
+})
+
+describe('v13.2: the pause after Google refused', () => {
+  it('shows one short sentence while reads are stopped and thumbnails are waited for', () => {
+    const waiting = progressAsk(NO_PROGRESS, ['a', 'b'])
+    expect(PAUSE_TEXT).toBe('Google 이 요청을 잠시 막아 1분 뒤 이어 만듭니다.')
+    expect(pauseShown(waiting, 61_000, 1_000)).toBe(true)
+    expect(pauseShown(waiting, 61_000, 61_000)).toBe(false)
+    expect(pauseShown(waiting, null, 1_000)).toBe(false)
+    expect(pauseShown(NO_PROGRESS, 61_000, 1_000)).toBe(false)
   })
 })
