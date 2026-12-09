@@ -141,7 +141,7 @@ describe('설정 > 전송 (v13 B3, B4)', async () => {
   it('날짜만 다른 파일: 물어보기 / 항상 내용 비교 / 항상 같은 파일로 보기; the help says that nothing is overwritten or deleted', () => {
     expect(v.DATE_ONLY_LABEL).toBe('날짜만 다른 파일')
     expect(v.DATE_ONLY_CHOICES.map((c) => [c.value, c.label])).toEqual([['ask', '물어보기'], ['compare', '항상 내용 비교'], ['same', '항상 같은 파일로 보기']])
-    expect(DEFAULT_UI_PREFS.dateOnly).toBe('ask')
+    expect(DEFAULT_UI_PREFS.dateOnly).toBe('compare')
     expect(v.DATE_ONLY_HELP).toContain('200개가 넘거나 비교에 1분 넘게')
     expect(v.DATE_ONLY_HELP).toContain('덮어쓰거나 지우지 않습니다')
   })

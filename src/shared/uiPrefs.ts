@@ -86,7 +86,7 @@ export const DEFAULT_UI_PREFS: UiPrefs = {
   sortDir: 'asc',
   folderPreviews: true,
   perf: 'fast',
-  dateOnly: 'ask',
+  dateOnly: 'compare',
   rememberUploadPlace: true
 }
 
