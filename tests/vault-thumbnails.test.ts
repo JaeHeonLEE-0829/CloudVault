@@ -242,8 +242,12 @@ describe('ThumbnailService', () => {
     await flush()
     // the hover job (large key) was given up on; a small one of the same file is another key and is made
     expect(svc.want('f', 1, [item('f/h.jpg')])).toEqual([])
-    await expect(svc.large('f', 1, item('f/h.jpg'))).resolves.toBeNull()
-    expect(calls).toHaveLength(2)
+    // v13.1: a given-up hover is not remembered; the next hover makes it again
+    const again = svc.large('f', 1, item('f/h.jpg'))
+    await flush()
+    expect(calls).toHaveLength(3)
+    calls[2].resolve('second')
+    await expect(again).resolves.toBe('second')
   })
 
   it('uses giveUpMs when given', async () => {
@@ -347,13 +351,14 @@ describe('ThumbnailService', () => {
       expect(calls[3].px).toBe(64)
     })
 
-    it('a given-up hover preview answers null at once next time', async () => {
+    it('a given-up hover preview is tried again at the next hover (v13.1: only the small ones are remembered)', async () => {
       const { svc, calls } = setup({ giveUpMs: 100 })
       const p = svc.large('f', 1, item('f/h.jpg'))
       await vi.advanceTimersByTimeAsync(100)
       await expect(p).resolves.toBeNull()
-      await expect(svc.large('f', 1, item('f/h.jpg'))).resolves.toBeNull()
-      expect(calls).toHaveLength(1)
+      void svc.large('f', 1, item('f/h.jpg'))
+      await flush()
+      expect(calls).toHaveLength(2)
     })
 
     it('remembers at most 2,000: the oldest drops out on the 2,001st', async () => {

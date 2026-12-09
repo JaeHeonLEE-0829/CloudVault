@@ -349,7 +349,9 @@ export class ThumbnailService {
     job.over = true
     this.running[slot] = null
     // Only while X: is this app's mount: a give-up caused by X: going away says nothing about the file.
-    if (job.generation === this.generation && this.deps.usable()) {
+    // A large one (a hover preview) is not remembered (v13.1): it was asked for by hand and is often late only because
+    // the small ones of a big folder were being made; the next hover tries again.
+    if (job.size !== 'large' && job.generation === this.generation && this.deps.usable()) {
       this.gaveUp.delete(job.key)
       this.gaveUp.add(job.key)
       while (this.gaveUp.size > THUMB_GIVE_UP_MEMORY) this.gaveUp.delete(this.gaveUp.values().next().value as string)

@@ -36,6 +36,30 @@ export function dropRecord(list: DownloadRecord[], vaultPath: string): DownloadR
 }
 
 /**
+ * After the app moved or renamed `from` to `to` in the vault: the records of it and of what is under it follow (the
+ * copies on this PC stay where they are). A record that was at a new path goes: that place now holds the moved item.
+ * The same list when no record is concerned.
+ */
+export function applyVaultMove(list: DownloadRecord[], from: string, to: string): DownloadRecord[] {
+  if (from === '' || to === '' || from === to) return list
+  const under = `${from}/`
+  const moved = (p: string): string | null => (p === from ? to : p.startsWith(under) ? `${to}/${p.slice(under.length)}` : null)
+  if (!list.some((r) => moved(r.path) !== null)) return list
+  const taken = new Set<string>()
+  for (const r of list) {
+    const m = moved(r.path)
+    if (m !== null) taken.add(m)
+  }
+  const next: DownloadRecord[] = []
+  for (const r of list) {
+    const m = moved(r.path)
+    if (m !== null) next.push({ ...r, path: m })
+    else if (!taken.has(r.path)) next.push(r)
+  }
+  return next
+}
+
+/**
  * Where a vault item is on this PC: by its own record, else by the record of the nearest folder above it and the way
  * from there. `root`: the vault path of that record; `rootLocal`: its PC path.
  */

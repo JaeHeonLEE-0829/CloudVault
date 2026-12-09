@@ -35,6 +35,7 @@ import { fromLocalPath } from './vault/rcloneNames'
 import { changedFolders } from './vault/folderChanges'
 import {
   DOWNLOAD_GONE,
+  applyVaultMove as moveDownloadRecords,
   dropRecord,
   localOf,
   lookUp,
@@ -2733,6 +2734,10 @@ async function boot(): Promise<void> {
     } catch {
       /* the favourites file could not be written or read: the move itself is done, and the user is told at their next change */
     }
+  })
+  // So does the record of where an item was downloaded to (v13.1): setDownloads never throws.
+  vaultChangeListeners.push((c) => {
+    if (c.kind === 'move') setDownloads(moveDownloadRecords(downloads(), c.from, c.to))
   })
   // The window drops what it kept of these folders (the pictures on a folder's tile).
   vaultChangeListeners.push((c) => send('vault:changed', { folders: changedFolders(c) }))
