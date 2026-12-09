@@ -2768,6 +2768,19 @@ button.browser-name:hover > span:last-child {
   font-weight: 600;
 }
 
+/* The bin's row with every text needs about 730 px (measured in a window: 8 px too many at the smallest one, 720 px).
+   Below 780 px its four commands keep the icon alone; the text is then the tooltip. */
+@container vault (max-width: 779px) {
+  .bin-bar .btn-label {
+    display: none;
+  }
+
+  .bin-bar .btn:has(.btn-label) {
+    width: 30px;
+    padding: 0;
+  }
+}
+
 .bin-count {
   margin-right: auto;
 }

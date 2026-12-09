@@ -7,6 +7,7 @@ import type { BinLine, BinRunning } from '../../../shared/recycleBin'
 import { LIST_FONT_PX } from '../../../shared/uiPrefs'
 import { call, subscribe } from '../api'
 import { Icon } from '../icons'
+import { useDriveLetter } from '../useDriveLetter'
 import { useUiPrefs } from '../uiPrefs'
 import { errorMessage } from '../useAction'
 import { Button, Empty, ErrorText, Loading, Modal, Spinner, VirtualList, cx } from '../ui'
@@ -16,7 +17,6 @@ import { NO_SELECTION, clickSelect, contextSelect, keepListed, selectAll, type S
 import { BarSep, CommandButton } from './VaultBars'
 import {
   BIN_COLUMNS,
-  BIN_DATE_NOTE,
   BIN_DEFAULT_SORT,
   BIN_EMPTY,
   BIN_NOTE,
@@ -28,6 +28,7 @@ import {
   BIN_TITLE,
   binButtons,
   binCells,
+  binDateNote,
   binDeleteDialog,
   binDeleteText,
   binEmptyDialog,
@@ -61,6 +62,7 @@ export default function RecycleBinScreen({ active, onClose }: { active: boolean;
   const alive = useRef(true)
   const reading = useRef(0)
   const menuOpen = useRef(false)
+  const letter = useDriveLetter(active)
   const rowHeight = rowHeightFor(LIST_FONT_PX[useUiPrefs().listFont] as 13 | 14 | 16)
 
   const load = useCallback(() => {
@@ -243,7 +245,7 @@ export default function RecycleBinScreen({ active, onClose }: { active: boolean;
     <>
       <section ref={frame} className="vault is-bin" aria-label={BIN_TITLE} tabIndex={-1} onKeyDown={onKeyDown}>
         {/* One row: the way back to the folders, what this is, and the four commands. */}
-        <div className="vbar">
+        <div className="vbar bin-bar">
           <Button onClick={onClose}>
             <Icon name="back" />
             {BIN_BACK}
@@ -312,7 +314,7 @@ export default function RecycleBinScreen({ active, onClose }: { active: boolean;
 
           <div className="vnotes">
             <p className="muted small">{BIN_NOTE}</p>
-            <p className="muted small">{BIN_DATE_NOTE}</p>
+            <p className="muted small">{binDateNote(letter)}</p>
           </div>
         </div>
       </section>

@@ -16,7 +16,11 @@ export const BIN_NOTHING = '휴지통이 비어 있습니다.'
 export const BIN_NO_DATE = ''
 /** Shown under the list. */
 export const BIN_NOTE = 'Google Drive는 휴지통에 넣은 지 30일이 지난 것을 자동으로 완전히 삭제합니다.'
-export const BIN_DATE_NOTE = '삭제한 날짜는 이 앱에서 지운 것에만 나옵니다. 탐색기(X:)나 Google Drive에서 지운 것은 날짜가 비어 있습니다.'
+/** `letter` is the drive as connected ('X:'); null while it is not known. */
+export function binDateNote(letter: string | null): string {
+  const explorer = letter === null ? '탐색기' : `탐색기(${letter})`
+  return `삭제한 날짜는 이 앱에서 지운 것에만 나옵니다. ${explorer}나 Google Drive에서 지운 것은 날짜가 비어 있습니다.`
+}
 export const BIN_STOP = '멈추기'
 
 export type BinColumn = 'name' | 'folder' | 'deletedAt' | 'size' | 'kind'
