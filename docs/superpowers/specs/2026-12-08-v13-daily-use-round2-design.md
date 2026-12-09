@@ -170,11 +170,12 @@ chose; a time left that is "smooth" but wrong; new npm dependencies.
     first version; controller's call.)
   - **restore**: fresh look at the item (trashed, explicitly, inside the vault, parent live — else
     `원래 폴더가 휴지통에 있습니다. 그 폴더를 먼저 복원해 주세요.`); a live item of that name in the same folder →
-    restored as `이름 (복원).확장자` (next free number); then un-trash. A folder also brings back, parents first, the
-    separately trashed items under it that went in the same run of deletes as the folder (walking back from the
-    folder's trash time while the gap to the next older one is ≤ 5 minutes; an item without a trash time counts as in
-    the run); older separate deletes stay in the bin and show as lines of their own once their folder is live. The
-    result says how many came back. The folder is forgotten in the VFS and the list/index are told.
+    restored as `이름 (복원).확장자` (next free number); then un-trash. A folder comes back with everything under it, separately
+    trashed items included: Drive itself does that on un-trash (measured 12-09; the earlier "same run of deletes"
+    rule is dropped — keeping older deletes in the bin would mean trashing live items again). The confirm text says
+    so. If that leaves two live items of one name in a folder, the later one is renamed by the `(복원)` rule.
+    My Drive gives no deletion time (measured): the date column comes from the app's own delete record and is blank
+    for deletes made elsewhere (Explorer on X:, the Drive site). The folder is forgotten in the VFS and the list/index are told.
   - **delete for good**: fresh look (trashed, inside the vault, not the vault folder), `files.delete`, then a look
     that it is gone. Folders go with what is in them. Same names are no obstacle.
   - **empty**: every listed top-level line, after a dialog that states the count; progress `n / m`; stops cleanly.
