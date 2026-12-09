@@ -174,6 +174,13 @@ type MoveAsk = MoveDeps & {
   liveCtx?: () => ChangeContext
   /** Told of each item that went and of a merged folder removed, as it happens; what it throws is ignored. */
   onChange?: (c: MoveChange) => void
+  /**
+   * v13.4 S6: the same request again after it was cut off. A picked item no longer in its folder went in the run that
+   * was cut off (or was moved since): it is left out instead of refusing the whole move. Everything else is as for a
+   * first run, every check included: a merge goes on from what is left in the folder being merged, and a picked folder
+   * that was merged to the end is still removed once it lists empty.
+   */
+  resume?: boolean
 }
 
 type Entry = { name: string; isDir: boolean }
@@ -221,7 +228,11 @@ export async function moveClashes(o: MoveDeps & { paths: string[]; target: strin
  * what it throws is ignored. With `choice` a name the target has is kept both or merged (moveWithChoice).
  */
 export async function moveVaultItems(o: MoveAsk): Promise<MoveReport> {
-  const { top, from, items, targetList } = await moveStart(o)
+  const start = await moveStart(o)
+  const { top, from, targetList } = start
+  // A resumed move (S6): what is no longer in the folder has gone already; nothing left is nothing to do.
+  const items = o.resume === true ? start.items.filter((i) => i.isDir !== null) : start.items
+  if (items.length === 0) return { moved: 0, total: 0 }
   if (o.choice !== undefined) return moveWithChoice(o, o.choice, top, from, items, targetList)
   const problems = moveProblems({ items, target: o.target, targetEntries: targetList, ctx: o.ctx })
   if (problems.length > 0) throw new Error(notMovedText(problems, items.length))

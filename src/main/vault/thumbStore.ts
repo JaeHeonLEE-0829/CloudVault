@@ -50,9 +50,19 @@ const OLD = /^[0-9a-f]{64}\.png$/
 
 const CLEAR_FAILED = '썸네일을 비우지 못했습니다'
 
+/**
+ * v13.4 S5, set from the free space of the disk: 'free' as ever; 'level' (under 5 GB) the folder does not grow — a new
+ * picture is still kept, but the oldest go so that the total stays at most what it was when the level began; 'none'
+ * (under 2 GB) nothing is written (pictures are still made and shown, only not kept).
+ */
+export type ThumbGrowth = 'free' | 'level' | 'none'
+
 export class ThumbStore {
   private maxBytes: number
   private keepBytes: number
+  private growth: ThumbGrowth = 'free'
+  /** The total when 'level' began: the most the folder may hold while it lasts. */
+  private levelBytes = 0
   private readonly now: () => number
   /** The running total of the pictures in the folder: set by a look at the folder (start, prune), kept by the writes. */
   private count = 0
@@ -95,6 +105,25 @@ export class ThumbStore {
     return this.maxBytes
   }
 
+  /** v13.4 S5: how the folder may grow now (see ThumbGrowth). Takes effect for the writes after the ones under way. */
+  setGrowth(growth: ThumbGrowth): void {
+    if (growth === this.growth) return
+    // The level is set when the disk first runs low; from 'none' back to 'level' it stays (nothing was written meanwhile).
+    const fresh = this.growth === 'free'
+    this.growth = growth
+    // The level is the total as counted once the writes before this call have ended.
+    if (fresh) {
+      this.levelBytes = this.bytes
+      void this.queued(async () => {
+        this.levelBytes = this.bytes
+      })
+    }
+  }
+
+  get growthMode(): ThumbGrowth {
+    return this.growth
+  }
+
   /** The stored picture as a data URL, or null when there is none (or it can not be read). Marks it as used now. */
   async get(key: ThumbStoreKey): Promise<string | null> {
     let file = path.join(this.dir, thumbFileName(key))
@@ -134,7 +163,12 @@ export class ThumbStore {
   /** Keeps a made picture (WebP, or PNG / JPEG; anything else is not kept). Prunes when the total passes the limit. */
   put(key: ThumbStoreKey, data: Uint8Array): Promise<void> {
     if (!(data instanceof Uint8Array) || data.length === 0 || pictureMime(data) === null) return Promise.resolve()
+    // v13.4 S5: the disk is nearly full: nothing is written.
+    if (this.growth === 'none') return Promise.resolve()
     return this.queued(async () => {
+      if (this.growth === 'none') return
+      // While the disk is low the folder does not grow: a picture that would take it past the level is not kept.
+      if (this.growth === 'level' && this.bytes + data.length > this.levelBytes) return
       const file = path.join(this.dir, thumbFileName(key))
       // Already kept: written once, counted once.
       if (await exists(file)) return
@@ -242,20 +276,22 @@ export class ThumbStore {
       }
     }
     big.sort((a, b) => a.used - b.used)
-    const bigShare = this.maxBytes * BIG_SHARE
+    const max = this.maxBytes
+    const keep = this.keepBytes
+    const bigShare = max * BIG_SHARE
     const bigKeep = Math.floor(bigShare * KEEP_SHARE)
-    const overAll = bigBytes + smallBytes > this.maxBytes
+    const overAll = bigBytes + smallBytes > max
     if (bigBytes > bigShare || overAll) {
       for (const f of big) {
         const total = bigBytes + smallBytes
-        if (bigBytes <= bigKeep && (!overAll || total <= this.keepBytes)) break
+        if (bigBytes <= bigKeep && (!overAll || total <= keep)) break
         if (await drop(f)) bigBytes -= f.bytes
       }
     }
-    if (smallBytes > this.maxBytes) {
+    if (smallBytes > max) {
       small.sort((a, b) => a.used - b.used)
       for (const f of small) {
-        if (bigBytes + smallBytes <= this.keepBytes) break
+        if (bigBytes + smallBytes <= keep) break
         if (await drop(f)) smallBytes -= f.bytes
       }
     }

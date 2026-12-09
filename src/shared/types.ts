@@ -2,6 +2,7 @@
 import type { UiPrefs } from './uiPrefs'
 import type { Favorites } from './favorites'
 import type { BinDeleteResult, BinListing, BinProgress, BinRestoreResult, BinRunning } from './recycleBin'
+import type { BackupSetView, CheckReport, HeldWork, SafetyAction, SafetyState } from './safety'
 
 export type RemoteInfo = { name: string; type: string }
 
@@ -326,6 +327,11 @@ export type TransferState = {
    * file, and every change of the queue is refused until a later read succeeds.
    */
   unreadable?: true
+  /**
+   * v13.4, never saved: safe mode did not resume these batches (the ids of batches that were waiting when the app
+   * started). They wait until safety:startHeld { what: 'transfers' }, or until the user acts on one of them.
+   */
+  held?: string[]
 }
 
 /**
@@ -721,6 +727,45 @@ export type Api = {
   'favorites:renameFolder': [{ id: string; name: string }, Favorites]
   'favorites:removeFolders': [{ ids: string[] }, Favorites]
   'favorites:info': [{ paths: string[] }, FavoriteInfo]
+
+  // ---- v13.4 safety nets (src/shared/safety.ts; main: src/main/safety/*) ----
+  /** Everything the troubleshooting screen and the banners show; 'safety:changed' sends the same. */
+  'safety:state': [void, SafetyState]
+  /** Runs the start check now. `drive`: also asks Google Drive once (only on demand, never at start). */
+  'safety:check': [{ drive?: boolean }, CheckReport]
+  /** Whether an action would cut something short now; `reason` is the sentence the screen shows instead. */
+  'safety:canRun': [{ action: SafetyAction }, { ok: boolean; reason?: string }]
+  /** 드라이브 다시 연결: disconnects the drive letter when connected, then connects it. Refused while it would cut work. */
+  'safety:reconnectDrive': [void, MountState]
+  /** rclone 다시 시작: stops and starts rclone (the drive letter comes back when it was connected). Refused while busy. */
+  'safety:restartRclone': [void, void]
+  /** 검색 색인 다시 만들기 (as search:rebuild). */
+  'safety:rebuildIndex': [void, IndexStatus]
+  /** 지금 백업: a backup set of the state files and rclone.conf now. */
+  'safety:backupNow': [void, BackupSetView]
+  /** The backup sets, newest first, each with what differs from now. */
+  'safety:backups': [void, BackupSetView[]]
+  /**
+   * 백업에서 되돌리기: `files` (default: every file of the set that reads; never rclone.conf) and rclone.conf only with
+   * `rcloneConf: true`. The current files are saved as a set first; the files are put back at the next start, and the
+   * app restarts itself now. Refused while it would cut work.
+   */
+  'safety:restore': [{ id: string; files?: string[]; rcloneConf?: boolean }, void]
+  /** A check line's [되살리기]: `file` from the newest set in which it read, as safety:restore does (restarts). */
+  'safety:heal': [{ file: string }, void]
+  /** 안전 모드로 다시 시작 / 보통으로 다시 시작. Refused while it would cut work. */
+  'safety:restart': [{ mode: 'safe' | 'normal' }, void]
+  /** Safe mode: starts by hand one thing it held back. */
+  'safety:startHeld': [{ what: HeldWork }, SafetyState]
+  /** [이어서 하기] of a cut-off move: the same request again, without what already went. Progress as 'vault:moveProgress'. */
+  'safety:resumeMove': [void, MoveReport]
+  /** [그대로 두기]: the journal of the cut-off move is removed (a line stays in app.log). */
+  'safety:dismissMove': [void, SafetyState]
+  'safety:dismissNotice': [{ id: string }, SafetyState]
+  /** The diagnostics text as it would be saved (no secrets, no paths, no names; rclone.log only with `rcloneLog`). */
+  'safety:diagnostics': [{ rcloneLog?: boolean }, string]
+  /** 진단 파일 저장: the same text through the system's save dialog. Never sent anywhere. */
+  'safety:saveDiagnostics': [{ rcloneLog?: boolean }, { saved: boolean; path?: string }]
 }
 
 export type Events = {
@@ -763,4 +808,6 @@ export type Events = {
   'vault:changed': { folders: string[] }
   /** To the main window. */
   'favorites:changed': Favorites
+  /** v13.4: the safety nets' state changed (a check ran, the disk level, a notice, a cut-off move). Only to the main window. */
+  'safety:changed': SafetyState
 }

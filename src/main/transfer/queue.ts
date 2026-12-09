@@ -110,6 +110,12 @@ export type TransferDeps = {
   checkRate?: (pairs: number) => number
   /** pace.json: what earlier batches learned about the time per file and per byte (paceStore.ts). Without it the measured defaults, and nothing is kept. */
   pacePath?: string
+  /**
+   * v13.4 S5: asked right before a download run sends, with the bytes it is about to write to `batch.target`: the
+   * sentence the batch fails with when they can not fit there (it would certainly fail half-way), else null. Never
+   * asked for uploads (they write nothing on this PC). What it throws counts as null.
+   */
+  roomFor?: (batch: TransferBatch, bytes: number) => string | null
 }
 
 /** What every change of the queue is refused with while transfers.json could not be read. */
@@ -187,6 +193,11 @@ export class TransferQueue extends EventEmitter {
   private rereadTimer?: ReturnType<typeof setTimeout>
   /** When the state file was last written. */
   private savedAt = 0
+  /**
+   * v13.4: batches safe mode did not resume (holdWaiting). A lane passes them by until releaseHeld(), or until the
+   * user acts on one (answer, retry, to the front). Kept in memory only: the next start does not know them.
+   */
+  private heldIds = new Set<string>()
   /** Every call asks for the current caller: the daemon can be started again. */
   private rc: RcCaller = (p, params) => this.deps.rc()(p, params)
 
@@ -222,10 +233,15 @@ export class TransferQueue extends EventEmitter {
     return this.unread
   }
 
-  start(): void {
+  /**
+   * `holdWaiting` (v13.4 safe mode): every batch that waits once the interrupted ones wait again is held back before
+   * any lane looks (holdWaiting()).
+   */
+  start(o: { holdWaiting?: boolean } = {}): void {
     if (this.lanes.length) return
     this.stopping = false
     this.state = resetInterrupted(this.loaded())
+    if (o.holdWaiting === true) for (const b of this.state.batches) if (b.status === 'waiting') this.heldIds.add(b.id)
     clearOwnTempFiles(this.deps.tmpDir)
     if (this.unread) {
       // Nothing is written: the file holds the real list. It is read again every rereadMs.
@@ -241,6 +257,24 @@ export class TransferQueue extends EventEmitter {
     }
     this.blocks.arm()
     this.lanes = DIRECTIONS.map((dir) => this.lane(dir))
+  }
+
+  /** v13.4: how many batches safe mode holds back now (start({ holdWaiting: true })). Nothing of it is saved. */
+  get heldCount(): number {
+    return this.heldIds.size
+  }
+
+  /** The held batches run (the user started them by hand). */
+  releaseHeld(): void {
+    if (!this.heldIds.size) return
+    this.heldIds.clear()
+    this.wakeLanes()
+    this.show()
+  }
+
+  /** The user acted on this batch by hand: it is no longer held. */
+  private unhold(id: string): void {
+    this.heldIds.delete(id)
   }
 
   /**
@@ -274,6 +308,7 @@ export class TransferQueue extends EventEmitter {
     const batch = this.state.batches.find((b) => b.id === id)
     // A batch that asks about dates is answered by answerDates(): its files have not been sorted yet.
     if (batch?.status !== 'asking' || batch.dateOnly || !POLICIES.includes(policy)) return
+    this.unhold(id)
     batch.policy = policy
     // For 'skip' the list starts over: from here on it holds the files the choice skipped, so that each is
     // counted once however often the batch runs (route()). Otherwise it stays the list that was answered.
@@ -294,6 +329,7 @@ export class TransferQueue extends EventEmitter {
     this.refuseUnread()
     const batch = this.state.batches.find((b) => b.id === id)
     if (batch?.status !== 'asking' || !batch.dateOnly || !DATE_ANSWERS.includes(choice)) return
+    this.unhold(id)
     batch.dateOnlyAnswer = choice
     delete batch.dateOnly
     batch.status = 'waiting'
@@ -316,6 +352,7 @@ export class TransferQueue extends EventEmitter {
         this.state.batches = this.state.batches.filter((b) => b !== batch)
         // It leaves the list without an end of its own: what an earlier run of it left in memory goes with it.
         this.timings.delete(id)
+        this.unhold(id)
         this.changed()
         break
       case 'asking':
@@ -341,6 +378,7 @@ export class TransferQueue extends EventEmitter {
     this.refuseUnread()
     const batch = this.state.batches.find((b) => b.id === id)
     if (batch?.status !== 'failed') return
+    this.unhold(id)
     if (batch.policy === 'replace') {
       delete batch.policy
       delete batch.conflicts
@@ -357,6 +395,12 @@ export class TransferQueue extends EventEmitter {
   /** [맨 앞으로]: a waiting batch runs next in its lane. The order is saved, so it holds after a restart. */
   moveToFront(id: string): void {
     this.refuseUnread()
+    // [맨 앞으로] on a held batch is the user's hand: it runs next.
+    if (this.heldIds.has(id)) {
+      this.unhold(id)
+      this.wakeLanes()
+      this.show()
+    }
     const state = moveToFront(this.state, id)
     if (state === this.state) return
     this.state = state
@@ -528,6 +572,10 @@ export class TransferQueue extends EventEmitter {
     else this.state.offline = { retryAt }
     if (this.unread) this.state.unreadable = true
     else delete this.state.unreadable
+    // Ids that no longer name a waiting batch are not held any more.
+    for (const id of [...this.heldIds]) if (!this.state.batches.some((b) => b.id === id && b.status === 'waiting')) this.heldIds.delete(id)
+    if (this.heldIds.size) this.state.held = [...this.heldIds]
+    else delete this.state.held
   }
 
   /** Shows the state without saving it: for what is never saved. Nothing may throw out of here. */
@@ -652,7 +700,12 @@ export class TransferQueue extends EventEmitter {
       // While the queue rests for a lost connection no batch starts, in either lane. One that already runs in the
       // other lane is not cut: if the connection is gone for it too, it comes here by its own error.
       const held = this.state.paused || !!this.state.blocked[dir] || this.rest.resting
-      const batch = held ? undefined : nextWaiting(this.state, dir)
+      // v13.4: a batch safe mode held back is passed by (one queued since runs).
+      const batch = held
+        ? undefined
+        : this.heldIds.size
+          ? this.state.batches.find((b) => b.direction === dir && b.status === 'waiting' && !this.heldIds.has(b.id))
+          : nextWaiting(this.state, dir)
       if (batch) {
         try {
           await this.run(batch)
@@ -839,6 +892,9 @@ export class TransferQueue extends EventEmitter {
           } catch {
             /* telling is not part of the transfer */
           }
+          // v13.4 S5: a download that can not fit where it goes fails now, with the reason, not half-way.
+          const short = this.roomShort(batch, routed)
+          if (short !== null) throw new Error(short)
           const sendStarted = performance.now()
           // The marks of the time left are this run's: an earlier run of the batch was cut.
           clearMarks(timing)
@@ -974,6 +1030,18 @@ export class TransferQueue extends EventEmitter {
       return this.deps.dateOnly?.(found) ?? 'compare'
     } catch {
       return 'compare'
+    }
+  }
+
+  /** Why a download run's files can not fit where they go (deps.roomFor), or null; uploads and failures to ask are null. */
+  private roomShort(batch: TransferBatch, routed: Routed): string | null {
+    if (batch.direction !== 'down' || !this.deps.roomFor) return null
+    const bytes = routed.sends.reduce((n, s) => n + (Number.isFinite(s.f.size) && s.f.size > 0 ? s.f.size : 0), 0)
+    if (bytes <= 0) return null
+    try {
+      return this.deps.roomFor(batch, bytes)
+    } catch {
+      return null
     }
   }
 

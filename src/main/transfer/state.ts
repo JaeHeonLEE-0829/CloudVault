@@ -21,7 +21,7 @@ function blockFor(ms: number): void {
 
 /** What is kept in memory only never comes back from a file, whoever wrote it. */
 function withoutUnsaved(s: TransferState): TransferState {
-  const { offline: _offline, unreadable: _unreadable, ...rest } = s
+  const { offline: _offline, unreadable: _unreadable, held: _held, ...rest } = s
   return { ...rest, batches: s.batches.map(({ stopping: _stopping, ...b }) => b) }
 }
 
@@ -75,14 +75,15 @@ export function loadTransferState(
 /**
  * Atomic save: write `<path>.tmp`, flush it to disk, then swap it in. Without the flush a power cut soon after
  * the swap can leave the state file empty or zero-filled. What means nothing after a restart is not written: the files
- * a batch is sending at the moment, that it is being cancelled, the rest for a lost connection, the unreadable mark.
+ * a batch is sending at the moment, that it is being cancelled, the rest for a lost connection, the unreadable mark, the
+ * batches safe mode holds back (v13.4).
  * The file's shape is the same as before those existed.
  */
 export function saveTransferState(file: string, s: TransferState): void {
   mkdirSync(path.dirname(file), { recursive: true })
   const tmp = file + '.tmp'
   const fd = openSync(tmp, 'w')
-  const { offline: _offline, unreadable: _unreadable, ...rest } = s
+  const { offline: _offline, unreadable: _unreadable, held: _held, ...rest } = s
   const batches = s.batches.map(({ current: _current, currentMore: _currentMore, stopping: _stopping, stage: _stage, ...b }) => b)
   try {
     writeFileSync(fd, JSON.stringify({ ...rest, batches }, null, 2))
