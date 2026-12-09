@@ -4064,11 +4064,15 @@ describe('transfer queue: v12.2 (C reuse of content verdicts, E the end line, F 
       if (b?.status === 'running') looks.push({ at: Date.now(), eta: b.eta, doneFiles: b.doneFiles })
     })
     q.start()
+    // v13: the limit is the queue's own (설정 > 전송), so the time left knows it: no byte is counted faster.
+    await q.setLimits({ uploadMBps: 0.3 })
+    // (rclone holds a limit of one direction at its network calls only; the test's cloud is a folder, so the same
+    // limit is set for both directions here.)
     await fx.daemon.rc('core/bwlimit', { rate: '300k' })
 
     const end = await settled(q, q.enqueueUpload(sources, 'up-d2')[0].id, 80000)
     const endedAt = Date.now()
-    await fx.daemon.rc('core/bwlimit', { rate: 'off' })
+    await q.setLimits({ uploadMBps: null })
 
     expect([end.status, end.doneFiles]).toEqual(['done', 101])
     // Every value shown while more than 8 s were really left: at least half of what was left (a shown value is up to
@@ -4088,5 +4092,204 @@ describe('transfer queue: v12.2 (C reuse of content verdicts, E the end line, F 
     const up = await settled(q, q.enqueueUpload(sources, 'up-d1')[0].id)
     // The percent and the count are the batch's bytes and files, as before.
     expect([up.status, up.plannedFiles, up.doneFiles, up.plannedBytes, up.doneBytes]).toEqual(['done', 3, 3, 6, 6])
+  }, 60000)
+})
+
+describe('v13 B: the performance level, files that differ in the date only, kept verdicts and pace.json', () => {
+  /** An rc that records how each list copy was started. */
+  function copiesRc(): { rc: RcCaller; copies: Record<string, unknown>[] } {
+    const copies: Record<string, unknown>[] = []
+    const rc = ((p: string, params?: Record<string, unknown>) => {
+      if (p === 'sync/copy') copies.push((params?._config ?? {}) as Record<string, unknown>)
+      return fx.daemon.rc(p, params)
+    }) as RcCaller
+    return { rc, copies }
+  }
+
+  it('B3: one folder of small and large files is two list copies - the small ones at the level’s number, those of 8 MiB and more 4 at once', async () => {
+    const dir = path.join(tmp, 'pc-v13-split')
+    const sources = [
+      put(path.join(dir, 'a.jpg'), 'a'),
+      put(path.join(dir, 'b.jpg'), 'bb'),
+      put(path.join(dir, 'film.mkv'), Buffer.alloc(8 * MiB, 3)),
+      put(path.join(dir, 'just-under.bin'), Buffer.alloc(8 * MiB - 1, 4))
+    ]
+    for (const [level, small] of [['normal', 8], ['fast', 16], ['max', 32]] as const) {
+      const { rc, copies } = copiesRc()
+      const logs: string[] = []
+      const { q } = newQueue(`q-v13-split-${level}`, { rc: () => rc, perf: () => level, log: (l) => logs.push(l) })
+      q.start()
+      const end = await settled(q, q.enqueueUpload(sources, `up-v13-split-${level}`)[0].id)
+      expect([end.status, end.doneFiles]).toEqual(['done', 4])
+      expect(copies.map((c) => c.Transfers)).toEqual([small, 4])
+      // Uploads are never split into streams.
+      expect(copies.every((c) => c.MultiThreadStreams === undefined)).toBe(true)
+      expect(await vaultEntries(`up-v13-split-${level}`)).toEqual(['a.jpg', 'b.jpg', 'film.mkv', 'just-under.bin'])
+      expect(logs.filter((l) => l.startsWith('전송 묶음 끝'))[0]).toMatch(new RegExp(`· 동시 ${small}$`))
+    }
+  }, 120000)
+
+  it('B3: downloads - 8 / 16 / 16 small files at once, and 4 streams from 64 MiB at 빠르게 and 최대 only', async () => {
+    await fx.inVault('dl-v13/a.jpg', 'a')
+    await fx.inVault('dl-v13/b.jpg', 'bb')
+    for (const [level, small, streams] of [['normal', 8, undefined], ['fast', 16, 4], ['max', 16, 4]] as const) {
+      const { rc, copies } = copiesRc()
+      const { q } = newQueue(`q-v13-dl-${level}`, { rc: () => rc, perf: () => level })
+      q.start()
+      const out = path.join(tmp, `pc-v13-dl-${level}`)
+      fs.mkdirSync(out, { recursive: true })
+      const end = await settled(q, q.enqueueDownload([{ path: 'dl-v13', isDir: true }], out)[0].id)
+      expect(end.status).toBe('done')
+      expect(copies.map((c) => [c.Transfers, c.MultiThreadStreams, c.MultiThreadCutoff])).toEqual([[small, streams, streams ? 64 * MiB : undefined]])
+      expect(fs.readdirSync(path.join(out, 'dl-v13')).sort()).toEqual(['a.jpg', 'b.jpg'])
+    }
+  }, 120000)
+
+  /** `count` files in `dir` and in the vault folder with the same names and sizes and another date; those in `differ` have other content. */
+  async function dated(dir: string, vaultDir: string, count: number, differ: number[] = []): Promise<string[]> {
+    const sources: string[] = []
+    for (let i = 0; i < count; i++) {
+      sources.push(put(path.join(dir, `f${i}.txt`), `content ${i}`, OLD))
+      await fx.inVault(`${vaultDir}/f${i}.txt`, differ.includes(i) ? `CONTENT ${i}` : `content ${i}`, FIXED)
+    }
+    return sources
+  }
+
+  const asks = (): 'compare' | 'same' | { ask: { count: number; seconds: number } } => ({ ask: { count: 3, seconds: 150 } })
+
+  it('B3: the question - the batch asks before it compares; 같은 파일로 보고 건너뛰기 sends only the new file and changes nothing else', async () => {
+    const dir = path.join(tmp, 'pc-v13-same')
+    const sources = [...(await dated(dir, 'up-v13-same', 3, [1])), put(path.join(dir, 'new.txt'), 'new')]
+    const noCheck: ContentChecker = async () => {
+      throw new Error('the content check must not run')
+    }
+    const { q, notified } = newQueue('q-v13-same', { check: noCheck, dateOnly: asks })
+    q.start()
+    const [b] = q.enqueueUpload(sources, 'up-v13-same')
+    const asked = await settled(q, b.id)
+    expect([asked.status, asked.dateOnly, asked.conflicts]).toEqual(['asking', { count: 3, seconds: 150 }, undefined])
+    expect(notified.at(-1)?.status).toBe('asking')
+    // Nothing was sent, and the answer to the other question does not fit this one.
+    expect(await vaultEntries('up-v13-same')).toEqual(['f0.txt', 'f1.txt', 'f2.txt'])
+    q.answer(b.id, 'replace')
+    expect(q.state.batches[0].status).toBe('asking')
+    // Kept over a restart of the app, as any question is.
+    q.stop()
+    const again = newQueue('q-v13-same', { check: noCheck, dateOnly: asks }).q
+    expect(again.state.batches[0]).toMatchObject({ status: 'asking', dateOnly: { count: 3, seconds: 150 } })
+    again.start()
+    again.answerDates(b.id, 'same')
+    const end = await settled(again, b.id)
+    expect([end.status, end.doneFiles, end.skipped, end.failed, end.dateOnly]).toEqual(['done', 1, 3, 0, undefined])
+    expect(await vaultEntries('up-v13-same')).toEqual(['f0.txt', 'f1.txt', 'f2.txt', 'new.txt'])
+    // The file whose content differed was neither overwritten nor deleted, on either side.
+    expect(await vaultText('up-v13-same/f1.txt')).toBe('CONTENT 1')
+    expect(fs.readFileSync(path.join(dir, 'f1.txt'), 'utf8')).toBe('content 1')
+  }, 60000)
+
+  it('B3: 내용까지 비교 compares, and the file that differs then asks the usual question; a kept verdict spares the next batch the comparison', async () => {
+    const dir = path.join(tmp, 'pc-v13-cmp')
+    const sources = await dated(dir, 'up-v13-cmp', 3, [1])
+    const kept = new Map<string, boolean>()
+    const key = (v: { localPath: string; vaultPath: string }): string => `${v.localPath}|${v.vaultPath}`
+    const compared = { get: (v: { localPath: string; vaultPath: string }) => kept.get(key(v)), set: (v: { localPath: string; vaultPath: string }, same: boolean) => void kept.set(key(v), same) }
+    let checks = 0
+    const real = cryptcheckChecker(fx.daemon.rc, path.join(tmp, 'q-v13-cmp-check'))
+    const check: ContentChecker = (...a) => {
+      checks++
+      return real(...a)
+    }
+    const { q } = newQueue('q-v13-cmp', { check, dateOnly: asks, compared })
+    q.start()
+    const [b] = q.enqueueUpload(sources, 'up-v13-cmp')
+    expect((await settled(q, b.id)).dateOnly).toEqual({ count: 3, seconds: 150 })
+    expect(checks).toBe(0)
+    q.answerDates(b.id, 'compare')
+    const conflict = await settled(q, b.id)
+    expect([conflict.status, conflict.dateOnly, conflict.conflicts]).toEqual(['asking', undefined, ['f1.txt']])
+    expect([checks, kept.size]).toEqual([1, 3])
+    q.answer(b.id, 'skip')
+    const end = await settled(q, b.id)
+    expect([end.status, end.skipped]).toEqual(['done', 3])
+    expect(await vaultText('up-v13-cmp/f1.txt')).toBe('CONTENT 1')
+
+    // The same files again: nothing is left to compare, so nothing is asked about dates and the check does not run.
+    const [c] = q.enqueueUpload(sources, 'up-v13-cmp')
+    const second = await settled(q, c.id)
+    expect([second.status, second.dateOnly, second.conflicts, checks]).toEqual(['asking', undefined, ['f1.txt'], 1])
+    q.cancel(c.id)
+  }, 60000)
+
+  it('B3: without a setting (or one that fails) every such file is compared, as before', async () => {
+    const dir = path.join(tmp, 'pc-v13-def')
+    const sources = await dated(dir, 'up-v13-def', 2)
+    const { q } = newQueue('q-v13-def', {
+      dateOnly: () => {
+        throw new Error('no setting')
+      }
+    })
+    q.start()
+    const end = await settled(q, q.enqueueUpload(sources, 'up-v13-def')[0].id)
+    expect([end.status, end.skipped, end.doneFiles]).toEqual(['done', 2, 0])
+  }, 60000)
+
+  it('B1: a batch that was sent to its end leaves what it learned in pace.json - numbers only; one that sent too little leaves nothing', async () => {
+    const pacePath = path.join(tmp, 'q-v13-pace', 'pace.json')
+    const { q } = newQueue('q-v13-pace', { pacePath })
+    q.start()
+    const quick = await settled(q, q.enqueueUpload([put(path.join(tmp, 'pc-v13-pace', 'one.txt'), 'one')], 'up-v13-pace')[0].id)
+    expect(quick.status).toBe('done')
+    expect(fs.existsSync(pacePath)).toBe(false)
+
+    // About 35 s of one large file on a slow line (not a limit of the app's: a limited line teaches nothing about the line).
+    await fx.daemon.rc('core/bwlimit', { rate: '256k' })
+    const big = put(path.join(tmp, 'pc-v13-pace', 'secret-name.bin'), Buffer.alloc(9 * MiB, 9))
+    const end = await settled(q, q.enqueueUpload([big], 'up-v13-pace')[0].id, 90000)
+    await fx.daemon.rc('core/bwlimit', { rate: 'off' })
+    expect(end.status).toBe('done')
+    const text = fs.readFileSync(pacePath, 'utf8')
+    expect(text).not.toContain('secret')
+    const pace = JSON.parse(text) as { version: number; up: { perByte?: number }; down: { perByte?: number } }
+    expect(pace.version).toBe(1)
+    // Seconds per byte of the line it saw (0.25 MiB/s), part of the way from the default of 9.15 MiB/s.
+    expect(typeof pace.up.perByte).toBe('number')
+    expect(pace.up.perByte).toBeGreaterThan(1 / (9.15 * MiB))
+    expect(pace.up.perByte).toBeLessThan(1 / (0.2 * MiB))
+    expect(pace.down.perByte).toBeUndefined()
+  }, 120000)
+
+  it('B1: the line of a batch that took a while says how far the time left was off at 25, 50 and 75 % - numbers only', async () => {
+    const logs: string[] = []
+    const { q } = newQueue('q-v13-marks', { log: (l) => logs.push(l) })
+    q.start()
+    await q.setLimits({ uploadMBps: 0.25 })
+    // (As in D above: the test's cloud is a folder, which only a limit of both directions holds.)
+    await fx.daemon.rc('core/bwlimit', { rate: '256k' })
+    const big = put(path.join(tmp, 'pc-v13-marks', 'secret-name.bin'), Buffer.alloc(6_500_000, 5))
+    const end = await settled(q, q.enqueueUpload([big], 'up-v13-marks')[0].id, 90000)
+    await q.setLimits({ uploadMBps: null })
+    expect(end.status).toBe('done')
+    const line = logs.filter((l) => l.startsWith('전송 묶음 끝'))[0]
+    expect(line).toMatch(/· 동시 \d+ · 남은 시간 오차 (25% [+-]\d+% · )?50% [+-]\d+% · 75% [+-]\d+%$/)
+    expect(line).not.toContain('secret')
+    // With the limit known, the time left at half and at three quarters was within 25 % of the real one.
+    for (const m of line.matchAll(/(50|75)% ([+-]\d+)%/g)) expect(Math.abs(Number(m[2]))).toBeLessThanOrEqual(25)
+  }, 120000)
+
+  it('B1: the content check shows its own time left', async () => {
+    const dir = path.join(tmp, 'pc-v13-check')
+    const sources = await dated(dir, 'up-v13-check', 3)
+    const etas: (number | null | undefined)[] = []
+    const { q } = newQueue('q-v13-check', { checkRate: () => 19 })
+    q.on('update', (s: TransferState) => {
+      const b = s.batches[0]
+      if (b?.status === 'scanning' && b.checking) etas.push(b.checking.eta)
+    })
+    q.start()
+    const end = await settled(q, q.enqueueUpload(sources, 'up-v13-check')[0].id)
+    expect([end.status, end.checking]).toEqual(['done', undefined])
+    expect(etas.length).toBeGreaterThan(0)
+    // A number at every read; 3 pairs at 19 a second are well under a second.
+    expect(etas.every((e) => typeof e === 'number' && e >= 0 && e < 5)).toBe(true)
   }, 60000)
 })

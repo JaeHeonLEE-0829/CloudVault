@@ -8,6 +8,10 @@ export type PreviewSize = 'off' | 'normal' | 'large'
 /** What the vault list is ordered by (folders always come first), and which way. One choice for every folder. */
 export type SortKey = 'name' | 'modTime' | 'type' | 'size'
 export type SortDir = 'asc' | 'desc'
+/** How much of the PC and of Google's allowance transfers may use (v13 B3): 보통 / 빠르게 / 최대. */
+export type PerfLevel = 'normal' | 'fast' | 'max'
+/** Files whose name and size are the same and only the date differs (v13 B3): ask when there are many, always compare the content, or always take them for the same file. */
+export type DateOnlyChoice = 'ask' | 'compare' | 'same'
 export type UiPrefs = {
   theme: ThemeChoice
   /** Screen size in percent, one of ZOOM_CHOICES. */
@@ -24,10 +28,16 @@ export type UiPrefs = {
   sortDir: SortDir
   /** Whether a folder's tile (large-icon view) shows the first pictures inside it. */
   folderPreviews: boolean
+  perf: PerfLevel
+  dateOnly: DateOnlyChoice
+  /** Whether the upload dialogs open where the last upload was picked, and the right-click picker at the last vault folder. */
+  rememberUploadPlace: boolean
 }
 
 export const SORT_KEYS: readonly SortKey[] = ['name', 'modTime', 'type', 'size']
 export const SORT_DIRS: readonly SortDir[] = ['asc', 'desc']
+export const PERF_LEVELS: readonly PerfLevel[] = ['normal', 'fast', 'max']
+export const DATE_ONLY_CHOICES: readonly DateOnlyChoice[] = ['ask', 'compare', 'same']
 export const ZOOM_CHOICES = [90, 100, 110, 125, 150] as const
 export const UNDO_CHOICES = [5, 10, 20, 30] as const
 export const LIST_FONT_PX: Record<ListFont, number> = { small: 13, normal: 14, large: 16 }
@@ -45,7 +55,10 @@ export const DEFAULT_UI_PREFS: UiPrefs = {
   downloadDir: null,
   sortKey: 'name',
   sortDir: 'asc',
-  folderPreviews: true
+  folderPreviews: true,
+  perf: 'fast',
+  dateOnly: 'ask',
+  rememberUploadPlace: true
 }
 
 const THEMES: readonly string[] = ['system', 'light', 'dark']
@@ -73,6 +86,9 @@ export function mergeUiPrefs(current: UiPrefs, patch: unknown): UiPrefs {
   if (oneOf<SortKey>(SORT_KEYS, patch.sortKey)) next.sortKey = patch.sortKey
   if (oneOf<SortDir>(SORT_DIRS, patch.sortDir)) next.sortDir = patch.sortDir
   if (typeof patch.folderPreviews === 'boolean') next.folderPreviews = patch.folderPreviews
+  if (oneOf<PerfLevel>(PERF_LEVELS, patch.perf)) next.perf = patch.perf
+  if (oneOf<DateOnlyChoice>(DATE_ONLY_CHOICES, patch.dateOnly)) next.dateOnly = patch.dateOnly
+  if (typeof patch.rememberUploadPlace === 'boolean') next.rememberUploadPlace = patch.rememberUploadPlace
   return next
 }
 

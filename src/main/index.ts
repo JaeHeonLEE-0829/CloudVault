@@ -16,7 +16,7 @@ import {
 } from 'electron'
 import appIcon from '../../build/icon.ico?asset'
 import { createHash, randomUUID } from 'node:crypto'
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, statfsSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, statSync, statfsSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { RcloneDaemon } from './rclone/daemon'
 import { atMost, sleep } from './rclone/client'
@@ -71,6 +71,9 @@ import { reachOf } from './transfer/offline'
 import { cryptcheckChecker } from './transfer/scan'
 import { stopLeftoverChecks } from './transfer/leftoverChecks'
 import { applyBwLimit, effectiveLimits } from './transfer/bwlimit'
+import { ComparedStore } from './transfer/compared'
+import { comparePairsPerSecond, cryptcheckFlags, daemonPacerEnv, dateOnlyDecision, newBurstBudget } from './transfer/perf'
+import { pickedSourceDir, pickerStartFolder, uploadDialogStart } from './upload/place'
 import { stat } from 'node:fs/promises'
 import { downloadChoice, INSIDE_MOUNT, insideMount } from './transfer/downloadTarget'
 import { loginNotice, needsAwake, newlyNeedsLogin, newlyOffline, noticeText, offlineNotice } from './transfer/notice'
@@ -187,6 +190,8 @@ let tray: Tray | undefined
 let daemon: RcloneDaemon
 let queue: MigrationQueue
 let transferQueue: TransferQueue
+/** The verdicts of content comparisons kept across batches and restarts (v13 B3; compared.bin). */
+let compared: ComparedStore | undefined
 /** Tells the user that a transfer batch asks (window, flashing, notification, one reminder) and that a long check ended. */
 let attention: Attention | undefined
 let verifier: Verifier
@@ -1128,7 +1133,8 @@ function registerUploadIpc(): void {
       names: req.paths.slice(0, NAMES_SHOWN).map((p) => path.win32.basename(p)),
       count: req.paths.length,
       phase: booted ? 'ready' : 'starting',
-      startFolder: isVaultPath(settings.lastUploadFolder) ? settings.lastUploadFolder : ''
+      // v13 B4: at the top while 마지막으로 올린 위치 기억 is off (the remembered folder is kept).
+      startFolder: pickerStartFolder(uiPrefs().rememberUploadPlace, settings.lastUploadFolder, isVaultPath)
     }
     if (req.note !== undefined) view.note = req.note
     // A request with nothing left to upload (all of it was on the drive) only says why: the window shows its note
@@ -1317,6 +1323,12 @@ function registerIpc(): void {
     deletedLog.clear()
     // What the app recently changed in the old vault must not be laid over the new one's listings.
     recent.clear()
+    // A kept verdict names a file of the old vault by its path: none of them may answer for the new one.
+    try {
+      compared?.clear()
+    } catch {
+      /* a pair is then compared again only when its sizes or times differ; the next reset clears it */
+    }
     // Favourites and download records name items of the old vault.
     try {
       setFavorites({ version: 1, folders: [], items: [] })
@@ -1749,12 +1761,27 @@ function registerIpc(): void {
     if (transferQueue.unreadable) throw new Error(STATE_UNREADABLE)
     if (!win) return null
     const files = a.kind === 'files'
+    // v13 B4: the dialog opens where the last upload was picked, while the setting is on and the folder is still there.
+    const remember = uiPrefs().rememberUploadPlace
+    const start = uploadDialogStart(remember, settings.lastUploadSourceDir, (p) => statSync(p).isDirectory())
     const r = await dialog.showOpenDialog(win, {
       title: files ? '올릴 파일 고르기' : '올릴 폴더 고르기',
-      properties: files ? ['openFile', 'multiSelections'] : ['openDirectory', 'multiSelections']
+      properties: files ? ['openFile', 'multiSelections'] : ['openDirectory', 'multiSelections'],
+      ...(start !== undefined ? { defaultPath: start } : {})
     })
     if (r.canceled || r.filePaths.length === 0) return null
-    return enqueueUploadChecked(r.filePaths, a.vaultFolder)
+    const queued = enqueueUploadChecked(r.filePaths, a.vaultFolder)
+    const from = remember ? pickedSourceDir(r.filePaths) : undefined
+    if (from !== undefined && from !== settings.lastUploadSourceDir) {
+      try {
+        settings.lastUploadSourceDir = from
+        saveSettings()
+      } catch (e: any) {
+        // The upload is queued; only the next dialog's starting folder is lost. The code only: the text names the path.
+        appLog(`마지막으로 올린 위치 저장 실패: ${String(e?.code ?? 'error')}`)
+      }
+    }
+    return queued
   })
   handle('vault:open', async (a) => {
     if (!isVaultPath(a?.path) || a.path === '') throw new Error(BAD_VAULT_PATH)
@@ -1945,6 +1972,18 @@ function registerIpc(): void {
   })
   handle('transfer:answer', (a) => {
     transferQueue.answer(a.id, a.policy)
+    return transferQueue.state
+  })
+  // The answer to a batch's question about files that differ in the date only (v13 B3). 앞으로 묻지 않기: the answer
+  // becomes the setting (설정 > 전송 > 날짜만 다른 파일), for every later batch.
+  handle('transfer:answerDates', (a) => {
+    if (a?.choice !== 'compare' && a?.choice !== 'same') return transferQueue.state
+    transferQueue.answerDates(a.id, a.choice)
+    if (a.remember === true) {
+      settings.ui = mergeUiPrefs(uiPrefs(), { dateOnly: a.choice })
+      saveSettings()
+      send('ui:changed', uiPrefs())
+    }
     return transferQueue.state
   })
   handle('transfer:cancel', (a) => {
@@ -2511,6 +2550,9 @@ async function boot(): Promise<void> {
   for (const file of waitingLists.splice(0)) receiveUploadList(file)
   daemon = new RcloneDaemon({
     logFile: logPath(),
+    // v13 B3: the Drive pacer of the performance level. It is the daemon's for as long as the app runs (a restart of
+    // rclone keeps it): a change of the level shows at the next start of the app, as the setting's text says.
+    env: daemonPacerEnv(uiPrefs().perf),
     // The end of the stderr of an rclone that ended before it answered (it never reached its own log).
     log: appLog,
     onExit: () => {
@@ -2702,14 +2744,24 @@ async function boot(): Promise<void> {
     flash: flashTransferWindow
   })
   attention = telling
+  // v13 B3: what 최대 has drawn of Google's allowance by its fast comparisons; shared by every batch.
+  const bursts = newBurstBudget()
+  const verdicts = new ComparedStore(path.join(userData(), 'compared.bin'))
+  compared = verdicts
   transferQueue = new TransferQueue({
     rc: () => daemon.rc,
     statePath: path.join(userData(), 'transfers.json'),
     tmpDir: transferTmp,
     vaultRemote: settings.vaultRemote,
     protectedRemotes: protectedNow,
-    // Through daemon.rc at each call: a restarted rclone has another address.
-    check: cryptcheckChecker((p, a) => daemon.rc(p, a), transferTmp),
+    // Through daemon.rc at each call: a restarted rclone has another address. Each comparison gets the checkers and
+    // the Drive pacer of the performance level as it is set then.
+    check: cryptcheckChecker((p, a) => daemon.rc(p, a), transferTmp, { flags: (pairs) => cryptcheckFlags(uiPrefs().perf, pairs, bursts) }),
+    perf: () => uiPrefs().perf,
+    dateOnly: (found) => dateOnlyDecision(uiPrefs().dateOnly, uiPrefs().perf, found, bursts),
+    compared: verdicts,
+    checkRate: (pairs) => comparePairsPerSecond(uiPrefs().perf, pairs, bursts),
+    pacePath: path.join(userData(), 'pace.json'),
     // Each batch names its vault folders by strings of its own (spec 2.1).
     folderFs,
     log: appLog,

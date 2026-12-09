@@ -47,6 +47,18 @@ export function formatEta(seconds: number | null | undefined, opts?: { seconds?:
   return `약 ${rest}분`
 }
 
+/**
+ * Time left of a transfer, shown every second (v13 B1): '약 2시간 5분' from an hour, '약 3분 20초' from a minute, else
+ * '약 45초' (never less than 1 second while something is left). null while it is still being estimated.
+ */
+export function formatTimeLeft(seconds: number | null | undefined): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return '계산 중'
+  const s = Math.max(1, Math.round(seconds))
+  if (s >= 3600) return `약 ${Math.floor(s / 3600)}시간 ${Math.floor((s % 3600) / 60)}분`
+  if (s >= 60) return `약 ${Math.floor(s / 60)}분 ${s % 60}초`
+  return `약 ${s}초`
+}
+
 /** Milliseconds left until a moment -> '59분 12초'. Zero or negative -> '0초'. */
 export function formatCountdown(ms: number): string {
   return formatDuration(Math.max(0, Math.ceil(ms / 1000)))

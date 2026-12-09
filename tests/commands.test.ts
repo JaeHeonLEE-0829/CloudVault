@@ -81,6 +81,16 @@ describe('MEGA protection invariant', () => {
     ).toThrow(ProtectedRemoteError)
   })
 
+  it('v13 B3: multiThread sets the streams and the size they start at, for a list copy and for a file; without it rclone’s own', () => {
+    const multiThread = { streams: 4, cutoffBytes: 64 * 1024 * 1024 }
+    const copy = buildCopy({ srcFs: 'gcrypt:a', dstFs: 'C:\\pc', protectedRemotes: prot, multiThread })
+    expect(copy.params._config).toMatchObject({ MultiThreadStreams: 4, MultiThreadCutoff: 67108864 })
+    const file = buildCopyFile({ srcFs: 'gcrypt:', srcRemote: 'a', dstFs: 'C:\\pc', dstRemote: 'a', protectedRemotes: prot, multiThread })
+    expect(file.params._config).toEqual({ MultiThreadStreams: 4, MultiThreadCutoff: 67108864 })
+    expect(buildCopy({ srcFs: 'gcrypt:a', dstFs: 'C:\\pc', protectedRemotes: prot }).params._config).not.toHaveProperty('MultiThreadStreams')
+    expect(buildCopyFile({ srcFs: 'gcrypt:', srcRemote: 'a', dstFs: 'C:\\pc', dstRemote: 'a', protectedRemotes: prot }).params).not.toHaveProperty('_config')
+  })
+
   it('buildCopyFile passes group through', () => {
     const cmd = buildCopyFile({
       srcFs: 'C:\\pc',

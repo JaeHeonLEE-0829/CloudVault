@@ -11,13 +11,22 @@ import { AutoShowCheck, LimitField } from './TransfersScreen'
 import DriveSettings from './DriveSettings'
 import UsageCard from './UsageCard'
 import {
+  DATE_ONLY_CHOICES,
+  DATE_ONLY_HELP,
+  DATE_ONLY_LABEL,
   DOWNLOAD_CHOICES,
   FOLDER_PREVIEW_CHOICES,
   FOLDER_PREVIEW_HELP,
   FOLDER_PREVIEW_LABEL,
   ICON_SIZE_CHOICES,
   LIST_FONT_CHOICES,
+  ON_OFF_CHOICES,
+  PERF_CHOICES,
+  PERF_LABEL,
+  PERF_NOTE,
   PREVIEW_CHOICES,
+  REMEMBER_UPLOAD_HELP,
+  REMEMBER_UPLOAD_LABEL,
   SETTINGS_LEAD,
   THEME_CHOICES,
   THUMB_CLEAR_BUTTON,
@@ -28,6 +37,7 @@ import {
   ZOOM_TEXT_CHOICES,
   downloadLine,
   limitHelp,
+  perfHelp,
   thumbLine,
   type DownloadMode
 } from './settingsView'
@@ -139,6 +149,26 @@ export default function SettingsScreen({ transfers, active, status, subscription
 
       <section className="card">
         <h2>전송</h2>
+        <Row label={PERF_LABEL} help={perfHelp(prefs.perf, letter)}>
+          <Choice label={PERF_LABEL} value={prefs.perf} choices={PERF_CHOICES} onChange={(perf) => void save.run({ perf })} />
+        </Row>
+        <p className="muted small">{PERF_NOTE}</p>
+        <Row label={DATE_ONLY_LABEL} help={DATE_ONLY_HELP}>
+          <Choice
+            label={DATE_ONLY_LABEL}
+            value={prefs.dateOnly}
+            choices={DATE_ONLY_CHOICES}
+            onChange={(dateOnly) => void save.run({ dateOnly })}
+          />
+        </Row>
+        <Row label={REMEMBER_UPLOAD_LABEL} help={REMEMBER_UPLOAD_HELP}>
+          <Choice
+            label={REMEMBER_UPLOAD_LABEL}
+            value={prefs.rememberUploadPlace ? 'on' : 'off'}
+            choices={ON_OFF_CHOICES}
+            onChange={(v) => void save.run({ rememberUploadPlace: v === 'on' })}
+          />
+        </Row>
         <LimitsRow transfers={transfers} letter={letter} />
         <AutoShowCheck active={active} />
       </section>

@@ -5,13 +5,16 @@ import { buildCopy, buildCopyFile, buildMkdir, type RcCommand } from '../rclone/
 import type { JobStatus, RcCaller } from '../rclone/client'
 import { MAX_POLL_FAILURES, jobStatus, stopJob, type Job } from '../rclone/job'
 import { blockerOf } from './blocks'
-import { addFailedName, applyProgress, beginJob, beginSend, planJobs, type RcStats, type Run } from './counting'
-import { transfersFor } from './pace'
+import { addFailedName, applyProgress, beginJob, beginSend, planJobs, type JobSize, type RcStats, type Run, type RunPace } from './counting'
+import type { JobKind } from './estimator'
+import { BIG_TRANSFERS, isBigFile, smallTransfers } from './pace'
+import { downloadStreams } from './perf'
 import type { Routed, Send } from './route'
 import type { ScanGroup, ScanResult } from './scan'
 import type { Reach } from './offline'
 import { listFilePath } from './tempfiles'
 import type { TransferBatch } from '../../shared/types'
+import type { PerfLevel } from '../../shared/uiPrefs'
 
 /**
  * The error of a run whose job may still be sending: its batch fails with it rather than sending again beside the job,
@@ -32,13 +35,23 @@ export type SendContext = {
   progressed: () => void
   /** Is Google Drive in reach? Asked by a job that ended with a network error (may take up to 15 s). */
   reach: () => Promise<Reach>
+  /** The performance level (v13 B3), read when the run plans its jobs. Without it: 보통, which is v12's 8 at once. */
+  perf?: () => PerfLevel
+  /** What the run's time left starts from (v13 B1). Without it: the measured defaults. */
+  pace?: () => RunPace | undefined
 }
 
 /**
  * One copy job of a run: a list copy of `files`, `transfers` at once, or (`to`) one file copied alone to that path.
  * `overwrite`: the files the user chose to replace; every other job leaves what is there alone.
  */
-type CopyJob = { g: ScanGroup; overwrite: boolean; files: Send[]; transfers: number; to?: string }
+type CopyJob = { g: ScanGroup; overwrite: boolean; files: Send[]; transfers: number; to?: string; kind: JobKind; size: JobSize }
+
+const bytesOf = (files: Send[]): number => files.reduce((n, s) => n + (Number.isFinite(s.f.size) && s.f.size > 0 ? s.f.size : 0), 0)
+
+function copyJob(j: Omit<CopyJob, 'size'>): CopyJob {
+  return { ...j, size: { files: j.files.length, transfers: j.transfers, bytes: bytesOf(j.files), kind: j.kind } }
+}
 
 export async function sendRouted(
   batch: TransferBatch,
@@ -54,20 +67,30 @@ export async function sendRouted(
   // The copy jobs of the run, in the order they run. New files first, and they never overwrite: a file that turned
   // up on the receiving side since the pre-check (which can be hours old by the time the copy reaches it) is left
   // alone and counts as not sent. Then the files the user chose to replace.
+  const level: PerfLevel = ctx.perf?.() ?? 'normal'
+  const many = smallTransfers(level, batch.direction)
+  const multiThread = downloadStreams(level, batch.direction)
   const jobs: CopyJob[] = []
   for (const overwrite of [false, true]) {
     for (const g of scan.groups) {
       const mine = sends.filter((s) => s.g === g && s.overwrite === overwrite)
-      // A list copy writes every file under its sending-side name. How many it sends at once is decided by its own
-      // files (pace.ts): small files go 8 at a time.
+      // A list copy writes every file under its sending-side name. The small files of a group go in one list copy,
+      // many at once by the performance level; the large ones in another, 4 at once (pace.ts): each large file sent in
+      // chunks holds a 128 MiB buffer, and more of them at once only fill a line that is full already.
       const listed = mine.filter((s) => s.to === undefined)
-      if (listed.length) jobs.push({ g, overwrite, files: listed, transfers: transfersFor(listed.map((s) => s.f.size)) })
+      const small = listed.filter((s) => !isBigFile(s.f.size))
+      const large = listed.filter((s) => isBigFile(s.f.size))
+      if (small.length) jobs.push(copyJob({ g, overwrite, files: small, transfers: many, kind: 'small' }))
+      if (large.length) jobs.push(copyJob({ g, overwrite, files: large, transfers: BIG_TRANSFERS, kind: 'big' }))
       // A file that goes under another name or spelling is copied alone.
-      for (const s of mine) if (s.to !== undefined) jobs.push({ g, overwrite, files: [s], transfers: 1, to: s.to })
+      for (const s of mine) {
+        if (s.to !== undefined) jobs.push(copyJob({ g, overwrite, files: [s], transfers: 1, to: s.to, kind: isBigFile(s.f.size) ? 'big' : 'small' }))
+      }
     }
   }
-  // The files the run has to send, known before the first of them is sent: an upload's time left is at least theirs.
-  planJobs(run, jobs.map((j) => ({ files: j.files.length, transfers: j.transfers })))
+  // The files the run has to send, known before the first of them is sent: the time left counts them all (estimator.ts).
+  planJobs(run, jobs.map((j) => j.size))
+  run.pace = ctx.pace?.()
 
   batch.status = 'running'
   // Saved before anything is sent, with the names 'keepBoth' chose.
@@ -77,7 +100,8 @@ export async function sendRouted(
   await ctx.rc('core/stats-delete', { group: run.group })
   for (const job of jobs) {
     const { g, overwrite } = job
-    beginJob(run, { files: job.files.length, transfers: job.transfers })
+    // With the bytes the run has sent so far: the job's own bytes left are counted from here.
+    beginJob(run, job.size, Math.max(0, batch.doneBytes - run.baseBytes))
     if (job.to === undefined) {
       const list = listFilePath(ctx.tmpDir, run.group, run.listFiles.length)
       mkdirSync(ctx.tmpDir, { recursive: true })
@@ -90,6 +114,7 @@ export async function sendRouted(
         group: run.group,
         ignoreExisting: !overwrite,
         transfers: job.transfers,
+        multiThread,
         protectedRemotes
       })
       if ((await follow(batch, run, cmd, overwrite, ctx)) === 'stopped') return
@@ -102,6 +127,7 @@ export async function sendRouted(
         dstRemote: job.to,
         group: run.group,
         ignoreExisting: !overwrite,
+        multiThread,
         protectedRemotes
       })
       const before = run.transfers

@@ -251,13 +251,26 @@ export type TransferBatch = {
   failedNames: string[]
   speed: number
   eta: number | null
-  checking?: { done: number; total: number }
   /**
-   * Only while 'running', and never saved: the files the batch is sending right now (at most 4, `percent` from
-   * 0 to 100), and how many more are on their way beside them (absent when there are none).
+   * While 'scanning' and comparing content: pairs compared of those to compare, and (v13) the seconds the rest is
+   * expected to take (null or absent: not known).
    */
-  current?: { name: string; percent: number }[]
+  checking?: { done: number; total: number; eta?: number | null }
+  /**
+   * Only while 'running', and never saved: the files the batch is sending right now (at most 32, `percent` from
+   * 0 to 100; since v13 with each file's size, the bytes of it that are sent and its speed in bytes a second), and
+   * how many more are on their way beside them (absent when there are none).
+   */
+  current?: { name: string; percent: number; size?: number; bytes?: number; speed?: number }[]
   currentMore?: number
+  /**
+   * v13 B3. `dateOnly`: set while the batch asks ('asking') whether files that differ from their counterpart in the
+   * date only are to be compared by content: how many, and the seconds comparing is expected to take.
+   * `dateOnlyAnswer`: the user's answer, kept for the batch's later runs ('same': such files are skipped as already
+   * there; nothing is overwritten or deleted by it).
+   */
+  dateOnly?: { count: number; seconds: number }
+  dateOnlyAnswer?: 'compare' | 'same'
   /**
    * Never saved: the user pressed [취소] on this batch while it was being checked or sent, and its job has not stopped
    * yet. The batch ends as 'cancelled' once it has.
@@ -423,6 +436,8 @@ export type Settings = {
   showTransferWindow?: boolean
   /** The vault folder of the last confirmed right-click upload; read only when isVaultPath allows it. */
   lastUploadFolder?: string
+  /** The PC folder of the last pick in '올릴 파일/폴더 고르기' (v13 B4); where those dialogs start while the setting is on. */
+  lastUploadSourceDir?: string
   /** The folder the last asked-for download went to; where the folder dialog starts. */
   lastDownloadFolder?: string
   /** Where the user last left an '올릴 곳 고르기' window. */
@@ -541,6 +556,8 @@ export type Api = {
   /** Main shows a folder picker for where to download. `null` when the user cancels it. */
   'transfer:enqueueDownload': [{ items: { path: string; isDir: boolean }[] }, TransferState | null]
   'transfer:answer': [{ id: string; policy: ConflictPolicy }, TransferState]
+  /** The answer to a batch's question about files that differ in the date only; `remember`: it becomes the setting. */
+  'transfer:answerDates': [{ id: string; choice: 'compare' | 'same'; remember?: boolean }, TransferState]
   'transfer:cancel': [{ id: string }, TransferState]
   'transfer:retry': [{ id: string }, TransferState]
   'transfer:moveToFront': [{ id: string }, TransferState]

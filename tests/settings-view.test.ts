@@ -114,3 +114,41 @@ describe('폴더 안 미리보기 (v13)', async () => {
     ])
   })
 })
+
+describe('설정 > 전송 (v13 B3, B4)', async () => {
+  const v = await import('../src/renderer/src/screens/settingsView')
+
+  it('성능: 보통 / 빠르게 / 최대, and each says what it does and the memory it costs', () => {
+    expect(v.PERF_LABEL).toBe('성능')
+    expect(v.PERF_CHOICES.map((c) => [c.value, c.label])).toEqual([['normal', '보통'], ['fast', '빠르게'], ['max', '최대']])
+    expect(DEFAULT_UI_PREFS.perf).toBe('fast')
+    expect(v.perfHelp('normal', 'X:')).toBe('작은 파일을 8개씩 보냅니다. 메모리는 많아야 0.6GB쯤 씁니다.')
+    expect(v.perfHelp('fast', 'X:')).toBe('작은 파일을 16개씩 보내고, 내용 비교도 2배 넘게 빨라집니다. 메모리는 많아야 0.7GB쯤 씁니다.')
+    const max = v.perfHelp('max', 'X:')
+    expect(max).toContain('32개씩 올리고(내려받기는 16개씩)')
+    expect(max).toContain('메모리는 많아야 0.8GB쯤 씁니다.')
+    // 최대 says what it risks, with the vault's own drive letter.
+    expect(max).toContain('X: 탐색과 썸네일도 느려질 수 있습니다.')
+    expect(v.perfHelp('max', null)).toContain('드라이브 탐색과 썸네일')
+    for (const level of ['normal', 'fast', 'max'] as const) expect(v.perfHelp(level, 'X:')).toMatch(/메모리는 많아야 0\.\dGB쯤/)
+  })
+
+  it('성능: the note says that large files go 4 at once at every level, and what waits for the next start of the app', () => {
+    expect(v.PERF_NOTE).toContain('8MB 이상인 파일은 어느 단계에서나 4개씩')
+    expect(v.PERF_NOTE).toContain('앱을 다시 켠 뒤부터')
+  })
+
+  it('날짜만 다른 파일: 물어보기 / 항상 내용 비교 / 항상 같은 파일로 보기; the help says that nothing is overwritten or deleted', () => {
+    expect(v.DATE_ONLY_LABEL).toBe('날짜만 다른 파일')
+    expect(v.DATE_ONLY_CHOICES.map((c) => [c.value, c.label])).toEqual([['ask', '물어보기'], ['compare', '항상 내용 비교'], ['same', '항상 같은 파일로 보기']])
+    expect(DEFAULT_UI_PREFS.dateOnly).toBe('ask')
+    expect(v.DATE_ONLY_HELP).toContain('200개가 넘거나 비교에 1분 넘게')
+    expect(v.DATE_ONLY_HELP).toContain('덮어쓰거나 지우지 않습니다')
+  })
+
+  it('마지막으로 올린 위치 기억: on and off', () => {
+    expect(v.REMEMBER_UPLOAD_LABEL).toBe('마지막으로 올린 위치 기억')
+    expect(v.ON_OFF_CHOICES.map((c) => c.label)).toEqual(['켜기', '끄기'])
+    expect(DEFAULT_UI_PREFS.rememberUploadPlace).toBe(true)
+  })
+})

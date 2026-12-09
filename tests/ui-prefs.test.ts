@@ -14,7 +14,10 @@ it('has the documented defaults and pixel tables', () => {
     downloadDir: null,
     sortKey: 'name',
     sortDir: 'asc',
-    folderPreviews: true
+    folderPreviews: true,
+    perf: 'fast',
+    dateOnly: 'ask',
+    rememberUploadPlace: true
   })
   expect(LIST_FONT_PX).toEqual({ small: 13, normal: 14, large: 16 })
   expect(ICON_SIZE_PX).toEqual({ medium: 96, large: 128, xlarge: 192 })
@@ -90,4 +93,27 @@ it('folderPreviews: on unless turned off; only a boolean changes it', () => {
   expect(mergeUiPrefs(DEFAULT_UI_PREFS, { folderPreviews: false }).folderPreviews).toBe(false)
   expect(uiPrefsOf({ folderPreviews: false }).folderPreviews).toBe(false)
   expect(mergeUiPrefs({ ...DEFAULT_UI_PREFS, folderPreviews: false }, { folderPreviews: 'yes' }).folderPreviews).toBe(false)
+})
+
+it('v13 B3: perf is 빠르게 unless it is one of the three levels', () => {
+  expect(uiPrefsOf({}).perf).toBe('fast')
+  for (const level of ['normal', 'fast', 'max'] as const) expect(mergeUiPrefs(DEFAULT_UI_PREFS, { perf: level }).perf).toBe(level)
+  expect(mergeUiPrefs({ ...DEFAULT_UI_PREFS, perf: 'max' }, { perf: 'turbo' }).perf).toBe('max')
+  expect(uiPrefsOf({ perf: 7 }).perf).toBe('fast')
+})
+
+it('v13 B3: dateOnly asks unless it is one of the three choices', () => {
+  expect(uiPrefsOf({}).dateOnly).toBe('ask')
+  for (const c of ['ask', 'compare', 'same'] as const) expect(mergeUiPrefs(DEFAULT_UI_PREFS, { dateOnly: c }).dateOnly).toBe(c)
+  expect(mergeUiPrefs({ ...DEFAULT_UI_PREFS, dateOnly: 'same' }, { dateOnly: 'never' }).dateOnly).toBe('same')
+})
+
+it('v13 B4: rememberUploadPlace is on unless turned off; only a boolean changes it', () => {
+  expect(uiPrefsOf({}).rememberUploadPlace).toBe(true)
+  expect(mergeUiPrefs(DEFAULT_UI_PREFS, { rememberUploadPlace: false }).rememberUploadPlace).toBe(false)
+  expect(mergeUiPrefs({ ...DEFAULT_UI_PREFS, rememberUploadPlace: false }, { rememberUploadPlace: 'yes' }).rememberUploadPlace).toBe(false)
+})
+
+it('a settings file of v12.4 (none of the new keys) reads as the defaults, and the old keys are kept', () => {
+  expect(uiPrefsOf({ theme: 'dark', zoom: 125, folderPreviews: false })).toMatchObject({ theme: 'dark', zoom: 125, folderPreviews: false, perf: 'fast', dateOnly: 'ask', rememberUploadPlace: true })
 })

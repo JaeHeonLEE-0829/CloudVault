@@ -8,7 +8,14 @@ import {
   batchPercent,
   conflictPreview,
   conflictTexts,
+  COUNTDOWN_MAX_MS,
+  countedDown,
+  currentCount,
+  currentFileLines,
   currentFilesText,
+  dateOnlyTexts,
+  foldLabel,
+  moreFilesText,
   failedNamesText,
   filesText,
   frontIds,
@@ -25,6 +32,7 @@ import {
   topNotices
 } from '../src/renderer/src/screens/transferView'
 import type { TransferBatch, TransferDirection, TransferState, TransferStatus } from '../src/shared/types'
+import { formatSpeed } from '../src/renderer/src/format'
 
 function batch(over: Partial<TransferBatch> = {}): TransferBatch {
   return {
@@ -139,9 +147,20 @@ describe('statusText', () => {
   })
 
   it('counts the content check while scanning', () => {
-    expect(statusText(batch({ status: 'scanning', checking: { done: 3, total: 40 } }))).toBe(
-      '같은 파일인지 확인하는 중 (3/40)'
-    )
+    expect(statusText(batch({ status: 'scanning', checking: { done: 3, total: 40 } }))).toBe('확인 중 3 / 40')
+  })
+
+  it('v13 B1: the content check shows its time left, counted down by the row', () => {
+    const b = batch({ status: 'scanning', checking: { done: 1200, total: 3400, eta: 130 } })
+    expect(statusText(b)).toBe('확인 중 1,200 / 3,400 · 약 2분 10초')
+    expect(statusText(b, 45.4)).toBe('확인 중 1,200 / 3,400 · 약 45초')
+    expect(statusText(b, null)).toBe('확인 중 1,200 / 3,400')
+    // Nothing is left when all are compared.
+    expect(statusText(batch({ status: 'scanning', checking: { done: 40, total: 40, eta: 0 } }))).toBe('확인 중 40 / 40')
+  })
+
+  it('v13 B3: a batch that asks about dates says so', () => {
+    expect(statusText(batch({ status: 'asking', dateOnly: { count: 1234, seconds: 65 } }))).toBe('답 필요: 날짜만 다른 파일 1,234개')
   })
 
   it('says only that it checks before the content check starts', () => {
@@ -501,6 +520,88 @@ describe('currentFilesText', () => {
 
   it('is nothing between two jobs, when the list is empty', () => {
     expect(currentFilesText(batch({ status: 'running', current: [] }))).toBeNull()
+  })
+
+  it('v13 B2: the folded line names the first 4 and counts the rest, also those the batch only counts', () => {
+    const current = Array.from({ length: 32 }, (_, i) => ({ name: `f${i}.jpg`, percent: i }))
+    expect(currentFilesText(batch({ status: 'running', current }))).toBe('지금 옮기는 파일: f0.jpg 0% · f1.jpg 1% · f2.jpg 2% · f3.jpg 3% · 외 28개')
+    expect(currentFilesText(batch({ status: 'running', current, currentMore: 3 }))).toContain('외 31개')
+    expect(currentFilesText(batch({ status: 'running', current: current.slice(0, 4) }))).not.toContain('외')
+  })
+})
+
+describe('v13 B2: every file on its way', () => {
+  it('one line per file: its name, percent, sent of size, and speed', () => {
+    const b = batch({
+      status: 'running',
+      current: [
+        { name: 'film.mkv', percent: 25, size: 4 * 1024 * 1024 * 1024, bytes: 1024 * 1024 * 1024, speed: 3 * 1024 * 1024 },
+        { name: 'a.jpg', percent: 0, size: 2048, bytes: 0 },
+        { name: 'no-size.bin', percent: 0 }
+      ]
+    })
+    expect(currentFileLines(b)).toEqual([
+      { key: '0:film.mkv', name: 'film.mkv', percent: 25, amount: '1.00 GB / 4.00 GB', speed: formatSpeed(3 * 1024 * 1024) },
+      { key: '1:a.jpg', name: 'a.jpg', percent: 0, amount: '0 B / 2.00 KB', speed: formatSpeed(undefined) },
+      { key: '2:no-size.bin', name: 'no-size.bin', percent: 0, amount: null, speed: formatSpeed(undefined) }
+    ])
+    expect(currentFileLines(batch({ status: 'running' }))).toEqual([])
+  })
+
+  it('numbers out of range are held in: never over the size, never under nothing; two files of one name have two keys', () => {
+    const lines = currentFileLines({
+      current: [
+        { name: 'x', percent: 140, size: 100, bytes: 180 },
+        { name: 'x', percent: -3, size: 100, bytes: -5 },
+        { name: 'y', percent: Number.NaN, size: 0, bytes: 5 }
+      ]
+    })
+    expect(lines.map((l) => [l.percent, l.amount])).toEqual([[100, '100 B / 100 B'], [0, '0 B / 100 B'], [0, null]])
+    expect(new Set(lines.map((l) => l.key)).size).toBe(3)
+  })
+
+  it('the fold button says what it does and how many files there are; the unfolded list says how many more it can not show', () => {
+    const b = batch({ status: 'running', current: Array.from({ length: 32 }, (_, i) => ({ name: `f${i}`, percent: 0 })), currentMore: 3 })
+    expect(currentCount(b)).toBe(35)
+    expect(foldLabel(false, 35)).toBe('파일별 진행 펼치기 (35개)')
+    expect(foldLabel(true, 35)).toBe('파일별 진행 접기')
+    expect(moreFilesText(b)).toBe('외 3개 전송 중')
+    expect(moreFilesText(batch({ status: 'running' }))).toBeNull()
+  })
+})
+
+describe('v13 B1: the time left between two reads', () => {
+  it('counts down by the time since the read, never under nothing', () => {
+    expect(countedDown(100, 0)).toBe(100)
+    expect(countedDown(100, 1000)).toBe(99)
+    expect(countedDown(2, 3000)).toBe(0)
+    expect(countedDown(100, -50)).toBe(100)
+  })
+
+  it('stands still when no read came for 5 seconds: a transfer that stopped does not count itself down', () => {
+    expect(COUNTDOWN_MAX_MS).toBe(5000)
+    expect(countedDown(100, 5000)).toBe(95)
+    expect(countedDown(100, 60_000)).toBe(95)
+  })
+
+  it('no value stays no value', () => {
+    expect([countedDown(null, 1000), countedDown(undefined, 1000), countedDown(Number.NaN, 0), countedDown(-1, 0)]).toEqual([null, null, null, null])
+  })
+})
+
+describe('v13 B3: the question about files that differ in the date only', () => {
+  it('is in the words of the design, with the count and the minutes', () => {
+    const t = dateOnlyTexts({ count: 3800, seconds: 200 })
+    expect(t.body).toBe('이름과 크기가 같고 날짜만 다른 파일이 3,800개 있습니다. 내용까지 비교하면 약 3분 걸립니다.')
+    expect([t.compare, t.same, t.remember]).toEqual(['내용까지 비교', '같은 파일로 보고 건너뛰기', '앞으로 묻지 않기'])
+    expect(t.title).toBe('날짜만 다른 파일 3,800개')
+    // Skipping changes nothing: the dialog says so.
+    expect(t.note).toContain('바뀌거나 지워지지 않습니다')
+  })
+
+  it('never says 0 minutes', () => {
+    expect(dateOnlyTexts({ count: 250, seconds: 13 }).body).toContain('약 1분 걸립니다')
+    expect(dateOnlyTexts({ count: 250, seconds: Number.NaN }).body).toContain('약 1분 걸립니다')
   })
 })
 

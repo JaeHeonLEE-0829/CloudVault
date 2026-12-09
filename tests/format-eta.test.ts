@@ -1,6 +1,6 @@
 // The time left as every screen shows it: a rounded estimate, never down to the second.
 import { describe, expect, it } from 'vitest'
-import { formatEta } from '../src/renderer/src/format'
+import { formatEta, formatTimeLeft } from '../src/renderer/src/format'
 
 const cases: [number | null | undefined, string][] = [
   [null, '계산 중'],
@@ -56,5 +56,28 @@ describe('formatEta', () => {
     // Just under the step: still the step.
     expect(formatEta(40.5, { seconds: true })).toBe('약 50초')
     expect(formatEta(10.2, { seconds: true })).toBe('약 20초')
+  })
+})
+
+// v13 B1: the time left of a transfer, shown every second.
+describe('formatTimeLeft', () => {
+  const left: [number | null | undefined, string][] = [
+    [null, '계산 중'],
+    [undefined, '계산 중'],
+    [Number.NaN, '계산 중'],
+    [-1, '계산 중'],
+    [0, '약 1초'],
+    [0.4, '약 1초'],
+    [45, '약 45초'],
+    [59.4, '약 59초'],
+    [59.6, '약 1분 0초'],
+    [200, '약 3분 20초'],
+    [3599, '약 59분 59초'],
+    [3600, '약 1시간 0분'],
+    [7530, '약 2시간 5분'],
+    [90_000, '약 25시간 0분']
+  ]
+  it.each(left)('%s -> %s', (seconds, text) => {
+    expect(formatTimeLeft(seconds)).toBe(text)
   })
 })

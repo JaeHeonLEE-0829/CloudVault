@@ -2,7 +2,7 @@
 // buttons, the notices above the list, the menu note and the check of the speed-limit fields. Pure functions, so
 // they can be tested without a window; TransfersScreen.tsx draws them. The X: section has its own: xdriveView.ts.
 import type { TransferBatch, TransferState } from '../../../shared/types'
-import { formatCount } from '../format'
+import { formatBytes, formatCount, formatSpeed, formatTimeLeft } from '../format'
 import type { Tone } from '../ui'
 
 export type BatchAction = 'moveToFront' | 'cancel' | 'choose' | 'retry'
@@ -65,15 +65,36 @@ export function showsBar(b: TransferBatch): boolean {
 /** The reason the queue itself gives a batch whose files did not all arrive and that has no other reason. */
 const ONLY_COUNT = /^(\d+)개 파일을 보내지 못했습니다\.$/
 
-export function statusText(b: TransferBatch): string {
+/**
+ * A time left between two reads of the main process (v13 B1): the value it gave, less the time since. Without news
+ * for COUNTDOWN_MAX_MS the value stands: a transfer that has stopped moving does not count itself down to nothing.
+ */
+export const COUNTDOWN_MAX_MS = 5000
+export function countedDown(value: number | null | undefined, elapsedMs: number): number | null {
+  if (value == null || !Number.isFinite(value) || value < 0) return null
+  const passed = Math.min(COUNTDOWN_MAX_MS, Math.max(0, Number.isFinite(elapsedMs) ? elapsedMs : 0))
+  return Math.max(0, value - passed / 1000)
+}
+
+/**
+ * `checkLeft`: the seconds left of the content comparison as the row counts them down (the batch's own value when
+ * none is given).
+ */
+export function statusText(b: TransferBatch, checkLeft: number | null | undefined = b.checking?.eta): string {
   // [취소] was pressed and the job has not stopped yet: said at once, as stopping can take seconds.
   if (b.stopping && (b.status === 'scanning' || b.status === 'running')) return '취소하는 중…'
   switch (b.status) {
     case 'waiting':
       return '대기 중'
     case 'scanning':
-      return b.checking ? `같은 파일인지 확인하는 중 (${formatCount(b.checking.done)}/${formatCount(b.checking.total)})` : '확인 중…'
+      // v13 B1: the comparison shows its own time left ('확인 중 1,200 / 3,400 · 약 2분 10초').
+      if (!b.checking) return '확인 중…'
+      return (
+        `확인 중 ${formatCount(b.checking.done)} / ${formatCount(b.checking.total)}` +
+        (checkLeft != null && b.checking.done < b.checking.total ? ` · ${formatTimeLeft(checkLeft)}` : '')
+      )
     case 'asking':
+      if (b.dateOnly) return `답 필요: 날짜만 다른 파일 ${formatCount(b.dateOnly.count)}개`
       return `답 필요: 같은 이름 ${formatCount(b.conflicts?.length ?? 0)}개`
     case 'running':
       return '진행 중'
@@ -160,15 +181,86 @@ export function failedNamesText(b: TransferBatch): string | null {
   return `실패한 파일: ${p.names.join(', ')}${p.more > 0 ? ` 외 ${formatCount(p.more)}개` : ''}`
 }
 
+/** Files named in the one-line summary of a running batch; the unfolded list shows every one. */
+export const CURRENT_SUMMARY = 4
+
 /**
- * '지금 옮기는 파일: IMG_0412.jpg 80% · IMG_0413.jpg 10% · 외 2개' — under a running batch. Null when it sends
- * nothing right now (also between two of its jobs, when the list is empty).
+ * '지금 옮기는 파일: IMG_0412.jpg 80% · IMG_0413.jpg 10% · 외 2개' — under a running batch, while its files are
+ * folded: the first CURRENT_SUMMARY of the files on their way and how many more there are. Null when it sends nothing
+ * right now (also between two of its jobs, when the list is empty).
  */
 export function currentFilesText(b: TransferBatch): string | null {
   if (!b.current?.length) return null
-  const parts = b.current.map((f) => `${f.name} ${f.percent}%`)
-  if (b.currentMore) parts.push(`외 ${formatCount(b.currentMore)}개`)
+  const parts = b.current.slice(0, CURRENT_SUMMARY).map((f) => `${f.name} ${f.percent}%`)
+  const more = Math.max(0, b.current.length - CURRENT_SUMMARY) + (b.currentMore ?? 0)
+  if (more > 0) parts.push(`외 ${formatCount(more)}개`)
   return `지금 옮기는 파일: ${parts.join(' · ')}`
+}
+
+/** One file on its way, as the unfolded list of a running batch draws it (v13 B2). */
+export type FileLine = {
+  /** Its place and name: two files of one name can be on their way at once (from two folders). */
+  key: string
+  name: string
+  percent: number
+  /** '12.3 MB / 40.0 MB': sent of the size; null when rclone gave no size. */
+  amount: string | null
+  /** '3.2 MB/초', or '-' while it has none. */
+  speed: string
+}
+
+/** Every file the batch is sending right now, each with its own numbers. Empty when it sends nothing right now. */
+export function currentFileLines(b: Pick<TransferBatch, 'current'>): FileLine[] {
+  return (b.current ?? []).map((f, i) => {
+    const percent = Math.min(100, Math.max(0, Number.isFinite(f.percent) ? f.percent : 0))
+    const sized = typeof f.size === 'number' && f.size > 0
+    const sent = sized ? Math.min(f.size as number, Math.max(0, f.bytes ?? 0)) : 0
+    return {
+      key: `${i}:${f.name}`,
+      name: f.name,
+      percent,
+      amount: sized ? `${formatBytes(sent)} / ${formatBytes(f.size as number)}` : null,
+      speed: formatSpeed(f.speed)
+    }
+  })
+}
+
+/** How many files the batch has on their way in all (those listed and those only counted). */
+export function currentCount(b: Pick<TransferBatch, 'current' | 'currentMore'>): number {
+  return (b.current?.length ?? 0) + (b.currentMore ?? 0)
+}
+
+/** The button that folds and unfolds the files of a running batch. */
+export function foldLabel(open: boolean, count: number): string {
+  return open ? '파일별 진행 접기' : `파일별 진행 펼치기 (${formatCount(count)}개)`
+}
+
+/** '외 3개 전송 중' under the unfolded list: the files on their way beyond those it can show. Null when there are none. */
+export function moreFilesText(b: Pick<TransferBatch, 'currentMore'>): string | null {
+  return b.currentMore ? `외 ${formatCount(b.currentMore)}개 전송 중` : null
+}
+
+/**
+ * The question of a long content comparison (v13 B3), in the words of the design. 'same' never overwrites or deletes
+ * anything: those files are only not sent, which the dialog says.
+ */
+export function dateOnlyTexts(q: { count: number; seconds: number }): {
+  title: string
+  body: string
+  compare: string
+  same: string
+  remember: string
+  note: string
+} {
+  const minutes = Math.max(1, Math.round((Number.isFinite(q.seconds) ? q.seconds : 0) / 60))
+  return {
+    title: `날짜만 다른 파일 ${formatCount(q.count)}개`,
+    body: `이름과 크기가 같고 날짜만 다른 파일이 ${formatCount(q.count)}개 있습니다. 내용까지 비교하면 약 ${formatCount(minutes)}분 걸립니다.`,
+    compare: '내용까지 비교',
+    same: '같은 파일로 보고 건너뛰기',
+    remember: '앞으로 묻지 않기',
+    note: '건너뛰면 그 파일들만 보내지 않습니다. 보관함과 PC 의 파일은 바뀌거나 지워지지 않습니다. ‘앞으로 묻지 않기’는 설정 > 전송 > 날짜만 다른 파일에서 되돌릴 수 있습니다.'
+  }
 }
 
 /** The names the conflict dialog lists. */

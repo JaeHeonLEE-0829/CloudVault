@@ -2,7 +2,7 @@
 // Pure, so it can be tested without a window; SettingsScreen.tsx draws it.
 import { formatBytes } from '../../../shared/formatBytes'
 import type { ThumbUsage } from '../../../shared/types'
-import type { IconSize, ListFont, PreviewSize, ThemeChoice, ViewMode } from '../../../shared/uiPrefs'
+import type { DateOnlyChoice, IconSize, ListFont, PerfLevel, PreviewSize, ThemeChoice, ViewMode } from '../../../shared/uiPrefs'
 
 export type ChoiceItem<T> = { value: T; label: string }
 
@@ -77,6 +77,55 @@ export function downloadLine(dir: string | null): string {
 export const FOLDER_PREVIEW_LABEL = '폴더 안 미리보기'
 export const FOLDER_PREVIEW_HELP = '큰 아이콘 보기에서 폴더 그림 안에 그 폴더의 처음 사진·동영상을 넷까지 보여 줍니다.'
 export const FOLDER_PREVIEW_CHOICES: readonly ChoiceItem<'on' | 'off'>[] = [
+  { value: 'on', label: '켜기' },
+  { value: 'off', label: '끄기' }
+]
+
+/**
+ * 성능 (v13 B3): how many small files go at once and how fast content is compared. The numbers are those of the
+ * measurement of 2026-12-08; the memory is arithmetic (4 large files with a 128 MB buffer each, and the small files
+ * on their way), not a measurement.
+ */
+export const PERF_LABEL = '성능'
+export const PERF_CHOICES: readonly ChoiceItem<PerfLevel>[] = [
+  { value: 'normal', label: '보통' },
+  { value: 'fast', label: '빠르게' },
+  { value: 'max', label: '최대' }
+]
+
+/** What the chosen level does and what it costs. `letter`: the vault's drive ('X:'), null while it is not known. */
+export function perfHelp(level: PerfLevel, letter: string | null): string {
+  switch (level) {
+    case 'normal':
+      return '작은 파일을 8개씩 보냅니다. 메모리는 많아야 0.6GB쯤 씁니다.'
+    case 'max':
+      return (
+        '작은 파일을 32개씩 올리고(내려받기는 16개씩), 1,000개까지는 내용 비교도 가장 빠르게 합니다. 메모리는 많아야 0.8GB쯤 씁니다. ' +
+        `Google 이 잠깐 요청을 늦출 수 있고, 그동안 ${letter ?? '드라이브'} 탐색과 썸네일도 느려질 수 있습니다.`
+      )
+    default:
+      return '작은 파일을 16개씩 보내고, 내용 비교도 2배 넘게 빨라집니다. 메모리는 많아야 0.7GB쯤 씁니다.'
+  }
+}
+
+export const PERF_NOTE =
+  '8MB 이상인 파일은 어느 단계에서나 4개씩 보냅니다. 바꾼 단계는 다음 전송부터 적용되며, Google 요청 간격(보통 ↔ 빠르게·최대)은 앱을 다시 켠 뒤부터 적용됩니다.'
+
+/** 날짜만 다른 파일 (v13 B3). */
+export const DATE_ONLY_LABEL = '날짜만 다른 파일'
+export const DATE_ONLY_CHOICES: readonly ChoiceItem<DateOnlyChoice>[] = [
+  { value: 'ask', label: '물어보기' },
+  { value: 'compare', label: '항상 내용 비교' },
+  { value: 'same', label: '항상 같은 파일로 보기' }
+]
+export const DATE_ONLY_HELP =
+  '이름과 크기는 같고 날짜만 다른 파일을 어떻게 할지 정합니다. ‘물어보기’는 200개가 넘거나 비교에 1분 넘게 걸릴 때만 묻고, 그보다 적으면 내용을 비교합니다. 같은 파일로 보면 그 파일은 건너뛸 뿐, 덮어쓰거나 지우지 않습니다.'
+
+/** 마지막으로 올린 위치 기억 (v13 B4). */
+export const REMEMBER_UPLOAD_LABEL = '마지막으로 올린 위치 기억'
+export const REMEMBER_UPLOAD_HELP =
+  '올릴 파일·폴더를 고르는 창이 지난번에 고른 위치에서 열리고, 우클릭으로 올릴 때는 지난번에 올린 보관함 폴더부터 보여 줍니다.'
+export const ON_OFF_CHOICES: readonly ChoiceItem<'on' | 'off'>[] = [
   { value: 'on', label: '켜기' },
   { value: 'off', label: '끄기' }
 ]

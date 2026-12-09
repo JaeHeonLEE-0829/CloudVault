@@ -9,7 +9,7 @@ import type {
 } from '../../../shared/types'
 import { driveLetter } from '../../../shared/vaultNames'
 import { call } from '../api'
-import { formatCount, formatEta, formatSpeed } from '../format'
+import { formatCount, formatEta, formatSpeed, formatTimeLeft } from '../format'
 import { useAction } from '../useAction'
 import { useDriveLetter } from '../useDriveLetter'
 import type { Live } from '../useLive'
@@ -38,13 +38,19 @@ import {
   batchPercent,
   conflictPreview,
   conflictTexts,
+  countedDown,
+  currentCount,
+  currentFileLines,
   currentFilesText,
+  dateOnlyTexts,
   destination,
   failedNamesText,
   filesText,
+  foldLabel,
   frontIds,
   laneNotices,
   limitText,
+  moreFilesText,
   newlyAsking,
   openTargetLabel,
   parseLimit,
@@ -264,7 +270,17 @@ export default function TransfersScreen({ live, xdrive, active, standalone }: Pr
 
       <AutoShowCheck active={active} />
 
-      {state && active && asking && (
+      {state && active && asking && asking.dateOnly && (
+        <DateOnlyDialog
+          key={asking.id}
+          batch={asking}
+          question={asking.dateOnly}
+          returnFocus={() => afterDialog(asking.id)}
+          onApplied={set}
+          onClose={() => setChoosing(null)}
+        />
+      )}
+      {state && active && asking && !asking.dateOnly && (
         <ConflictDialog
           key={asking.id}
           batch={asking}
@@ -487,6 +503,29 @@ export function AutoShowCheck({ active }: { active: boolean }) {
 const ARROW = { up: '↑', down: '↓' } as const
 const DIRECTION = { up: '올리기', down: '내려받기' } as const
 
+/**
+ * The batches whose files are unfolded (v13 B2). Folded is the start; what the user unfolds stays so while the app
+ * runs (in this window), also when the screen is left and opened again.
+ */
+const unfolded = new Set<string>()
+
+/**
+ * A time left as the main process gave it, counted down here between two of its reads (v13 B1): the row shows another
+ * value every second even when the next read is late. `value` is a new one at every read.
+ */
+function useCountdown(value: number | null | undefined): number | null {
+  const got = useRef<{ value: number | null | undefined; at: number }>({ value, at: performance.now() })
+  if (got.current.value !== value) got.current = { value, at: performance.now() }
+  const [, tick] = useState(0)
+  const counting = value != null
+  useEffect(() => {
+    if (!counting) return
+    const timer = setInterval(() => tick((n) => n + 1), 1000)
+    return () => clearInterval(timer)
+  }, [counting])
+  return countedDown(value, performance.now() - got.current.at)
+}
+
 function BatchRow({
   batch,
   isFront,
@@ -513,6 +552,18 @@ function BatchRow({
   const failedNames = failed ? failedNamesText(batch) : null
   // Absent between two of the batch's jobs: then no line at all.
   const current = running ? currentFilesText(batch) : null
+  // v13 B2: every file on its way with its own bar, behind a fold (folded at first).
+  const [open, setOpen] = useState(() => unfolded.has(id))
+  const toggle = (): void => {
+    if (open) unfolded.delete(id)
+    else unfolded.add(id)
+    setOpen(!open)
+  }
+  const lines = running && open ? currentFileLines(batch) : []
+  const moreFiles = running && open ? moreFilesText(batch) : null
+  // v13 B1: counted down between the reads, for the send and for the check before it.
+  const left = useCountdown(running ? batch.eta : null)
+  const checkLeft = useCountdown(batch.status === 'scanning' ? batch.checking?.eta : null)
 
   return (
     // Focusable by script only: the focus lands here when the row's conflict dialog was answered (see afterDialog).
@@ -526,7 +577,7 @@ function BatchRow({
           {batch.name}
         </span>
         <div className="tr-info">
-          <span className={cx('tr-status', `tone-${tone}`)}>{statusText(batch)}</span>
+          <span className={cx('tr-status', `tone-${tone}`)}>{statusText(batch, checkLeft)}</span>
           {showsBar(batch) && (
             <>
               <span className="tr-bar">
@@ -543,11 +594,36 @@ function BatchRow({
           {running && (
             <>
               <span className="tr-num">{formatSpeed(batch.speed)}</span>
-              <span className="tr-num">{formatEta(batch.eta, { seconds: true })}</span>
+              <span className="tr-num">{formatTimeLeft(left)}</span>
             </>
           )}
         </div>
-        {current && <p className="tr-detail">{current}</p>}
+        {current && (
+          <div className="tr-fold">
+            <Button variant="link" small aria-expanded={open} onClick={toggle}>
+              {foldLabel(open, currentCount(batch))}
+            </Button>
+            {!open && <span className="tr-detail">{current}</span>}
+          </div>
+        )}
+        {lines.length > 0 && (
+          <ul className="tr-files" aria-label={`‘${batch.name}’ 지금 옮기는 파일`}>
+            {lines.map((f) => (
+              <li key={f.key} className="tr-file">
+                <span className="tr-file-name" title={f.name}>
+                  {f.name}
+                </span>
+                <span className="tr-bar">
+                  <ProgressBar value={f.percent} tone="info" label={`‘${f.name}’ 진행률`} />
+                </span>
+                <span className="tr-num">{Math.floor(f.percent)}%</span>
+                {f.amount !== null && <span className="tr-num">{f.amount}</span>}
+                <span className="tr-num">{f.speed}</span>
+              </li>
+            ))}
+            {moreFiles && <li className="tr-detail">{moreFiles}</li>}
+          </ul>
+        )}
         {failed && (
           <>
             {failedNames && <p className="tr-detail">{failedNames}</p>}
@@ -649,6 +725,54 @@ function ConflictDialog({
             {c.label}
           </Button>
         ))}
+        <Button variant="link" data-autofocus disabled={answer.busy} onClick={onClose}>
+          나중에
+        </Button>
+      </div>
+      <ErrorText>{answer.error}</ErrorText>
+    </Modal>
+  )
+}
+
+/** v13 B3: files that differ from their counterpart in the date only - compare their content, or skip them. */
+function DateOnlyDialog({
+  batch,
+  question,
+  returnFocus,
+  onApplied,
+  onClose
+}: {
+  batch: TransferBatch
+  question: { count: number; seconds: number }
+  returnFocus: () => HTMLElement | null
+  onApplied: (s: TransferState) => void
+  onClose: () => void
+}) {
+  const [pending, setPending] = useState<'compare' | 'same' | null>(null)
+  const [remember, setRemember] = useState(false)
+  const answer = useAction(async (choice: 'compare' | 'same') => {
+    setPending(choice)
+    onApplied(await call('transfer:answerDates', { id: batch.id, choice, remember }))
+    onClose()
+  })
+  const texts = dateOnlyTexts(question)
+
+  return (
+    <Modal title={`‘${batch.name}’ — ${texts.title}`} returnFocus={returnFocus} onClose={onClose}>
+      <p>{texts.body}</p>
+      <p>받는 곳: {destination(batch)}</p>
+      <p className="muted small">{texts.note}</p>
+      <label className="check">
+        <input type="checkbox" checked={remember} disabled={answer.busy} onChange={(e) => setRemember(e.target.checked)} />
+        <span>{texts.remember}</span>
+      </label>
+      <div className="row">
+        <Button variant="primary" busy={answer.busy && pending === 'compare'} disabled={answer.busy} onClick={() => void answer.run('compare')}>
+          {texts.compare}
+        </Button>
+        <Button busy={answer.busy && pending === 'same'} disabled={answer.busy} onClick={() => void answer.run('same')}>
+          {texts.same}
+        </Button>
         <Button variant="link" data-autofocus disabled={answer.busy} onClick={onClose}>
           나중에
         </Button>

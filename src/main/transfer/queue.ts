@@ -23,15 +23,18 @@ import type { RcCaller } from '../rclone/client'
 import { rcloneIdentity } from '../rclone/job'
 import { FULL_MESSAGE, LaneBlocks, blockerOf } from './blocks'
 import { applyBwLimit, effectiveLimits } from './bwlimit'
-import { failedCount, notSending, plan, type Run } from './counting'
+import { failedCount, notSending, plan, type Run, type RunPace } from './counting'
 import { formBatches } from './batches'
+import type { VerdictStore } from './compared'
+import { learned, newCheckEta, nextCheckTimeLeft, type CheckEtaState } from './estimator'
+import { loadPace, paceSecondsPerFile, priorsOf, savePace, withLearned, type Pace } from './paceStore'
 import { shownError } from './errorText'
 import { OfflineRest, type Reach } from './offline'
 import { route, statItem, type Routed } from './route'
-import { scanBatch, type ContentChecker, type ScanResult } from './scan'
+import { scanBatch, type ContentChecker, type DateOnlyQuestion, type ScanResult } from './scan'
 import { sendRouted } from './send'
 import { clearOwnTempFiles } from './tempfiles'
-import { batchEndLine, newTiming, type BatchTiming } from './timing'
+import { batchEndLine, clearMarks, newTiming, noteProgress, type BatchTiming } from './timing'
 import { Waits } from './waits'
 import {
   clearFinished,
@@ -43,6 +46,7 @@ import {
   saveTransferState
 } from './state'
 import type { ConflictPolicy, TransferBatch, TransferDirection, TransferState } from '../../shared/types'
+import type { PerfLevel } from '../../shared/uiPrefs'
 
 export type TransferDeps = {
   rc: () => RcCaller
@@ -90,6 +94,20 @@ export type TransferDeps = {
    * while the file could not be read, is to be applied now.
    */
   onReadable?: () => void
+  /** The performance level (v13 B3), read whenever a run plans its jobs. Without it: 보통 (v12's numbers). */
+  perf?: () => PerfLevel
+  /**
+   * What a pre-check does with files that have the name and size of their counterpart and another date, once it knows
+   * how many are left to compare (v13 B3; the app decides by its setting: perf.ts dateOnlyDecision). A batch that the
+   * user has answered is not asked again. Without it every such file is compared, as before v13.
+   */
+  dateOnly?: (found: { pairs: number; bytes: number }) => 'compare' | 'same' | { ask: DateOnlyQuestion }
+  /** The verdicts of content comparisons kept across batches and restarts (compared.ts). */
+  compared?: VerdictStore
+  /** Pairs a second a comparison of this many pairs is expected to make: where the time left of a check starts. */
+  checkRate?: (pairs: number) => number
+  /** pace.json: what earlier batches learned about the time per file and per byte (paceStore.ts). Without it the measured defaults, and nothing is kept. */
+  pacePath?: string
 }
 
 /** What every change of the queue is refused with while transfers.json could not be read. */
@@ -114,6 +132,9 @@ const LOST_TOO_OFTEN = 'rclone 이 거듭 다시 시작되어 멈췄습니다.'
 
 const DIRECTIONS: TransferDirection[] = ['up', 'down']
 const POLICIES: readonly ConflictPolicy[] = ['replace', 'skip', 'keepBoth']
+const DATE_ANSWERS: readonly string[] = ['compare', 'same']
+/** rclone's 'M' of a speed limit. */
+const LIMIT_UNIT = 1024 * 1024
 
 const errorText = (e: unknown): string => String((e as Error)?.message ?? e)
 
@@ -146,6 +167,8 @@ export class TransferQueue extends EventEmitter {
    * times for its line in app.log. Kept in memory only: after a restart every batch compares afresh.
    */
   private timings = new Map<string, BatchTiming>()
+  /** pace.json as it was read (once, at the first run that sends) and as the batches since have taught it. */
+  private pace?: Pace
   /** The lane blocks and the timer that lifts the daily-limit wait. */
   private blocks: LaneBlocks
   /** The rest while Google Drive can not be reached, and its clock. Kept in memory only. */
@@ -243,11 +266,30 @@ export class TransferQueue extends EventEmitter {
   answer(id: string, policy: ConflictPolicy): void {
     this.refuseUnread()
     const batch = this.state.batches.find((b) => b.id === id)
-    if (batch?.status !== 'asking' || !POLICIES.includes(policy)) return
+    // A batch that asks about dates is answered by answerDates(): its files have not been sorted yet.
+    if (batch?.status !== 'asking' || batch.dateOnly || !POLICIES.includes(policy)) return
     batch.policy = policy
     // For 'skip' the list starts over: from here on it holds the files the choice skipped, so that each is
     // counted once however often the batch runs (route()). Otherwise it stays the list that was answered.
     if (policy === 'skip') batch.conflicts = []
+    batch.status = 'waiting'
+    this.state = moveToFront(this.state, id)
+    this.changed()
+    this.wakeLanes()
+  }
+
+  /**
+   * The user's answer to a batch's question about files that differ from their counterpart in the date only (v13 B3):
+   * 'compare' compares their content, 'same' takes them for files that are already there and skips them (nothing is
+   * overwritten or deleted either way). The answer is kept with the batch, which waits again, ahead of the other
+   * waiting batches of its lane. A batch that does not ask that, or another value, changes nothing.
+   */
+  answerDates(id: string, choice: 'compare' | 'same'): void {
+    this.refuseUnread()
+    const batch = this.state.batches.find((b) => b.id === id)
+    if (batch?.status !== 'asking' || !batch.dateOnly || !DATE_ANSWERS.includes(choice)) return
+    batch.dateOnlyAnswer = choice
+    delete batch.dateOnly
     batch.status = 'waiting'
     this.state = moveToFront(this.state, id)
     this.changed()
@@ -712,6 +754,10 @@ export class TransferQueue extends EventEmitter {
     const unwanted = (): boolean => abandoned || this.halted(batch)
     /** Conflicts the run ends up asking about. */
     let ask: string[] = []
+    /** The pre-check stopped to ask about files that differ in the date only. */
+    let askDates: DateOnlyQuestion | undefined
+    /** The time left of the content comparison, made at its first progress. */
+    let checkEta: CheckEtaState | undefined
     // What the batch carries from its earlier runs since the app started; this run adds its own.
     const timing = this.timings.get(batch.id) ?? newTiming()
     this.timings.set(batch.id, timing)
@@ -725,7 +771,8 @@ export class TransferQueue extends EventEmitter {
               batch,
               (done, total) => {
                 if (unwanted()) return
-                batch.checking = { done, total }
+                checkEta ??= newCheckEta(this.checkRate(total))
+                batch.checking = { done, total, eta: nextCheckTimeLeft(checkEta, performance.now(), done, total) }
                 this.progressed()
               },
               unwanted,
@@ -739,6 +786,10 @@ export class TransferQueue extends EventEmitter {
         abandoned = true
         run.cut = true
         if (check && !scan) this.abandon(check)
+      } else if (scan.dateOnlyAsk) {
+        // Nothing is sorted, planned or sent until the user answers (answerDates()).
+        delete batch.checking
+        askDates = scan.dateOnlyAsk
       } else {
         delete batch.checking
         plan(batch, scan)
@@ -757,8 +808,10 @@ export class TransferQueue extends EventEmitter {
             /* telling is not part of the transfer */
           }
           const sendStarted = performance.now()
+          // The marks of the time left are this run's: an earlier run of the batch was cut.
+          clearMarks(timing)
           try {
-            await this.send(batch, scan, run, routed)
+            await this.send(batch, scan, run, routed, timing)
           } finally {
             timing.sendMs += performance.now() - sendStarted
             timing.transfers = Math.max(timing.transfers, run.maxTransfers ?? 0)
@@ -844,6 +897,10 @@ export class TransferQueue extends EventEmitter {
       return this.requeue(batch)
     }
     if (run.blocker === 'full') run.error = FULL_MESSAGE
+    if (askDates && !run.error) {
+      batch.dateOnly = askDates
+      return this.settle(batch, 'asking')
+    }
     if (!ask.length) return this.finish(batch, run)
     batch.conflicts = ask
     delete batch.policy
@@ -865,11 +922,67 @@ export class TransferQueue extends EventEmitter {
     const folderFs = this.deps.folderFs ? await this.deps.folderFs().catch(() => undefined) : undefined
     // With the batch's verdicts: everything is listed and stat-ed again, and only a pair whose sizes or times differ
     // from those its verdict was made for is compared again (scan.ts).
-    return scanBatch(this.rc, this.deps.vaultRemote, batch, this.deps.check, onChecking, folderFs, shouldStop, timing.verdicts)
+    return scanBatch(this.rc, this.deps.vaultRemote, batch, this.deps.check, onChecking, folderFs, shouldStop, timing.verdicts, {
+      store: this.deps.compared,
+      // The batch's own answer holds for all its runs; without one the app's setting decides (and may ask).
+      dateOnly: (found) => batch.dateOnlyAnswer ?? this.dateOnlyOf(found)
+    })
   }
 
-  private send(batch: TransferBatch, scan: ScanResult, run: Run, routed: Routed): Promise<void> {
+  /** The app's decision about files that differ in the date only; a failure to decide compares, as before v13. */
+  private dateOnlyOf(found: { pairs: number; bytes: number }): 'compare' | 'same' | { ask: DateOnlyQuestion } {
+    try {
+      return this.deps.dateOnly?.(found) ?? 'compare'
+    } catch {
+      return 'compare'
+    }
+  }
+
+  private checkRate(pairs: number): number {
+    try {
+      const rate = this.deps.checkRate?.(pairs)
+      return typeof rate === 'number' && rate > 0 ? rate : 8
+    } catch {
+      return 8
+    }
+  }
+
+  private perf(): PerfLevel {
+    try {
+      return this.deps.perf?.() ?? 'normal'
+    } catch {
+      return 'normal'
+    }
+  }
+
+  /** What a run's time left starts from: what earlier batches learned (pace.json), and the speed limit that is on. */
+  private paceOf(direction: TransferDirection): RunPace {
+    if (!this.pace && this.deps.pacePath) this.pace = loadPace(this.deps.pacePath)
+    const pace = this.pace
+    const limits = effectiveLimits(this.state)
+    const mbps = direction === 'up' ? limits.uploadMBps : limits.downloadMBps
+    const out: RunPace = { priors: priorsOf(pace, direction), secondsPerFile: (n) => paceSecondsPerFile(pace, direction, n) }
+    if (typeof mbps === 'number' && mbps > 0) out.limit = mbps * LIMIT_UNIT
+    return out
+  }
+
+  /** A batch was sent to its end: what its last run learned about the two costs is kept for the next batches. Never the batch's failure. */
+  private keepLearned(batch: TransferBatch, run: Run): void {
+    try {
+      if (!this.deps.pacePath || !run.eta) return
+      const before = this.pace ?? loadPace(this.deps.pacePath)
+      const after = withLearned(before, batch.direction, learned(run.eta))
+      this.pace = after
+      if (after !== before) savePace(this.deps.pacePath, after)
+    } catch {
+      /* the next batch starts from what was kept before */
+    }
+  }
+
+  private send(batch: TransferBatch, scan: ScanResult, run: Run, routed: Routed, timing: BatchTiming): Promise<void> {
     return sendRouted(batch, scan, run, routed, {
+      perf: () => this.perf(),
+      pace: () => this.paceOf(batch.direction),
       rc: this.rc,
       tmpDir: this.deps.tmpDir,
       pollMs: this.deps.pollMs ?? 1000,
@@ -878,7 +991,11 @@ export class TransferQueue extends EventEmitter {
       stopping: () => this.stopping,
       nap: (ms) => this.nap(ms, batch),
       changed: () => this.changed(),
-      progressed: () => this.progressed(),
+      progressed: () => {
+        // For the batch's line in app.log: what was shown as left at 25, 50 and 75 percent (timing.ts).
+        if (batch.status === 'running') noteProgress(timing, percentOf(batch), batch.eta, performance.now())
+        this.progressed()
+      },
       reach: () => (this.rest.resting ? Promise.resolve<Reach>('no') : this.deps.reachable ? this.rest.ask() : Promise.resolve<Reach>('yes'))
     })
   }
@@ -892,6 +1009,7 @@ export class TransferQueue extends EventEmitter {
     // rclone's text is kept without the long-path head and the app's own connection-string piece (errorText.ts).
     if (run.error) batch.error = shownError(run.error)
     batch.finishedAt = Date.now()
+    if (!run.error) this.keepLearned(batch, run)
     // A batch that got through while the queue rests shows that Google Drive is reachable: the rest is over.
     if (!run.error && this.rest.end()) {
       this.log('인터넷 연결이 돌아옴: 전송을 이어 갑니다')
@@ -930,6 +1048,8 @@ export class TransferQueue extends EventEmitter {
     delete batch.checking
     delete batch.stopping
     notSending(batch)
+    // Only a batch that asks about dates carries that question.
+    if (status !== 'asking') delete batch.dateOnly
     // A batch that asks has not ended: it keeps what it carries for its next run.
     if (status !== 'asking') this.ended(batch)
     try {
@@ -946,6 +1066,13 @@ export class TransferQueue extends EventEmitter {
   private ended(batch: TransferBatch): void {
     const timing = this.timings.get(batch.id) ?? newTiming()
     this.timings.delete(batch.id)
-    this.log(batchEndLine(batch, timing))
+    this.log(batchEndLine(batch, timing, performance.now()))
   }
+}
+
+/** How far a batch is, 0..100, as its row shows it: the sent share of its bytes, or of its files when it has no bytes. */
+function percentOf(b: TransferBatch): number {
+  const toSend = Math.max(0, b.plannedFiles - b.skipped)
+  const share = b.plannedBytes > 0 ? b.doneBytes / b.plannedBytes : toSend > 0 ? b.doneFiles / toSend : 1
+  return Math.min(100, Math.max(0, share * 100))
 }

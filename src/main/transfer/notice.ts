@@ -38,6 +38,8 @@ export function noticeText(b: TransferBatch): { title: string; body: string } {
         body: b.doneFiles ? `이미 ${w.stays} ${b.doneFiles}개는 그대로 있습니다` : `${w.stays} 파일은 없습니다`
       }
     case 'asking':
+      // v13 B3: the question about files that differ in the date only.
+      if (b.dateOnly) return { title: `날짜만 다른 파일 ${b.dateOnly.count}개`, body: `${name} — 내용까지 비교할지 골라 주세요` }
       return { title: `같은 이름 파일 ${b.conflicts?.length ?? 0}개`, body: `${name} — 어떻게 할지 골라 주세요` }
     default:
       // The queue tells about no other status.

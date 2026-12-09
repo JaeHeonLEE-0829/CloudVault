@@ -19,6 +19,7 @@ import {
 } from '../src/main/transfer/scan'
 import type { TransferBatch, TransferDirection } from '../src/shared/types'
 import { FIXED, OLD, openVault, put, settings, type VaultFixture } from './transfer-fixture'
+import type { PairValues, VerdictStore } from '../src/main/transfer/compared'
 
 const guard = vi.hoisted(() => ({ roots: [] as string[], touched: [] as string[] }))
 
@@ -1191,4 +1192,144 @@ describe('content check', () => {
       expect(fs.readdirSync(tmpDir)).toEqual([])
     }, 60000)
   })
+})
+
+// v13 B3: verdicts kept across batches, the question about files that differ in the date only, and the level's flags.
+describe('v13 B3: remembered verdicts and files that differ in the date only', () => {
+  /** A folder of files that are in the vault with the same name and size and another date; `differ` of them have other content. */
+  async function dated(name: string, count: number, differ: number[] = []): Promise<string> {
+    const dir = path.join(tmp, name)
+    for (let i = 0; i < count; i++) {
+      put(path.join(dir, `f${i}.txt`), `content ${i}`, OLD)
+      await inVault(`${name}/f${i}.txt`, differ.includes(i) ? `CONTENT ${i}` : `content ${i}`, FIXED)
+    }
+    return dir
+  }
+
+  function memoryStore(): { store: VerdictStore; kept: Map<string, boolean>; asked: PairValues[] } {
+    const kept = new Map<string, boolean>()
+    const asked: PairValues[] = []
+    const key = (v: PairValues): string => JSON.stringify([v.localPath, v.vaultPath, v.localSize, v.vaultSize, v.localModTime, v.vaultModTime])
+    return {
+      kept,
+      asked,
+      store: {
+        get: (v) => {
+          asked.push(v)
+          return kept.get(key(v))
+        },
+        set: (v, same) => void kept.set(key(v), same)
+      }
+    }
+  }
+
+  it('a compared pair is kept with its two places, sizes and times, and a later batch does not compare it again', async () => {
+    const dir = await dated('v13a', 3, [1])
+    const { store, kept } = memoryStore()
+    const first = recordingChecker()
+    const r1 = await scanBatch(daemon.rc, 'gcrypt', batch('up', [dir], 'v13a-parent'), first.checker, undefined, undefined, undefined, undefined, { store })
+    // Not there yet under that target: all new, nothing compared, nothing kept.
+    expect([r1.newFiles.length, first.asked.length, kept.size]).toEqual([3, 0, 0])
+
+    const r2 = await scanBatch(daemon.rc, 'gcrypt', batch('up', [path.join(dir, 'f0.txt'), path.join(dir, 'f1.txt'), path.join(dir, 'f2.txt')], 'v13a'), first.checker, undefined, undefined, undefined, undefined, { store })
+    expect(sorted(r2.identical)).toEqual(['f0.txt', 'f2.txt'])
+    expect(r2.conflicts).toEqual(['f1.txt'])
+    expect(first.asked.flat().length).toBe(3)
+    expect(kept.size).toBe(3)
+    const keys = [...kept.keys()].map((k) => JSON.parse(k) as unknown[])
+    // The PC's full path and the vault's path, never a bare name.
+    expect(keys.map((k) => k[0]).sort()).toEqual([0, 1, 2].map((i) => path.resolve(dir, `f${i}.txt`)))
+    expect(keys.map((k) => k[1]).sort()).toEqual(['v13a/f0.txt', 'v13a/f1.txt', 'v13a/f2.txt'])
+    expect([...kept.values()].filter((same) => same).length).toBe(2)
+
+    // Another batch (a new scan, no verdicts of its own): the store answers, the check does not run.
+    const r3 = await scanBatch(daemon.rc, 'gcrypt', batch('up', [path.join(dir, 'f0.txt'), path.join(dir, 'f1.txt'), path.join(dir, 'f2.txt')], 'v13a'), noCheck, undefined, undefined, undefined, undefined, { store })
+    expect(sorted(r3.identical)).toEqual(['f0.txt', 'f2.txt'])
+    expect(r3.conflicts).toEqual(['f1.txt'])
+
+    // A file that changed since (another time) is not the pair that was compared.
+    fs.utimesSync(path.join(dir, 'f0.txt'), new Date(OLD.getTime() + 60_000), new Date(OLD.getTime() + 60_000))
+    const again = recordingChecker()
+    await scanBatch(daemon.rc, 'gcrypt', batch('up', [path.join(dir, 'f0.txt'), path.join(dir, 'f1.txt'), path.join(dir, 'f2.txt')], 'v13a'), again.checker, undefined, undefined, undefined, undefined, { store })
+    expect(again.asked.flat().map((p) => p.local)).toEqual(['f0.txt'])
+  }, 60000)
+
+  it("'same': files that differ in the date only are skipped as already there - not compared, not kept as a verdict, nothing to send", async () => {
+    const dir = await dated('v13b', 3, [2])
+    put(path.join(dir, 'new.txt'), 'new')
+    const { store, kept } = memoryStore()
+    const found: { pairs: number; bytes: number }[] = []
+    const r = await scanBatch(daemon.rc, 'gcrypt', batch('up', ['f0.txt', 'f1.txt', 'f2.txt', 'new.txt'].map((n) => path.join(dir, n)), 'v13b'), noCheck, undefined, undefined, undefined, undefined, {
+      store,
+      dateOnly: (f) => {
+        found.push(f)
+        return 'same'
+      }
+    })
+    expect(found).toEqual([{ pairs: 3, bytes: 3 * 'content 0'.length }])
+    // Also the one whose content differs: it is taken for the same file, so it is skipped, never overwritten.
+    expect(sorted(r.identical)).toEqual(['f0.txt', 'f1.txt', 'f2.txt'])
+    expect(r.conflicts).toEqual([])
+    expect(r.newFiles).toEqual(['new.txt'])
+    expect(r.dateOnlyAsk).toBeUndefined()
+    // A guess is no verdict: a later 'compare' still compares.
+    expect(kept.size).toBe(0)
+  }, 60000)
+
+  it('ask: the scan stops before it compares, with the count and the seconds; pairs with a kept verdict are not counted', async () => {
+    const dir = await dated('v13c', 4, [3])
+    const sources = [0, 1, 2, 3].map((i) => path.join(dir, `f${i}.txt`))
+    const { store } = memoryStore()
+    // f0 was compared by an earlier batch.
+    const early = recordingChecker()
+    await scanBatch(daemon.rc, 'gcrypt', batch('up', [sources[0]], 'v13c'), early.checker, undefined, undefined, undefined, undefined, { store })
+    expect(early.asked.flat().length).toBe(1)
+
+    const found: { pairs: number; bytes: number }[] = []
+    const r = await scanBatch(daemon.rc, 'gcrypt', batch('up', sources, 'v13c'), noCheck, undefined, undefined, undefined, undefined, {
+      store,
+      dateOnly: (f) => {
+        found.push(f)
+        return { ask: { count: f.pairs, seconds: 123 } }
+      }
+    })
+    expect(found.map((f) => f.pairs)).toEqual([3])
+    expect(r.dateOnlyAsk).toEqual({ count: 3, seconds: 123 })
+
+    // Answered 'compare': the three are compared, f0 is not.
+    const later = recordingChecker()
+    const done = await scanBatch(daemon.rc, 'gcrypt', batch('up', sources, 'v13c'), later.checker, undefined, undefined, undefined, undefined, { store, dateOnly: () => 'compare' })
+    expect(later.asked.flat().map((p) => p.local).sort()).toEqual(['f1.txt', 'f2.txt', 'f3.txt'])
+    expect(sorted(done.identical)).toEqual(['f0.txt', 'f1.txt', 'f2.txt'])
+    expect(done.conflicts).toEqual(['f3.txt'])
+    expect(done.dateOnlyAsk).toBeUndefined()
+  }, 60000)
+
+  it('nothing to compare: the setting is not asked at all', async () => {
+    const dir = path.join(tmp, 'v13d')
+    const fresh = put(path.join(dir, 'fresh.txt'), 'fresh')
+    let asked = 0
+    const r = await scanBatch(daemon.rc, 'gcrypt', batch('up', [fresh], 'v13d'), noCheck, undefined, undefined, undefined, undefined, {
+      dateOnly: () => {
+        asked++
+        return 'same'
+      }
+    })
+    expect([asked, r.newFiles]).toEqual([0, ['fresh.txt']])
+  }, 60000)
+
+  it("the comparison of small files runs with the level's flags, given the number of pairs", async () => {
+    const dir = await dated('v13e', 3, [0])
+    const seen: number[] = []
+    const check = cryptcheckChecker(daemon.rc, checkTmp, {
+      flags: (pairs) => {
+        seen.push(pairs)
+        return ['--checkers', '32', '--drive-pacer-min-sleep', '50ms', '--drive-pacer-burst', '100']
+      }
+    })
+    const r = await scanBatch(daemon.rc, 'gcrypt', batch('up', [0, 1, 2].map((i) => path.join(dir, `f${i}.txt`)), 'v13e'), check)
+    expect(seen).toEqual([3])
+    expect(sorted(r.identical)).toEqual(['f1.txt', 'f2.txt'])
+    expect(r.conflicts).toEqual(['f0.txt'])
+  }, 60000)
 })

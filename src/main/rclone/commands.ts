@@ -109,7 +109,11 @@ export type CopyOptions = {
   group?: string
   /** Leave every file the destination already has under that name as it is. */
   ignoreExisting?: boolean
+  /** Download a file of at least `cutoffBytes` in this many streams (rclone's own: 4 streams from 256 MiB). */
+  multiThread?: MultiThread
 }
+
+export type MultiThread = { streams: number; cutoffBytes: number }
 
 export function buildCopy(o: CopyOptions): RcCommand {
   assertWritable(o.dstFs, o.protectedRemotes)
@@ -122,6 +126,10 @@ export function buildCopy(o: CopyOptions): RcCommand {
   if (o.sizeOnly) config.SizeOnly = true
   if (o.fastList) config.UseListR = true
   if (o.ignoreExisting) config.IgnoreExisting = true
+  if (o.multiThread) {
+    config.MultiThreadStreams = o.multiThread.streams
+    config.MultiThreadCutoff = Math.floor(o.multiThread.cutoffBytes)
+  }
   const params: Record<string, unknown> = {
     srcFs: o.srcFs,
     dstFs: o.dstFs,
@@ -147,6 +155,7 @@ export function buildCopyFile(o: {
   group?: string
   /** Leave the destination file as it is when it already exists. */
   ignoreExisting?: boolean
+  multiThread?: MultiThread
 }): RcCommand {
   assertWritable(o.dstFs, o.protectedRemotes)
   const params: Record<string, unknown> = {
@@ -157,7 +166,13 @@ export function buildCopyFile(o: {
     _async: true
   }
   if (o.group) params._group = o.group
-  if (o.ignoreExisting) params._config = { IgnoreExisting: true }
+  const config: Record<string, unknown> = {}
+  if (o.ignoreExisting) config.IgnoreExisting = true
+  if (o.multiThread) {
+    config.MultiThreadStreams = o.multiThread.streams
+    config.MultiThreadCutoff = Math.floor(o.multiThread.cutoffBytes)
+  }
+  if (Object.keys(config).length) params._config = config
   return { path: 'operations/copyfile', params }
 }
 
