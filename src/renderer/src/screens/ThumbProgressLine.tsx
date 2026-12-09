@@ -2,13 +2,15 @@
 // view are being made; a click unfolds a small log of the last finished ones (window only, never written to app.log).
 import { useEffect, useRef, useState } from 'react'
 import { cx } from '../ui'
-import { PAUSE_TEXT, logLineText, pauseShown, progressRatio, progressText, progressVisible, type ThumbProgress } from './thumbProgress'
+import { PAUSE_TEXT, logLineText, pauseShown, progressMode, progressRatio, progressText, progressVisible, type ThumbProgress } from './thumbProgress'
 
 /** `pausedUntil` (v13.2): reads are stopped after Google refused them until then (epoch ms); the line says so. */
 export function ThumbProgressLine({ progress, pausedUntil = null }: { progress: ThumbProgress; pausedUntil?: number | null }) {
   const [open, setOpen] = useState(false)
   const box = useRef<HTMLDivElement>(null)
   const visible = progressVisible(progress)
+  // v13.2 T3: while only the background list is left the line is quieter.
+  const quiet = progressMode(progress) === 'background'
   const paused = pauseShown(progress, pausedUntil, Date.now())
   // Gone with the progress: the log closes too.
   useEffect(() => {
@@ -35,7 +37,7 @@ export function ThumbProgressLine({ progress, pausedUntil = null }: { progress: 
     <>
       <button
         type="button"
-        className={cx('thumb-progress', open && 'is-open')}
+        className={cx('thumb-progress', open && 'is-open', quiet && 'is-quiet')}
         aria-expanded={open}
         title="눌러서 만든 썸네일 기록을 봅니다"
         onClick={() => setOpen((o) => !o)}

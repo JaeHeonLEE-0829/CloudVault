@@ -14,9 +14,15 @@ export type ThumbProgress = {
   done: number
   log: readonly ThumbLogLine[]
   nextId: number
+  /**
+   * v13.2 T3: the rest of the folder made in the background: how many were asked for and how many of them answered.
+   * Counts only (the list can hold 20,000 files); 0 / 0 when no background round is under way.
+   */
+  bgTotal: number
+  bgDone: number
 }
 
-export const NO_PROGRESS: ThumbProgress = { pending: new Set(), done: 0, log: [], nextId: 1 }
+export const NO_PROGRESS: ThumbProgress = { pending: new Set(), done: 0, log: [], nextId: 1, bgTotal: 0, bgDone: 0 }
 
 /**
  * A request naming `keys` (every row in view still without an answer) replaces what was waiting: what the main process
@@ -28,9 +34,15 @@ export function progressAsk(p: ThumbProgress, keys: readonly string[]): ThumbPro
 }
 
 /** Forgets the round (another folder, another tile size, switched off); the log stays. */
-export const progressReset = (p: ThumbProgress): ThumbProgress => (p.pending.size === 0 && p.done === 0 ? p : { ...p, pending: new Set(), done: 0 })
+export const progressReset = (p: ThumbProgress): ThumbProgress =>
+  p.pending.size === 0 && p.done === 0 && p.bgTotal === 0 ? p : { ...p, pending: new Set(), done: 0, bgTotal: 0, bgDone: 0 }
 
-export type ThumbAnswer = { key: string; name: string; outcome: ThumbOutcome | undefined; ms?: number }
+/** v13.2 T3: a background list of `total` files was sent (it replaces the one before); 0 ends the background round. */
+export const progressBgAsk = (p: ThumbProgress, total: number): ThumbProgress =>
+  p.bgTotal === total && p.bgDone === 0 ? p : { ...p, bgTotal: Math.max(0, total), bgDone: 0 }
+
+/** `background`: the answer is for the background list (counted there, logged like the others). */
+export type ThumbAnswer = { key: string; name: string; outcome: ThumbOutcome | undefined; ms?: number; background?: boolean }
 
 /** Results that arrived (events and the immediate answers alike). One without an outcome counts but has no log line. */
 export function progressAnswer(p: ThumbProgress, answers: readonly ThumbAnswer[]): ThumbProgress {
@@ -39,20 +51,32 @@ export function progressAnswer(p: ThumbProgress, answers: readonly ThumbAnswer[]
   let done = p.done
   let nextId = p.nextId
   let log = p.log
+  let bgDone = p.bgDone
   for (const a of answers) {
-    if (pending.delete(a.key)) done++
+    if (a.background) {
+      if (p.bgTotal > 0) bgDone++
+    } else if (pending.delete(a.key)) done++
     if (a.outcome === undefined) continue
     log = [...log, { id: nextId++, name: a.name, outcome: a.outcome, ...(a.ms === undefined ? {} : { ms: a.ms }) }]
   }
   if (log.length > THUMB_LOG_MAX) log = log.slice(log.length - THUMB_LOG_MAX)
-  return { pending, done: pending.size === 0 ? 0 : done, log, nextId }
+  // The background round ends when every file of its list has answered.
+  const bgOver = p.bgTotal > 0 && bgDone >= p.bgTotal
+  return { pending, done: pending.size === 0 ? 0 : done, log, nextId, bgTotal: bgOver ? 0 : p.bgTotal, bgDone: bgOver ? 0 : bgDone }
 }
 
 export const progressTotal = (p: ThumbProgress): number => p.done + p.pending.size
-export const progressVisible = (p: ThumbProgress): boolean => p.pending.size > 0
+/** What the line counts: the rows in view first; only while none is left, the background list (quieter). */
+export const progressMode = (p: ThumbProgress): 'view' | 'background' | null =>
+  p.pending.size > 0 ? 'view' : p.bgTotal > 0 ? 'background' : null
+export const progressVisible = (p: ThumbProgress): boolean => progressMode(p) !== null
 /** 0…1 */
-export const progressRatio = (p: ThumbProgress): number => (progressTotal(p) === 0 ? 0 : p.done / progressTotal(p))
-export const progressText = (p: ThumbProgress): string => `썸네일 ${p.done} / ${progressTotal(p)}`
+export const progressRatio = (p: ThumbProgress): number => {
+  if (progressMode(p) === 'background') return p.bgDone / p.bgTotal
+  return progressTotal(p) === 0 ? 0 : p.done / progressTotal(p)
+}
+export const progressText = (p: ThumbProgress): string =>
+  progressMode(p) === 'background' ? `미리 만드는 중 ${p.bgDone} / ${p.bgTotal}` : `썸네일 ${p.done} / ${progressTotal(p)}`
 
 /** v13.2: Google refused thumbnail reads three times in a row and none are read for a minute (vault:thumbPause). */
 export const PAUSE_TEXT = 'Google 이 요청을 잠시 막아 1분 뒤 이어 만듭니다.'

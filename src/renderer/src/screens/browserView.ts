@@ -2,6 +2,7 @@
 import type { DirEntry, MoveResult, ThumbItem, ThumbResult } from '../../../shared/types'
 import { withRo } from '../../../shared/josa'
 import { showsOnX, thumbKind, THUMB_LARGE_CSS, THUMB_SMALL_CSS } from '../../../shared/vaultNames'
+import { directKind } from '../../../main/vault/thumbRules'
 import { formatBytes, formatCount } from '../format'
 
 export const RENAME_TITLE = '이름 바꾸기'
@@ -96,15 +97,26 @@ export function capThumbs<V>(map: ReadonlyMap<string, V>, keep: ReadonlySet<stri
   return out
 }
 
-/** The visible entries to ask a small thumbnail for: files thumbKind knows, that show on X:, not yet answered (by thumbKey). */
+/**
+ * Whether a thumbnail can be asked for now (v13.2): a file of a kind thumbKind knows that the app reads straight from
+ * rclone (the same rule the main process's scheduler uses: directKind) needs no drive; every other kind needs the
+ * drive connected (mounted) and a name on it.
+ */
+export function thumbAskable(e: Pick<DirEntry, 'name' | 'path' | 'size' | 'isDir'>, mounted: boolean): boolean {
+  if (e.isDir || thumbKind(e.name) === null) return false
+  return directKind(e.name, e.size) || (mounted && showsOnX(e.path))
+}
+
+/** The visible entries to ask a small thumbnail for: askable files (thumbAskable), not yet answered (by thumbKey). */
 export function thumbWants(
   visible: readonly DirEntry[],
   known: ReadonlyMap<string, string | null>,
-  css: number = THUMB_SMALL_CSS
+  css: number = THUMB_SMALL_CSS,
+  mounted: boolean = true
 ): ThumbItem[] {
   const out: ThumbItem[] = []
   for (const e of visible) {
-    if (e.isDir || thumbKind(e.name) === null || !showsOnX(e.path) || known.has(thumbKey(e, css))) continue
+    if (!thumbAskable(e, mounted) || known.has(thumbKey(e, css))) continue
     out.push({ path: e.path, size: e.size, modTime: e.modTime })
   }
   return out

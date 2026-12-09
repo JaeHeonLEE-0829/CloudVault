@@ -89,6 +89,7 @@ import { UploadRequests, type UploadRequest } from './upload/requests'
 import { listFailed, mkdirFailed, withoutIds } from './upload/pickerErrors'
 import { XDriveWatcher } from './vault/xdrive'
 import { ThumbnailService, previewCssOk, tileCssOk } from './vault/thumbnails'
+import { UploadMaker } from './vault/thumbUpload'
 import { ThumbStore } from './vault/thumbStore'
 import { createServeFetcher, readThumbSource } from './vault/thumbFetch'
 import { createThumbDecoder, createThumbWorkers } from './thumbWorkers'
@@ -204,6 +205,8 @@ let thumbWorkers: ReturnType<typeof createThumbWorkers> | undefined
 let thumbDecoder: ReturnType<typeof createThumbDecoder> | undefined
 let thumbFetcher: ReturnType<typeof createServeFetcher> | undefined
 let thumbs: ThumbnailService | undefined
+/** v13.2 T4: thumbnails of files just uploaded. */
+let uploadMaker: UploadMaker | undefined
 let thumbStore: ThumbStore | undefined
 /** What the app deleted from the vault lately, and the folder restore that was cut short (deleted.json). */
 let deletedLog: DeletedLog
@@ -759,6 +762,29 @@ function work(): Work {
 
 /** Activity that opens the transfer window by itself: X: copying, waiting or uploading, or an unfinished batch. */
 const transferActive = (): boolean => xdrive.active() || unfinishedBatches() > 0
+
+/**
+ * v13.2 T3: background thumbnails wait while a transfer batch, a file copied onto the drive or a bin run is under way
+ * (they would take Google's allowance from it).
+ */
+function thumbsHeld(): boolean {
+  try {
+    return unfinishedBatches() > 0 || xdrive.active() || bin.running() !== null
+  } catch {
+    return false
+  }
+}
+let thumbsWereHeld = false
+/** Called when the queue, the drive watcher or the bin changed: the background work goes on at once when the hold has ended. */
+function thumbsHoldChanged(): void {
+  try {
+    const held = thumbsHeld()
+    if (thumbsWereHeld && !held) thumbs?.poke()
+    thumbsWereHeld = held
+  } catch {
+    /* the next change looks again */
+  }
+}
 
 /** Opens the transfer window without taking the focus when activity has started (spec 5.3). */
 function autoShowTransfers(): void {
@@ -2675,10 +2701,13 @@ async function boot(): Promise<void> {
           kind: 'add',
           entry: { name: lastPiece(f.path), path: f.path, isDir: false, size: f.size, modTime: new Date(f.at).toISOString() }
         })
+        // T4: its thumbnail through the drive while rclone still holds the file (the file's own modified time is read there).
+        uploadMaker?.fromDrive({ path: f.path })
       }
     } catch {
       /* a listener's failure must not reach the watcher */
     }
+    thumbsHoldChanged()
     try {
       keepAwakeForXDrive(xdrive.active())
       autoShowTransfers()
@@ -2712,7 +2741,15 @@ async function boot(): Promise<void> {
     // Followed at once when the level changes (rclone's Drive pacer only from the next start).
     rate: () => thumbRate(uiPrefs().perf),
     readLocal: readThumbSource,
-    disk: thumbStore
+    disk: thumbStore,
+    backgroundHeld: thumbsHeld
+  })
+  // T4: a thumbnail of what was just uploaded; best effort, bounded, never awaited by what uploads.
+  uploadMaker = new UploadMaker({
+    makeFromLocal: (item, local) => thumbs?.makeFromLocal(item, local) ?? Promise.resolve(false),
+    makeFromDrive: (item) => thumbs?.makeFromDrive(item) ?? Promise.resolve(false),
+    stat: (p) => stat(p).then((st) => ({ size: st.size, mtime: st.mtime }), () => null),
+    xPath: (p) => (xdrive.state.mounted ? xPathOf(settings.mountPoint, p) : null)
   })
   pendingDeletes.on('update', (e) => send('vault:deletes', e))
   // Made here, before any channel is registered or any window opens: no call can come before them.
@@ -2739,6 +2776,7 @@ async function boot(): Promise<void> {
   bin.on('update', (e: Events['bin:running']) => {
     try {
       send('bin:running', e)
+      thumbsHoldChanged()
       keepAwakeForRestore(e.running !== null)
     } catch {
       /* a listener's failure must not reach the bin */
@@ -2856,6 +2894,8 @@ async function boot(): Promise<void> {
     log: appLog,
     // One question to Google Drive after a network error (spec 3.1): the call that reads its quota.
     reachable: () => reachOf(() => vault.usage(daemon.rc, settings.driveRemote)),
+    // T4: a thumbnail of each file of an upload as it arrives (best effort).
+    uploaded: (f) => uploadMaker?.fromTransfer(f),
     // The state file was read after all: its saved speed limit holds from now on.
     onReadable: () => applyTransferLimits(),
     // A check of 30 s or more that goes on to send: one notification (attention.ts decides; it never throws).
@@ -2935,6 +2975,7 @@ async function boot(): Promise<void> {
     }
     // A batch that no longer asks is not reminded, and with none asking the flashing stops (it never throws).
     telling.update(state)
+    thumbsHoldChanged()
     try {
       // An expired sign-in puts the batch back to waiting without a notify: a hidden window would hear nothing.
       if (newlyNeedsLogin(blockedBefore, state.blocked)) toast(loginNotice, 'setup')

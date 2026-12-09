@@ -84,6 +84,8 @@ export type TransferDeps = {
    * any other error.
    */
   reachable?: () => Promise<Reach>
+  /** v13.2 T4: a file of an upload batch arrived on the vault (its PC path and vault path). Never awaited, never throws into the queue. */
+  uploaded?: (f: { local: string; vault: string; size: number }) => void
   /** How long the queue rests before it asks again (default 1 minute), and from the 6th rest in a row (default 5 minutes). */
   offlineWaitMs?: number
   offlineLongWaitMs?: number
@@ -982,6 +984,7 @@ export class TransferQueue extends EventEmitter {
   private send(batch: TransferBatch, scan: ScanResult, run: Run, routed: Routed, timing: BatchTiming): Promise<void> {
     return sendRouted(batch, scan, run, routed, {
       perf: () => this.perf(),
+      ...(this.deps.uploaded ? { uploaded: this.deps.uploaded } : {}),
       pace: () => this.paceOf(batch.direction),
       rc: this.rc,
       tmpDir: this.deps.tmpDir,

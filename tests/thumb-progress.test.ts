@@ -8,6 +8,8 @@ import {
   logLineText,
   progressAnswer,
   progressAsk,
+  progressBgAsk,
+  progressMode,
   progressRatio,
   progressReset,
   progressText,
@@ -78,5 +80,48 @@ describe('v13.2: the pause after Google refused', () => {
     expect(pauseShown(waiting, 61_000, 61_000)).toBe(false)
     expect(pauseShown(waiting, null, 1_000)).toBe(false)
     expect(pauseShown(NO_PROGRESS, 61_000, 1_000)).toBe(false)
+  })
+})
+
+describe('background progress (v13.2 T3)', () => {
+  const bg = (key: string, outcome: 'made' | 'stored' | 'none' = 'made') => ({ key, name: key, outcome, background: true })
+
+  it('counts the background list apart: only while nothing in view is left the line shows the quieter text', () => {
+    let p = progressBgAsk(NO_PROGRESS, 4)
+    expect(progressMode(p)).toBe('background')
+    expect(progressText(p)).toBe('미리 만드는 중 0 / 4')
+    p = progressAsk(p, ['a', 'b'])
+    expect(progressMode(p)).toBe('view')
+    expect(progressText(p)).toBe('썸네일 0 / 2')
+    p = progressAnswer(p, [bg('x'), bg('y', 'stored'), ans('a')])
+    expect(progressText(p)).toBe('썸네일 1 / 2') // the background answers did not count in view
+    p = progressAnswer(p, [ans('b')])
+    expect(progressMode(p)).toBe('background')
+    expect(progressText(p)).toBe('미리 만드는 중 2 / 4')
+    expect(progressRatio(p)).toBe(0.5)
+  })
+
+  it('ends the background round when every file of the list answered, and logs both kinds', () => {
+    let p = progressBgAsk(progressAsk(NO_PROGRESS, ['a']), 2)
+    p = progressAnswer(p, [ans('a'), bg('x'), bg('y', 'none')])
+    expect(progressVisible(p)).toBe(false)
+    expect(p.bgTotal).toBe(0)
+    expect(p.log.map((l) => l.name)).toEqual(['a', 'x', 'y'])
+  })
+
+  it('a new list replaces the count; a reset or an empty list ends it; answers with no list under way are only logged', () => {
+    let p = progressBgAsk(NO_PROGRESS, 5)
+    p = progressAnswer(p, [bg('x')])
+    p = progressBgAsk(p, 3)
+    expect(progressText(p)).toBe('미리 만드는 중 0 / 3')
+    expect(progressVisible(progressBgAsk(p, 0))).toBe(false)
+    expect(progressVisible(progressReset(p))).toBe(false)
+    const late = progressAnswer(NO_PROGRESS, [bg('z')])
+    expect(late.bgTotal).toBe(0)
+    expect(late.log).toHaveLength(1)
+  })
+
+  it('the pause sentence shows with the background line too', () => {
+    expect(pauseShown(progressBgAsk(NO_PROGRESS, 3), 5000, 1000)).toBe(true)
   })
 })

@@ -3192,6 +3192,11 @@ body:has(> #root > .pw) {
 .thumb-progress.is-open {
   background: var(--surface);
 }
+/* v13.2 T3: only the background list is left: the same line, quieter. */
+.thumb-progress.is-quiet {
+  color: var(--text-muted, var(--text));
+  opacity: 0.7;
+}
 .thumb-progress-bar {
   display: inline-block;
   width: 64px;

@@ -112,13 +112,20 @@ describe('thumbWants', () => {
       done
     ]
     const known = new Map<string, string | null>([[thumbKey(done), null]])
-    // v13 (A1): a name with a character Windows forbids ('a:b.jpg') shows on X: under a mapped name, so it is asked for too;
-    // a name the app still does not follow there (a trailing space) is not.
+    // v13 (A1): a name with a character Windows forbids ('a:b.jpg') shows on X: under a mapped name, so it is asked for too.
+    // v13.2: a picture needs no drive at all, so one with a path the drive does not name (a trailing space) is asked for too.
     expect(thumbWants(visible, known)).toEqual([
       { path: 'a.jpg', size: 5, modTime: '2024-01-01T00:00:00Z' },
       { path: 'b.MP4', size: 5, modTime: '2024-01-01T00:00:00Z' },
-      { path: 'a:b.jpg', size: 5, modTime: '2024-01-01T00:00:00Z' }
+      { path: 'a:b.jpg', size: 5, modTime: '2024-01-01T00:00:00Z' },
+      { path: 'con ', size: 5, modTime: '2024-01-01T00:00:00Z' }
     ])
+  })
+  it('v13.2: without the drive only pictures the app reads itself are asked for; a video or a path the drive does not name waits', () => {
+    const visible = [e('a.jpg'), e('b.mp4'), e('c.heic'), e('d.gif'), e('big.png')]
+    const big = { ...visible[4], size: 49 * 1024 * 1024 }
+    expect(thumbWants([...visible.slice(0, 4), big], new Map(), 32, false).map((i) => i.path)).toEqual(['a.jpg', 'd.gif'])
+    expect(thumbWants([...visible.slice(0, 4), big], new Map(), 32, true).map((i) => i.path)).toEqual(['a.jpg', 'b.mp4', 'c.heic', 'd.gif', 'big.png'])
   })
   it('asks again when the file changed', () => {
     const a = e('a.jpg')

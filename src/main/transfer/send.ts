@@ -1,6 +1,7 @@
 // Sending a routed batch: file-list copies and single-file copies, each started as an rclone job and followed until
 // it ends, then the empty folders, each made by one direct call (no job).
 import { mkdirSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
 import { buildCopy, buildCopyFile, buildMkdir, type RcCommand } from '../rclone/commands'
 import type { JobStatus, RcCaller } from '../rclone/client'
 import { MAX_POLL_FAILURES, jobStatus, stopJob, type Job } from '../rclone/job'
@@ -35,6 +36,11 @@ export type SendContext = {
   progressed: () => void
   /** Is Google Drive in reach? Asked by a job that ended with a network error (may take up to 15 s). */
   reach: () => Promise<Reach>
+  /**
+   * v13.2 T4: an upload batch's file arrived on the vault: where it is on this PC, its vault path and its size. Best
+   * effort and never awaited: it must neither throw into nor delay the transfer.
+   */
+  uploaded?: (f: { local: string; vault: string; size: number }) => void
   /** The performance level (v13 B3), read when the run plans its jobs. Without it: 보통, which is v12's 8 at once. */
   perf?: () => PerfLevel
   /** What the run's time left starts from (v13 B1). Without it: the measured defaults. */
@@ -100,6 +106,7 @@ export async function sendRouted(
   await ctx.rc('core/stats-delete', { group: run.group })
   for (const job of jobs) {
     const { g, overwrite } = job
+    const reporter = ctx.uploaded && batch.direction === 'up' ? uploadReporter(ctx.uploaded, batch.target, g.srcFs, job) : undefined
     // With the bytes the run has sent so far: the job's own bytes left are counted from here.
     beginJob(run, job.size, Math.max(0, batch.doneBytes - run.baseBytes))
     if (job.to === undefined) {
@@ -117,7 +124,7 @@ export async function sendRouted(
         multiThread,
         protectedRemotes
       })
-      if ((await follow(batch, run, cmd, overwrite, ctx)) === 'stopped') return
+      if ((await follow(batch, run, cmd, overwrite, ctx, reporter)) === 'stopped') return
     } else {
       const [{ f }] = job.files
       const cmd = buildCopyFile({
@@ -131,7 +138,7 @@ export async function sendRouted(
         protectedRemotes
       })
       const before = run.transfers
-      const result = await follow(batch, run, cmd, overwrite, ctx)
+      const result = await follow(batch, run, cmd, overwrite, ctx, reporter)
       if (result === 'stopped') return
       // A file that can not be read fails, and one that is already there (or unchanged) is skipped, both
       // without an entry in core/transferred.
@@ -146,6 +153,41 @@ export async function sendRouted(
       }
       const cmd = buildMkdir({ fs: g.dstFs, remote: dir, protectedRemotes })
       await ctx.rc(cmd.path, cmd.params)
+    }
+  }
+}
+
+
+/** Called for a file rclone reports as transferred (a name it reported before is not reported again in the run). */
+export type Arrived = (run: Run, name: string, size: number | undefined) => void
+
+const reported = new WeakMap<Run, Set<string>>()
+/** At most this many names are remembered per run (a batch can hold tens of thousands of files); more is best effort only. */
+const REPORTED_MAX = 50_000
+
+/**
+ * v13.2 T4: turns what rclone says of a finished copy into `uploaded` calls: for a list copy the name is the path under
+ * both the PC folder and the vault folder; a single-file copy names the PC file and the vault name it was sent to.
+ */
+export function uploadReporter(
+  report: NonNullable<SendContext['uploaded']>,
+  target: string,
+  srcFs: string,
+  job: { to?: string; files: { f: { rel: string } }[] }
+): Arrived {
+  const root = target.replace(/^\/+|\/+$/g, '')
+  const under = (rel: string): string => (root === '' ? rel : `${root}/${rel}`)
+  return (run, name, size) => {
+    let seen = reported.get(run)
+    if (!seen) reported.set(run, (seen = new Set()))
+    if (seen.has(name) || seen.size >= REPORTED_MAX) return
+    seen.add(name)
+    try {
+      const sent = size !== undefined && Number.isFinite(size) ? size : -1
+      if (job.to !== undefined) report({ local: path.join(srcFs, job.files[0].f.rel), vault: under(job.to), size: sent })
+      else report({ local: path.join(srcFs, name), vault: under(name.replace(/\\/g, '/')), size: sent })
+    } catch {
+      /* the transfer goes on whatever the listener does */
     }
   }
 }
@@ -167,7 +209,8 @@ async function follow(
   run: Run,
   cmd: RcCommand,
   overwriting: boolean,
-  ctx: SendContext
+  ctx: SendContext,
+  arrived?: Arrived
 ): Promise<'ok' | 'failed' | 'stopped'> {
   if (ctx.halted()) {
     run.cut = true
@@ -176,7 +219,7 @@ async function follow(
   const job = await ctx.rc<Job>(cmd.path, cmd.params)
   let result: 'ok' | 'failed' | 'stopped' | 'halted'
   try {
-    result = await watch(batch, run, job, overwriting, ctx)
+    result = await watch(batch, run, job, overwriting, ctx, arrived)
   } catch (e) {
     // Its status can not be read any more. The batch runs again if rclone shows it no longer has the job; otherwise
     // the run ends with the error, and run() tells by the rclone that answers whether rclone went away.
@@ -206,7 +249,8 @@ async function watch(
   run: Run,
   job: Job,
   overwriting: boolean,
-  ctx: SendContext
+  ctx: SendContext,
+  arrived?: Arrived
 ): Promise<'ok' | 'failed' | 'stopped' | 'halted'> {
   const errorsBefore = run.errors
   let failures = 0
@@ -237,11 +281,14 @@ async function watch(
     // rclone keeps only the latest finished transfers of a group: read them on every round. A new file that
     // rclone only checked was already there and was skipped. A copy that overwrites checks each file before
     // it replaces it, so there only errors count (its checks of the new files were read when those ran).
-    const done = await ctx.rc<{ transferred?: { name: string; error?: string; checked?: boolean }[] }>(
+    const done = await ctx.rc<{ transferred?: { name: string; error?: string; checked?: boolean; size?: number }[] }>(
       'core/transferred',
       { group: run.group }
     ).catch(() => undefined)
-    for (const t of done?.transferred ?? []) if (t.error || (t.checked && !overwriting)) addFailedName(run, t.name)
+    for (const t of done?.transferred ?? []) {
+      if (t.error || (t.checked && !overwriting)) addFailedName(run, t.name)
+      else if (!t.checked && arrived) arrived(run, t.name, t.size)
+    }
     if (st.finished) {
       const error = !st.success
         ? st.error || stats.lastError

@@ -431,6 +431,8 @@ const settled = (d: DragMove | null): boolean => d !== null && (d.phase === 'don
 /** Why the folder on display may have to be read again, gathered until the next read. */
 type Reasons = { changed: string[]; becameActive: boolean; focusRegained: boolean }
 const NO_REASONS: Reasons = { changed: [], becameActive: false, focusRegained: false }
+/** No entries: the folder list is not on display (a search, the favourites). */
+const NO_ROWS: readonly DirEntry[] = []
 
 /** The latest delete the user asked for (the ids that one call added), and the answer to its undo while that shows. */
 type LastDelete = { ids: string[]; names: string[]; result: string | null }
@@ -907,7 +909,12 @@ function Browser({
   const { small, large, progress, pausedUntil } = useThumbnails({
     folder: path,
     visible: visibleRows,
-    enabled: !hidden && active && thumbsOn && xdrive?.mounted === true,
+    // v13.2: pictures are read straight from rclone and need no drive; the kinds that do (videos, …) are asked for only while it is connected.
+    enabled: !hidden && active && thumbsOn,
+    mounted,
+    // T3: the rest of the folder on display is made in the background (not in a search or the favourites).
+    all: folderView ? listed : NO_ROWS,
+    range,
     ...(tile === undefined ? {} : { tile })
   })
   // `size`: the css size the picture is shown at (the chosen one, scaled down to fit the window). `folder`: set for a
