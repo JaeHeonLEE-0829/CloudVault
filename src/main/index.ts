@@ -30,7 +30,35 @@ import * as vault from './vault/mount'
 import originalFs from 'original-fs'
 import { checkFolderName, makeBrowserFolder, makeVaultFolder } from './vault/mkdir'
 import { manyDeleteProblems, notDeletedText, placeRefusal, vaultItemsOf, type ChangeContext } from './vault/changeRules'
-import { openFailed, openTarget } from './vault/open'
+import { openFailed, openTargetChecked, revealTarget } from './vault/open'
+import { fromLocalPath } from './vault/rcloneNames'
+import { changedFolders } from './vault/folderChanges'
+import {
+  DOWNLOAD_GONE,
+  dropRecord,
+  localOf,
+  lookUp,
+  marksForFolder,
+  marksForPaths,
+  parseDownloads,
+  readJsonFile,
+  recordDownloads,
+  saveJsonFile,
+  type DownloadRecord
+} from './downloads'
+import { menuChoicesOk } from '../shared/menuChoices'
+import {
+  addItems,
+  applyVaultMove,
+  FAV_MAX_ITEMS,
+  moveEntries,
+  newFolder,
+  parseFavorites,
+  removeFolders,
+  removeItems,
+  renameFolder,
+  type Favorites
+} from '../shared/favorites'
 import { moveFailed, moveVaultItems, renameFailed, renameVaultItem, type MoveDeps } from './vault/move'
 import { limiter } from './vault/limiter'
 import { RecentChanges, type VaultChange } from './vault/recentChanges'
@@ -98,12 +126,14 @@ import type {
   ThumbItem,
   Events,
   FastSettings,
+  MenuChoice,
   MountState,
   PendingDelete,
   Result,
   Settings,
   SetupStatus,
   SubscriptionState,
+  TransferBatch,
   TransferState,
   TransferStatus,
   UploadView,
@@ -437,7 +467,11 @@ function applyUiPrefs(): void {
  */
 function send<K extends keyof Events>(event: K, payload: Events[K]): void {
   const targets =
-    event === 'app:navigate' || event === 'vault:thumbnail'
+    event === 'app:navigate' ||
+    event === 'vault:thumbnail' ||
+    event === 'vault:changed' ||
+    event === 'downloads:changed' ||
+    event === 'favorites:changed'
       ? [win]
       : event === 'upload:changed'
         ? [pickers.get((payload as Events['upload:changed']).id)?.win]
@@ -465,6 +499,9 @@ const QUIET_CHANNELS: readonly string[] = [
   'vault:wantThumbnails',
   'vault:largeThumbnail',
   'vault:unmountCheck',
+  'vault:folderPreviews',
+  'downloads:for',
+  'favorites:info',
   'trash:status',
   'trash:recent',
   'trash:running',
@@ -478,6 +515,11 @@ function enqueueUploadChecked(localPaths: unknown, vaultFolder: unknown): { coun
   if (!isVaultPath(vaultFolder)) throw new Error(BAD_VAULT_PATH)
   transferQueue.enqueueUpload(checkedPaths, vaultFolder)
   return { count: checkedPaths.length, state: transferQueue.state }
+}
+
+/** The strings of a list that came over IPC (anything else is left out). */
+function stringsOf(list: unknown): string[] {
+  return Array.isArray(list) ? list.filter((x): x is string => typeof x === 'string') : []
 }
 
 /** A thumbnail request item: a vault path below the top, a finite size >= 0, a modTime of at most 64 characters. */
@@ -590,10 +632,10 @@ async function connectDriveOnce(): Promise<void> {
   if (scan.unknown.length) appLog(`X: 임시 보관의 기록을 읽지 못함 (판단하지 않음): ${scan.unknown.length}개`)
   if (scan.interrupted.length) {
     try {
-      xdrive.addInterrupted(quarantine(dirs, scan, quarantineDir(cache), stamp(), Date.now()))
+      xdrive.addInterrupted(quarantine(dirs, scan, quarantineDir(cache), stamp(), Date.now()).map(vaultNamed))
     } catch (e) {
       // What was moved before the failure is still told; nothing half-copied is left to be uploaded: no mount.
-      if (e instanceof QuarantineError && e.moved.length) xdrive.addInterrupted(e.moved)
+      if (e instanceof QuarantineError && e.moved.length) xdrive.addInterrupted(e.moved.map(vaultNamed))
       throw new Error(CONNECT_REFUSED.notSetAside(driveLetter(settings.mountPoint), cacheFailure(e)))
     }
   }
@@ -601,6 +643,19 @@ async function connectDriveOnce(): Promise<void> {
   driveWanted = true
   void checkCachePath(dirs)
 }
+
+/**
+ * A file set aside from the drive's cache, named as the vault names it: the cache holds the names rclone writes on a
+ * Windows disk (a '?' of the vault is a fullwidth one there), and the list of cut-off copies shows vault paths.
+ */
+const vaultNamed = <T extends { path: string }>(f: T): T => ({ ...f, path: fromLocalPath(f.path) })
+
+/** Whether a path of the drive holds something (never throws). original-fs: Electron's own fs takes a *.asar file for a folder. */
+const onDrive = (xPath: string): Promise<boolean> =>
+  originalFs.promises.stat(xPath).then(
+    () => true,
+    () => false
+  )
 
 /** Whether the drive (X:\) is there. When that can not even be asked, it is taken as there: its cache is left alone. */
 function driveExists(mountPoint: string): boolean {
@@ -643,7 +698,8 @@ function copyingLooker(): () => { rel: string; size: number }[] {
     if (!driveCache || Date.now() < nextAt) return last
     const started = Date.now()
     try {
-      last = scanCache(driveCache.dirs).interrupted
+      // The cache is a folder of this PC: its names are those rclone writes on a Windows disk, not the vault's (v13 A1).
+      last = scanCache(driveCache.dirs).interrupted.map((c) => ({ rel: fromLocalPath(c.rel), size: c.size }))
     } finally {
       const took = Date.now() - started
       nextAt = Date.now() + Math.min(COPYING_MAX_MS, Math.max(COPYING_MIN_MS, took * COPYING_LOOK_FACTOR))
@@ -784,6 +840,98 @@ function vaultChanged(c: VaultChange): void {
       appLog(`보관함 변경 알림 실패: ${String(e?.message ?? e)}`)
     }
   }
+}
+
+/** How many pictures a folder's tile shows (v13 A5). */
+const FOLDER_PREVIEW_MAX = 4
+
+// --- Favourites (v13 A6): favorites.json of this profile. Nothing here changes the vault. ---
+const FAV_SAVE_FAILED = '즐겨찾기를 저장하지 못했습니다.'
+const favoritesPath = (): string => path.join(userData(), 'favorites.json')
+let favoritesNow: Favorites | undefined
+function favorites(): Favorites {
+  return (favoritesNow ??= parseFavorites(readJsonFile(favoritesPath())))
+}
+/** Saves and tells the window; the list in memory changes only when the file was written. */
+function setFavorites(next: Favorites): Favorites {
+  if (next === favorites()) return next
+  try {
+    saveJsonFile(favoritesPath(), next)
+  } catch {
+    throw new Error(FAV_SAVE_FAILED)
+  }
+  favoritesNow = next
+  send('favorites:changed', next)
+  return next
+}
+
+// --- Where downloads went (v13 A3): downloads.json of this profile. ---
+const downloadsPath = (): string => path.join(userData(), 'downloads.json')
+let downloadsNow: DownloadRecord[] | undefined
+function downloads(): DownloadRecord[] {
+  return (downloadsNow ??= parseDownloads(readJsonFile(downloadsPath())))
+}
+function setDownloads(next: DownloadRecord[]): void {
+  if (next === downloads()) return
+  downloadsNow = next
+  try {
+    saveJsonFile(downloadsPath(), { version: 1, records: next })
+  } catch (e: any) {
+    appLog(`받은 곳 기록 저장 실패: ${String(e?.code ?? 'error')}`)
+  }
+  send('downloads:changed', { at: Date.now() })
+}
+const onDisk = (p: string): Promise<boolean> =>
+  stat(p).then(
+    () => true,
+    () => false
+  )
+/** A download batch ended: each picked item that is on the disk now is remembered with where it is. */
+async function rememberDownloads(b: TransferBatch): Promise<void> {
+  if (b.direction !== 'down' || b.doneFiles + b.skipped <= 0) return
+  const fresh: DownloadRecord[] = []
+  const at = Date.now()
+  for (const source of b.sources) {
+    const local = localOf(b.target, source, b.keepBothNames?.[lastPiece(source)])
+    try {
+      const st = await stat(local)
+      fresh.push({ path: source, isDir: st.isDirectory(), local, at })
+    } catch {
+      /* nothing of it arrived */
+    }
+  }
+  if (fresh.length === 0) return
+  setDownloads(recordDownloads(downloads(), fresh))
+  if (settings.lastDownloadFolder !== b.target) {
+    settings.lastDownloadFolder = b.target
+    saveSettings()
+  }
+  buildTrayMenu()
+}
+
+/** The tray's menu; built again when its last line can be used (a first download). */
+function buildTrayMenu(): void {
+  if (!tray) return
+  const last = settings.lastDownloadFolder
+  tray.setContextMenu(
+    Menu.buildFromTemplate([
+      { label: '열기', click: showWindow },
+      { label: '전송 관리자', click: () => openTransferWindow() },
+      {
+        label: '마지막으로 받은 폴더 열기',
+        enabled: typeof last === 'string' && last !== '',
+        click: () => {
+          void (async () => {
+            const folder = settings.lastDownloadFolder
+            if (folder && (await onDisk(folder)) && !(await shell.openPath(folder))) return
+            toast(() => ({ title: 'CloudVault', body: DOWNLOAD_GONE }), 'vault')
+          })()
+        }
+      },
+      { type: 'separator' },
+      { label: '종료', click: () => void quitAsked() }
+    ])
+  )
 }
 
 /** The vault path of `name` inside `dir` ('' is the top). */
@@ -1169,6 +1317,13 @@ function registerIpc(): void {
     deletedLog.clear()
     // What the app recently changed in the old vault must not be laid over the new one's listings.
     recent.clear()
+    // Favourites and download records name items of the old vault.
+    try {
+      setFavorites({ version: 1, folders: [], items: [] })
+    } catch {
+      /* told when the user next changes them */
+    }
+    setDownloads([])
     // The saved kit holds the old passwords: it must be exported again.
     settings.recoveryKitSaved = false
     saveSettings()
@@ -1604,11 +1759,93 @@ function registerIpc(): void {
   handle('vault:open', async (a) => {
     if (!isVaultPath(a?.path) || a.path === '') throw new Error(BAD_VAULT_PATH)
     const mounted = await vault.isMounted(daemon.rc, settings.mountPoint).catch(() => false)
-    const target = openTarget({ path: a.path, mounted, mountPoint: settings.mountPoint })
+    // By the name the drive shows for it (v13 A1), and only when that place holds something.
+    const target = await openTargetChecked({ path: a.path, mounted, mountPoint: settings.mountPoint }, onDrive)
     if ('refused' in target) throw new Error(target.refused)
     const why = await shell.openPath(target.xPath)
     if (why) throw new Error(openFailed(why))
   })
+  // Show in Explorer (v13 A2): an item is selected in its folder on the drive; the top of the vault, or a folder asked
+  // to be opened itself, is opened. The refusals are those of opening (not connected, a name not followed, not found).
+  handle('vault:reveal', async (a) => {
+    if (!isVaultPath(a?.path)) throw new Error(BAD_VAULT_PATH)
+    const mounted = await vault.isMounted(daemon.rc, settings.mountPoint).catch(() => false)
+    const target = await revealTarget({ path: a.path, openFolder: a.open === true, mounted, mountPoint: settings.mountPoint }, onDrive)
+    if ('refused' in target) throw new Error(target.refused)
+    if ('select' in target) {
+      shell.showItemInFolder(target.select)
+      return
+    }
+    const why = await shell.openPath(target.open)
+    if (why) throw new Error(openFailed(why))
+  })
+  // Where a batch put its files: an upload's vault folder on the drive, a download's folder on this PC.
+  handle('transfer:openTarget', async (a) => {
+    const b = transferQueue.state.batches.find((x) => x.id === a?.id)
+    if (!b) throw new Error(DOWNLOAD_GONE)
+    if (b.direction === 'down') {
+      if (!(await onDisk(b.target))) throw new Error(DOWNLOAD_GONE)
+      const why = await shell.openPath(b.target)
+      if (why) throw new Error(openFailed(why))
+      return
+    }
+    const folder = b.target.replace(/^\/+|\/+$/g, '')
+    if (!isVaultPath(folder)) throw new Error(BAD_VAULT_PATH)
+    const mounted = await vault.isMounted(daemon.rc, settings.mountPoint).catch(() => false)
+    const target = await revealTarget({ path: folder, openFolder: true, mounted, mountPoint: settings.mountPoint }, onDrive)
+    if ('refused' in target) throw new Error(target.refused)
+    const why = await shell.openPath('open' in target ? target.open : target.select)
+    if (why) throw new Error(openFailed(why))
+  })
+  handle('downloads:for', (a) => {
+    const q = a as { dir?: unknown; paths?: unknown } | null
+    if (Array.isArray(q?.paths)) {
+      return marksForPaths(downloads(), q.paths.filter((p): p is string => isVaultPath(p) && p !== '').slice(0, 1000))
+    }
+    if (!isVaultPath(q?.dir)) throw new Error(BAD_VAULT_PATH)
+    return marksForFolder(downloads(), q.dir)
+  })
+  handle('downloads:open', async (a) => {
+    if (!isVaultPath(a?.path) || a.path === '') throw new Error(BAD_VAULT_PATH)
+    const found = lookUp(downloads(), a.path)
+    if (!found) throw new Error(DOWNLOAD_GONE)
+    if (await onDisk(found.local)) {
+      shell.showItemInFolder(found.local)
+      return
+    }
+    // The item was moved or deleted on this PC since: the folder it was in, or the downloaded folder above it.
+    for (const folder of [path.dirname(found.local), found.rootLocal]) {
+      if (folder === found.local || !(await onDisk(folder))) continue
+      const why = await shell.openPath(folder)
+      if (why) throw new Error(openFailed(why))
+      return
+    }
+    setDownloads(dropRecord(downloads(), found.root))
+    throw new Error(DOWNLOAD_GONE)
+  })
+  handle('vault:folderPreviews', (a) => {
+    if (!Array.isArray(a?.paths) || !uiPrefs().folderPreviews || !xdrive.state.mounted) return []
+    const paths = a.paths.filter((p): p is string => isVaultPath(p) && p !== '').slice(0, 200)
+    return indexService.previews(paths, FOLDER_PREVIEW_MAX)
+  })
+  handle('favorites:get', () => favorites())
+  handle('favorites:add', (a) => {
+    const items = (Array.isArray(a?.items) ? a.items : [])
+      .filter((i) => !!i && isVaultPath(i.path) && i.path !== '')
+      .map((i) => ({ path: i.path, isDir: i.isDir === true }))
+    return setFavorites(addItems(favorites(), items, a.folderId ?? null, Date.now()))
+  })
+  handle('favorites:remove', (a) => setFavorites(removeItems(favorites(), stringsOf(a?.paths))))
+  handle('favorites:move', (a) =>
+    setFavorites(moveEntries(favorites(), { paths: stringsOf(a?.paths), folderIds: stringsOf(a?.folderIds), to: a?.to ?? null }))
+  )
+  handle('favorites:newFolder', (a) => {
+    const id = `f${randomUUID().replace(/-/g, '').slice(0, 12)}`
+    return { favorites: setFavorites(newFolder(favorites(), a?.parentId ?? null, String(a?.name ?? ''), id)), id }
+  })
+  handle('favorites:renameFolder', (a) => setFavorites(renameFolder(favorites(), String(a?.id ?? ''), String(a?.name ?? ''))))
+  handle('favorites:removeFolders', (a) => setFavorites(removeFolders(favorites(), stringsOf(a?.ids))))
+  handle('favorites:info', (a) => indexService.info(stringsOf(a?.paths).slice(0, FAV_MAX_ITEMS)))
   handle('vault:wantThumbnails', (a) => {
     if (!thumbs || !isVaultPath(a?.folder) || !Array.isArray(a.items)) return []
     const items: ThumbItem[] = []
@@ -1629,17 +1866,7 @@ function registerIpc(): void {
   handle('thumbs:clear', async () => (await thumbStore?.clear()) ?? { count: 0, bytes: 0 })
   handle('vault:menu', (a) => {
     const items = a?.items
-    const ok =
-      Array.isArray(items) &&
-      items.length >= 1 &&
-      items.length <= 12 &&
-      items.every(
-        (i) =>
-          typeof i?.id === 'string' && i.id.length <= 40 && typeof i?.label === 'string' && i.label.length <= 60 && typeof i?.enabled === 'boolean'
-      ) &&
-      // Not lines alone: a menu nothing can be chosen from is not shown.
-      items.some((i) => i.separator !== true)
-    if (!ok || !win) return Promise.resolve(null)
+    if (!menuChoicesOk(items) || !win) return Promise.resolve(null)
     return new Promise<string | null>((resolve) => {
       let settled = false
       // Only the first answer counts: on some platforms a click arrives after the close callback.
@@ -1648,14 +1875,14 @@ function registerIpc(): void {
         settled = true
         resolve(id)
       }
-      const menu = Menu.buildFromTemplate(
-        items.map((i): Electron.MenuItemConstructorOptions => {
-          if (i.separator === true) return { type: 'separator' }
-          const item = { label: i.label, enabled: i.enabled, click: () => done(i.id) }
-          // A choice among its neighbours (the [정렬] menu): the system draws the ● of the chosen one.
-          return typeof i.mark === 'boolean' ? { ...item, type: 'radio', checked: i.mark } : item
-        })
-      )
+      const built = (i: MenuChoice): Electron.MenuItemConstructorOptions => {
+        if (i.separator === true) return { type: 'separator' }
+        if (i.submenu) return { label: i.label, enabled: i.enabled, submenu: i.submenu.map(built) }
+        const item = { label: i.label, enabled: i.enabled, click: () => done(i.id) }
+        // A choice among its neighbours (the [정렬] menu): the system draws the ● of the chosen one.
+        return typeof i.mark === 'boolean' ? { ...item, type: 'radio', checked: i.mark } : item
+      }
+      const menu = Menu.buildFromTemplate(items.map(built))
       const pos: { x?: number; y?: number } = {}
       if (Number.isFinite(a.x) && Number.isFinite(a.y)) {
         // clientX/clientY are CSS px; the native menu wants window DIPs, which differ by the zoom factor.
@@ -2413,6 +2640,12 @@ async function boot(): Promise<void> {
     }
   })
   vaultChangeListeners.push((c) => indexService.changed(c))
+  // A registered favourite follows the app's own move or rename (v13 A6).
+  vaultChangeListeners.push((c) => {
+    if (c.kind === 'move') setFavorites(applyVaultMove(favorites(), c.from, c.to))
+  })
+  // The window drops what it kept of these folders (the pictures on a folder's tile).
+  vaultChangeListeners.push((c) => send('vault:changed', { folders: changedFolders(c) }))
 
   queue = new MigrationQueue({
     rc: () => daemon.rc,
@@ -2491,6 +2724,9 @@ async function boot(): Promise<void> {
       // taskbar button flashes, and the notification is shown (and once more after five minutes without an answer).
       if (b.status === 'asking') telling.asked(b)
       else toast(() => noticeText(b), 'transfer-window')
+      if (b.direction === 'down' && b.status !== 'asking') {
+        void rememberDownloads(b).catch(() => appLog('받은 곳 기록 실패'))
+      }
       // X: shows what was uploaded through the app now, not when its directory cache runs out (spec 5.4). A failed
       // upload batch has usually uploaded part of its files.
       if ((b.status === 'done' || b.status === 'failed') && b.direction === 'up') {
@@ -2576,13 +2812,7 @@ async function boot(): Promise<void> {
 
   tray = new Tray(nativeImage.createFromPath(appIcon))
   tray.setToolTip('CloudVault')
-  tray.setContextMenu(
-    Menu.buildFromTemplate([
-      { label: '열기', click: showWindow },
-      { label: '전송 관리자', click: () => openTransferWindow() },
-      { label: '종료', click: () => void quitAsked() }
-    ])
-  )
+  buildTrayMenu()
   tray.on('click', showWindow)
 
   // A sleep the user chose can be neither stopped nor asked about: work goes on where it was after waking up.

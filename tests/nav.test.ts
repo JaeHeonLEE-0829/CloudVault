@@ -101,3 +101,25 @@ describe('side menu grouping', () => {
     expect(openingScreen(status(), null)).toBe('vault')
   })
 })
+
+describe('the views under 보관함 (v13)', async () => {
+  const { VAULT_CHILDREN, navMarked } = await import('../src/renderer/src/nav')
+
+  it('lists the favourites under the vault, and says they are kept on this PC', () => {
+    expect(VAULT_CHILDREN.map((c) => [c.view, c.label])).toEqual([['favorites', '즐겨찾기']])
+    expect(VAULT_CHILDREN[0].hint).toContain('이 PC에만')
+  })
+
+  it('marks the vault line for its folders and the child line for its view', () => {
+    expect(navMarked('vault', 'files', { screen: 'vault' })).toBe(true)
+    expect(navMarked('vault', 'files', { screen: 'vault', view: 'favorites' })).toBe(false)
+    expect(navMarked('vault', 'favorites', { screen: 'vault' })).toBe(false)
+    expect(navMarked('vault', 'favorites', { screen: 'vault', view: 'favorites' })).toBe(true)
+  })
+
+  it('marks no line of the vault while another screen is shown, and other screens as before', () => {
+    expect(navMarked('transfers', 'favorites', { screen: 'vault', view: 'favorites' })).toBe(false)
+    expect(navMarked('transfers', 'favorites', { screen: 'transfers' })).toBe(true)
+    expect(navMarked('settings', 'files', { screen: 'transfers' })).toBe(false)
+  })
+})

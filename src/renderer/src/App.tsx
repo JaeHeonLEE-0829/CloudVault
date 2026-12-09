@@ -18,12 +18,15 @@ import {
   MIGRATION_GROUP,
   MIGRATION_GROUP_ID,
   MIGRATION_SCREENS,
+  VAULT_CHILDREN,
   dailySetupSteps,
   groupHead,
   migrationBadge,
   migrationFinishedOn,
+  navMarked,
   openingScreen,
-  type ScreenId
+  type ScreenId,
+  type VaultView
 } from './nav'
 
 const SCREENS = [...MAIN_SCREENS, ...MIGRATION_SCREENS]
@@ -54,6 +57,9 @@ export default function App() {
   const userNavigated = useRef(false)
   const openingScreenChosen = useRef(false)
   const [groupChoice, setGroupChoice] = useState<boolean | null>(readGroupChoice)
+  // The vault screen's views (v13): what the side menu last asked it to show, and what it shows now.
+  const [vaultAsk, setVaultAsk] = useState<{ want: VaultView; n: number }>({ want: 'files', n: 0 })
+  const [vaultView, setVaultView] = useState<VaultView>('files')
 
   const [status, setStatus] = useState<SetupStatus | null>(null)
   const [statusError, setStatusError] = useState<string | null>(null)
@@ -154,15 +160,22 @@ export default function App() {
     }
   }
 
+  /** Shows the vault screen with one of its views (its folders, or a view listed under it). */
+  const openVault = (want: VaultView): void => {
+    setVaultAsk((a) => ({ want, n: a.n + 1 }))
+    navigate('vault')
+  }
+
   const navItem = (s: (typeof SCREENS)[number]) => {
     const note = navNote(s.id)
-    return (
+    const marked = navMarked(screen, vaultView, { screen: s.id })
+    const item = (
       <button
         key={s.id}
         type="button"
-        className={cx('nav-item', screen === s.id && 'is-active')}
-        aria-current={screen === s.id ? 'page' : undefined}
-        onClick={() => navigate(s.id)}
+        className={cx('nav-item', marked && 'is-active')}
+        aria-current={marked ? 'page' : undefined}
+        onClick={() => (s.id === 'vault' ? openVault('files') : navigate(s.id))}
       >
         <span className="nav-text">
           <span className="nav-label">{s.label}</span>
@@ -170,6 +183,28 @@ export default function App() {
         </span>
         {note && <span className={cx('nav-note', `tone-${note.tone}`)}>{note.text}</span>}
       </button>
+    )
+    if (s.id !== 'vault') return item
+    // The views of the vault screen, one short line each under it.
+    return (
+      <div key={s.id} className="nav-with-children">
+        {item}
+        {VAULT_CHILDREN.map((c) => {
+          const on = navMarked(screen, vaultView, { screen: 'vault', view: c.view })
+          return (
+            <button
+              key={c.view}
+              type="button"
+              className={cx('nav-item nav-child', on && 'is-active')}
+              aria-current={on ? 'page' : undefined}
+              title={c.hint}
+              onClick={() => openVault(c.view)}
+            >
+              <span className="nav-label">{c.label}</span>
+            </button>
+          )
+        })}
+      </div>
     )
   }
 
@@ -264,6 +299,8 @@ export default function App() {
               goTransfers={goTransfers}
               transfers={transfers.state}
               xdrive={xdrive.state}
+              view={vaultAsk}
+              onView={setVaultView}
             />
           </div>
         )}

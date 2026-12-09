@@ -72,3 +72,11 @@ export function thumbLine(usage: ThumbUsage | null): string {
 export function downloadLine(dir: string | null): string {
   return dir ? dir : '아직 고른 폴더가 없습니다'
 }
+
+/** 폴더 안 미리보기 (v13 A5): whether a folder's tile in the large-icon view shows the first pictures inside it. */
+export const FOLDER_PREVIEW_LABEL = '폴더 안 미리보기'
+export const FOLDER_PREVIEW_HELP = '큰 아이콘 보기에서 폴더 그림 안에 그 폴더의 처음 사진·동영상을 넷까지 보여 줍니다.'
+export const FOLDER_PREVIEW_CHOICES: readonly ChoiceItem<'on' | 'off'>[] = [
+  { value: 'on', label: '켜기' },
+  { value: 'off', label: '끄기' }
+]

@@ -22,6 +22,8 @@ export type UiPrefs = {
   downloadDir: string | null
   sortKey: SortKey
   sortDir: SortDir
+  /** Whether a folder's tile (large-icon view) shows the first pictures inside it. */
+  folderPreviews: boolean
 }
 
 export const SORT_KEYS: readonly SortKey[] = ['name', 'modTime', 'type', 'size']
@@ -42,7 +44,8 @@ export const DEFAULT_UI_PREFS: UiPrefs = {
   undoSeconds: 10,
   downloadDir: null,
   sortKey: 'name',
-  sortDir: 'asc'
+  sortDir: 'asc',
+  folderPreviews: true
 }
 
 const THEMES: readonly string[] = ['system', 'light', 'dark']
@@ -69,6 +72,7 @@ export function mergeUiPrefs(current: UiPrefs, patch: unknown): UiPrefs {
   if (patch.downloadDir === null) next.downloadDir = null
   if (oneOf<SortKey>(SORT_KEYS, patch.sortKey)) next.sortKey = patch.sortKey
   if (oneOf<SortDir>(SORT_DIRS, patch.sortDir)) next.sortDir = patch.sortDir
+  if (typeof patch.folderPreviews === 'boolean') next.folderPreviews = patch.folderPreviews
   return next
 }
 

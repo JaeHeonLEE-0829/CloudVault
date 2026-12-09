@@ -1,6 +1,7 @@
 // One set of line icons for the buttons: inline SVG on a 16 px grid, drawn with the text colour, hidden from screen
 // readers (the button carries the name).
 import type { ReactNode } from 'react'
+import type { EntryKind, FileKind } from '../../shared/fileKinds'
 
 export type IconName =
   | 'back'
@@ -19,6 +20,11 @@ export type IconName =
   | 'trash'
   | 'search'
   | 'close'
+  | 'reveal'
+  | 'received'
+  | 'star'
+  | 'starOff'
+  | 'origin'
 
 const FOLDER = 'M1.75 4.5a1 1 0 0 1 1-1h3.3l1.5 1.75h5.7a1 1 0 0 1 1 1v5.75a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1z'
 const TRAY = 'M2.5 10.25v2.25a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-2.25'
@@ -88,7 +94,36 @@ const SHAPES: Record<IconName, ReactNode> = {
       <path d="M10.2 10.2l3.3 3.3" />
     </>
   ),
-  close: <path d="M3.5 3.5l9 9M12.5 3.5l-9 9" />
+  close: <path d="M3.5 3.5l9 9M12.5 3.5l-9 9" />,
+  // A window with an arrow out of it: the item shown in Explorer.
+  reveal: (
+    <>
+      <path d="M7 3.25H3.75a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V9" />
+      <path d="M9.5 2.75h3.75V6.5M13.25 2.75 7.75 8.25" />
+    </>
+  ),
+  // A folder with an arrow into it: the folder on this PC a download went to.
+  received: (
+    <>
+      <path d={FOLDER} />
+      <path d="M8 6.5v4M6.25 8.9 8 10.6l1.75-1.7" />
+    </>
+  ),
+  star: <path d="M8 2.2l1.75 3.6 3.95.55-2.86 2.77.68 3.93L8 11.2l-3.52 1.85.68-3.93L2.3 6.35l3.95-.55z" />,
+  // The star struck through: taken out of the favourites.
+  starOff: (
+    <>
+      <path d="M8 2.2l1.75 3.6 3.95.55-2.86 2.77.68 3.93L8 11.2l-3.52 1.85.68-3.93L2.3 6.35l3.95-.55z" />
+      <path d="M2.5 2.5l11 11" />
+    </>
+  ),
+  // A pin on a folder line: go to where the item really is.
+  origin: (
+    <>
+      <path d={FOLDER} />
+      <path d="M6 9h4M8.4 7.4 10 9l-1.6 1.6" />
+    </>
+  )
 }
 
 export function Icon(props: { name: IconName; size?: number }) {
@@ -110,6 +145,91 @@ export function Icon(props: { name: IconName; size?: number }) {
       focusable="false"
     >
       {SHAPES[props.name]}
+    </svg>
+  )
+}
+
+const PAGE = 'M4.25 1.75h5l3 3v8.5a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1V2.75a1 1 0 0 1 1-1z'
+const PAGE_FOLD = 'M9.25 1.75v3h3'
+
+/** One line icon per kind of file (v13 A4); each has a tint of its own (`kind-…` in styles.css, both themes). */
+const KIND_SHAPES: Record<FileKind, ReactNode> = {
+  image: (
+    <>
+      <rect x="2.25" y="3" width="11.5" height="10" rx="1.5" />
+      <circle cx="5.75" cy="6.4" r="1" />
+      <path d="M2.6 11.4l3.1-3 2.3 2.2 2-1.9 3.3 3.1" />
+    </>
+  ),
+  video: (
+    <>
+      <rect x="2.25" y="3.25" width="11.5" height="9.5" rx="1.5" />
+      <path d="M6.75 6v4l3.5-2z" />
+    </>
+  ),
+  audio: (
+    <>
+      <path d="M6 11.4V3.9l6-1.3v7.6" />
+      <circle cx="4.5" cy="11.4" r="1.5" />
+      <circle cx="10.5" cy="10.2" r="1.5" />
+    </>
+  ),
+  text: (
+    <>
+      <path d={PAGE} />
+      <path d={PAGE_FOLD} />
+      <path d="M5.75 8h4.5M5.75 10.5h4.5" />
+    </>
+  ),
+  document: (
+    <>
+      <path d={PAGE} />
+      <path d={PAGE_FOLD} />
+      <path d="M5.6 7.4h2.2v2.2H5.6zM9.4 8.5h1M5.6 11.6h4.8" />
+    </>
+  ),
+  archive: (
+    <>
+      <path d="M1.75 3h12.5v2.5H1.75z" />
+      <path d="M2.75 5.5v6.75a1 1 0 0 0 1 1h8.5a1 1 0 0 0 1-1V5.5M6.5 8.25h3" />
+    </>
+  ),
+  app: (
+    <>
+      <rect x="2.25" y="2.75" width="11.5" height="10.5" rx="1.5" />
+      <path d="M2.25 5.75h11.5M4.25 4.25h.01M6 4.25h.01" />
+    </>
+  ),
+  unknown: (
+    <>
+      <path d={PAGE} />
+      <path d={PAGE_FOLD} />
+    </>
+  )
+}
+
+/** The icon of a list entry: a folder (filled, as everywhere in the app) or the line icon of the file's kind. */
+export function KindIcon({ kind }: { kind: EntryKind }) {
+  if (kind === 'folder') {
+    return (
+      <svg className="icon icon-folder" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+        <path d="M1.5 4.2c0-.7.5-1.2 1.2-1.2h3l1.4 1.5h6.2c.7 0 1.2.5 1.2 1.2v6.1c0 .7-.5 1.2-1.2 1.2H2.7c-.7 0-1.2-.5-1.2-1.2V4.2z" fill="currentColor" />
+      </svg>
+    )
+  }
+  return (
+    <svg
+      className={`icon kind-icon kind-${kind}`}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.3"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      {KIND_SHAPES[kind]}
     </svg>
   )
 }

@@ -18,6 +18,7 @@ import {
   Button,
   Empty,
   ErrorText,
+  IconButton,
   Loading,
   Modal,
   Notice,
@@ -45,6 +46,7 @@ import {
   laneNotices,
   limitText,
   newlyAsking,
+  openTargetLabel,
   parseLimit,
   queueButtons,
   showsBar,
@@ -502,6 +504,9 @@ function BatchRow({
   const cancel = useAction(async () => onApplied(await call('transfer:cancel', { id })))
   const retry = useAction(async () => onApplied(await call('transfer:retry', { id })))
   const run = { moveToFront, cancel, retry }
+  // Where the batch put its files: the vault folder on the drive (an upload), the folder on this PC (a download).
+  const openTarget = useAction(() => call('transfer:openTarget', { id }))
+  const openLabel = openTargetLabel(batch)
   const tone = statusTone(batch)
   const running = batch.status === 'running'
   const failed = batch.status === 'failed'
@@ -552,9 +557,13 @@ function BatchRow({
         <ErrorText>{moveToFront.error}</ErrorText>
         <ErrorText>{cancel.error}</ErrorText>
         <ErrorText>{retry.error}</ErrorText>
+        <ErrorText>{openTarget.error}</ErrorText>
       </div>
 
       <div className="tr-actions">
+        {openLabel !== null && (
+          <IconButton small icon={batch.direction === 'up' ? 'origin' : 'received'} label={openLabel} busy={openTarget.busy} onClick={() => void openTarget.run()} />
+        )}
         {batchActions(batch).map((action) =>
           action === 'choose' ? (
             <Button

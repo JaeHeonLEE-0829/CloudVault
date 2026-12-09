@@ -103,3 +103,14 @@ describe('the side menu', () => {
     expect(MAIN_SCREENS.at(-1)).toMatchObject({ id: 'settings', label: '설정', hint: '연결 · 화면 · 보관함 · 내려받기 · 전송' })
   })
 })
+
+describe('폴더 안 미리보기 (v13)', async () => {
+  const { FOLDER_PREVIEW_CHOICES, FOLDER_PREVIEW_LABEL } = await import('../src/renderer/src/screens/settingsView')
+  it('is a row with on and off', () => {
+    expect(FOLDER_PREVIEW_LABEL).toBe('폴더 안 미리보기')
+    expect(FOLDER_PREVIEW_CHOICES).toEqual([
+      { value: 'on', label: '켜기' },
+      { value: 'off', label: '끄기' }
+    ])
+  })
+})

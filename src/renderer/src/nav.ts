@@ -12,6 +12,27 @@ export const MAIN_SCREENS: Entry[] = [
   { id: 'settings', label: '설정', hint: '연결 · 화면 · 보관함 · 내려받기 · 전송' }
 ]
 
+/** What the vault screen shows: its folders, or one of the views listed under it in the side menu. */
+export type VaultView = 'files' | 'favorites'
+
+/**
+ * The entries under '보관함' in the side menu: views of the vault screen itself (v13). Each is one line here; the
+ * vault screen shows the view when asked and reports the one on display.
+ */
+export const VAULT_CHILDREN: { view: Exclude<VaultView, 'files'>; label: string; hint: string }[] = [
+  { view: 'favorites', label: '즐겨찾기', hint: '이 PC에만 저장되는 바로 가기 (보관함의 파일은 바뀌지 않습니다)' }
+]
+
+/**
+ * Which line of the side menu is marked: a screen's own, or on the vault screen the child whose view is on display
+ * (then '보관함' itself is not marked).
+ */
+export function navMarked(screen: ScreenId, vaultView: VaultView, line: { screen: ScreenId; view?: VaultView }): boolean {
+  if (line.screen !== screen) return false
+  if (screen !== 'vault') return true
+  return (line.view ?? 'files') === vaultView
+}
+
 /** The MEGA migration screens, folded into one group. */
 export const MIGRATION_SCREENS: Entry[] = [
   { id: 'mega', label: 'MEGA 로그인', hint: '옮겨 올 MEGA 계정' },

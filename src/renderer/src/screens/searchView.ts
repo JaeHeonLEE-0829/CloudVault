@@ -3,7 +3,7 @@ import type { DirEntry, IndexStatus, SearchHit, SearchResult } from '../../../sh
 import { matchRank, matchesWords, nameKey, queryWords } from '../../../shared/searchText'
 import type { ViewMode } from '../../../shared/uiPrefs'
 import { formatCount, formatDateTime } from '../format'
-import { replaceHere, visit, type History } from './folderHistory'
+import { placePath, replaceHere, visit, type History } from './folderHistory'
 
 export const SEARCH_PLACEHOLDER = '보관함에서 찾기'
 /** How long the query must stay as it is before the index is asked. */
@@ -76,7 +76,8 @@ export function resultTarget(hit: SearchHit): { folder: string; pick: string | n
  */
 export function typeInSearch(h: History, text: string): History {
   if (text.trim() === '') return leaveSearch(h)
-  if (h.here.kind === 'folder') return visit(h, { kind: 'search', query: text, from: h.here.path })
+  // From a folder or from the favourites the search is a new place ([뒤로] returns there).
+  if (h.here.kind !== 'search') return visit(h, { kind: 'search', query: text, from: placePath(h.here) })
   return replaceHere(h, { kind: 'search', query: text, from: h.here.from })
 }
 

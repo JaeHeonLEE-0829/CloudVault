@@ -112,9 +112,12 @@ describe('thumbWants', () => {
       done
     ]
     const known = new Map<string, string | null>([[thumbKey(done), null]])
+    // v13 (A1): a name with a character Windows forbids ('a:b.jpg') shows on X: under a mapped name, so it is asked for too;
+    // a name the app still does not follow there (a trailing space) is not.
     expect(thumbWants(visible, known)).toEqual([
       { path: 'a.jpg', size: 5, modTime: '2024-01-01T00:00:00Z' },
-      { path: 'b.MP4', size: 5, modTime: '2024-01-01T00:00:00Z' }
+      { path: 'b.MP4', size: 5, modTime: '2024-01-01T00:00:00Z' },
+      { path: 'a:b.jpg', size: 5, modTime: '2024-01-01T00:00:00Z' }
     ])
   })
   it('asks again when the file changed', () => {
@@ -314,5 +317,41 @@ describe('capThumbs', () => {
     expect([...out.keys()]).toEqual(['k0', 'k1', 'k5'])
     const all = capThumbs(mapOf(4), new Set(['k0', 'k1', 'k2', 'k3']), 2)
     expect(all.size).toBe(4)
+  })
+})
+
+describe('v13: the kind badge of a thumbnail and the pictures on a folder tile', async () => {
+  const { badgeInset, dropPreviews, previewEntries, previewWants } = await import('../src/renderer/src/screens/browserView')
+  const { favFolderPath } = await import('../src/renderer/src/screens/favoritesView')
+  const dir = (path: string) => ({ name: path, path, isDir: true, size: 0, modTime: '' })
+  const pic = (path: string) => ({ path, size: 3, modTime: 't' })
+
+  it('puts the badge at the bottom-left corner of the picture inside its square', () => {
+    expect(badgeInset(100, 100)).toEqual({ left: 0, bottom: 0 })
+    expect(badgeInset(200, 100)).toEqual({ left: 0, bottom: 25 })
+    expect(badgeInset(100, 400)).toEqual({ left: 37.5, bottom: 0 })
+    expect(badgeInset(0, 0)).toEqual({ left: 0, bottom: 0 })
+  })
+
+  it('asks for the folders in view that are not known, never for files or folders of the favourites', () => {
+    const visible = [dir('a'), dir('b'), { ...dir('c.jpg'), isDir: false }, dir(favFolderPath('f1'))]
+    expect(previewWants(visible, new Map([['a', []]]))).toEqual(['b'])
+  })
+
+  it('forgets changed folders only', () => {
+    const known = new Map([
+      ['a', [pic('a/1.jpg')]],
+      ['b', []]
+    ])
+    expect(dropPreviews(known, ['x'])).toBe(known)
+    expect([...dropPreviews(known, ['a', 'x']).keys()]).toEqual(['b'])
+  })
+
+  it('turns the pictures of the folders in view into entries for the thumbnail request', () => {
+    const known = new Map([['a', [pic('a/1.jpg'), pic('a/2.mp4')]]])
+    expect(previewEntries([dir('a'), dir('b')], known)).toEqual([
+      { name: '1.jpg', path: 'a/1.jpg', isDir: false, size: 3, modTime: 't' },
+      { name: '2.mp4', path: 'a/2.mp4', isDir: false, size: 3, modTime: 't' }
+    ])
   })
 })

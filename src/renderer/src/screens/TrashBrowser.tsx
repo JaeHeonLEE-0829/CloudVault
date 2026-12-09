@@ -20,7 +20,8 @@ import { Icon } from '../icons'
 import { useUiPrefs } from '../uiPrefs'
 import { errorMessage, useAction } from '../useAction'
 import { useDriveLetter } from '../useDriveLetter'
-import { Badge, Button, Empty, ErrorText, FileIcon, FolderIcon, IconButton, Loading, Modal, Spinner, VirtualList } from '../ui'
+import { Badge, Button, Empty, ErrorText, FolderIcon, IconButton, Loading, Modal, Spinner, VirtualList } from '../ui'
+import { EntryIcon } from './EntryArt'
 import { rowHeightFor } from './browserView'
 import { cx } from '../ui'
 import { NO_SELECTION, clickSelect, contextSelect, keepListed, type Selection } from './selection'
@@ -459,7 +460,7 @@ export default function TrashBrowser({ startPath, active, onClose, restores }: P
         ) : (
           <span className="browser-name" title={e.name}>
             <span className="browser-icon">
-              <FileIcon />
+              <EntryIcon entry={e} />
             </span>
             <span>{e.name}</span>
           </span>

@@ -381,17 +381,35 @@ describe('with drive set (Ruling 13)', () => {
     expect(fileIds()).toEqual(before)
   })
 
-  it('with drive set but a name X: shows differently (a:b), the folder goes by sync/move + fscache/clear', async () => {
+  it('a folder whose name holds a character Windows forbids goes through drive.rename too, by the names X: shows (v13 A1)', async () => {
     await v.inVault('d2/F/a.txt', 'a')
+    await v.inVault('d2/a?b/c.txt', 'c')
+    const { rc, calls } = recorder()
+    const { drive, renames } = driveFor()
+    const d = deps(rc, { drive })
+    // What the drive shows for such a character: U+F000 + its code (measured in a sandbox mount).
+    const x = (ch: string): string => String.fromCharCode(0xf000 + ch.charCodeAt(0))
+    expect(await renameVaultItem({ ...d, path: 'd2/F', isDir: true, newName: 'a:b', ctx })).toEqual({ path: 'd2/a:b' })
+    expect(await renameVaultItem({ ...d, path: 'd2/a?b', isDir: true, newName: 'd|e', ctx })).toEqual({ path: 'd2/d|e' })
+    expect(renames).toEqual([
+      ['X:\\d2\\F', `X:\\d2\\a${x(':')}b`],
+      [`X:\\d2\\a${x('?')}b`, `X:\\d2\\d${x('|')}e`]
+    ])
+    expect(count(calls, 'sync/move')).toBe(0)
+    expect(count(calls, 'fscache/clear')).toBe(2)
+  })
+
+  it('with drive set but a name the app does not follow onto X: (a device name), the folder goes by sync/move + fscache/clear', async () => {
+    await v.inVault('d5/F/a.txt', 'a')
     const before = fileIds()
     const { rc, calls } = recorder()
     const { drive, renames } = driveFor()
     const d = deps(rc, { drive })
-    expect(await renameVaultItem({ ...d, path: 'd2/F', isDir: true, newName: 'a:b', ctx })).toEqual({ path: 'd2/a:b' })
+    expect(await renameVaultItem({ ...d, path: 'd5/F', isDir: true, newName: 'nul', ctx })).toEqual({ path: 'd5/nul' })
     expect(renames).toEqual([])
     expect(count(calls, 'sync/move')).toBe(1)
     expect(count(calls, 'fscache/clear')).toBe(1)
-    expect(await names(rc, d, 'd2')).toEqual(['a:b'])
+    expect(await names(rc, d, 'd5')).toEqual(['nul'])
     expect(fileIds()).toEqual(before)
   })
 })

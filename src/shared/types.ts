@@ -1,5 +1,6 @@
 // IPC contract shared by main, preload and renderer.
 import type { UiPrefs } from './uiPrefs'
+import type { Favorites } from './favorites'
 
 export type RemoteInfo = { name: string; type: string }
 
@@ -273,8 +274,16 @@ export type LaneBlock = 'needs-login' | 'waiting-quota'
 /**
  * One line of a native menu. `mark`: the line is one of a set of choices and says whether it is the chosen one (drawn
  * with the system's ●). `separator`: a thin line instead of an item (its id and label are not used).
+ * `submenu`: the line opens these lines beside it (one level only; its own id is never the answer).
  */
-export type MenuChoice = { id: string; label: string; enabled: boolean; mark?: boolean; separator?: boolean }
+export type MenuChoice = {
+  id: string
+  label: string
+  enabled: boolean
+  mark?: boolean
+  separator?: boolean
+  submenu?: MenuChoice[]
+}
 
 /** Content of transfers.json. Speed limits live here only (not in settings.json). */
 export type TransferState = {
@@ -457,6 +466,19 @@ export type ThumbResult = ThumbItem & { folder: string; url: string | null; css:
 /** The thumbnails kept on this PC: how many files, and their size together. */
 export type ThumbUsage = { count: number; bytes: number }
 
+/**
+ * Where the items of one vault folder were last downloaded to on this PC. `under`: the PC folder that holds the
+ * vault folder itself or one above it (so everything in it has a place), or null. `own`: vault path -> the PC path
+ * of an item downloaded by itself.
+ */
+export type DownloadMarks = { under: string | null; own: Record<string, string> }
+
+/** The first pictures and videos directly in a vault folder (at most four), for its tile. */
+export type FolderPreview = { path: string; items: ThumbItem[] }
+
+/** What the name index knows of registered favourites: `known` false = no index to ask (nothing is called missing). */
+export type FavoriteInfo = { known: boolean; items: Record<string, { size: number; modTime: string } | null> }
+
 export type Result<T = void> = { ok: true; value: T } | { ok: false; error: string }
 
 /** channel -> [argument, return value]. Every call resolves to Result<return>. */
@@ -604,6 +626,25 @@ export type Api = {
   'ui:set': [Partial<UiPrefs>, UiPrefs]
   /** Folder dialog for the download folder; null when cancelled. */
   'ui:pickDownloadDir': [void, UiPrefs | null]
+  /** Shows a vault item selected in Explorer through X: (`open`, or path '': opens the folder itself). Throws the refusal text. */
+  'vault:reveal': [{ path: string; open?: boolean }, void]
+  /** Opens where a batch put its files: an upload's vault folder on X:, a download's PC folder. */
+  'transfer:openTarget': [{ id: string }, void]
+  /** Where the items of a vault folder (or the given items) were last downloaded to. */
+  'downloads:for': [{ dir: string } | { paths: string[] }, DownloadMarks]
+  /** Shows the downloaded copy of a vault item in Explorer (its folder when the item itself is gone). */
+  'downloads:open': [{ path: string }, void]
+  /** The first pictures and videos in each folder, from the name index; a folder with none is left out. */
+  'vault:folderPreviews': [{ paths: string[] }, FolderPreview[]]
+  'favorites:get': [void, Favorites]
+  /** Every favorites:* change resolves to the whole list (kept on this PC only; nothing in the vault changes). */
+  'favorites:add': [{ items: VaultItem[]; folderId: string | null }, Favorites]
+  'favorites:remove': [{ paths: string[] }, Favorites]
+  'favorites:move': [{ paths: string[]; folderIds: string[]; to: string | null }, Favorites]
+  'favorites:newFolder': [{ parentId: string | null; name: string }, { favorites: Favorites; id: string }]
+  'favorites:renameFolder': [{ id: string; name: string }, Favorites]
+  'favorites:removeFolders': [{ ids: string[] }, Favorites]
+  'favorites:info': [{ paths: string[] }, FavoriteInfo]
 }
 
 export type Events = {
@@ -633,4 +674,10 @@ export type Events = {
   'vault:moveProgress': { done: number; total: number }
   /** The UI preferences changed. To the main and the transfer window. */
   'ui:changed': UiPrefs
+  /** A download was recorded or a record dropped: read downloads:for again. Only to the main window. */
+  'downloads:changed': { at: number }
+  /** The app changed these vault folders (their direct content). Only to the main window. */
+  'vault:changed': { folders: string[] }
+  /** To the main window. */
+  'favorites:changed': Favorites
 }

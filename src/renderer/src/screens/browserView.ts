@@ -227,3 +227,51 @@ export function scrollToShow(scrollTop: number, viewHeight: number, rowTop: numb
   if (rowTop + rowHeight > scrollTop + viewHeight) return rowTop + rowHeight - viewHeight
   return scrollTop
 }
+
+/**
+ * Where the kind badge of a thumbnail goes (v13 A4): the bottom-left corner of the picture itself, which is drawn
+ * whole inside a square box (object-fit: contain). In percent of the box, from its left and its bottom edge.
+ */
+export function badgeInset(naturalWidth: number, naturalHeight: number): { left: number; bottom: number } {
+  if (!(naturalWidth > 0) || !(naturalHeight > 0)) return { left: 0, bottom: 0 }
+  const round = (v: number): number => Math.round(v * 10) / 10
+  if (naturalWidth >= naturalHeight) return { left: 0, bottom: round((1 - naturalHeight / naturalWidth) * 50) }
+  return { left: round((1 - naturalWidth / naturalHeight) * 50), bottom: 0 }
+}
+
+/** The pictures on a folder's tile (v13 A5): by folder path; an empty list is a folder known to have none. */
+export type FolderPreviews = ReadonlyMap<string, readonly ThumbItem[]>
+
+/** How many folders one question to the main process names. */
+export const PREVIEW_ASK_MAX = 200
+
+/** The folders in view whose pictures are not known yet (vault folders only: a path with a backslash is none). */
+export function previewWants(visible: readonly DirEntry[], known: FolderPreviews): string[] {
+  const out: string[] = []
+  for (const e of visible) {
+    if (!e.isDir || e.path.includes(String.fromCharCode(92)) || known.has(e.path)) continue
+    out.push(e.path)
+    if (out.length >= PREVIEW_ASK_MAX) break
+  }
+  return out
+}
+
+/** Forgets the pictures of folders the app changed; the same map when it holds none of them. */
+export function dropPreviews(known: FolderPreviews, folders: readonly string[]): FolderPreviews {
+  if (!folders.some((f) => known.has(f))) return known
+  const next = new Map(known)
+  for (const f of folders) next.delete(f)
+  return next
+}
+
+/** The pictures of the folders in view as entries of their own: what thumbnails are asked for, after the files in view. */
+export function previewEntries(visible: readonly DirEntry[], known: FolderPreviews): DirEntry[] {
+  const out: DirEntry[] = []
+  for (const e of visible) {
+    if (!e.isDir) continue
+    for (const item of known.get(e.path) ?? []) {
+      out.push({ name: item.path.slice(item.path.lastIndexOf('/') + 1), path: item.path, isDir: false, size: item.size, modTime: item.modTime })
+    }
+  }
+  return out
+}

@@ -572,3 +572,19 @@ describe('navNote', () => {
     expect(navNote(null)).toBeNull()
   })
 })
+
+describe('the folder button of a batch (v13)', async () => {
+  const { openTargetLabel } = await import('../src/renderer/src/screens/transferView')
+  it('an upload that runs or has ended opens where it went on the drive', () => {
+    for (const status of ['running', 'done', 'failed'] as const) expect(openTargetLabel({ direction: 'up', status })).toBe('올린 곳 열기')
+  })
+  it('a download opens the folder on this PC', () => {
+    for (const status of ['running', 'done', 'failed'] as const) expect(openTargetLabel({ direction: 'down', status })).toBe('받은 폴더 열기')
+  })
+  it('a batch that has not started, asks or was cancelled has no such button', () => {
+    for (const status of ['waiting', 'scanning', 'asking', 'cancelled'] as const) {
+      expect(openTargetLabel({ direction: 'up', status })).toBeNull()
+      expect(openTargetLabel({ direction: 'down', status })).toBeNull()
+    }
+  })
+})

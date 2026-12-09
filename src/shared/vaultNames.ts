@@ -29,21 +29,58 @@ export function thumbKind(name: string): 'image' | 'video' | null {
   return null
 }
 
-const FORBIDDEN_CHARS = /[<>:"|?*\\\u0000-\u001f\u007f]/
+/**
+ * The characters of a vault name that Windows forbids in a file name and the drive therefore shows as another one:
+ * `< > : " | ? *` and U+0001–U+001F. The drive shows each as the private-use character U+F000 + its code ('|' is
+ * U+F07C, '?' U+F03F). Measured on rclone 1.76 + WinFsp in a sandbox mount: `| ? * : < >` (2026-12-08, the ledger),
+ * then `"` (U+F022) and the control characters (U+F001–U+F01F) for v13 — reading, writing and renaming through the
+ * mapped name, and a Windows thumbnail of a picture inside a folder named so, all reach the item with the real name.
+ * (The code points are worked out here, never written as characters: they are invisible in a source file.)
+ */
+const MAPPED_ASCII = '<>:"|?*'
+const X_BASE = 0xf000
+const BACKSLASH = 0x5c
+const isMapped = (code: number): boolean => (code >= 0x01 && code <= 0x1f) || (code < 0x80 && MAPPED_ASCII.includes(String.fromCharCode(code)))
+/** What the drive shows for a mapped character, and for '\' (U+F05C: read back, but never asked for by the app). */
+const isXImage = (code: number): boolean => code > X_BASE && code < X_BASE + 0x80 && (isMapped(code - X_BASE) || code - X_BASE === BACKSLASH)
 const DEVICE_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i
 
-/** A segment X: shows under another name or Windows will not open: < > : " | ? * \, U+0000–U+001F or U+007F, a trailing
- *  space or '.', or a device name (CON PRN AUX NUL COM1–COM9 LPT1–LPT9, with or without an extension). */
-export function changesOnX(name: string): boolean {
-  if (FORBIDDEN_CHARS.test(name)) return true
-  if (name.endsWith(' ') || name.endsWith('.')) return true
-  return DEVICE_NAME.test(name.split('.')[0])
+/**
+ * The name the drive shows for one segment of a vault path: `< > : " | ? *` and U+0001–U+001F each replaced by
+ * U+F000 + its code, everything else as it is. Null for a name the app does not follow onto the drive: an empty one,
+ * one with '\', U+0000 or U+007F, one that already holds a character the drive uses for another (the drive would read
+ * it back as that other), a trailing space or '.', or a device name (CON PRN AUX NUL COM1–COM9 LPT1–LPT9, with or
+ * without an extension).
+ */
+export function toXName(name: string): string | null {
+  if (name === '' || name.endsWith(' ') || name.endsWith('.')) return null
+  if (DEVICE_NAME.test(name.split('.')[0])) return null
+  let out = ''
+  for (let i = 0; i < name.length; i++) {
+    const code = name.charCodeAt(i)
+    if (code === 0 || code === 0x7f || code === BACKSLASH || isXImage(code)) return null
+    out += isMapped(code) ? String.fromCharCode(X_BASE + code) : name[i]
+  }
+  return out
 }
 
-/** A non-empty vault path whose every segment shows on X: as it is. */
+/**
+ * The reverse: the vault name of a name read from the drive (`toXName` undone; what the drive shows for '\' becomes
+ * '\' too). A name without such characters is returned as it is.
+ */
+export function fromXName(name: string): string {
+  let out = ''
+  for (let i = 0; i < name.length; i++) {
+    const code = name.charCodeAt(i)
+    out += isXImage(code) ? String.fromCharCode(code - X_BASE) : name[i]
+  }
+  return out
+}
+
+/** A non-empty vault path whose every segment the drive shows under a name the app knows (`toXName`). */
 export function showsOnX(vaultPath: string): boolean {
   if (vaultPath === '') return false
-  return vaultPath.split('/').every((segment) => segment !== '' && !changesOnX(segment))
+  return vaultPath.split('/').every((segment) => toXName(segment) !== null)
 }
 
 /**
@@ -55,9 +92,36 @@ export function driveLetter(mountPoint: string): string {
   return /^[a-z]:?$/i.test(p) ? `${p[0].toUpperCase()}:` : p
 }
 
-/** '<letter>:\' + the path with '/' → '\'; null when !showsOnX or mountPoint is no drive letter ('x', 'x:', 'X:\' → 'X:'). */
+/**
+ * '<letter>:\' + the path as the drive shows it (every segment by `toXName`, '\' between them); null when a segment
+ * has no such name, the path is empty, or mountPoint is no drive letter ('x', 'x:', 'X:\' → 'X:').
+ */
 export function xPathOf(mountPoint: string, vaultPath: string): string | null {
   const drive = /^([A-Za-z]):?\\?$/.exec(mountPoint)
-  if (!drive || !showsOnX(vaultPath)) return null
-  return `${drive[1].toUpperCase()}:\\${vaultPath.replace(/\//g, '\\')}`
+  if (!drive || vaultPath === '') return null
+  const shown: string[] = []
+  for (const segment of vaultPath.split('/')) {
+    const x = toXName(segment)
+    if (x === null) return null
+    shown.push(x)
+  }
+  return `${drive[1].toUpperCase()}:\\${shown.join('\\')}`
+}
+
+/** The drive's top folder ('X:\') for a mount point that is a drive letter; null otherwise. */
+export function xRootOf(mountPoint: string): string | null {
+  const drive = /^([A-Za-z]):?\\?$/.exec(mountPoint)
+  return drive ? `${drive[1].toUpperCase()}:\\` : null
+}
+
+/**
+ * The vault path of a path read from the drive, relative to the drive's top ('\' or '/' between the segments): every
+ * segment by `fromXName`, joined with '/'.
+ */
+export function fromXPath(relative: string): string {
+  return relative
+    .split(/[\\/]/)
+    .filter((s) => s !== '')
+    .map(fromXName)
+    .join('/')
 }

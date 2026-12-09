@@ -2,7 +2,8 @@
 // the page (fixed, no mouse events), not the browser's own drag picture, so it can say where a drop would go and shows
 // in a capture of the window. What it shows is decided in dragView.ts; this file only draws and places it.
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react'
-import { FileIcon, FolderIcon, cx } from '../ui'
+import { cx } from '../ui'
+import { EntryIcon } from './EntryArt'
 import { GHOST_FLY_MS, flightEnd, ghostPlace, leftWindow, type GhostView } from './dragView'
 
 export type GhostShown = { view: GhostView; thumb: string | null }
@@ -112,7 +113,7 @@ export const DragGhost = forwardRef<DragGhostHandle, { drag: GhostShown | null; 
   return (
     <div ref={el} className={cx('drag-ghost', view.stacked && 'is-stack', live && mark !== null && 'is-no', live && hint !== null && 'is-ok')} aria-hidden="true">
       <div className="dg-card">
-        <span className="dg-icon">{thumb !== null ? <img src={thumb} alt="" draggable={false} /> : view.isDir ? <FolderIcon /> : <FileIcon />}</span>
+        <span className="dg-icon">{thumb !== null ? <img src={thumb} alt="" draggable={false} /> : <EntryIcon entry={view} />}</span>
         <span className="dg-name">{view.name}</span>
         {live && mark !== null && <span className="dg-no">{mark}</span>}
         {view.badge !== null && <span className="dg-badge">{view.badge}</span>}

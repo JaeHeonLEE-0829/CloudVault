@@ -3,7 +3,9 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEventHandler, type MouseEventHandler, type ReactNode } from 'react'
 import type { DirEntry } from '../../../shared/types'
 import { formatBytes, formatDateTime } from '../format'
-import { FileIcon, FolderIcon, VirtualList, cx } from '../ui'
+import { Icon } from '../icons'
+import { VirtualList, cx } from '../ui'
+import { EntryIcon, FolderMosaic, ThumbArt } from './EntryArt'
 import { GRID_PAD_X, GRID_PAD_Y, TILE_GAP, TILE_PAD, gridColumns, gridRows, itemRange, tileBox } from './gridLayout'
 
 export type TileHandlers = {
@@ -35,7 +37,10 @@ export function GridTile({
   handlers,
   title,
   dropping,
-  dragged
+  dragged,
+  mosaic,
+  starred,
+  missing
 }: {
   entry: DirEntry
   thumb: string | null
@@ -45,11 +50,17 @@ export function GridTile({
   dropping?: boolean
   /** It is being dragged: it fades where it is until the drag ends. */
   dragged?: boolean
+  /** A folder's tile: the thumbnails of the first pictures in it (v13 A5); without any, the folder icon. */
+  mosaic?: readonly string[]
+  /** It is one of the favourites: a small star in the corner. */
+  starred?: boolean
+  /** A favourite whose item is no longer in the vault: dimmed. */
+  missing?: boolean
 }) {
   const ownTitle = entry.isDir ? `${entry.name}\n${formatDateTime(entry.modTime)}` : `${entry.name}\n${formatBytes(entry.size)}\n${formatDateTime(entry.modTime)}`
   return (
     <div
-      className={cx('grid-tile', picked && 'is-selected', dropping && 'is-drop', dragged && 'is-dragged')}
+      className={cx('grid-tile', picked && 'is-selected', dropping && 'is-drop', dragged && 'is-dragged', missing && 'is-missing')}
       role="option"
       aria-selected={picked}
       title={title ?? ownTitle}
@@ -57,11 +68,16 @@ export function GridTile({
     >
       <span className="grid-tile-art">
         {thumb !== null ? (
-          <img className="grid-tile-thumb" src={thumb} alt="" draggable={false} />
-        ) : entry.isDir ? (
-          <FolderIcon />
+          <ThumbArt className="grid-tile-thumb" src={thumb} name={entry.name} />
+        ) : entry.isDir && mosaic !== undefined && mosaic.length > 0 ? (
+          <FolderMosaic urls={mosaic} />
         ) : (
-          <FileIcon />
+          <EntryIcon entry={entry} />
+        )}
+        {starred === true && (
+          <span className="fav-mark" aria-hidden="true">
+            <Icon name="star" size={14} />
+          </span>
         )}
       </span>
       <span className={cx('grid-tile-name', entry.isDir && 'is-dir')}>{entry.name}</span>

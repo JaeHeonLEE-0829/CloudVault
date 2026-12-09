@@ -12,6 +12,9 @@ import DriveSettings from './DriveSettings'
 import UsageCard from './UsageCard'
 import {
   DOWNLOAD_CHOICES,
+  FOLDER_PREVIEW_CHOICES,
+  FOLDER_PREVIEW_HELP,
+  FOLDER_PREVIEW_LABEL,
   ICON_SIZE_CHOICES,
   LIST_FONT_CHOICES,
   PREVIEW_CHOICES,
@@ -99,6 +102,14 @@ export default function SettingsScreen({ transfers, active, status, subscription
             value={prefs.iconSize}
             choices={ICON_SIZE_CHOICES}
             onChange={(iconSize) => void save.run({ iconSize })}
+          />
+        </Row>
+        <Row label={FOLDER_PREVIEW_LABEL} help={FOLDER_PREVIEW_HELP}>
+          <Choice
+            label={FOLDER_PREVIEW_LABEL}
+            value={prefs.folderPreviews ? 'on' : 'off'}
+            choices={FOLDER_PREVIEW_CHOICES}
+            onChange={(v) => void save.run({ folderPreviews: v === 'on' })}
           />
         </Row>
         <Row label="마우스를 올리면 미리보기">

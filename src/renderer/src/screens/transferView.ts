@@ -328,3 +328,15 @@ export function navNote(s: TransferState | null): { text: string; tone: Exclude<
   if (has('running') || has('scanning')) return { text: '진행 중', tone: 'info' }
   return null
 }
+
+export const OPEN_UPLOADED = '올린 곳 열기'
+export const OPEN_RECEIVED = '받은 폴더 열기'
+
+/**
+ * The folder button of a batch that is running or has ended (v13 A2): an upload opens the vault folder it went into
+ * (on the drive), a download the folder on this PC it went to. Null while there is nothing there to look at yet.
+ */
+export function openTargetLabel(b: Pick<TransferBatch, 'direction' | 'status'>): string | null {
+  if (b.status !== 'running' && b.status !== 'done' && b.status !== 'failed') return null
+  return b.direction === 'up' ? OPEN_UPLOADED : OPEN_RECEIVED
+}

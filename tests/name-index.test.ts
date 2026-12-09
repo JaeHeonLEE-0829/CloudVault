@@ -253,3 +253,35 @@ describe('NameIndex', () => {
     })
   })
 })
+
+describe('NameIndex: single items and folder previews (v13)', () => {
+  it('gives what it holds of one item', () => {
+    const ix = new NameIndex()
+    ix.put('사진/a.jpg', f('a.jpg', 7), 1)
+    expect(ix.entry('사진/a.jpg')).toEqual(f('a.jpg', 7))
+    expect(ix.entry('사진/b.jpg')).toBeUndefined()
+    expect(ix.hasFolder('사진')).toBe(true)
+    expect(ix.hasFolder('문서')).toBe(false)
+  })
+
+  it('previews the first pictures and videos directly in a folder, by name', () => {
+    const ix = new NameIndex()
+    ix.put('여행', d('여행'), 1)
+    for (const n of ['b10.jpg', 'b2.jpg', 'a.mp4', 'memo.txt', 'z.png', 'c.gif']) ix.put(`여행/${n}`, f(n, 5), 1)
+    ix.put('여행/안쪽', d('안쪽'), 1)
+    ix.put('여행/안쪽/deep.jpg', f('deep.jpg'), 1)
+    expect(ix.previewOf('여행', 4).map((i) => i.path)).toEqual(['여행/a.mp4', '여행/b2.jpg', '여행/b10.jpg', '여행/c.gif'])
+    expect(ix.previewOf('여행', 4)[0]).toEqual({ path: '여행/a.mp4', size: 5, modTime: '2026-01-01T00:00:00Z' })
+    expect(ix.previewOf('여행/안쪽', 4).map((i) => i.path)).toEqual(['여행/안쪽/deep.jpg'])
+  })
+
+  it('previews nothing for a folder without pictures, an unknown folder, or names the drive does not show', () => {
+    const ix = new NameIndex()
+    ix.put('문서/a.txt', f('a.txt'), 1)
+    ix.put('문서/con.jpg', f('con.jpg'), 1)
+    ix.put('문서/사진.jpg', d('사진.jpg'), 1)
+    expect(ix.previewOf('문서', 4)).toEqual([])
+    expect(ix.previewOf('없음', 4)).toEqual([])
+    expect(ix.previewOf('', 4)).toEqual([])
+  })
+})

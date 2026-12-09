@@ -13,7 +13,8 @@ it('has the documented defaults and pixel tables', () => {
     undoSeconds: 10,
     downloadDir: null,
     sortKey: 'name',
-    sortDir: 'asc'
+    sortDir: 'asc',
+    folderPreviews: true
   })
   expect(LIST_FONT_PX).toEqual({ small: 13, normal: 14, large: 16 })
   expect(ICON_SIZE_PX).toEqual({ medium: 96, large: 128, xlarge: 192 })
@@ -82,4 +83,11 @@ it('completes stored prefs', () => {
 it('turns CSS px into window DIPs at a zoom', () => {
   expect(menuPoint(100, 50, 125)).toEqual({ x: 125, y: 63 })
   expect(menuPoint(10, 10, 100)).toEqual({ x: 10, y: 10 })
+})
+
+it('folderPreviews: on unless turned off; only a boolean changes it', () => {
+  expect(uiPrefsOf({})).toMatchObject({ folderPreviews: true })
+  expect(mergeUiPrefs(DEFAULT_UI_PREFS, { folderPreviews: false }).folderPreviews).toBe(false)
+  expect(uiPrefsOf({ folderPreviews: false }).folderPreviews).toBe(false)
+  expect(mergeUiPrefs({ ...DEFAULT_UI_PREFS, folderPreviews: false }, { folderPreviews: 'yes' }).folderPreviews).toBe(false)
 })

@@ -4,7 +4,8 @@
 // Layout: Map<folder path, Map<name, node>>. A folder entry sits in its parent's Map; what is inside it sits in the Map
 // of its own path. '' is the top of the vault.
 import { matchRank, matchesWords, nameKey, queryWords } from '../../shared/searchText'
-import type { DirEntry, SearchHit } from '../../shared/types'
+import { showsOnX, thumbKind } from '../../shared/vaultNames'
+import type { DirEntry, SearchHit, ThumbItem } from '../../shared/types'
 import type { VaultChange } from '../vault/recentChanges'
 
 export const SEARCH_MAX = 500
@@ -152,6 +153,34 @@ export class NameIndex {
       if (this.get(c.to)?.e.isDir === c.isDir) return
       this.put(c.to, { name: lastPiece(c.to), isDir: c.isDir, size: 0, modTime: '' }, now)
     }
+  }
+
+  /** What the index holds of one item, or undefined. */
+  entry(path: string): IndexEntry | undefined {
+    return this.get(path)?.e
+  }
+
+  /** Whether anything is known to be directly in a folder. */
+  hasFolder(path: string): boolean {
+    return this.dirs.has(path)
+  }
+
+  /**
+   * The first `max` pictures and videos directly in a folder, by name: what its tile shows (v13 A5). Only files a
+   * thumbnail can be made of (thumbKind, and a name the drive shows).
+   */
+  previewOf(dir: string, max: number): ThumbItem[] {
+    const m = this.dirs.get(dir)
+    if (!m || max <= 0) return []
+    const names: string[] = []
+    for (const [name, node] of m) {
+      if (!node.e.isDir && thumbKind(name) !== null && showsOnX(name)) names.push(name)
+    }
+    names.sort(collator.compare)
+    return names.slice(0, max).map((name) => {
+      const e = m.get(name)!.e
+      return { path: join(dir, name), size: e.size, modTime: e.modTime }
+    })
   }
 
   private get(path: string): Node | undefined {

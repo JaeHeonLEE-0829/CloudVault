@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   EXECUTABLE_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, THUMB_SMALL_CSS, THUMB_LARGE_CSS,
-  changesOnX, extensionOf, isExecutableName, showsOnX, thumbKind, xPathOf
+  extensionOf, fromXName, fromXPath, isExecutableName, showsOnX, thumbKind, toXName, xPathOf, xRootOf
 } from '../src/shared/vaultNames'
 
 describe('vault names', () => {
@@ -51,19 +51,53 @@ describe('vault names', () => {
     for (const n of ['a.svg', 'a.pdf', 'a.mp3', 'a']) expect(thumbKind(n)).toBeNull()
   })
 
-  it('finds names X: shows differently', () => {
-    for (const c of ['<', '>', ':', '"', '|', '?', '*', '\\']) expect(changesOnX(`a${c}b`), c).toBe(true)
-    for (const n of ['a\u0001b', 'a\u007f', '끝 ', '메모.txt.', 'CON', 'con.txt', 'Nul.tar.gz', 'COM1', 'lpt9.log'])
-      expect(changesOnX(n), n).toBe(true)
-    for (const n of ['사진.jpg', 'a b', '.hidden', 'a..b', 'console.txt', 'COM10'])
-      expect(changesOnX(n), n).toBe(false)
+  // What the drive shows for a character Windows forbids in a name: the private-use character U+F000 + its code.
+  const x = (c: string): string => String.fromCharCode(0xf000 + c.charCodeAt(0))
+
+  it('gives a name the drive shows under another one its name there (v13 A1)', () => {
+    // Measured on rclone 1.76 + WinFsp: | ? * : < > (the ledger), then " and the control characters.
+    for (const c of ['<', '>', ':', '"', '|', '?', '*']) expect(toXName(`a${c}b`), c).toBe(`a${x(c)}b`)
+    expect(toXName('a|b')).toBe(`a${String.fromCharCode(0xf07c)}b`)
+    expect(toXName('what?.txt')).toBe(`what${String.fromCharCode(0xf03f)}.txt`)
+    expect(toXName('q"uote')).toBe(`q${String.fromCharCode(0xf022)}uote`)
+    for (let code = 1; code <= 0x1f; code++) {
+      const c = String.fromCharCode(code)
+      expect(toXName(`a${c}b`), `U+${code.toString(16)}`).toBe(`a${String.fromCharCode(0xf000 + code)}b`)
+    }
+    expect(toXName('<<a>>|?*')).toBe(['<', '<'].map(x).join('') + 'a' + ['>', '>', '|', '?', '*'].map(x).join(''))
+    // Every other name shows as it is.
+    for (const n of ['사진.jpg', 'a b', '.hidden', 'a..b', 'console.txt', 'COM10', 'a#b&c', 'ｆｕｌｌ？', '␁']) expect(toXName(n), n).toBe(n)
+  })
+
+  it('still refuses the names the app does not follow onto the drive', () => {
+    for (const n of ['', 'a\\b', 'a\u0000b', 'a\u007f', '끝 ', '메모.txt.', 'CON', 'con.txt', 'Nul.tar.gz', 'COM1', 'lpt9.log', 'a|b ', 'a?.'])
+      expect(toXName(n), JSON.stringify(n)).toBeNull()
+    // A name that already holds what the drive shows for another character: the drive would read it back as that one.
+    for (const c of ['|', '?', '"', '\\', '\u0001']) expect(toXName(`a${x(c)}b`), c).toBeNull()
+    // Private-use characters the drive does not use stay ordinary characters.
+    expect(toXName(`a${x('A')}b`)).toBe(`a${x('A')}b`)
+  })
+
+  it('reads a name of the drive back into the vault name', () => {
+    for (const n of ['a|b', 'what?.txt', 'q"uote', '<a>:*', 'ctl\u0001\u001fx', '사진.jpg', 'a b']) expect(fromXName(toXName(n) as string), n).toBe(n)
+    // What the drive shows for '\' is read back too, though the app never asks for such a name.
+    expect(fromXName(`back${x('\\')}slash`)).toBe('back\\slash')
+    // Nothing else changes: other private-use characters, fullwidth forms, control pictures.
+    for (const n of [`a${x('A')}b`, 'ｆｕｌｌ？', '␁x', 'plain.txt', '']) expect(fromXName(n), n).toBe(n)
+    expect(fromXPath(`d${x('|')}e\\n${x('?')}w.txt`)).toBe('d|e/n?w.txt')
+    expect(fromXPath(`\\a\\b${x(':')}c\\`)).toBe('a/b:c')
+    expect(fromXPath('')).toBe('')
   })
 
   it('checks every segment of a vault path', () => {
     expect(showsOnX('사진/2024/a.jpg')).toBe(true)
     expect(showsOnX('')).toBe(false)
-    expect(showsOnX('a:b/c.jpg')).toBe(false)
+    // Mapped names show (v13); the still-refused ones do not.
+    expect(showsOnX('a:b/c.jpg')).toBe(true)
+    expect(showsOnX('fold|er/what?.png')).toBe(true)
     expect(showsOnX('끝 /c.jpg')).toBe(false)
+    expect(showsOnX('a/con/c.jpg')).toBe(false)
+    expect(showsOnX('a\\b/c.jpg')).toBe(false)
   })
 
   it('an empty segment is no path X: can show (B1)', () => {
@@ -80,8 +114,23 @@ describe('vault names', () => {
     expect(xPathOf('x:', 'a.jpg')).toBe('X:\\a.jpg')
     expect(xPathOf('X:\\', 'a.jpg')).toBe('X:\\a.jpg')
     expect(xPathOf('X:', '')).toBeNull()
-    expect(xPathOf('X:', 'a:b/c.jpg')).toBeNull()
     expect(xPathOf('X:', '끝 /c.jpg')).toBeNull()
     expect(xPathOf('C:\\mnt', 'a.jpg')).toBeNull()
+  })
+
+  it('the X: path of a mapped name is the name the drive shows (v13 A1)', () => {
+    expect(xPathOf('X:', 'a:b/c.jpg')).toBe(`X:\\a${x(':')}b\\c.jpg`)
+    expect(xPathOf('X:', 'fold|er/what?.png')).toBe(`X:\\fold${x('|')}er\\what${x('?')}.png`)
+    expect(xPathOf('q:', 'd|e')).toBe(`Q:\\d${String.fromCharCode(0xf07c)}e`)
+    expect(xPathOf('X:', 'a/con.txt')).toBeNull()
+    expect(xPathOf('X:', 'a\\b')).toBeNull()
+  })
+
+  it('names the top of the drive', () => {
+    expect(xRootOf('x')).toBe('X:\\')
+    expect(xRootOf('X:')).toBe('X:\\')
+    expect(xRootOf('y:\\')).toBe('Y:\\')
+    expect(xRootOf('C:\\mnt')).toBeNull()
+    expect(xRootOf('')).toBeNull()
   })
 })

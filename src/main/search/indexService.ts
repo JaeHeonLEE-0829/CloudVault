@@ -9,7 +9,7 @@
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import path from 'node:path'
-import type { DirEntry, IndexStatus, SearchResult } from '../../shared/types'
+import type { DirEntry, FavoriteInfo, FolderPreview, IndexStatus, SearchResult } from '../../shared/types'
 import { waitJob, type RcCaller } from '../rclone/client'
 import { RECENT_MS, type VaultChange } from '../vault/recentChanges'
 import { INDEX_FILE, loadIndex, saveIndex } from './indexFile'
@@ -455,6 +455,30 @@ export class IndexService extends EventEmitter {
         at
       )
     }
+  }
+
+  /** The first pictures and videos of each folder (at most `max`); a folder with none, and every folder while there is no index, is left out. */
+  previews(paths: readonly string[], max: number): FolderPreview[] {
+    const ix = this.active
+    if (!ix) return []
+    const out: FolderPreview[] = []
+    for (const p of paths) {
+      const items = ix.previewOf(p, max)
+      if (items.length > 0) out.push({ path: p, items })
+    }
+    return out
+  }
+
+  /** What the index knows of each path: its size and date, or null when it holds no such item. `known` false: no index. */
+  info(paths: readonly string[]): FavoriteInfo {
+    const ix = this.active
+    const items: FavoriteInfo['items'] = {}
+    if (!ix) return { known: false, items }
+    for (const p of paths) {
+      const e = ix.entry(p)
+      items[p] = e ? { size: e.size, modTime: e.modTime } : null
+    }
+    return { known: true, items }
   }
 
   search(query: string): SearchResult {

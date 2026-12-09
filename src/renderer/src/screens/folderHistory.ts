@@ -1,6 +1,13 @@
 // The vault screen's folder history: back, forward and up, as pure functions.
 
-export type Place = { kind: 'folder'; path: string } | { kind: 'search'; query: string; from: string }
+/**
+ * 'favorites' (v13 A6): the favourites, at their top (`folderId` null) or in one of their folders; `from` is the vault
+ * folder that was on display before (the folder view behind it, as for a search).
+ */
+export type Place =
+  | { kind: 'folder'; path: string }
+  | { kind: 'search'; query: string; from: string }
+  | { kind: 'favorites'; folderId: string | null; from: string }
 export type History = { readonly back: readonly Place[]; readonly here: Place; readonly forward: readonly Place[] }
 
 /** How many places are kept behind the current one. */
@@ -17,6 +24,7 @@ export function placePath(p: Place): string {
 
 function samePlace(a: Place, b: Place): boolean {
   if (a.kind === 'folder') return b.kind === 'folder' && a.path === b.path
+  if (a.kind === 'favorites') return b.kind === 'favorites' && a.folderId === b.folderId
   return b.kind === 'search' && a.query === b.query && a.from === b.from
 }
 
@@ -44,9 +52,13 @@ export function goForward(h: History): History | null {
   return { back: [...h.back, h.here], here: h.forward[0], forward: h.forward.slice(1) }
 }
 
-/** The folder one level up: '' at depth 1, null at the top; a search goes back to the folder it started from. */
+/**
+ * The folder one level up: '' at depth 1, null at the top; a search goes back to the folder it started from. The
+ * favourites have folders of their own: null here (see favoritesUp).
+ */
 export function upTarget(here: Place): string | null {
   if (here.kind === 'search') return here.from
+  if (here.kind === 'favorites') return null
   if (here.path === '') return null
   const cut = here.path.lastIndexOf('/')
   return cut < 0 ? '' : here.path.slice(0, cut)
@@ -56,6 +68,22 @@ export function upTarget(here: Place): string | null {
 export function dropGone(h: History, gone: string): History {
   const keep = (p: Place): boolean => !(p.kind === 'folder' && (p.path === gone || p.path.startsWith(`${gone}/`)))
   return { back: h.back.filter(keep), here: h.here, forward: h.forward.filter(keep) }
+}
+
+/** Shows the favourites (their top, or one of their folders) over the folder on display. */
+export function visitFavorites(h: History, folderId: string | null): History {
+  return visit(h, { kind: 'favorites', folderId, from: placePath(h.here) })
+}
+
+/**
+ * The vault folder `gone` no longer exists while it is the one behind the place on display: it leaves the history and
+ * the nearest folder above it takes its place (the favourites stay on display, over that folder).
+ */
+export function leaveGone(h: History, gone: string): History {
+  if (placePath(h.here) !== gone) return h
+  const up = upTarget({ kind: 'folder', path: gone })
+  if (up === null) return h
+  return replaceHere(dropGone(h, gone), h.here.kind === 'favorites' ? { ...h.here, from: up } : { kind: 'folder', path: up })
 }
 
 export type NavMove = 'back' | 'forward' | 'up'

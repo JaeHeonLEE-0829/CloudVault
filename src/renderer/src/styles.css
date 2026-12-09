@@ -39,6 +39,17 @@
   --danger-bg: #fdecea;
   --neutral-bg: #eceff3;
 
+  /* the tint of each kind of file's icon (v13 A4) */
+  --kind-image: #1f8a4c;
+  --kind-video: #7a4fd0;
+  --kind-audio: #c2408b;
+  --kind-text: #5d6779;
+  --kind-document: #2c62d6;
+  --kind-archive: #a8690a;
+  --kind-app: #0e8a8a;
+  --kind-unknown: #7b8494;
+  --fav: #d9912a;
+
   --radius: 10px;
   --radius-small: 6px;
   --shadow: 0 1px 2px rgba(20, 28, 45, 0.05);
@@ -85,6 +96,16 @@
     --danger-fill: #e0564c;
     --danger-bg: #3d1d1b;
     --neutral-bg: #272c35;
+
+    --kind-image: #5fcf8e;
+    --kind-video: #a98bf0;
+    --kind-audio: #ee82bd;
+    --kind-text: #9aa4b5;
+    --kind-document: #7ea6f5;
+    --kind-archive: #e0a84a;
+    --kind-app: #4fc7c7;
+    --kind-unknown: #8791a3;
+    --fav: #e3a94a;
 
     --shadow: none;
   }
@@ -287,6 +308,22 @@ input {
 
 .nav-item:hover {
   background: var(--hover);
+}
+
+/* A screen with views of its own listed under it (보관함 › 즐겨찾기): one short, indented line each. */
+.nav-with-children {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.nav-item.nav-child {
+  padding: 5px 10px 5px 24px;
+}
+
+.nav-child .nav-label {
+  font-size: 13px;
+  font-weight: 500;
 }
 
 .nav-item.is-active {
@@ -639,6 +676,160 @@ input {
 
 .icon-file {
   color: var(--muted);
+}
+
+/* The line icon of a file's kind, each in its own tint (v13 A4). */
+.kind-image {
+  color: var(--kind-image);
+}
+
+.kind-video {
+  color: var(--kind-video);
+}
+
+.kind-audio {
+  color: var(--kind-audio);
+}
+
+.kind-text {
+  color: var(--kind-text);
+}
+
+.kind-document {
+  color: var(--kind-document);
+}
+
+.kind-archive {
+  color: var(--kind-archive);
+}
+
+.kind-app {
+  color: var(--kind-app);
+}
+
+.kind-unknown {
+  color: var(--kind-unknown);
+}
+
+/* The badge of the kind on a thumbnail: in the bottom-left corner of the picture (placed by the component). */
+.thumb-badge {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--border);
+  pointer-events: none;
+}
+
+.thumb-badge > .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.browser-icon > .thumb-badge {
+  width: 11px;
+  height: 11px;
+  border-radius: 2px;
+}
+
+.browser-icon > .thumb-badge > .icon {
+  width: 9px;
+  height: 9px;
+}
+
+/* A small star on what is one of the favourites. */
+.fav-mark {
+  display: inline-flex;
+  flex: none;
+  color: var(--fav);
+}
+
+.fav-mark > .icon {
+  fill: currentColor;
+}
+
+.grid-tile-art > .fav-mark {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--border);
+}
+
+/* A favourite whose item is no longer in the vault: dimmed; it can only be taken out. */
+.browser-row.is-missing .browser-name,
+.grid-tile.is-missing .grid-tile-art,
+.grid-tile.is-missing .grid-tile-name {
+  opacity: 0.5;
+}
+
+/* A folder's tile with the first pictures inside it (v13 A5): a folder outline around a grid of two by two. */
+.folder-mosaic {
+  position: relative;
+  display: block;
+  width: 80%;
+  height: 64%;
+  margin-top: 9%;
+  transition: transform 0.12s ease-out;
+}
+
+.folder-mosaic-tab {
+  position: absolute;
+  left: 0;
+  top: -13%;
+  width: 40%;
+  height: 16%;
+  border-radius: 4px 4px 0 0;
+  background: var(--warn-fill);
+}
+
+.folder-mosaic-body {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 2px;
+  padding: 3px;
+  border: 2px solid var(--warn-fill);
+  border-radius: 0 6px 6px 6px;
+  background: color-mix(in srgb, var(--warn-fill) 18%, var(--surface));
+  overflow: hidden;
+}
+
+.folder-mosaic-body.has-1 {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.folder-mosaic-body.has-2 {
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.folder-mosaic-body > img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  border-radius: 2px;
+  object-fit: cover;
+}
+
+.grid-tile.is-drop .folder-mosaic {
+  transform: scale(1.08);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .folder-mosaic {
+    transition: none;
+  }
 }
 
 /* buttons: 30 px high (small 26), a thin border, 13 px text of medium weight. One filled button per screen (the main
@@ -1943,8 +2134,10 @@ input[type='checkbox'] {
    v12.3 added [정렬] to the row: about 84 px with its text (it loses the text together with the four), 38 px as the icon
    alone, so every width above moved up by that much (not measured in a window; reckoned from the button's css). The
    narrowest step then needs 700 px, 4 more than the smallest window leaves: there the two lines between the groups
-   give up their side margins (16 px in all). */
-@container vault (max-width: 1171px) {
+   give up their side margins (16 px in all).
+   v13 added the star (an icon button, 34 px with its gap) to the four: every width moved up by 36 px (reckoned, not
+   measured in a window), and at the narrowest step the star itself goes. */
+@container vault (max-width: 1207px) {
   .vgroup-picked .btn-label,
   .cmd-sort .btn-label {
     display: none;
@@ -1957,7 +2150,7 @@ input[type='checkbox'] {
   }
 }
 
-@container vault (max-width: 857px) {
+@container vault (max-width: 893px) {
   .cmd-trash .btn-label {
     display: none;
   }
@@ -1968,8 +2161,13 @@ input[type='checkbox'] {
   }
 }
 
-@container vault (max-width: 765px) {
+@container vault (max-width: 801px) {
   .cmd-new .btn-label {
+    display: none;
+  }
+
+  /* The narrowest row has no room for the star: the right-click menu still adds to the favourites. */
+  .vgroup-picked .cmd-star {
     display: none;
   }
 
@@ -2012,7 +2210,7 @@ input[type='checkbox'] {
    and the results' have the type before the size (v12.3); the trash view has no type column. */
 .browser-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 88px 84px 124px 56px;
+  grid-template-columns: minmax(0, 1fr) 88px 84px 124px 116px;
   align-items: center;
   column-gap: 12px;
   height: 100%;
@@ -2020,7 +2218,7 @@ input[type='checkbox'] {
 }
 
 .browser-row.is-results {
-  grid-template-columns: minmax(0, 8fr) minmax(0, 5fr) 88px 84px 124px 56px;
+  grid-template-columns: minmax(0, 8fr) minmax(0, 5fr) 88px 84px 124px 116px;
 }
 
 .browser-row.is-trash {
@@ -2031,7 +2229,7 @@ input[type='checkbox'] {
    column more, sooner than a folder. */
 @container vault (max-width: 959px) {
   .browser-row.is-results {
-    grid-template-columns: minmax(0, 8fr) minmax(0, 5fr) 84px 124px 56px;
+    grid-template-columns: minmax(0, 8fr) minmax(0, 5fr) 84px 124px 116px;
   }
 
   .browser-row.is-results .browser-type {
@@ -2041,7 +2239,7 @@ input[type='checkbox'] {
 
 @container vault (max-width: 857px) {
   .browser-row:not(.is-results, .is-trash) {
-    grid-template-columns: minmax(0, 1fr) 84px 124px 56px;
+    grid-template-columns: minmax(0, 1fr) 84px 124px 116px;
   }
 
   .browser-row .browser-type {
@@ -2327,6 +2525,7 @@ button.browser-name:hover > span:last-child {
   align-items: center;
   justify-content: center;
   flex: none;
+  position: relative;
   width: var(--row-icon, 24px);
   height: var(--row-icon, 24px);
   border-radius: 4px;
@@ -3037,6 +3236,7 @@ body:has(> #root > .pw) {
 }
 
 .grid-tile-art {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
