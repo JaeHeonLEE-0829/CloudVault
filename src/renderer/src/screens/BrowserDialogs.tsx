@@ -1,13 +1,14 @@
 // The vault screen's dialogs for making a folder, renaming, moving and deleting several items. Each keeps its error
 // inside itself and does not close while its call is running.
-import { useCallback, useEffect, useRef, useState } from 'react'
-import type { DirEntry, MoveResult, PendingDelete } from '../../../shared/types'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import type { DirEntry, MoveChoice, MoveClash, MoveReport, PendingDelete, VaultItem } from '../../../shared/types'
 import { call, subscribe } from '../api'
 import { FolderTreeView } from '../FolderTreeView'
 import { useFolderTree } from '../folderTree'
 import { useAction } from '../useAction'
 import { Button, ErrorText, FolderIcon, Modal } from '../ui'
 import { MOVE_TITLE, moveLine, movingText, NEW_FOLDER_NAME, RENAME_TITLE, stemRange } from './browserView'
+import { CLASH_CANCEL, CLASH_TITLE, KEEP_BOTH, MERGE, canMerge, choiceProgressLine, clashLines } from './moveChoiceView'
 import { deleteDialog, manyDeleteDialog, type DeleteInfo } from './vaultView'
 
 /** The first line of the list while a folder is made: a name box (first `새 폴더`, all selected, focused) with [만들기] and [취소]. */
@@ -126,7 +127,7 @@ export function RenameDialog(p: { entry: DirEntry; onRenamed: (path: string) => 
   )
 }
 
-export function MoveDialog(p: { items: DirEntry[]; onMoved: (r: MoveResult) => void; onClose: () => void }) {
+export function MoveDialog(p: { items: DirEntry[]; onMoved: (r: MoveReport, target: string) => void; onClose: () => void }) {
   // One listing window per opening: it has its own fresh fs string in the main process.
   const [dialog] = useState(() => crypto.randomUUID())
   const listFolders = useCallback((path: string): Promise<DirEntry[]> => call('vault:listFolders', { dialog, path }), [dialog])
@@ -138,36 +139,131 @@ export function MoveDialog(p: { items: DirEntry[]; onMoved: (r: MoveResult) => v
   }, [expandTo])
   // How many of the items have gone, told by the main process after each one (two or more items only).
   const [done, setDone] = useState(0)
-  useEffect(() => subscribe('vault:moveProgress', (m) => setDone(m.done)), [])
-  const move = useAction(async () => {
+  // v13.1: a move with a choice counts every file and folder that went, one picked folder's merge too.
+  const [movedSoFar, setMovedSoFar] = useState<number | null>(null)
+  useEffect(
+    () =>
+      subscribe('vault:moveProgress', (m) => {
+        setDone(m.done)
+        setMovedSoFar(m.moved ?? null)
+      }),
+    []
+  )
+  // v13.1: the names the target already has, while the question about them is open (and the folder it was asked for).
+  const [clash, setClash] = useState<{ clashes: MoveClash[]; target: string } | null>(null)
+  const picked = (): VaultItem[] => p.items.map((i) => ({ path: i.path, isDir: i.isDir }))
+  const move = useAction(async (choice?: MoveChoice) => {
+    const target = clash?.target ?? selected
+    if (choice === undefined) {
+      // Asked first; the move itself checks every rule again (a clash without a choice is refused there).
+      const clashes = await call('vault:moveClashes', { items: picked(), target })
+      if (clashes.length > 0) {
+        setClash({ clashes, target })
+        return
+      }
+    }
     setDone(0)
-    const r = await call('vault:move', { items: p.items.map((i) => ({ path: i.path, isDir: i.isDir })), target: selected })
-    p.onMoved(r)
+    setMovedSoFar(null)
+    const r = await call('vault:move', { items: picked(), target, choice })
+    p.onMoved(r, target)
   })
+  const progress =
+    move.busy && (movedSoFar !== null || p.items.length >= 2) ? (
+      <span className="move-progress" role="status">
+        {movedSoFar !== null ? choiceProgressLine(movedSoFar) : movingText(done, p.items.length)}
+      </span>
+    ) : null
   return (
     <Modal
-      title={MOVE_TITLE}
+      title={clash ? CLASH_TITLE : MOVE_TITLE}
       onClose={() => {
-        if (!move.busy) p.onClose()
+        if (move.busy) return
+        // Esc on the question is its [취소]: back to the folders.
+        if (clash) setClash(null)
+        else p.onClose()
       }}
     >
-      {/* While the move runs the choice is fixed: the line under the tree must go on naming where the items go. */}
-      <FolderTreeView tree={tree} selected={selected} onPick={setSelected} label={MOVE_TITLE} className="move-tree" disabled={move.busy} />
-      <p className="pw-target">{moveLine(selected, p.items.length)}</p>
-      <ErrorText>{move.error}</ErrorText>
+      {clash ? (
+        <ClashChoice clashes={clash.clashes} target={clash.target} busy={move.busy} error={move.error} onChoose={(c) => void move.run(c)} onCancel={() => setClash(null)}>
+          {progress}
+        </ClashChoice>
+      ) : (
+        <>
+          {/* While the move runs the choice is fixed: the line under the tree must go on naming where the items go. */}
+          <FolderTreeView tree={tree} selected={selected} onPick={setSelected} label={MOVE_TITLE} className="move-tree" disabled={move.busy} />
+          <p className="pw-target">{moveLine(selected, p.items.length)}</p>
+          <ErrorText>{move.error}</ErrorText>
+          <div className="row">
+            <Button variant="primary" busy={move.busy} onClick={() => void move.run()}>
+              여기로 옮기기
+            </Button>
+            <Button disabled={move.busy} onClick={p.onClose}>
+              취소
+            </Button>
+            {progress}
+          </div>
+        </>
+      )}
+    </Modal>
+  )
+}
+
+/**
+ * v13.1 B1: what to do with picked items whose names the target already has. [둘 다 두기]; [합치기] only when a folder
+ * meets a folder; [취소], the default (it has the focus). Nothing is ever overwritten, and the question says so.
+ */
+export function ClashChoice(p: {
+  clashes: MoveClash[]
+  target: string
+  busy: boolean
+  error?: string | null
+  onChoose: (choice: MoveChoice) => void
+  onCancel: () => void
+  /** Beside the buttons (how far the move is). */
+  children?: ReactNode
+}) {
+  const box = useRef<HTMLDivElement>(null)
+  // Shown in place of the folders of an open dialog too, where the dialog's own first focus has already gone.
+  useEffect(() => {
+    box.current?.querySelector<HTMLElement>('[data-autofocus]')?.focus()
+  }, [])
+  const [chosen, setChosen] = useState<MoveChoice | null>(null)
+  const choose = (c: MoveChoice): void => {
+    setChosen(c)
+    p.onChoose(c)
+  }
+  const lines = clashLines(p.clashes, p.target)
+  return (
+    <div ref={box} className="move-clash">
+      {lines.map((line, i) => (
+        <p key={i} className={i === 0 || i === lines.length - 1 ? undefined : 'muted small'}>
+          {line}
+        </p>
+      ))}
+      <ErrorText>{p.error ?? null}</ErrorText>
       <div className="row">
-        <Button variant="primary" busy={move.busy} onClick={() => void move.run()}>
-          여기로 옮기기
+        <Button busy={p.busy && chosen === 'keepBoth'} disabled={p.busy} onClick={() => choose('keepBoth')}>
+          {KEEP_BOTH}
         </Button>
-        <Button disabled={move.busy} onClick={p.onClose}>
-          취소
-        </Button>
-        {move.busy && p.items.length >= 2 && (
-          <span className="move-progress" role="status">
-            {movingText(done, p.items.length)}
-          </span>
+        {canMerge(p.clashes) && (
+          <Button busy={p.busy && chosen === 'merge'} disabled={p.busy} onClick={() => choose('merge')}>
+            {MERGE}
+          </Button>
         )}
+        <Button data-autofocus disabled={p.busy} onClick={p.onCancel}>
+          {CLASH_CANCEL}
+        </Button>
+        {p.children}
       </div>
+    </div>
+  )
+}
+
+/** The same question on its own, for a drop of dragged rows: a choice closes it and the move starts on the status line. */
+export function ClashDialog(p: { clashes: MoveClash[]; target: string; onChoose: (choice: MoveChoice) => void; onClose: () => void }) {
+  return (
+    <Modal title={CLASH_TITLE} onClose={p.onClose}>
+      <ClashChoice clashes={p.clashes} target={p.target} busy={false} onChoose={p.onChoose} onCancel={p.onClose} />
     </Modal>
   )
 }

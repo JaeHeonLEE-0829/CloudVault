@@ -1,0 +1,69 @@
+// The thumbnail progress and its log (v13.1 A3).
+import { describe, expect, it } from 'vitest'
+import {
+  NO_PROGRESS,
+  THUMB_LOG_MAX,
+  logLineText,
+  progressAnswer,
+  progressAsk,
+  progressRatio,
+  progressReset,
+  progressText,
+  progressVisible,
+  thumbName
+} from '../src/renderer/src/screens/thumbProgress'
+
+const ans = (key: string, outcome: 'made' | 'stored' | 'none' | 'timeout' | undefined = 'made', ms?: number) => ({ key, name: key, outcome, ms })
+
+describe('thumb progress', () => {
+  it('counts what was answered of what was asked, and ends when all are answered', () => {
+    let p = progressAsk(NO_PROGRESS, ['a', 'b', 'c', 'd'])
+    expect(progressVisible(p)).toBe(true)
+    expect(progressText(p)).toBe('썸네일 0 / 4')
+    p = progressAnswer(p, [ans('a'), ans('b', 'stored')])
+    expect(progressText(p)).toBe('썸네일 2 / 4')
+    expect(progressRatio(p)).toBe(0.5)
+    p = progressAnswer(p, [ans('c', 'none'), ans('d', 'timeout')])
+    expect(progressVisible(p)).toBe(false)
+    expect(p.done).toBe(0)
+  })
+
+  it('drops what a newer request no longer names, and keeps the answered count', () => {
+    let p = progressAsk(NO_PROGRESS, ['a', 'b', 'c'])
+    p = progressAnswer(p, [ans('a')])
+    p = progressAsk(p, ['c', 'x']) // scrolled: b is gone, x is new
+    expect(progressText(p)).toBe('썸네일 1 / 3')
+    p = progressAnswer(p, [ans('b')]) // late answer of a dropped one: logged, not counted
+    expect(progressText(p)).toBe('썸네일 1 / 3')
+    expect(p.log.map((l) => l.name)).toEqual(['a', 'b'])
+  })
+
+  it('an empty request or a reset ends the round but keeps the log', () => {
+    let p = progressAnswer(progressAsk(NO_PROGRESS, ['a', 'b']), [ans('a')])
+    expect(progressAsk(p, []).pending.size).toBe(0)
+    expect(progressAsk(p, []).done).toBe(0)
+    p = progressReset(p)
+    expect(progressVisible(p)).toBe(false)
+    expect(p.log).toHaveLength(1)
+  })
+
+  it('counts a result without an outcome but gives it no log line; keeps the last 30 lines', () => {
+    let p = progressAnswer(progressAsk(NO_PROGRESS, ['a', 'b']), [{ key: 'a', name: 'a', outcome: undefined }])
+    expect(p.log).toHaveLength(0)
+    expect(p.done).toBe(1)
+    const keys = Array.from({ length: 40 }, (_, i) => `k${i}`)
+    p = progressAnswer(progressAsk(NO_PROGRESS, keys), keys.map((k) => ans(k)))
+    expect(p.log).toHaveLength(THUMB_LOG_MAX)
+    expect(p.log[0].name).toBe('k10')
+    expect(p.log[THUMB_LOG_MAX - 1].name).toBe('k39')
+  })
+
+  it('writes one line per thumbnail: name, outcome, time', () => {
+    expect(logLineText({ id: 1, name: 'a.jpg', outcome: 'made', ms: 1234 })).toBe('a.jpg — 만듦 · 1.2초')
+    expect(logLineText({ id: 1, name: 'a.jpg', outcome: 'made', ms: 40 })).toBe('a.jpg — 만듦 · 0.1초 미만')
+    expect(logLineText({ id: 2, name: 'b.png', outcome: 'stored' })).toBe('b.png — 저장된 것')
+    expect(logLineText({ id: 3, name: 'c.mp4', outcome: 'none', ms: 2000 })).toBe('c.mp4 — 없음 · 2.0초')
+    expect(logLineText({ id: 4, name: 'd.mp4', outcome: 'timeout', ms: 15000 })).toBe('d.mp4 — 시간 초과 · 15.0초')
+    expect(thumbName('사진/여행/a.jpg')).toBe('a.jpg')
+  })
+})

@@ -3,8 +3,10 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { openVault, type VaultFixture } from './transfer-fixture'
-import { moveVaultItems, movesInside, renameVaultItem, type MoveDeps } from '../src/main/vault/move'
+import { moveClashes, moveVaultItems, movesInside, renameVaultItem, type MoveChange, type MoveDeps } from '../src/main/vault/move'
 import { MOVE_TEXT, type ChangeContext } from '../src/main/vault/changeRules'
+import { NAME_LONG } from '../src/main/vault/mkdir'
+import { choiceLine } from '../src/renderer/src/screens/moveChoiceView'
 import { listFs } from '../src/main/vault/mount'
 import type { RcCaller } from '../src/main/rclone/client'
 import type { TransferBatch } from '../src/shared/types'
@@ -316,6 +318,380 @@ describe('moveVaultItems', () => {
     await expect(moveVaultItems({ ...d, paths: ['m6/s/a.txt'], target: 'm6/missing', ctx })).rejects.toThrow(MOVE_TEXT.targetGone)
     await expect(moveVaultItems({ ...d, paths: ['m6/s/ghost.txt'], target: 'm6/t', ctx })).rejects.toThrow(MOVE_TEXT.itemGone)
     expect(count(calls, 'operations/movefile') + count(calls, 'sync/move')).toBe(0)
+  })
+})
+
+describe('moving onto a same name (v13.1 B)', () => {
+  const changesOf = (): { list: MoveChange[]; onChange: (c: MoveChange) => void } => {
+    const list: MoveChange[] = []
+    return { list, onChange: (c) => void list.push(c) }
+  }
+  /** Every call that writes to the vault. */
+  const writes = (calls: Call[]): string[] =>
+    calls.filter((c) => /^(sync\/|operations\/(movefile|copyfile|rmdir|purge|delete|deletefile|mkdir))/.test(c.path)).map((c) => c.path)
+  const forgets = (calls: Call[]): string[] => calls.filter((c) => c.path === 'vfs/forget').map((c) => c.params.dir as string)
+
+  it('moveClashes names each item whose name the target has (or an earlier picked item takes there) with both kinds; any other refusal is thrown', async () => {
+    await v.inVault('c1/src/a.txt', 'a')
+    await v.inVault('c1/src/Dir/x.txt', 'x')
+    await v.inVault('c1/src/free.txt', 'f')
+    await v.inVault('c1/src/B.txt', 'b')
+    await v.inVault('c1/src/b.txt', 'b2')
+    await v.inVault('c1/dst/A.TXT', 'q')
+    await v.inVault('c1/dst/dir/y.txt', 'y')
+    const { rc, calls } = recorder()
+    const d = deps(rc)
+    expect(await moveClashes({ ...d, paths: ['c1/src/a.txt', 'c1/src/Dir', 'c1/src/free.txt', 'c1/src/B.txt', 'c1/src/b.txt'], target: 'c1/dst', ctx })).toEqual([
+      { name: 'a.txt', isDir: false, takenIsDir: false },
+      { name: 'Dir', isDir: true, takenIsDir: true },
+      { name: 'b.txt', isDir: false, takenIsDir: false }
+    ])
+    expect(await moveClashes({ ...d, paths: ['c1/src/free.txt'], target: 'c1/dst', ctx })).toEqual([])
+    await expect(moveClashes({ ...d, paths: ['c1/src/a.txt'], target: 'c1/dst', ctx: { ...ctx, migrationBusy: true } })).rejects.toThrow('이전이나 검증이 도는 동안에는 옮길 수 없습니다.')
+    await expect(moveClashes({ ...d, paths: ['c1/src/Dir'], target: 'c1/src/Dir', ctx })).rejects.toThrow(MOVE_TEXT.selfInside)
+    expect(writes(calls)).toEqual([])
+  })
+
+  it('without a choice a clash is refused as before (a folder onto a folder too), nothing written', async () => {
+    await v.inVault('n1/src/Dir/x.txt', 'x')
+    await v.inVault('n1/dst/dir/y.txt', 'y')
+    const { rc, calls } = recorder()
+    const d = deps(rc)
+    await expect(moveVaultItems({ ...d, paths: ['n1/src/Dir'], target: 'n1/dst', ctx })).rejects.toThrow(MOVE_TEXT.sameName('dir'))
+    expect(writes(calls)).toEqual([])
+    expect(await names(rc, d, 'n1/src')).toEqual(['Dir'])
+  })
+
+  it('keep both: a file goes as "이름 (1).ext", a folder as "이름 (1)"; nothing replaced or deleted; each move told by its real path', async () => {
+    await v.inVault('k1/src/a.txt', 'new a')
+    await v.inVault('k1/src/Dir/x.txt', 'x')
+    await v.inVault('k1/src/solo.txt', 's')
+    await v.inVault('k1/dst/a.txt', 'old a')
+    await v.inVault('k1/dst/Dir/y.txt', 'y')
+    const before = fileIds()
+    const { rc, calls } = recorder()
+    const d = deps(rc)
+    const { list, onChange } = changesOf()
+    const r = await moveVaultItems({ ...d, paths: ['k1/src/a.txt', 'k1/src/Dir', 'k1/src/solo.txt'], target: 'k1/dst', ctx, choice: 'keepBoth', onChange })
+    expect(r).toEqual({ moved: 3, total: 3, done: { choice: 'keepBoth', items: 3, renamed: 2, merged: 0, kept: [] } })
+    expect(await names(rc, d, 'k1/src')).toEqual([])
+    expect(await names(rc, d, 'k1/dst')).toEqual(['Dir', 'Dir (1)', 'a (1).txt', 'a.txt', 'solo.txt'])
+    expect(await names(rc, d, 'k1/dst/Dir')).toEqual(['y.txt'])
+    expect(await names(rc, d, 'k1/dst/Dir (1)')).toEqual(['x.txt'])
+    expect(fileIds()).toEqual(before)
+    expect(await deletes(d.group!)).toBe(0)
+    expect(list).toEqual([
+      { kind: 'move', from: 'k1/src/a.txt', to: 'k1/dst/a (1).txt', isDir: false },
+      { kind: 'move', from: 'k1/src/Dir', to: 'k1/dst/Dir (1)', isDir: true },
+      { kind: 'move', from: 'k1/src/solo.txt', to: 'k1/dst/solo.txt', isDir: false }
+    ])
+    expect(count(calls, 'operations/rmdir')).toBe(0)
+    expect(forgets(calls)).toEqual(['k1/src', 'k1/dst'])
+    // Review S3: after the folder step, and once more at the end.
+    expect(count(calls, 'fscache/clear')).toBe(2)
+  })
+
+  it('numbering: the first free number against the target and the names this move used before, by the pairing rule', async () => {
+    await v.inVault('k2/src/a.txt', '1')
+    await v.inVault('k2/src/A.txt', '2')
+    await v.inVault('k2/dst/a.txt', 'o')
+    await v.inVault('k2/dst/a (1).TXT', 'o1')
+    const before = fileIds()
+    const { rc } = recorder()
+    const d = deps(rc)
+    const r = await moveVaultItems({ ...d, paths: ['k2/src/a.txt', 'k2/src/A.txt'], target: 'k2/dst', ctx, choice: 'keepBoth' })
+    expect(r).toEqual({ moved: 2, total: 2, done: { choice: 'keepBoth', items: 2, renamed: 2, merged: 0, kept: [] } })
+    expect(await names(rc, d, 'k2/dst')).toEqual(['A (3).txt', 'a (1).TXT', 'a (2).txt', 'a.txt'])
+    expect(fileIds()).toEqual(before)
+  })
+
+  it('merge: nested clashes merged level by level, a file onto a file or a folder kept both; the emptied folders go by rmdir only', async () => {
+    await v.inVault('mg/src/Album/a.jpg', 'a2')
+    await v.inVault('mg/src/Album/only.txt', 'o')
+    await v.inVault('mg/src/Album/sub/s1.jpg', 's1')
+    await v.inVault('mg/src/Album/sub/same.jpg', 'same2')
+    await v.inVault('mg/src/Album/sub/deep/d.txt', 'd')
+    await v.inVault('mg/dst/Album/a.jpg', 'a1')
+    await v.inVault('mg/dst/Album/keep.txt', 'k')
+    await v.inVault('mg/dst/Album/only.txt/z.txt', 'z')
+    await v.inVault('mg/dst/Album/sub/same.jpg', 'same1')
+    await v.inVault('mg/dst/Album/sub/deep/e.txt', 'e')
+    const before = fileIds()
+    const { rc, calls } = recorder()
+    const d = deps(rc)
+    const { list, onChange } = changesOf()
+    const seen: number[][] = []
+    const onProgress = (done: number, total: number, moved?: number): void => void seen.push([done, total, moved ?? -1])
+    const r = await moveVaultItems({ ...d, paths: ['mg/src/Album'], target: 'mg/dst', ctx, choice: 'merge', onChange, onProgress })
+    // Review N4: one picked folder still tells each file that went, then the picked item.
+    expect(seen).toEqual([[0, 1, 1], [0, 1, 2], [0, 1, 3], [0, 1, 4], [0, 1, 5], [1, 1, 5]])
+    expect(r).toEqual({ moved: 1, total: 1, done: { choice: 'merge', items: 5, renamed: 3, merged: 3, kept: [] } })
+    expect(await names(rc, d, 'mg/src')).toEqual([])
+    expect(await names(rc, d, 'mg/dst')).toEqual(['Album'])
+    expect(await names(rc, d, 'mg/dst/Album')).toEqual(['a (1).jpg', 'a.jpg', 'keep.txt', 'only (1).txt', 'only.txt', 'sub'])
+    expect(await names(rc, d, 'mg/dst/Album/only.txt')).toEqual(['z.txt'])
+    expect(await names(rc, d, 'mg/dst/Album/sub')).toEqual(['deep', 's1.jpg', 'same (1).jpg', 'same.jpg'])
+    expect(await names(rc, d, 'mg/dst/Album/sub/deep')).toEqual(['d.txt', 'e.txt'])
+    expect(fileIds()).toEqual(before)
+    expect(await deletes(d.group!)).toBe(0)
+    expect(list).toEqual([
+      { kind: 'move', from: 'mg/src/Album/a.jpg', to: 'mg/dst/Album/a (1).jpg', isDir: false },
+      { kind: 'move', from: 'mg/src/Album/only.txt', to: 'mg/dst/Album/only (1).txt', isDir: false },
+      { kind: 'move', from: 'mg/src/Album/sub/deep/d.txt', to: 'mg/dst/Album/sub/deep/d.txt', isDir: false },
+      { kind: 'remove', path: 'mg/src/Album/sub/deep', isDir: true },
+      { kind: 'move', from: 'mg/src/Album/sub/s1.jpg', to: 'mg/dst/Album/sub/s1.jpg', isDir: false },
+      { kind: 'move', from: 'mg/src/Album/sub/same.jpg', to: 'mg/dst/Album/sub/same (1).jpg', isDir: false },
+      { kind: 'remove', path: 'mg/src/Album/sub', isDir: true },
+      { kind: 'remove', path: 'mg/src/Album', isDir: true }
+    ])
+    expect(calls.filter((c) => c.path === 'operations/rmdir').map((c) => c.params.remote)).toEqual(['mg/src/Album/sub/deep', 'mg/src/Album/sub', 'mg/src/Album'])
+    expect(count(calls, 'operations/purge') + count(calls, 'operations/delete') + count(calls, 'operations/deletefile')).toBe(0)
+    expect(new Set(forgets(calls))).toEqual(new Set(['mg/src', 'mg/dst', 'mg/src/Album', 'mg/dst/Album', 'mg/src/Album/sub', 'mg/dst/Album/sub', 'mg/src/Album/sub/deep', 'mg/dst/Album/sub/deep']))
+    // Review S3: after each of the three rmdirs, and once more at the end.
+    expect(count(calls, 'fscache/clear')).toBe(4)
+  })
+
+  it('merge: a picked folder meets one an earlier picked item put there (Photos, then photos)', async () => {
+    await v.inVault('e1/src/Photos/a.jpg', 'a')
+    await v.inVault('e1/src/photos/a.jpg', 'a2')
+    await v.inVault('e1/src/photos/b.jpg', 'b')
+    await v.inVault('e1/dst/k.txt', 'k')
+    const before = fileIds()
+    const { rc } = recorder()
+    const d = deps(rc)
+    const r = await moveVaultItems({ ...d, paths: ['e1/src/Photos', 'e1/src/photos'], target: 'e1/dst', ctx, choice: 'merge' })
+    expect(r).toEqual({ moved: 2, total: 2, done: { choice: 'merge', items: 3, renamed: 1, merged: 1, kept: [] } })
+    expect(await names(rc, d, 'e1/src')).toEqual([])
+    expect(await names(rc, d, 'e1/dst/Photos')).toEqual(['a (1).jpg', 'a.jpg', 'b.jpg'])
+    expect(fileIds()).toEqual(before)
+  })
+
+  it('the double folder: Photos/Photos merged up into Photos (its own parent); without a choice it is refused as before', async () => {
+    await v.inVault('df/Photos/Photos/a.jpg', 'a')
+    await v.inVault('df/Photos/Photos/b.jpg', 'b')
+    const before = fileIds()
+    const { rc, calls } = recorder()
+    const d = deps(rc)
+    await expect(moveVaultItems({ ...d, paths: ['df/Photos/Photos'], target: 'df', ctx })).rejects.toThrow(MOVE_TEXT.sameName('Photos'))
+    expect(writes(calls)).toEqual([])
+    const { list, onChange } = changesOf()
+    const r = await moveVaultItems({ ...d, paths: ['df/Photos/Photos'], target: 'df', ctx, choice: 'merge', onChange })
+    expect(r).toEqual({ moved: 1, total: 1, done: { choice: 'merge', items: 2, renamed: 0, merged: 1, kept: [] } })
+    expect(await names(rc, d, 'df')).toEqual(['Photos'])
+    expect(await names(rc, d, 'df/Photos')).toEqual(['a.jpg', 'b.jpg'])
+    expect(fileIds()).toEqual(before)
+    expect(list).toEqual([
+      { kind: 'move', from: 'df/Photos/Photos/a.jpg', to: 'df/Photos/a.jpg', isDir: false },
+      { kind: 'move', from: 'df/Photos/Photos/b.jpg', to: 'df/Photos/b.jpg', isDir: false },
+      { kind: 'remove', path: 'df/Photos/Photos', isDir: true }
+    ])
+  })
+
+  it('a triple folder: P/P merged into P keeps its child P as "P (1)" (never into itself); P/P/P merged into P/P empties it', async () => {
+    await v.inVault('tf/P/P/P/x.txt', 'x')
+    await v.inVault('tf/P/P/y.txt', 'y')
+    await v.inVault('tf2/P/P/P/x.txt', 'x')
+    const before = fileIds()
+    const { rc } = recorder()
+    const d = deps(rc)
+    const { list, onChange } = changesOf()
+    const r = await moveVaultItems({ ...d, paths: ['tf/P/P'], target: 'tf', ctx, choice: 'merge', onChange })
+    expect(r).toEqual({ moved: 1, total: 1, done: { choice: 'merge', items: 2, renamed: 1, merged: 1, kept: [] } })
+    expect(await names(rc, d, 'tf')).toEqual(['P'])
+    expect(await names(rc, d, 'tf/P')).toEqual(['P (1)', 'y.txt'])
+    expect(await names(rc, d, 'tf/P/P (1)')).toEqual(['x.txt'])
+    expect(list).toEqual([
+      { kind: 'move', from: 'tf/P/P/P', to: 'tf/P/P (1)', isDir: true },
+      { kind: 'move', from: 'tf/P/P/y.txt', to: 'tf/P/y.txt', isDir: false },
+      { kind: 'remove', path: 'tf/P/P', isDir: true }
+    ])
+    const r2 = await moveVaultItems({ ...d, paths: ['tf2/P/P/P'], target: 'tf2/P', ctx, choice: 'merge' })
+    expect(r2).toEqual({ moved: 1, total: 1, done: { choice: 'merge', items: 1, renamed: 0, merged: 1, kept: [] } })
+    expect(await names(rc, d, 'tf2/P')).toEqual(['P'])
+    expect(await names(rc, d, 'tf2/P/P')).toEqual(['x.txt'])
+    expect(fileIds()).toEqual(before)
+  })
+
+  it('a failure half way stops: what went stays, the rest stays in the folder, which is kept (no rmdir); the result says where', async () => {
+    await v.inVault('h1/src/Album/a.txt', 'a')
+    await v.inVault('h1/src/Album/b.txt', 'b')
+    await v.inVault('h1/src/Album/c.txt', 'c')
+    await v.inVault('h1/src/z.txt', 'z')
+    await v.inVault('h1/dst/Album/k.txt', 'k')
+    const before = fileIds()
+    let movefiles = 0
+    const { rc, calls } = recorder((p) => (p === 'operations/movefile' && ++movefiles === 2 ? Promise.reject(new Error('boom from rclone')) : undefined))
+    const d = deps(rc)
+    const { list, onChange } = changesOf()
+    const r = await moveVaultItems({ ...d, paths: ['h1/src/Album', 'h1/src/z.txt'], target: 'h1/dst', ctx, choice: 'merge', onChange })
+    expect(r).toEqual({ moved: 0, total: 2, failed: { name: 'Album/b.txt', error: 'boom from rclone' }, done: { choice: 'merge', items: 1, renamed: 0, merged: 0, kept: [] } })
+    expect(await names(rc, d, 'h1/dst/Album')).toEqual(['a.txt', 'k.txt'])
+    expect(await names(rc, d, 'h1/src')).toEqual(['Album', 'z.txt'])
+    expect(await names(rc, d, 'h1/src/Album')).toEqual(['b.txt', 'c.txt'])
+    expect(fileIds()).toEqual(before)
+    expect(count(calls, 'operations/rmdir')).toBe(0)
+    expect(list).toEqual([{ kind: 'move', from: 'h1/src/Album/a.txt', to: 'h1/dst/Album/a.txt', isDir: false }])
+    expect(new Set(forgets(calls))).toEqual(new Set(['h1/src', 'h1/dst', 'h1/src/Album', 'h1/dst/Album']))
+  })
+
+  it('a pending delete inside the target refuses a merge into it before anything moves', async () => {
+    await v.inVault('p1/src/Album/a.txt', 'a')
+    await v.inVault('p1/src/Album/sub/s.txt', 's')
+    await v.inVault('p1/dst/Album/sub/t.txt', 't')
+    const before = fileIds()
+    const { rc, calls } = recorder()
+    const d = deps(rc)
+    const pending: ChangeContext = { ...ctx, pendingDeletes: [{ path: 'p1/dst/Album/sub' }] }
+    await expect(moveVaultItems({ ...d, paths: ['p1/src/Album'], target: 'p1/dst', ctx: pending, choice: 'merge' })).rejects.toThrow(
+      '옮기지 않았습니다. 옮길 수 없는 항목: Album/sub — 옮길 곳이 삭제 예정이거나 지우는 중인 항목과 겹칩니다. 끝난 뒤에 옮겨 주세요.'
+    )
+    expect(writes(calls)).toEqual([])
+    expect(await names(rc, d, 'p1/src/Album')).toEqual(['a.txt', 'sub'])
+    expect(fileIds()).toEqual(before)
+  })
+
+  it('a refusal that comes up during the move (an upload into the folder) stops it there; the folder is kept', async () => {
+    await v.inVault('p2/src/Album/a.txt', 'a')
+    await v.inVault('p2/src/Album/b.txt', 'b')
+    await v.inVault('p2/dst/Album/k.txt', 'k')
+    let movefiles = 0
+    const { rc, calls } = recorder((p) => {
+      if (p === 'operations/movefile') movefiles++
+      return undefined
+    })
+    const d = deps(rc)
+    const upload = { id: 'u', direction: 'up', sources: ['C:\\pc\\b.txt'], target: 'p2/src/Album', name: 'n', status: 'running', plannedFiles: 0, plannedBytes: 0, doneFiles: 0, doneBytes: 0, skipped: 0, failed: 0, failedNames: [], speed: 0, eta: null, createdAt: 0 } as TransferBatch
+    const liveCtx = (): ChangeContext => (movefiles >= 1 ? { ...ctx, batches: [upload] } : ctx)
+    const r = await moveVaultItems({ ...d, paths: ['p2/src/Album'], target: 'p2/dst', ctx, liveCtx, choice: 'merge' })
+    expect(r.moved).toBe(0)
+    expect(r.failed).toEqual({ name: 'Album/b.txt', error: '전송 중인 항목과 겹칩니다. 전송이 끝난 뒤에 옮겨 주세요.' })
+    expect(await names(rc, d, 'p2/src/Album')).toEqual(['b.txt'])
+    expect(await names(rc, d, 'p2/dst/Album')).toEqual(['a.txt', 'k.txt'])
+    expect(count(calls, 'operations/rmdir')).toBe(0)
+  })
+
+  it('a merged folder holding something its listing does not show (a file not of the vault) is kept: rmdir refuses, nothing is lost', async () => {
+    await v.inVault('kp/src/Album/a.txt', 'a')
+    await v.inVault('kp/dst/Album/k.txt', 'k')
+    // The folder's name on the disk, as crypt writes it (the answer is one string per argument).
+    const enc = await v.daemon.rc<{ result: string | string[] }>('backend/command', { command: 'encode', fs: 'gcrypt:', arg: ['kp/src/Album'] })
+    const stray = path.join(v.tmp, 'drive', 'vault', ...[enc.result].flat()[0].split('/'), 'stray.bin')
+    fs.writeFileSync(stray, 'not encrypted')
+    const { rc, calls } = recorder()
+    const d = deps(rc)
+    const { list, onChange } = changesOf()
+    const r = await moveVaultItems({ ...d, paths: ['kp/src/Album'], target: 'kp/dst', ctx, choice: 'merge', onChange })
+    expect(r).toEqual({ moved: 1, total: 1, done: { choice: 'merge', items: 1, renamed: 0, merged: 1, kept: ['kp/src/Album'] } })
+    expect(count(calls, 'operations/rmdir')).toBe(1)
+    expect(fs.readFileSync(stray, 'utf8')).toBe('not encrypted')
+    expect(await names(rc, d, 'kp/src')).toEqual(['Album'])
+    expect(await names(rc, d, 'kp/dst/Album')).toEqual(['a.txt', 'k.txt'])
+    expect(list).toEqual([{ kind: 'move', from: 'kp/src/Album/a.txt', to: 'kp/dst/Album/a.txt', isDir: false }])
+  })
+
+  it('review S1: a name that appears in the destination during a merge is looked up right before the move and never replaced', async () => {
+    await v.inVault('r1m/src/Album/a.txt', 'a')
+    await v.inVault('r1m/src/Album/b.txt', 'b from src')
+    await v.inVault('r1m/dst/Album/k.txt', 'k')
+    const before = fileIds()
+    let intruded = false
+    const { rc, calls } = recorder((p, params) => {
+      // Just before the merge looks at r1m/dst/Album/b.txt, something else puts a b.txt there.
+      if (p === 'operations/stat' && params.remote === 'r1m/dst/Album/b.txt' && !intruded) {
+        intruded = true
+        return v.inVault('r1m/dst/Album/b.txt', 'put there meanwhile').then(() => v.daemon.rc(p, params))
+      }
+      return undefined
+    })
+    const d = deps(rc)
+    const r = await moveVaultItems({ ...d, paths: ['r1m/src/Album'], target: 'r1m/dst', ctx, choice: 'merge' })
+    expect(intruded).toBe(true)
+    expect(r).toEqual({ moved: 1, total: 1, done: { choice: 'merge', items: 2, renamed: 1, merged: 1, kept: [] } })
+    expect(await names(rc, d, 'r1m/dst/Album')).toEqual(['a.txt', 'b (1).txt', 'b.txt', 'k.txt'])
+    const after = fileIds()
+    expect(after.length).toBe(before.length + 1)
+    for (const id of before) expect(after).toContain(id)
+    expect(await deletes(d.group!)).toBe(0)
+    expect(calls.filter((c) => c.path === 'operations/movefile').map((c) => c.params.dstRemote)).toEqual(['r1m/dst/Album/a.txt', 'r1m/dst/Album/b (1).txt'])
+  })
+
+  it('review S2: two picked folders merging into one folder share its taken names, so a lagging listing frees nothing', async () => {
+    await v.inVault('e2/src/Photos/a.jpg', 'a1')
+    await v.inVault('e2/src/photos/a.jpg', 'a2')
+    await v.inVault('e2/dst/Photos/k.txt', 'k')
+    const before = fileIds()
+    let movedIn = false
+    const { rc, calls } = recorder((p, params) => {
+      if (p === 'operations/movefile' && String(params.dstRemote).startsWith('e2/dst/Photos/')) movedIn = true
+      // Once something went in, Drive's listing of the folder lags: it still shows only what was there.
+      if (p === 'operations/list' && params.remote === 'e2/dst/Photos' && movedIn) {
+        return Promise.resolve({ list: [{ Name: 'k.txt', Path: 'e2/dst/Photos/k.txt', IsDir: false, Size: 1, ModTime: '' }] })
+      }
+      return undefined
+    })
+    const d = deps(rc)
+    const r = await moveVaultItems({ ...d, paths: ['e2/src/Photos', 'e2/src/photos'], target: 'e2/dst', ctx, choice: 'merge' })
+    expect(r).toEqual({ moved: 2, total: 2, done: { choice: 'merge', items: 2, renamed: 1, merged: 2, kept: [] } })
+    expect(movedIn).toBe(true)
+    // The second a.jpg is numbered from the folder's one set of names: a.jpg was never asked for again.
+    expect(calls.filter((c) => c.path === 'operations/stat').map((c) => c.params.remote)).toEqual(['e2/dst/Photos/a.jpg', 'e2/dst/Photos/a (1).jpg'])
+    expect(fileIds()).toEqual(before)
+    expect(await deletes(d.group!)).toBe(0)
+    movedIn = false
+    expect(await names(rc, d, 'e2/dst/Photos')).toEqual(['a (1).jpg', 'a.jpg', 'k.txt'])
+    expect(await names(rc, d, 'e2/src')).toEqual([])
+  })
+
+  it('review N1: the double folder is removed even when its first listing after the merge still shows what left it', async () => {
+    await v.inVault('dd/Photos/Photos/a.jpg', 'a')
+    let moves = 0
+    let stale = 0
+    const { rc, calls } = recorder((p, params) => {
+      if (p === 'operations/movefile') moves++
+      // The first look at the emptied folder still shows a.jpg (Drive catching up).
+      if (p === 'operations/list' && params.remote === 'dd/Photos/Photos' && moves > 0 && stale === 0) {
+        stale++
+        return Promise.resolve({ list: [{ Name: 'a.jpg', Path: 'dd/Photos/Photos/a.jpg', IsDir: false, Size: 1, ModTime: '' }] })
+      }
+      return undefined
+    })
+    const d = deps(rc)
+    const { list, onChange } = changesOf()
+    const r = await moveVaultItems({ ...d, paths: ['dd/Photos/Photos'], target: 'dd', ctx, choice: 'merge', onChange, relistMs: 5 })
+    expect(stale).toBe(1)
+    expect(r).toEqual({ moved: 1, total: 1, done: { choice: 'merge', items: 1, renamed: 0, merged: 1, kept: [] } })
+    expect(count(calls, 'operations/rmdir')).toBe(1)
+    expect(list.at(-1)).toEqual({ kind: 'remove', path: 'dd/Photos/Photos', isDir: true })
+    expect(await names(rc, d, 'dd/Photos')).toEqual(['a.jpg'])
+    expect(choiceLine(r, 'dd')).toBe('‘dd’ 폴더에 합침: 1개 옮김')
+  })
+
+  it('review N1: a folder that still shows something that did not leave it is kept without waiting', async () => {
+    await v.inVault('dk/src/Album/a.txt', 'a')
+    await v.inVault('dk/dst/Album/k.txt', 'k')
+    let moves = 0
+    const { rc, calls } = recorder((p, params) => {
+      if (p === 'operations/movefile') moves++
+      if (p === 'operations/list' && params.remote === 'dk/src/Album' && moves > 0) {
+        return Promise.resolve({ list: [{ Name: 'new.txt', Path: 'dk/src/Album/new.txt', IsDir: false, Size: 1, ModTime: '' }] })
+      }
+      return undefined
+    })
+    const r = await moveVaultItems({ ...deps(rc), paths: ['dk/src/Album'], target: 'dk/dst', ctx, choice: 'merge', relistMs: 60_000 })
+    expect(r.done?.kept).toEqual(['dk/src/Album'])
+    expect(count(calls, 'operations/rmdir')).toBe(0)
+  })
+
+  it('a numbered name that a rename could not use is refused before anything moves', async () => {
+    const long = `${'가'.repeat(196)}.txt`
+    const { rc, calls } = recorder((p, params) => {
+      if (p !== 'operations/list') return undefined
+      const entry = { Name: long, Path: `${params.remote}/${long}`, IsDir: false, Size: 1, ModTime: '' }
+      return params.remote === 'L/src' || params.remote === 'L/dst' ? Promise.resolve({ list: [entry] }) : undefined
+    })
+    const d = deps(rc)
+    await expect(moveVaultItems({ ...d, paths: [`L/src/${long}`], target: 'L/dst', ctx, choice: 'keepBoth' })).rejects.toThrow(MOVE_TEXT.noNumber(NAME_LONG))
+    expect(writes(calls)).toEqual([])
   })
 })
 

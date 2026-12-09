@@ -1,0 +1,72 @@
+// The thumbnail progress of the vault screen (v13.1 A3): what was asked for and what has been answered, and the small
+// log of finished ones. Pure; counted in the renderer from the requests it sent and the results that arrived. Kept in
+// the window only (never written to app.log).
+import type { ThumbOutcome } from '../../../shared/types'
+
+export const THUMB_LOG_MAX = 30
+
+export type ThumbLogLine = { id: number; name: string; outcome: ThumbOutcome; ms?: number }
+
+export type ThumbProgress = {
+  /** Keys asked for in the latest request and not answered yet. */
+  pending: ReadonlySet<string>
+  /** Answered since the round began (a round ends when nothing is pending). */
+  done: number
+  log: readonly ThumbLogLine[]
+  nextId: number
+}
+
+export const NO_PROGRESS: ThumbProgress = { pending: new Set(), done: 0, log: [], nextId: 1 }
+
+/**
+ * A request naming `keys` (every row in view still without an answer) replaces what was waiting: what the main process
+ * dropped is no longer counted. An empty request ends the round.
+ */
+export function progressAsk(p: ThumbProgress, keys: readonly string[]): ThumbProgress {
+  if (keys.length === 0 && p.pending.size === 0 && p.done === 0) return p
+  return { ...p, pending: new Set(keys), done: keys.length === 0 ? 0 : p.done }
+}
+
+/** Forgets the round (another folder, another tile size, switched off); the log stays. */
+export const progressReset = (p: ThumbProgress): ThumbProgress => (p.pending.size === 0 && p.done === 0 ? p : { ...p, pending: new Set(), done: 0 })
+
+export type ThumbAnswer = { key: string; name: string; outcome: ThumbOutcome | undefined; ms?: number }
+
+/** Results that arrived (events and the immediate answers alike). One without an outcome counts but has no log line. */
+export function progressAnswer(p: ThumbProgress, answers: readonly ThumbAnswer[]): ThumbProgress {
+  if (answers.length === 0) return p
+  const pending = new Set(p.pending)
+  let done = p.done
+  let nextId = p.nextId
+  let log = p.log
+  for (const a of answers) {
+    if (pending.delete(a.key)) done++
+    if (a.outcome === undefined) continue
+    log = [...log, { id: nextId++, name: a.name, outcome: a.outcome, ...(a.ms === undefined ? {} : { ms: a.ms }) }]
+  }
+  if (log.length > THUMB_LOG_MAX) log = log.slice(log.length - THUMB_LOG_MAX)
+  return { pending, done: pending.size === 0 ? 0 : done, log, nextId }
+}
+
+export const progressTotal = (p: ThumbProgress): number => p.done + p.pending.size
+export const progressVisible = (p: ThumbProgress): boolean => p.pending.size > 0
+/** 0…1 */
+export const progressRatio = (p: ThumbProgress): number => (progressTotal(p) === 0 ? 0 : p.done / progressTotal(p))
+export const progressText = (p: ThumbProgress): string => `썸네일 ${p.done} / ${progressTotal(p)}`
+
+export const OUTCOME_TEXT: Record<ThumbOutcome, string> = {
+  made: '만듦',
+  stored: '저장된 것',
+  none: '없음',
+  timeout: '시간 초과',
+  failed: '만들지 못함'
+}
+
+/** One line of the log: the name, what came of it and, when it was made or given up on, how long it took. */
+export function logLineText(l: ThumbLogLine): string {
+  const time = l.ms === undefined ? '' : ` · ${l.ms < 100 ? '0.1초 미만' : `${(l.ms / 1000).toFixed(1)}초`}`
+  return `${l.name} — ${OUTCOME_TEXT[l.outcome]}${time}`
+}
+
+/** The last piece of a vault path. */
+export const thumbName = (path: string): string => path.slice(path.lastIndexOf('/') + 1)

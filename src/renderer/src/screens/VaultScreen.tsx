@@ -2,10 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, 
 import type {
   DirEntry,
   MenuChoice,
-  MoveResult,
+  MoveChoice,
+  MoveClash,
+  MoveReport,
   PendingDelete,
   SearchHit,
   SetupStatus,
+  ThumbItem,
   TransferState,
   TrashStatus,
   VaultItem,
@@ -29,15 +32,18 @@ import {
   cx
 } from '../ui'
 import { Icon } from '../icons'
-import { DeleteDialog, ManyDeleteDialog, NewFolderBox, MoveDialog, RenameDialog } from './BrowserDialogs'
+import { ClashDialog, DeleteDialog, ManyDeleteDialog, NewFolderBox, MoveDialog, RenameDialog } from './BrowserDialogs'
 import {
   HOVER_MS,
+  folderPreviewMark,
+  folderWheel,
   itemsLabel,
   listFocusAction,
   listScrollTarget,
   partialMoveLine,
   previewEntries,
   previewPlace,
+  previewShown,
   rowHeightFor,
   scrollToShow,
   selectionSummary,
@@ -45,6 +51,7 @@ import {
   thumbKey
 } from './browserView'
 import { useThumbnails } from './useThumbnails'
+import { ThumbProgressLine } from './ThumbProgressLine'
 import { receivedFolder, useDownloadMarks, useFavoriteInfo, useFavorites, useFolderPreviews } from './useVaultExtras'
 import { useDriveLetter } from '../useDriveLetter'
 import { EntryIcon, ThumbArt } from './EntryArt'
@@ -76,7 +83,7 @@ import type { VaultView } from '../nav'
 import { setUiPrefs, useUiPrefs } from '../uiPrefs'
 import { BrowserGrid, GridTile } from './BrowserGrid'
 import { GRID_PAD_Y, tileBox } from './gridLayout'
-import { ICON_SIZE_PX, LIST_FONT_PX, PREVIEW_PX, type ViewMode } from '../../../shared/uiPrefs'
+import { ICON_SIZE_PX, LIST_FONT_PX, previewBucket, previewCssOf, type ViewMode } from '../../../shared/uiPrefs'
 import {
   BarSep,
   CommandButton,
@@ -198,6 +205,7 @@ import {
   undoLine,
   undoPlan
 } from './dragView'
+import { choiceLine, choiceProgressLine } from './moveChoiceView'
 import { DragGhost, type DragGhostHandle, type GhostShown } from './DragGhost'
 import { DIR_LABEL, SORT_BUTTON, SORT_LABEL, nextSort, searchSortStep, shownOrder, sortEntries, sortFromMenu, sortMenu, typeLabel, type Sort } from './sortView'
 import { useSearchStatus } from '../searchStatus'
@@ -408,15 +416,17 @@ const ownDrag = (e: DragEvent): boolean => isAppDrag(Array.from(e.dataTransfer.t
 /**
  * What a drop of dragged rows is doing, and what it left on the status line: the move running (`done` of `total`
  * items), the line that says what went where with [되돌리기] (`moved`: by the paths they had, `target`: where they
- * went), the undo running, and the line that says it went back.
+ * went), the undo running, and the line that says it went back. `noted`: what a move with a choice (keep both /
+ * merge, v13.1) did, from a drop or the move dialog; it has no [되돌리기].
  */
 type DragMove =
-  | { phase: 'busy'; done: number; total: number }
+  | { phase: 'busy'; done: number; total: number; moved?: number }
   | { phase: 'done'; text: string; moved: VaultItem[]; target: string }
   | { phase: 'undoing' }
   | { phase: 'undone'; text: string }
+  | { phase: 'noted'; text: string }
 
-const settled = (d: DragMove | null): boolean => d !== null && (d.phase === 'done' || d.phase === 'undone')
+const settled = (d: DragMove | null): boolean => d !== null && (d.phase === 'done' || d.phase === 'undone' || d.phase === 'noted')
 
 /** Why the folder on display may have to be read again, gathered until the next read. */
 type Reasons = { changed: string[]; becameActive: boolean; focusRegained: boolean }
@@ -556,6 +566,8 @@ function Browser({
   const ghostRef = useRef<DragGhostHandle>(null)
   const [dropAt, setDropAt] = useState<string | null>(null)
   const [dragMove, setDragMove] = useState<DragMove | null>(null)
+  // v13.1: a drop whose items meet names the target has, while the question about them is open.
+  const [dropClash, setDropClash] = useState<{ items: DirEntry[]; target: string; clashes: MoveClash[] } | null>(null)
   const moveRunning = useRef(false)
   const menuOpen = useRef(false)
   const section = useRef<HTMLElement>(null)
@@ -887,18 +899,28 @@ function Browser({
   const rowHeight = rowHeightFor(LIST_FONT_PX[ui.listFont] as 13 | 14 | 16)
   // A failed save of the view shows its error instead of being lost.
   const saveView = useAction(async (view: ViewMode) => setUiPrefs({ view }))
-  const previewCss = PREVIEW_PX[ui.preview]
+  const previewCss = previewCssOf(ui)
   const tile = iconView ? ICON_SIZE_PX[ui.iconSize] : undefined
   // The tag of the requests is the folder on display, and in a search the folder it started from: one tag for the whole
   // search, though its results lie in many folders (the main process drops what waits when the tag changes, and
   // makes a thumbnail for any vault path whatever the tag).
-  const { small, large } = useThumbnails({
+  const { small, large, progress } = useThumbnails({
     folder: path,
     visible: visibleRows,
     enabled: !hidden && active && thumbsOn && xdrive?.mounted === true,
     ...(tile === undefined ? {} : { tile })
   })
-  const [preview, setPreview] = useState<{ url: string; left: number; top: number } | null>(null)
+  // `size`: the css size the picture is shown at (the chosen one, scaled down to fit the window). `folder`: set for a
+  // folder's preview, which has up to four pictures to step through with the wheel.
+  const [preview, setPreview] = useState<{
+    url: string
+    left: number
+    top: number
+    size: number
+    folder?: { index: number; count: number }
+  } | null>(null)
+  // The pictures of the folder whose preview shows, the one shown, and the step being loaded (only the latest counts).
+  const folderPic = useRef<{ items: readonly ThumbItem[]; index: number; seq: number; at: number } | null>(null)
   // `entry` is the item under the mouse even before it has a thumbnail; `armed` is true once its hover time was started.
   // `visit` counts the times the mouse came onto or left an item: a large thumbnail asked for in one visit is never
   // shown in a later one (leaving a row and coming back to it starts its hover time again).
@@ -927,6 +949,7 @@ function Browser({
     h.entry = null
     h.armed = false
     h.visit++
+    folderPic.current = null
     setPreview((p) => (p === null ? p : null))
   }, [])
   const onRange = useCallback(
@@ -949,13 +972,78 @@ function Browser({
     const visit = h.visit
     h.timer = setTimeout(() => {
       h.timer = null
-      void large(entry, previewCss).then((url) => {
+      void large(entry, previewBucket(previewCss)).then((url) => {
         if (url === null || !alive.current || hover.current.visit !== visit || hover.current.path !== entry.path) return
-        const at = previewPlace({ x: hover.current.x, y: hover.current.y }, { width: window.innerWidth, height: window.innerHeight }, previewCss + 8)
-        setPreview({ url, ...at })
+        const view = { width: window.innerWidth, height: window.innerHeight }
+        const size = previewShown(previewCss, view)
+        const at = previewPlace({ x: hover.current.x, y: hover.current.y }, view, size + 8)
+        setPreview({ url, ...at, size })
       })
     }, HOVER_MS)
   }
+  // The first picture of `items` from `from` on (in the direction `dir`) that has a thumbnail.
+  const loadPic = async (items: readonly ThumbItem[], from: number, dir: 1 | -1): Promise<{ index: number; url: string } | null> => {
+    for (let i = from; i >= 0 && i < items.length; i += dir) {
+      const url = await large(items[i], previewBucket(previewCss))
+      if (url !== null) return { index: i, url }
+    }
+    return null
+  }
+  // A folder's tile (large-icon view): after the same hover time, its first picture; the wheel steps through the others.
+  const startFolderHover = (entry: DirEntry, x: number, y: number): void => {
+    hidePreview()
+    const h = hover.current
+    h.path = entry.path
+    h.entry = entry
+    h.x = x
+    h.y = y
+    const items = previews.get(entry.path)
+    if (previewCss === 0 || !iconView || !ui.folderPreviews || items === undefined || items.length === 0) return
+    h.armed = true
+    const visit = h.visit
+    h.timer = setTimeout(() => {
+      h.timer = null
+      void loadPic(items, 0, 1).then((first) => {
+        if (first === null || !alive.current || hover.current.visit !== visit || hover.current.path !== entry.path) return
+        const view = { width: window.innerWidth, height: window.innerHeight }
+        const size = previewShown(previewCss, view)
+        const at = previewPlace({ x: hover.current.x, y: hover.current.y }, view, size + 8)
+        folderPic.current = { items, index: first.index, seq: 0, at: 0 }
+        setPreview({ url: first.url, ...at, size, folder: { index: first.index, count: items.length } })
+      })
+    }, HOVER_MS)
+  }
+  const folderPreviewOn = preview?.folder !== undefined
+  // While a folder's preview shows, the wheel over the window steps through its pictures instead of scrolling the list.
+  // A native listener: React's wheel handlers are passive and could not stop the scrolling.
+  useEffect(() => {
+    if (!folderPreviewOn) return
+    const onWheel = (e: WheelEvent): void => {
+      const pic = folderPic.current
+      const t = e.target
+      if (pic === null || !(t instanceof Node) || section.current?.contains(t) !== true) return
+      const step = folderWheel(pic.index, pic.items.length, e.deltaY)
+      if (step === 'pass') return
+      e.preventDefault()
+      if (step === 'close') return hidePreview()
+      if (step === 'stay') return
+      // A fast wheel or a trackpad sends many events for one turn: one step each 120 ms.
+      const now = Date.now()
+      if (now - pic.at < 120) return
+      pic.at = now
+      const dir = step === 'next' ? 1 : -1
+      const seq = ++pic.seq
+      void loadPic(pic.items, pic.index + dir, dir).then((r) => {
+        if (!alive.current || folderPic.current !== pic || pic.seq !== seq) return
+        if (r === null) return dir > 0 ? hidePreview() : undefined
+        pic.index = r.index
+        setPreview((p) => (p === null || p.folder === undefined ? p : { ...p, url: r.url, folder: { ...p.folder, index: r.index } }))
+      })
+    }
+    window.addEventListener('wheel', onWheel, { passive: false, capture: true })
+    return () => window.removeEventListener('wheel', onWheel, { capture: true })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [folderPreviewOn, previewCss, large])
   // A thumbnail that arrives for the item the mouse already rests on starts its hover time then.
   useEffect(() => {
     const h = hover.current
@@ -1618,7 +1706,7 @@ function Browser({
   // --- Dragging rows of the list onto a folder moves them (v12.3). The drop goes through 'vault:move', the call of
   // [옮기기], with nothing asked first; what the checks here refuse only never lights up.
   const moveBusy = dragMove !== null && !settled(dragMove)
-  const canDrag = dragAllowed({ moving: moveBusy, dialogOpen: moving !== null || renaming !== null || confirming !== null || manyDelete !== null })
+  const canDrag = dragAllowed({ moving: moveBusy, dialogOpen: moving !== null || renaming !== null || confirming !== null || manyDelete !== null || dropClash !== null })
   /** The line a finished drop left on the status line goes when the user starts something else. */
   const dismissMoved = (): void => setDragMove((d) => (settled(d) ? null : d))
   /** The drag is over (dropped, cancelled with Esc, or its row left the list): nothing is dragged, nothing lit. */
@@ -1631,7 +1719,7 @@ function Browser({
   }, [])
   useEffect(() => endDrag, [endDrag])
   // How many of a dropped set have gone (two or more items; the same event the move dialog counts by).
-  useEffect(() => subscribe('vault:moveProgress', (m) => setDragMove((d) => (d?.phase === 'busy' ? { ...d, done: m.done } : d))), [])
+  useEffect(() => subscribe('vault:moveProgress', (m) => setDragMove((d) => (d?.phase === 'busy' ? { ...d, done: m.done, moved: m.moved } : d))), [])
   // The line with [되돌리기], and the line after an undo, stay ten seconds.
   useEffect(() => {
     if (!settled(dragMove)) return
@@ -1690,15 +1778,28 @@ function Browser({
     window.addEventListener('mousemove', tidy)
   }
 
-  const dropMove = async (items: readonly DirEntry[], target: string): Promise<void> => {
+  /** `choice` (v13.1): the answer to the question about names the target has; without it the question is asked first. */
+  const dropMove = async (items: readonly DirEntry[], target: string, choice?: MoveChoice): Promise<void> => {
     if (moveRunning.current) return
     moveRunning.current = true
     setOpenError(null)
     setMoveNote(null)
     setDragMove({ phase: 'busy', done: 0, total: items.length })
-    let r: MoveResult
+    let r: MoveReport
     try {
-      r = await call('vault:move', { items: items.map((i) => ({ path: i.path, isDir: i.isDir })), target })
+      const picked = items.map((i) => ({ path: i.path, isDir: i.isDir }))
+      if (choice === undefined) {
+        // Asked first; the move itself checks every rule again (a clash without a choice is refused there).
+        const clashes = await call('vault:moveClashes', { items: picked, target })
+        if (clashes.length > 0) {
+          if (alive.current) {
+            setDragMove(null)
+            setDropClash({ items: [...items], target, clashes })
+          }
+          return
+        }
+      }
+      r = await call('vault:move', { items: picked, target, choice })
     } catch (e) {
       // Refused (a rule of [옮기기]) or failed before anything moved: the reason, as the move dialog would show it.
       if (alive.current) {
@@ -1711,10 +1812,17 @@ function Browser({
     }
     if (!alive.current) return
     setAgain((n) => n + 1)
-    // [되돌리기] is for what did move; what did not is told as after a move from the dialog.
-    const moved = movedItems(items, r).map((i) => ({ path: i.path, isDir: i.isDir }))
-    if (r.failed) setMoveNote(partialMoveLine({ moved: r.moved, total: r.total, failed: r.failed }))
-    setDragMove(moved.length > 0 ? { phase: 'done', text: movedLine(moved.length, target), moved, target } : null)
+    const said = choiceLine(r, target)
+    if (said !== null) {
+      // A move that used a choice has no [되돌리기]: the line says what was done (and where it stopped).
+      if (r.failed) setMoveNote(said)
+      setDragMove(r.failed ? null : { phase: 'noted', text: said })
+    } else {
+      // [되돌리기] is for what did move; what did not is told as after a move from the dialog.
+      const moved = movedItems(items, r).map((i) => ({ path: i.path, isDir: i.isDir }))
+      if (r.failed) setMoveNote(partialMoveLine({ moved: r.moved, total: r.total, failed: r.failed }))
+      setDragMove(moved.length > 0 ? { phase: 'done', text: movedLine(moved.length, target), moved, target } : null)
+    }
     setSelection(NO_SELECTION)
     void load(shown.current.path, true)
   }
@@ -1834,15 +1942,14 @@ function Browser({
     },
     onDoubleClick: () => (searching ? goToResult(entry as SearchHit) : void openEntry(entry)),
     onContextMenu: (e: MouseEvent) => onRowContext(e, entry),
-    // Folders never have a thumbnail, so they take no part; a file is remembered under the mouse even before its thumbnail.
-    onMouseEnter: entry.isDir ? undefined : (e: MouseEvent) => startHover(entry, e.clientX, e.clientY, thumb !== null),
-    onMouseMove: entry.isDir
-      ? undefined
-      : (e: MouseEvent) => {
-          hover.current.x = e.clientX
-          hover.current.y = e.clientY
-        },
-    onMouseLeave: entry.isDir ? undefined : hidePreview
+    // A file is remembered under the mouse even before its thumbnail; a folder previews its first pictures (icon view only).
+    onMouseEnter: (e: MouseEvent) =>
+      entry.isDir ? startFolderHover(entry, e.clientX, e.clientY) : startHover(entry, e.clientX, e.clientY, thumb !== null),
+    onMouseMove: (e: MouseEvent) => {
+      hover.current.x = e.clientX
+      hover.current.y = e.clientY
+    },
+    onMouseLeave: hidePreview
   })
 
   const renderTile = (entry: DirEntry) => {
@@ -1983,7 +2090,8 @@ function Browser({
   else if (listing.status === 'loaded') statusText = `${formatCount(entries.length)}개 항목`
   // A drop of dragged rows takes the line while it runs and for ten seconds after: what went where, with [되돌리기].
   if (dragMove !== null) {
-    if (dragMove.phase === 'busy') statusText = movingLine(dragMove.done, dragMove.total)
+    // A move with a choice counts every file and folder that went (v13.1); else the picked items.
+    if (dragMove.phase === 'busy') statusText = dragMove.moved !== undefined ? choiceProgressLine(dragMove.moved) : movingLine(dragMove.done, dragMove.total)
     else if (dragMove.phase === 'undoing') statusText = UNDOING
     else statusText = dragMove.text
   }
@@ -2310,6 +2418,7 @@ function Browser({
             }
             hint={fav ? FAV_LOCAL_NOTE : UPLOAD_HINT_SHORT}
             hintTitle={fav ? FAV_LOCAL_NOTE : uploadHintText(folderLabel(path))}
+            extra={<ThumbProgressLine progress={progress} />}
           />
 
           {/* While files are dragged over the window: the whole list area lights up and says where they would go. */}
@@ -2326,7 +2435,10 @@ function Browser({
 
         {preview !== null && (
           <div className="browser-preview" style={{ left: preview.left, top: preview.top }}>
-            <img src={preview.url} alt="" draggable={false} style={{ maxWidth: previewCss, maxHeight: previewCss }} />
+            <img src={preview.url} alt="" draggable={false} style={{ maxWidth: preview.size, maxHeight: preview.size }} />
+            {preview.folder !== undefined && folderPreviewMark(preview.folder.index, preview.folder.count) !== null && (
+              <span className="browser-preview-mark">{folderPreviewMark(preview.folder.index, preview.folder.count)}</span>
+            )}
           </div>
         )}
 
@@ -2354,15 +2466,32 @@ function Browser({
         <MoveDialog
           items={moving}
           onClose={() => setMoving(null)}
-          onMoved={(r) => {
+          onMoved={(r, target) => {
             setMoving(null)
             dismissMoved()
             setAgain((n) => n + 1)
             void load(path, true).then(() => {
               if (!alive.current) return
               setSelection(NO_SELECTION)
-              if (r.failed) setMoveNote(partialMoveLine({ moved: r.moved, total: r.total, failed: r.failed }))
+              // v13.1: after a move with a choice the status line says what was done (a stop: the note under the list).
+              const said = choiceLine(r, target)
+              if (said !== null) {
+                if (r.failed) setMoveNote(said)
+                else setDragMove({ phase: 'noted', text: said })
+              } else if (r.failed) setMoveNote(partialMoveLine({ moved: r.moved, total: r.total, failed: r.failed }))
             })
+          }}
+        />
+      )}
+      {active && dropClash && (
+        <ClashDialog
+          clashes={dropClash.clashes}
+          target={dropClash.target}
+          onClose={() => setDropClash(null)}
+          onChoose={(choice) => {
+            const d = dropClash
+            setDropClash(null)
+            void dropMove(d.items, d.target, choice)
           }}
         />
       )}

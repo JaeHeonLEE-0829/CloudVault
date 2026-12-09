@@ -6,8 +6,11 @@ import { FOLDER_NAME_BAD, FOLDER_NAME_EMPTY, FOLDER_NAME_LONG, NAME_BAD, NAME_EM
 import {
   MOVE_TEXT,
   changeRefusal,
+  keepBothName,
   manyDeleteProblems,
+  moveClashes,
   moveProblems,
+  numberedName,
   moveTargetRefusal,
   notDeletedText,
   notMovedText,
@@ -243,6 +246,63 @@ describe('moveProblems', () => {
       { name: 'gone', reason: '삭제 예정이거나 지우는 중인 항목과 겹칩니다. 끝난 뒤에 옮겨 주세요.' },
       { name: 'other', reason: MOVE_TEXT.itemGone }
     ])
+  })
+
+  it("sameName 'allow' (v13.1): a name the target or an earlier item has is no reason; every other reason still is", () => {
+    const items = [
+      { path: 'x/a.txt', isDir: false },
+      { path: 'x/A.TXT', isDir: false },
+      { path: 'x/Top', isDir: true },
+      { path: 'x/gone', isDir: null }
+    ]
+    expect(moveProblems({ items, target: 'x/Top/in', targetEntries: [{ name: 'a.txt' }], ctx: free, sameName: 'allow' })).toEqual([
+      { name: 'Top', reason: MOVE_TEXT.selfInside },
+      { name: 'gone', reason: MOVE_TEXT.itemGone }
+    ])
+  })
+})
+
+describe('moveClashes (v13.1)', () => {
+  it('names each item that meets a target name or an earlier item (pairing rule), with both kinds; not-found items are left out', () => {
+    const items = [
+      { path: 's/a.txt', isDir: false },
+      { path: 's/Photos', isDir: true },
+      { path: 's/new', isDir: true },
+      { path: 's/NEW', isDir: false },
+      { path: 's/gone', isDir: null },
+      { path: 's/Café', isDir: false }
+    ]
+    const target = [
+      { name: 'A.txt', isDir: false },
+      { name: 'photos', isDir: true },
+      { name: 'gone', isDir: true },
+      { name: 'Café', isDir: true }
+    ]
+    expect(moveClashes(items, target)).toEqual([
+      { name: 'a.txt', isDir: false, takenIsDir: false },
+      { name: 'Photos', isDir: true, takenIsDir: true },
+      { name: 'NEW', isDir: false, takenIsDir: true },
+      { name: 'Café', isDir: false, takenIsDir: true }
+    ])
+    expect(moveClashes([{ path: 'free.txt', isDir: false }], target)).toEqual([])
+  })
+})
+
+describe('numberedName / keepBothName (v13.1)', () => {
+  it("Explorer's naming: a file before its extension, a folder (dots and all) at the end, a leading dot starts no extension", () => {
+    expect(numberedName('a.txt', false, 1)).toBe('a (1).txt')
+    expect(numberedName('archive.tar.gz', false, 2)).toBe('archive.tar (2).gz')
+    expect(numberedName('.env', false, 1)).toBe('.env (1)')
+    expect(numberedName('noext', false, 3)).toBe('noext (3)')
+    expect(numberedName('v1.2', true, 1)).toBe('v1.2 (1)')
+    expect(numberedName('사진', true, 1)).toBe('사진 (1)')
+  })
+
+  it('the first free number, compared by the pairing rule', () => {
+    const taken = (names: string[]) => (n: string) => names.some((t) => t.normalize('NFC').toLowerCase() === n.normalize('NFC').toLowerCase())
+    expect(keepBothName('a.txt', false, taken(['a.txt']))).toBe('a (1).txt')
+    expect(keepBothName('a.txt', false, taken(['a.txt', 'A (1).TXT', 'a (2).txt']))).toBe('a (3).txt')
+    expect(keepBothName('Dir', true, taken(['dir', 'dir (2)']))).toBe('Dir (1)')
   })
 })
 

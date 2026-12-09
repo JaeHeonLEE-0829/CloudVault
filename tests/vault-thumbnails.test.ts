@@ -201,7 +201,7 @@ describe('ThumbnailService', () => {
     svc.large('f', 1, item('f/3.jpg'))
     calls[0].resolve('data:1')
     await flush()
-    expect(made).toEqual([{ path: 'f/1.jpg', size: 10, modTime: 't1', folder: 'f', url: 'data:1', css: 32 }])
+    expect(made).toMatchObject([{ path: 'f/1.jpg', size: 10, modTime: 't1', folder: 'f', url: 'data:1', css: 32 }])
     calls[1].resolve('data:2')
     await flush()
     expect(made).toHaveLength(2)
@@ -224,9 +224,10 @@ describe('ThumbnailService', () => {
     expect(calls[2].xPath).toBe('X:\\f\\h.jpg')
     calls[0].resolve('late')
     await flush()
-    expect(made).toEqual([])
+    // Given up on: told once as 'timeout' (the progress counts it), and the late answer adds nothing.
+    expect(made.map((m) => m.outcome)).toEqual(['timeout', 'timeout'])
     // 1.jpg was given up on: remembered, answered "none" without making it again
-    expect(svc.want('f', 1, [item('f/1.jpg')])).toEqual([{ path: 'f/1.jpg', size: 10, modTime: 't1', folder: 'f', url: null, css: 32 }])
+    expect(svc.want('f', 1, [item('f/1.jpg')])).toMatchObject([{ path: 'f/1.jpg', size: 10, modTime: 't1', folder: 'f', url: null, css: 32 }])
     expect(calls).toHaveLength(4)
     calls[2].resolve('data:h')
     await expect(hover).resolves.toBe('data:h')
@@ -285,14 +286,14 @@ describe('ThumbnailService', () => {
     calls[0].resolve(null)
     calls[1].reject(new Error('worker died'))
     await flush()
-    expect(svc.want('f', 1, [item('f/none.mp4')])).toEqual([
+    expect(svc.want('f', 1, [item('f/none.mp4')])).toMatchObject([
       { path: 'f/none.mp4', size: 10, modTime: 't1', folder: 'f', url: null, css: 32 }
     ])
     expect(svc.want('f', 1, [item('f/dead.jpg')])).toEqual([])
     expect(calls).toHaveLength(3)
     // the dead worker's answer was not remembered (made again above); the give-up of that new job is (task 2)
     await vi.advanceTimersByTimeAsync(100)
-    expect(svc.want('f', 1, [item('f/dead.jpg')])).toEqual([{ path: 'f/dead.jpg', size: 10, modTime: 't1', folder: 'f', url: null, css: 32 }])
+    expect(svc.want('f', 1, [item('f/dead.jpg')])).toMatchObject([{ path: 'f/dead.jpg', size: 10, modTime: 't1', folder: 'f', url: null, css: 32 }])
     expect(calls).toHaveLength(3)
     // an answer that comes while X: is away
     svc.want('f', 1, [item('f/away.jpg')])
@@ -332,7 +333,7 @@ describe('ThumbnailService', () => {
       svc.want('f', 1, [item('f/slow.jpg')])
       await vi.advanceTimersByTimeAsync(100)
       expect(calls).toHaveLength(1)
-      expect(svc.want('f', 1, [item('f/slow.jpg')])).toEqual([none('f/slow.jpg')])
+      expect(svc.want('f', 1, [item('f/slow.jpg')])).toMatchObject([none('f/slow.jpg')])
       expect(calls).toHaveLength(1)
       expect(svc.want('f', 1, [item('f/slow.jpg', 11, 't1')])).toEqual([])
       expect(svc.want('f', 1, [item('f/slow.jpg', 10, 't2')])).toEqual([])
@@ -361,8 +362,8 @@ describe('ThumbnailService', () => {
       svc.want('f', 1, all)
       await vi.advanceTimersByTimeAsync(10 * 1100)
       expect(calls).toHaveLength(2001)
-      expect(svc.want('f', 1, [item('f/2000.jpg')])).toEqual([none('f/2000.jpg')])
-      expect(svc.want('f', 1, [item('f/1.jpg')])).toEqual([none('f/1.jpg')])
+      expect(svc.want('f', 1, [item('f/2000.jpg')])).toMatchObject([none('f/2000.jpg')])
+      expect(svc.want('f', 1, [item('f/1.jpg')])).toMatchObject([none('f/1.jpg')])
       expect(calls).toHaveLength(2001)
       expect(svc.want('f', 1, [item('f/0.jpg')])).toEqual([]) // the oldest was forgotten: made again
       expect(calls).toHaveLength(2002)
@@ -507,8 +508,8 @@ describe('tile and preview sizes', () => {
   it('accepts only the allowed tile and preview sizes', () => {
     for (const ok of [96, 128, 192]) expect(tileCssOk(ok)).toBe(true)
     for (const bad of [100, 0, 32, '128', undefined, NaN]) expect(tileCssOk(bad)).toBe(false)
-    for (const ok of [256, 384]) expect(previewCssOk(ok)).toBe(true)
-    for (const bad of [128, 512, '256', undefined]) expect(previewCssOk(bad)).toBe(false)
+    for (const ok of [256, 384, 512, 768, 1024]) expect(previewCssOk(ok)).toBe(true)
+    for (const bad of [128, 100, 2048, '256', undefined]) expect(previewCssOk(bad)).toBe(false)
   })
 })
 
@@ -532,7 +533,7 @@ describe('v12.2 B: the thumbnails kept on disk', () => {
     const { svc, calls, stored, made } = diskSetup()
     stored.set(keyText(tileKey('f/a.jpg')), 'data:disk-a')
     const answered = await svc.wantStored('f', 1, [item('f/a.jpg'), item('f/b.jpg')], 128)
-    expect(answered).toEqual([{ path: 'f/a.jpg', size: 10, modTime: 't1', folder: 'f', url: 'data:disk-a', css: 128 }])
+    expect(answered).toMatchObject([{ path: 'f/a.jpg', size: 10, modTime: 't1', folder: 'f', url: 'data:disk-a', css: 128 }])
     // Only the one the disk does not hold is made.
     expect(calls.map((c) => c.xPath)).toEqual(['X:\\f\\b.jpg'])
     expect(made).toEqual([])
@@ -682,9 +683,87 @@ describe('v12.2 B: the thumbnails kept on disk', () => {
 
   it('without a disk store wantStored is want', async () => {
     const { svc, calls } = setup()
-    expect(await svc.wantStored('f', 1, [item('f/a.jpg'), item('f/n.txt')])).toEqual([
+    expect(await svc.wantStored('f', 1, [item('f/a.jpg'), item('f/n.txt')])).toMatchObject([
       { path: 'f/n.txt', size: 10, modTime: 't1', folder: 'f', url: null, css: 32 }
     ])
+    expect(calls).toHaveLength(1)
+  })
+})
+
+describe('v13.1 A3: outcome and time of each answer', () => {
+  it('tells made / none / failed with the time it took, and a given-up one as timeout', async () => {
+    const { svc, calls, made } = setup({ giveUpMs: 1000 })
+    svc.want('f', 1, [item('f/a.jpg'), item('f/b.mp4')])
+    await vi.advanceTimersByTimeAsync(250)
+    calls[0].resolve('data:a')
+    calls[1].resolve(null)
+    await flush()
+    expect(made.map((m) => [m.path, m.outcome, m.ms])).toEqual([
+      ['f/a.jpg', 'made', 250],
+      ['f/b.mp4', 'none', 250]
+    ])
+    made.length = 0
+    svc.want('f', 1, [item('f/c.jpg'), item('f/d.jpg')])
+    calls[2].reject(new Error('worker died'))
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(made.map((m) => [m.path, m.outcome, m.url])).toEqual([
+      ['f/c.jpg', 'failed', null],
+      ['f/d.jpg', 'timeout', null]
+    ])
+  })
+
+  it('answers what is known at once with its outcome: stored, none, or timeout', async () => {
+    const { svc, calls } = setup({ giveUpMs: 100 })
+    svc.want('f', 1, [item('f/a.jpg'), item('f/n.mp4'), item('f/slow.jpg')])
+    calls[0].resolve('data:a')
+    calls[1].resolve(null)
+    await vi.advanceTimersByTimeAsync(100)
+    const again = svc.want('f', 1, [item('f/a.jpg'), item('f/n.mp4'), item('f/slow.jpg'), item('f/x.txt')])
+    expect(again.map((r) => [r.path, r.outcome])).toEqual([
+      ['f/a.jpg', 'stored'],
+      ['f/n.mp4', 'none'],
+      ['f/slow.jpg', 'timeout'],
+      ['f/x.txt', 'none']
+    ])
+  })
+
+  it('does not tell a result of another folder', async () => {
+    const { svc, calls, made } = setup({ giveUpMs: 100 })
+    svc.want('f', 1, [item('f/a.jpg')])
+    svc.want('g', 1, [])
+    await vi.advanceTimersByTimeAsync(100)
+    calls[0].resolve('late')
+    await flush()
+    expect(made).toEqual([])
+  })
+})
+
+describe('v13.1 A1: large ones are kept within a size', () => {
+  it('drops the oldest large thumbnail when the bytes together pass the limit', async () => {
+    const { svc, calls } = setup({ cache: { small: 10, large: 100, tile: 10, largeBytes: 25 } })
+    const ask = async (name: string, data: string): Promise<void> => {
+      const p = svc.large('f', 1, item(`f/${name}.jpg`))
+      calls[calls.length - 1].resolve(data)
+      await p
+    }
+    await ask('a', 'x'.repeat(10))
+    await ask('b', 'x'.repeat(10))
+    expect(calls).toHaveLength(2)
+    await ask('c', 'x'.repeat(10)) // 30 > 25: a goes
+    expect(calls).toHaveLength(3)
+    void svc.large('f', 1, item('f/b.jpg'))
+    void svc.large('f', 1, item('f/c.jpg'))
+    expect(calls).toHaveLength(3) // b and c are still in memory
+    void svc.large('f', 1, item('f/a.jpg'))
+    expect(calls).toHaveLength(4) // a is made again
+  })
+
+  it('keeps one that is bigger than the limit by itself', async () => {
+    const { svc, calls } = setup({ cache: { small: 10, large: 100, tile: 10, largeBytes: 5 } })
+    const p = svc.large('f', 1, item('f/a.jpg'))
+    calls[0].resolve('x'.repeat(50))
+    await p
+    await expect(svc.large('f', 1, item('f/a.jpg'))).resolves.toHaveLength(50)
     expect(calls).toHaveLength(1)
   })
 })

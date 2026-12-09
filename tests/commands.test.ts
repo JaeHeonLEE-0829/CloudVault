@@ -10,6 +10,7 @@ import {
   buildTrashRestoreFile,
   buildVaultDeleteFile,
   buildVaultMoveDir,
+  buildVaultRmdir,
   buildVaultMoveFile,
   buildVaultPurge,
   computeProtected,
@@ -383,6 +384,14 @@ describe('vault moves', () => {
       path: 'operations/movefile',
       params: { srcFs: freshTop, srcRemote: 'a', dstFs: freshTop, dstRemote: 'b', _group: 'g1' }
     })
+  })
+
+  it('buildVaultRmdir (v13.1): a plain operations/rmdir of one folder under the one top, never the top, never a protected remote', () => {
+    expect(buildVaultRmdir({ ...base, path: '사진/사진' })).toEqual({ path: 'operations/rmdir', params: { fs: 'gcrypt:', remote: '사진/사진' } })
+    expect(buildVaultRmdir({ ...base, fresh, path: 'a' })).toEqual({ path: 'operations/rmdir', params: { fs: freshTop, remote: 'a' } })
+    for (const bad of [{ path: '' }, { path: '../a' }, { path: 'a\\b' }, { protectedRemotes: ['gcrypt'] }, { vaultRemote: 'C' }]) {
+      expect(() => buildVaultRmdir({ ...base, path: 'a', ...bad })).toThrow(ProtectedRemoteError)
+    }
   })
 
   it('buildVaultMoveDir: sync/move between two paths under one top, as a job, never a filter', () => {

@@ -29,7 +29,7 @@ import * as setup from './setup'
 import * as vault from './vault/mount'
 import originalFs from 'original-fs'
 import { checkFolderName, makeBrowserFolder, makeVaultFolder } from './vault/mkdir'
-import { manyDeleteProblems, notDeletedText, placeRefusal, vaultItemsOf, type ChangeContext } from './vault/changeRules'
+import { MOVE_TEXT, manyDeleteProblems, notDeletedText, placeRefusal, vaultItemsOf, type ChangeContext } from './vault/changeRules'
 import { openFailed, openTargetChecked, revealTarget } from './vault/open'
 import { fromLocalPath } from './vault/rcloneNames'
 import { changedFolders } from './vault/folderChanges'
@@ -59,7 +59,7 @@ import {
   renameFolder,
   type Favorites
 } from '../shared/favorites'
-import { moveFailed, moveVaultItems, renameFailed, renameVaultItem, type MoveDeps } from './vault/move'
+import { moveClashes, moveFailed, moveVaultItems, renameFailed, renameVaultItem, type MoveChange, type MoveDeps } from './vault/move'
 import { limiter } from './vault/limiter'
 import { RecentChanges, type VaultChange } from './vault/recentChanges'
 import { IndexService } from './search/indexService'
@@ -72,7 +72,7 @@ import { cryptcheckChecker } from './transfer/scan'
 import { stopLeftoverChecks } from './transfer/leftoverChecks'
 import { applyBwLimit, effectiveLimits } from './transfer/bwlimit'
 import { ComparedStore } from './transfer/compared'
-import { comparePairsPerSecond, cryptcheckFlags, daemonPacerEnv, dateOnlyDecision, newBurstBudget } from './transfer/perf'
+import { comparePairsPerSecond, cryptcheckFlags, daemonPacerEnv, dateOnlyDecision, newBurstBudget, thumbConcurrency } from './transfer/perf'
 import { pickedSourceDir, pickerStartFolder, uploadDialogStart } from './upload/place'
 import { stat } from 'node:fs/promises'
 import { downloadChoice, INSIDE_MOUNT, insideMount } from './transfer/downloadTarget'
@@ -122,6 +122,8 @@ import type {
   FastSettings,
   MenuChoice,
   MountState,
+  MoveChoice,
+  MoveReport,
   PendingDelete,
   Result,
   Settings,
@@ -131,7 +133,8 @@ import type {
   TransferState,
   TransferStatus,
   UploadView,
-  Usage
+  Usage,
+  VaultItem
 } from '../shared/types'
 
 const DEFAULT_SETTINGS: Settings = {
@@ -778,6 +781,9 @@ const deleteContext = (): DeleteContext => ({
 
 /** What a rename, move, new folder or many-delete is checked against: the delete rules plus what is pending. */
 const changeContext = (): ChangeContext => ({ ...deleteContext(), pendingDeletes: pendingDeletes.list() })
+
+/** Review S1 (v13.1): a vault:move or vault:rename is running; another, or a delete, is refused with MOVE_TEXT.running. */
+let vaultChanging = false
 
 /**
  * The one top-of-vault string a rename, a move or a new folder names both sides by (spec 2.1): one rclone has not seen
@@ -1527,6 +1533,7 @@ function registerIpc(): void {
     })
   })
   handle('vault:delete', (a) => {
+    if (vaultChanging) throw new Error(MOVE_TEXT.running)
     const why = refusal(a?.path, deleteContext())
     if (why) throw new Error(why)
     pendingDeletes.add({ path: a.path, name: a.name, isDir: a.isDir === true }, uiPrefs().undoSeconds * 1000)
@@ -1560,37 +1567,80 @@ function registerIpc(): void {
   handle('vault:rename', async (a) => {
     if (quitting) throw new Error(QUITTING)
     if (!isVaultPath(a?.path) || a.path === '' || typeof a?.newName !== 'string') throw new Error(BAD_VAULT_PATH)
-    const deps = await moveDeps().catch((e) => {
-      throw new Error(renameFailed(String(e?.message ?? e)))
-    })
-    const r = await renameVaultItem({
-      ...deps,
-      path: a.path,
-      isDir: a.isDir === true,
-      newName: a.newName,
-      ctx: changeContext()
-    })
-    appLog(`보관함 이름 바꿈: ${a.path} → ${a.newName}`)
-    vaultChanged({ kind: 'move', from: a.path, to: r.path, isDir: a.isDir === true })
-    return r
+    if (vaultChanging) throw new Error(MOVE_TEXT.running)
+    vaultChanging = true
+    try {
+      const deps = await moveDeps().catch((e) => {
+        throw new Error(renameFailed(String(e?.message ?? e)))
+      })
+      const r = await renameVaultItem({
+        ...deps,
+        path: a.path,
+        isDir: a.isDir === true,
+        newName: a.newName,
+        ctx: changeContext()
+      })
+      appLog(`보관함 이름 바꿈: ${a.path} → ${a.newName}`)
+      vaultChanged({ kind: 'move', from: a.path, to: r.path, isDir: a.isDir === true })
+      return r
+    } finally {
+      vaultChanging = false
+    }
   })
   handle('vault:move', async (a, sender) => {
+    if (quitting) throw new Error(QUITTING)
+    const items = vaultItemsOf(a?.items)
+    if (!isVaultPath(a?.target)) throw new Error(BAD_VAULT_PATH)
+    // Review S1: one move or rename at a time. Set before the first await, so a second call can not slip in between.
+    if (vaultChanging) throw new Error(MOVE_TEXT.running)
+    vaultChanging = true
+    try {
+      return await moveNow(a, items, sender)
+    } finally {
+      vaultChanging = false
+    }
+  })
+  const moveNow = async (a: Api['vault:move'][0], items: VaultItem[], sender: WebContents): Promise<MoveReport> => {
+    const deps = await moveDeps().catch((e) => {
+      throw new Error(moveFailed(String(e?.message ?? e)))
+    })
+    // The count after each item goes only to the window whose move dialog is waiting.
+    const onProgress = (done: number, total: number, moved?: number): void => {
+      if (!sender.isDestroyed()) sender.send('vault:moveProgress', { done, total, moved } satisfies Events['vault:moveProgress'])
+    }
+    // v13.1: keep both / merge for a name the target has; anything else (or nothing) refuses such a name, as before.
+    const choice: MoveChoice | undefined = a?.choice === 'keepBoth' || a?.choice === 'merge' ? a.choice : undefined
+    // Each item that went, by its real new path (inside a merge: each that went at its own level), and each merged folder
+    // removed; told after the move, a failure part way included.
+    const changes: MoveChange[] = []
+    let r: MoveReport
+    try {
+      r = await moveVaultItems({
+        ...deps,
+        paths: items.map((i) => i.path),
+        target: a.target,
+        ctx: changeContext(),
+        liveCtx: changeContext,
+        choice,
+        onProgress,
+        onChange: (c) => changes.push(c)
+      })
+    } finally {
+      for (const c of changes) vaultChanged(c)
+    }
+    const d = r.done
+    const how = d === undefined ? '' : ` (${d.choice === 'merge' ? '합치기' : '둘 다 두기'}: ${d.items}개 옮김, 번호 붙임 ${d.renamed}개, 합친 폴더 ${d.merged}개${d.kept.length > 0 ? `, 남은 폴더 ${d.kept.length}개` : ''})`
+    appLog(`보관함 옮김: ${r.moved}개 → ${a.target === '' ? '(맨 위)' : a.target}${r.moved < r.total ? `, ${r.total - r.moved}개에서 멈춤` : ''}${how}`)
+    return r
+  }
+  handle('vault:moveClashes', async (a) => {
     if (quitting) throw new Error(QUITTING)
     const items = vaultItemsOf(a?.items)
     if (!isVaultPath(a?.target)) throw new Error(BAD_VAULT_PATH)
     const deps = await moveDeps().catch((e) => {
       throw new Error(moveFailed(String(e?.message ?? e)))
     })
-    // The count after each item goes only to the window whose move dialog is waiting.
-    const onProgress = (done: number, total: number): void => {
-      if (!sender.isDestroyed()) sender.send('vault:moveProgress', { done, total } satisfies Events['vault:moveProgress'])
-    }
-    const r = await moveVaultItems({ ...deps, paths: items.map((i) => i.path), target: a.target, ctx: changeContext(), onProgress })
-    appLog(`보관함 옮김: ${r.moved}개 → ${a.target === '' ? '(맨 위)' : a.target}${r.moved < r.total ? `, ${r.total - r.moved}개에서 멈춤` : ''}`)
-    for (const it of items.slice(0, r.moved)) {
-      vaultChanged({ kind: 'move', from: it.path, to: joinVault(a.target, lastPiece(it.path)), isDir: it.isDir })
-    }
-    return r
+    return moveClashes({ ...deps, paths: items.map((i) => i.path), target: a.target, ctx: changeContext() })
   })
   handle('vault:listFolders', async (a) => {
     if (!booted) throw new Error(PREPARING)
@@ -1631,6 +1681,7 @@ function registerIpc(): void {
   })
   handle('vault:deleteMany', (a) => {
     if (quitting) throw new Error(QUITTING)
+    if (vaultChanging) throw new Error(MOVE_TEXT.running)
     const items = vaultItemsOf(a?.items)
     // Checked again: the window may have been open a while.
     const problems = manyDeleteProblems(items, changeContext())
@@ -2612,7 +2663,9 @@ async function boot(): Promise<void> {
       /* a listener's failure must not reach the watcher, nor the connect that told it about interrupted copies */
     }
   })
-  thumbWorkers = createThumbWorkers({ preload: path.join(__dirname, '../preload/index.js') })
+  // The number made at a time follows the performance level as it is at this start (like the Drive pacer).
+  const thumbSlots = thumbConcurrency(uiPrefs().perf)
+  thumbWorkers = createThumbWorkers({ preload: path.join(__dirname, '../preload/index.js'), count: thumbSlots })
   // Counted and pruned once now, in the background: the first thumbnails wait for neither.
   thumbStore = new ThumbStore(path.join(userData(), 'thumbs'))
   void thumbStore.start()
@@ -2621,7 +2674,8 @@ async function boot(): Promise<void> {
     xPath: (p) => xPathOf(settings.mountPoint, p),
     usable: () => xdrive.state.mounted,
     onMade: (r) => send('vault:thumbnail', r),
-    disk: thumbStore
+    disk: thumbStore,
+    concurrency: thumbSlots
   })
   pendingDeletes.on('update', (e) => send('vault:deletes', e))
   // Made here, before any channel is registered or any window opens: no call can come before them.

@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import type { BackupState, SetupStatus, SubscriptionState, ThumbUsage, TransferState } from '../../../shared/types'
 import { call } from '../api'
 import { SubscriptionCard } from '../subscription'
@@ -25,6 +25,8 @@ import {
   PERF_LABEL,
   PERF_NOTE,
   PREVIEW_CHOICES,
+  previewChoiceOf,
+  previewSliderText,
   REMEMBER_UPLOAD_HELP,
   REMEMBER_UPLOAD_LABEL,
   SETTINGS_LEAD,
@@ -42,6 +44,7 @@ import {
   type DownloadMode
 } from './settingsView'
 import { limitText, parseLimit } from './transferView'
+import { PREVIEW_MAX_PX, PREVIEW_MIN_PX, PREVIEW_STEP_PX } from '../../../shared/uiPrefs'
 import { INDEX_HELP, REBUILD_BUTTON, indexLine } from './searchView'
 import { useSearchStatus } from '../searchStatus'
 
@@ -122,13 +125,20 @@ export default function SettingsScreen({ transfers, active, status, subscription
             onChange={(v) => void save.run({ folderPreviews: v === 'on' })}
           />
         </Row>
-        <Row label="마우스를 올리면 미리보기">
-          <Choice
-            label="마우스를 올리면 미리보기"
-            value={prefs.preview}
-            choices={PREVIEW_CHOICES}
-            onChange={(preview) => void save.run({ preview })}
-          />
+        <Row label="마우스를 올리면 미리보기" help="단추로 고르거나, 아래 막대로 크기를 자유롭게 정합니다.">
+          <div className="set-preview">
+            <Choice
+              label="마우스를 올리면 미리보기"
+              value={previewChoiceOf(prefs)}
+              choices={PREVIEW_CHOICES}
+              onChange={(px) => void save.run(px === 0 ? { preview: 'off' } : { preview: 'normal', previewPx: px })}
+            />
+            <PreviewSlider
+              px={prefs.previewPx}
+              off={prefs.preview === 'off'}
+              onCommit={(px) => void save.run({ previewPx: px })}
+            />
+          </div>
         </Row>
         <Row label="지운 뒤 되돌릴 수 있는 시간">
           <Choice
@@ -180,6 +190,34 @@ export default function SettingsScreen({ transfers, active, status, subscription
         </>
       )}
     </Screen>
+  )
+}
+
+/** The slider under the size buttons: follows the stored size, and saves a moment after the last move (not once per pixel). */
+function PreviewSlider({ px, off, onCommit }: { px: number; off: boolean; onCommit: (px: number) => void }) {
+  const [shown, setShown] = useState(px)
+  const commit = useRef(onCommit)
+  commit.current = onCommit
+  useEffect(() => setShown(px), [px])
+  useEffect(() => {
+    if (shown === px) return
+    const t = setTimeout(() => commit.current(shown), 250)
+    return () => clearTimeout(t)
+  }, [shown, px])
+  return (
+    <div className="set-slider">
+      <input
+        type="range"
+        aria-label="미리보기 크기"
+        min={PREVIEW_MIN_PX}
+        max={PREVIEW_MAX_PX}
+        step={PREVIEW_STEP_PX}
+        value={shown}
+        disabled={off}
+        onChange={(e) => setShown(Number(e.target.value))}
+      />
+      <span className="set-slider-value">{previewSliderText(shown)}</span>
+    </div>
   )
 }
 

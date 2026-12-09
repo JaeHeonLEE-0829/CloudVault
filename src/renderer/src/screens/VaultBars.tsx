@@ -317,7 +317,8 @@ export function StatusLine({
   hint,
   hintTitle,
   live,
-  action
+  action,
+  extra
 }: {
   text: string
   busy?: boolean
@@ -325,6 +326,8 @@ export function StatusLine({
   hintTitle?: string
   live?: boolean
   action?: ReactNode
+  /** Something small after the text, before the hint (the thumbnail progress). */
+  extra?: ReactNode
 }) {
   return (
     <div className="vstatus">
@@ -333,6 +336,7 @@ export function StatusLine({
         {text}
       </span>
       {action}
+      {extra}
       {hint !== undefined && (
         <span className="vstatus-hint" title={hintTitle ?? hint}>
           {hint}

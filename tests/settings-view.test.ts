@@ -27,7 +27,7 @@ describe('settings choices', () => {
     expect(labels(LIST_FONT_CHOICES)).toEqual(['작게', '보통', '크게'])
     expect(labels(VIEW_CHOICES)).toEqual(['목록', '큰 아이콘'])
     expect(labels(ICON_SIZE_CHOICES)).toEqual(['보통', '크게', '아주 크게'])
-    expect(labels(PREVIEW_CHOICES)).toEqual(['끄기', '보통', '크게'])
+    expect(labels(PREVIEW_CHOICES)).toEqual(['끄기', '보통', '크게', '더 크게', '아주 크게'])
     expect(labels(UNDO_TIME_CHOICES)).toEqual(['5초', '10초', '20초', '30초'])
     expect(labels(DOWNLOAD_CHOICES)).toEqual(['매번 묻기', '정해 둔 폴더로 바로 받기'])
   })
@@ -38,7 +38,7 @@ describe('settings choices', () => {
     expect(LIST_FONT_CHOICES.map((c) => c.value)).toEqual(['small', 'normal', 'large'])
     expect(VIEW_CHOICES.map((c) => c.value)).toEqual(['list', 'icons'])
     expect(ICON_SIZE_CHOICES.map((c) => c.value)).toEqual(['medium', 'large', 'xlarge'])
-    expect(PREVIEW_CHOICES.map((c) => c.value)).toEqual(['off', 'normal', 'large'])
+    expect(PREVIEW_CHOICES.map((c) => c.value)).toEqual([0, 256, 384, 512, 768])
     expect(UNDO_TIME_CHOICES.map((c) => c.value)).toEqual([5, 10, 20, 30])
   })
 
@@ -49,7 +49,7 @@ describe('settings choices', () => {
     expect(LIST_FONT_CHOICES.some((c) => c.value === d.listFont)).toBe(true)
     expect(VIEW_CHOICES.some((c) => c.value === d.view)).toBe(true)
     expect(ICON_SIZE_CHOICES.some((c) => c.value === d.iconSize)).toBe(true)
-    expect(PREVIEW_CHOICES.some((c) => c.value === d.preview)).toBe(true)
+    expect(PREVIEW_CHOICES.some((c) => c.value === d.previewPx)).toBe(true)
     expect(UNDO_TIME_CHOICES.some((c) => c.value === d.undoSeconds)).toBe(true)
   })
 
@@ -150,5 +150,22 @@ describe('설정 > 전송 (v13 B3, B4)', async () => {
     expect(v.REMEMBER_UPLOAD_LABEL).toBe('마지막으로 올린 위치 기억')
     expect(v.ON_OFF_CHOICES.map((c) => c.label)).toEqual(['켜기', '끄기'])
     expect(DEFAULT_UI_PREFS.rememberUploadPlace).toBe(true)
+  })
+})
+
+describe('preview size row (v13.1 A1)', () => {
+  it('picks 끄기 while off and the matching button otherwise; a size between presets picks none', async () => {
+    const { PREVIEW_CHOICES, previewChoiceOf, previewSliderText } = await import('../src/renderer/src/screens/settingsView')
+    const values = PREVIEW_CHOICES.map((c) => c.value)
+    expect(previewChoiceOf({ preview: 'off', previewPx: 512 })).toBe(0)
+    expect(previewChoiceOf({ preview: 'large', previewPx: 512 })).toBe(512)
+    expect(values).toContain(previewChoiceOf({ preview: 'normal', previewPx: 256 }))
+    expect(values).not.toContain(previewChoiceOf({ preview: 'large', previewPx: 440 }))
+    expect(previewSliderText(512)).toBe('512 px')
+  })
+  it('says that the number of thumbnails made at a time applies from the next start', async () => {
+    const { PERF_NOTE } = await import('../src/renderer/src/screens/settingsView')
+    expect(PERF_NOTE).toContain('썸네일을 한 번에 만드는 수(4 · 6 · 8개)')
+    expect(PERF_NOTE).toContain('앱을 다시 켠 뒤부터')
   })
 })

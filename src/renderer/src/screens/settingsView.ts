@@ -2,7 +2,7 @@
 // Pure, so it can be tested without a window; SettingsScreen.tsx draws it.
 import { formatBytes } from '../../../shared/formatBytes'
 import type { ThumbUsage } from '../../../shared/types'
-import type { DateOnlyChoice, IconSize, ListFont, PerfLevel, PreviewSize, ThemeChoice, ViewMode } from '../../../shared/uiPrefs'
+import type { DateOnlyChoice, IconSize, ListFont, PerfLevel, ThemeChoice, UiPrefs, ViewMode } from '../../../shared/uiPrefs'
 
 export type ChoiceItem<T> = { value: T; label: string }
 
@@ -37,11 +37,17 @@ export const ICON_SIZE_CHOICES: readonly ChoiceItem<IconSize>[] = [
   { value: 'xlarge', label: '아주 크게' }
 ]
 
-export const PREVIEW_CHOICES: readonly ChoiceItem<PreviewSize>[] = [
-  { value: 'off', label: '끄기' },
-  { value: 'normal', label: '보통' },
-  { value: 'large', label: '크게' }
+/** The size buttons of the hover preview (v13.1 A1): the value is the css size, 0 = off. The slider under them sets any size in between. */
+export const PREVIEW_CHOICES: readonly ChoiceItem<number>[] = [
+  { value: 0, label: '끄기' },
+  { value: 256, label: '보통' },
+  { value: 384, label: '크게' },
+  { value: 512, label: '더 크게' },
+  { value: 768, label: '아주 크게' }
 ]
+/** Which button is picked: 0 while off; the size otherwise (no button matches a size that is not a preset). */
+export const previewChoiceOf = (p: Pick<UiPrefs, 'preview' | 'previewPx'>): number => (p.preview === 'off' ? 0 : p.previewPx)
+export const previewSliderText = (px: number): string => `${px} px`
 
 export const UNDO_TIME_CHOICES: readonly ChoiceItem<number>[] = [5, 10, 20, 30].map((v) => ({
   value: v,
@@ -109,7 +115,7 @@ export function perfHelp(level: PerfLevel, letter: string | null): string {
 }
 
 export const PERF_NOTE =
-  '8MB 이상인 파일은 어느 단계에서나 4개씩 보냅니다. 바꾼 단계는 다음 전송부터 적용되며, Google 요청 간격(보통 ↔ 빠르게·최대)은 앱을 다시 켠 뒤부터 적용됩니다.'
+  '8MB 이상인 파일은 어느 단계에서나 4개씩 보냅니다. 바꾼 단계는 다음 전송부터 적용되며, Google 요청 간격(보통 ↔ 빠르게·최대)과 썸네일을 한 번에 만드는 수(4 · 6 · 8개)는 앱을 다시 켠 뒤부터 적용됩니다.'
 
 /** 날짜만 다른 파일 (v13 B3). */
 export const DATE_ONLY_LABEL = '날짜만 다른 파일'

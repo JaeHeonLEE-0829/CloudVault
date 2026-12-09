@@ -3,30 +3,38 @@
 // (one per worker slot), each given up on after THUMB_GIVE_UP_MS. Made thumbnails are kept in a size-split LRU, and
 // (v12.2) in a store on the disk that is asked after the LRU and before Windows: a thumbnail found there is shown
 // without the file being read through X: at all.
-import { ICON_SIZE_PX } from '../../shared/uiPrefs'
+import { ICON_SIZE_PX, PREVIEW_BUCKETS } from '../../shared/uiPrefs'
 import { THUMB_LARGE_CSS, THUMB_SMALL_CSS, thumbKind } from '../../shared/vaultNames'
-import type { ThumbItem, ThumbResult } from '../../shared/types'
+import type { ThumbItem, ThumbOutcome, ThumbResult } from '../../shared/types'
 import type { ThumbStoreKey } from './thumbStore'
 
 /** Making one waits mostly for Google Drive, not for this PC: four at a time (two until v12.1). thumbWorkers.ts has a window for each. */
 export const THUMB_CONCURRENCY = 4
 export const THUMB_GIVE_UP_MS = 15_000
 export const THUMB_CACHE = { small: 4000, large: 100, tile: 600 } as const
+/** The large ones are PNG data URLs of up to 1024 px: their memory is bounded by size as well as by count (about 64 MB). */
+export const THUMB_LARGE_MAX_BYTES = 64 * 1024 * 1024
 /** How many given-up job keys are remembered (the oldest drops out first). */
 export const THUMB_GIVE_UP_MEMORY = 2000
 
 /** The css sizes a tile (large-icon view) and a hover preview may be asked for. */
 export const TILE_CSS: readonly number[] = Object.values(ICON_SIZE_PX)
-export const PREVIEW_CSS: readonly number[] = [256, 384]
+export const PREVIEW_CSS: readonly number[] = PREVIEW_BUCKETS
 export const tileCssOk = (v: unknown): v is number => typeof v === 'number' && TILE_CSS.includes(v)
 export const previewCssOk = (v: unknown): v is number => typeof v === 'number' && PREVIEW_CSS.includes(v)
 
 export type ThumbSize = 'small' | 'large' | 'tile'
 
-/** css × scale, scale clamped to 1…4 (not finite → 1), rounded. css is 32 (small) / 256 (large) unless given (a tile, or a bigger preview). */
+/** Windows is never asked for more: larger thumbnails are not sure to exist, and a refusal would be remembered as "none". */
+export const THUMB_MAX_PX = 1024
+
+/**
+ * css × scale, scale clamped to 1…4 (not finite → 1), rounded, at most THUMB_MAX_PX (a big preview on a scaled display
+ * is then shown a little soft rather than not at all). css is 32 (small) / 256 (large) unless given (a tile, or a bigger preview).
+ */
 export function thumbPx(size: ThumbSize, scale: number, css?: number): number {
   const s = Number.isFinite(scale) ? Math.min(4, Math.max(1, scale)) : 1
-  return Math.round((css ?? (size === 'large' ? THUMB_LARGE_CSS : THUMB_SMALL_CSS)) * s)
+  return Math.min(THUMB_MAX_PX, Math.round((css ?? (size === 'large' ? THUMB_LARGE_CSS : THUMB_SMALL_CSS)) * s))
 }
 
 export type ThumbMaker = {
@@ -53,7 +61,7 @@ export type ThumbDeps = {
   /** A small one made for the folder on display (not those want() answered itself). */
   onMade: (r: ThumbResult) => void
   giveUpMs?: number
-  cache?: { small: number; large: number; tile?: number }
+  cache?: { small: number; large: number; tile?: number; largeBytes?: number }
   /** Without it nothing is kept on the disk (thumbnails are made as before). */
   disk?: ThumbDisk
   /** How many are made at a time (default THUMB_CONCURRENCY); the maker has a worker for each. */
@@ -73,11 +81,16 @@ type Request = {
   waiters: Array<(url: string | null) => void>
 }
 
-type Running = Request & { timer: ReturnType<typeof setTimeout>; over: boolean; generation: number }
+type Running = Request & { timer: ReturnType<typeof setTimeout>; over: boolean; generation: number; startedAt: number }
 
 class Lru {
   private readonly map = new Map<string, string | null>()
-  constructor(private readonly capacity: number) {}
+  private bytes = 0
+  /** `maxBytes`: the values' lengths together stay within it too (the newest is always kept). */
+  constructor(
+    private readonly capacity: number,
+    private readonly maxBytes: number = Infinity
+  ) {}
   has(key: string): boolean {
     return this.map.has(key)
   }
@@ -89,12 +102,17 @@ class Lru {
     return v
   }
   set(key: string, value: string | null): void {
-    this.map.delete(key)
+    this.drop(key)
     this.map.set(key, value)
-    while (this.map.size > this.capacity) {
-      const oldest = this.map.keys().next().value as string
-      this.map.delete(oldest)
+    this.bytes += value?.length ?? 0
+    while (this.map.size > this.capacity || (this.bytes > this.maxBytes && this.map.size > 1)) {
+      this.drop(this.map.keys().next().value as string)
     }
+  }
+  private drop(key: string): void {
+    if (!this.map.has(key)) return
+    this.bytes -= this.map.get(key)?.length ?? 0
+    this.map.delete(key)
   }
 }
 
@@ -118,8 +136,8 @@ export class ThumbnailService {
 
   constructor(private readonly deps: ThumbDeps) {
     this.giveUpMs = deps.giveUpMs ?? THUMB_GIVE_UP_MS
-    const c = deps.cache ?? THUMB_CACHE
-    this.caches = { small: new Lru(c.small), large: new Lru(c.large), tile: new Lru(c.tile ?? THUMB_CACHE.tile) }
+    const c: { small: number; large: number; tile?: number; largeBytes?: number } = deps.cache ?? THUMB_CACHE
+    this.caches = { small: new Lru(c.small), large: new Lru(c.large, c.largeBytes ?? THUMB_LARGE_MAX_BYTES), tile: new Lru(c.tile ?? THUMB_CACHE.tile) }
     this.running = Array.from({ length: deps.concurrency ?? THUMB_CONCURRENCY }, () => null)
   }
 
@@ -150,7 +168,7 @@ export class ThumbnailService {
     const answered: ThumbResult[] = []
     for (const item of items) {
       const cached = this.caches[size].get(keyOf(size, px, item))
-      if (cached !== undefined) answered.push({ ...item, folder, url: cached, css })
+      if (cached !== undefined) answered.push({ ...item, folder, url: cached, css, outcome: cached === null ? 'none' : 'stored' })
     }
     return answered
   }
@@ -189,17 +207,17 @@ export class ThumbnailService {
     for (const item of items) {
       const xPath = thumbKind(baseName(item.path)) ? this.deps.xPath(item.path) : null
       if (xPath === null) {
-        answered.push({ ...item, folder, url: null, css })
+        answered.push({ ...item, folder, url: null, css, outcome: 'none' })
         continue
       }
       const key = keyOf(size, px, item)
       const cached = this.caches[size].get(key)
       if (cached !== undefined) {
-        answered.push({ ...item, folder, url: cached, css })
+        answered.push({ ...item, folder, url: cached, css, outcome: cached === null ? 'none' : 'stored' })
         continue
       }
       if (this.gaveUp.has(key)) {
-        answered.push({ ...item, folder, url: null, css })
+        answered.push({ ...item, folder, url: null, css, outcome: 'timeout' })
         continue
       }
       const running = this.running.find((r) => r !== null && r.key === key)
@@ -308,6 +326,7 @@ export class ThumbnailService {
       ...req,
       over: false,
       generation: this.generation,
+      startedAt: Date.now(),
       timer: setTimeout(() => this.giveUp(slot, job), this.giveUpMs)
     }
     // A timer must never keep the process alive.
@@ -341,6 +360,8 @@ export class ThumbnailService {
       // The worker is replaced by the maker itself; nothing more to do here.
     }
     this.settleWaiters(job, null)
+    // The rows in view are told it was given up on (the progress counts it as answered).
+    if (job.size !== 'large' && job.folder === this.folder && this.deps.usable()) this.tell(job, null, 'timeout')
     this.pump()
   }
 
@@ -357,14 +378,19 @@ export class ThumbnailService {
     const onDisplay = job.folder === this.folder
     if (job.size === 'large') {
       this.settleWaiters(job, answered && usable && onDisplay ? url : null)
-    } else if (answered && usable && onDisplay) {
-      try {
-        this.deps.onMade({ ...job.item, folder: job.folder, url, css: job.css })
-      } catch {
-        // A failing listener must not stop the queue.
-      }
+    } else if (usable && onDisplay) {
+      // A dead worker is told too (outcome 'failed'), so that the progress ends; the screen does not keep it as "none".
+      this.tell(job, answered ? url : null, answered ? (url === null ? 'none' : 'made') : 'failed')
     }
     this.pump()
+  }
+
+  private tell(job: Running, url: string | null, outcome: ThumbOutcome): void {
+    try {
+      this.deps.onMade({ ...job.item, folder: job.folder, url, css: job.css, outcome, ms: Date.now() - job.startedAt })
+    } catch {
+      // A failing listener must not stop the queue.
+    }
   }
 
   /** Puts a made thumbnail on the disk. A disk that can not be written never stops the thumbnail from showing. */

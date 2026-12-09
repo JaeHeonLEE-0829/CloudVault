@@ -2674,6 +2674,7 @@ button.browser-name:hover > span:last-child {
 
 /* The line that ends the frame: what the list holds or what is picked, then one line of hint. */
 .vstatus {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -3158,6 +3159,80 @@ body:has(> #root > .pw) {
   max-height: 256px;
 }
 
+/* The `1 / 4` mark of a folder's preview (the box is fixed, so it sits on the picture's corner). */
+.browser-preview-mark {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  padding: 1px 7px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.62);
+  color: #fff;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Thumbnail progress in the status line, and its log (v13.1 A3). */
+.thumb-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  padding: 0 6px;
+  height: 22px;
+  border: 0;
+  border-radius: var(--radius-small);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.thumb-progress:hover,
+.thumb-progress.is-open {
+  background: var(--surface);
+}
+.thumb-progress-bar {
+  display: inline-block;
+  width: 64px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--border-strong);
+  overflow: hidden;
+}
+.thumb-progress-fill {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+.thumb-log {
+  position: absolute;
+  left: 12px;
+  bottom: 100%;
+  z-index: 20;
+  width: 420px;
+  max-width: calc(100% - 24px);
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 6px 8px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-small);
+  box-shadow: 0 6px 24px rgba(20, 28, 45, 0.25);
+  color: var(--text);
+  white-space: normal;
+}
+.thumb-log-line {
+  padding: 1px 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.thumb-log-empty {
+  margin: 0;
+  color: var(--muted);
+}
+
 /* settings screen */
 .choice {
   display: inline-flex;
@@ -3297,4 +3372,24 @@ body:has(> #root > .pw) {
 
 .set-control .set-path {
   margin-right: 10px;
+}
+
+/* The hover preview's size buttons with the slider under them (v13.1 A1). */
+.set-preview {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+.set-slider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.set-slider input[type='range'] {
+  width: 240px;
+}
+.set-slider-value {
+  min-width: 58px;
+  font-variant-numeric: tabular-nums;
 }

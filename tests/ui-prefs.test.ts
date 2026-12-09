@@ -1,6 +1,18 @@
 // UI preferences: validation of a patch, completion of stored values, and the native menu point at a zoom.
-import { expect, it } from 'vitest'
-import { DEFAULT_UI_PREFS, ICON_SIZE_PX, LIST_FONT_PX, mergeUiPrefs, menuPoint, PREVIEW_PX, uiPrefsOf } from '../src/shared/uiPrefs'
+import { describe, expect, it } from 'vitest'
+import {
+  DEFAULT_UI_PREFS,
+  ICON_SIZE_PX,
+  LIST_FONT_PX,
+  clampPreviewPx,
+  legacyPreview,
+  mergeUiPrefs,
+  menuPoint,
+  PREVIEW_PX,
+  previewBucket,
+  previewCssOf,
+  uiPrefsOf
+} from '../src/shared/uiPrefs'
 
 it('has the documented defaults and pixel tables', () => {
   expect(DEFAULT_UI_PREFS).toEqual({
@@ -10,6 +22,7 @@ it('has the documented defaults and pixel tables', () => {
     view: 'list',
     iconSize: 'large',
     preview: 'normal',
+    previewPx: 256,
     undoSeconds: 10,
     downloadDir: null,
     sortKey: 'name',
@@ -116,4 +129,50 @@ it('v13 B4: rememberUploadPlace is on unless turned off; only a boolean changes 
 
 it('a settings file of v12.4 (none of the new keys) reads as the defaults, and the old keys are kept', () => {
   expect(uiPrefsOf({ theme: 'dark', zoom: 125, folderPreviews: false })).toMatchObject({ theme: 'dark', zoom: 125, folderPreviews: false, perf: 'fast', dateOnly: 'ask', rememberUploadPlace: true })
+})
+
+describe('preview size (v13.1 A1)', () => {
+  it('maps the v13 values to pixels and back', () => {
+    expect(uiPrefsOf({ preview: 'normal' }).previewPx).toBe(256)
+    expect(uiPrefsOf({ preview: 'large' }).previewPx).toBe(384)
+    expect(uiPrefsOf({ preview: 'off' }).preview).toBe('off')
+    expect(uiPrefsOf({}).previewPx).toBe(256)
+    expect(legacyPreview(256)).toBe('normal')
+    expect(legacyPreview(300)).toBe('normal')
+    expect(legacyPreview(384)).toBe('large')
+    expect(legacyPreview(1000)).toBe('large')
+  })
+
+  it('takes a size, snaps it to a step and keeps it in the range', () => {
+    expect(mergeUiPrefs(DEFAULT_UI_PREFS, { previewPx: 512 }).previewPx).toBe(512)
+    expect(mergeUiPrefs(DEFAULT_UI_PREFS, { previewPx: 515 }).previewPx).toBe(512)
+    expect(mergeUiPrefs(DEFAULT_UI_PREFS, { previewPx: 5000 }).previewPx).toBe(1000)
+    expect(mergeUiPrefs(DEFAULT_UI_PREFS, { previewPx: 10 }).previewPx).toBe(200)
+    expect(mergeUiPrefs(DEFAULT_UI_PREFS, { previewPx: '512' }).previewPx).toBe(256)
+    expect(mergeUiPrefs(DEFAULT_UI_PREFS, { previewPx: NaN }).previewPx).toBe(256)
+    expect(clampPreviewPx(null)).toBeNull()
+  })
+
+  it('writes the v13 value that is nearer to the size, so v13 can still read the file', () => {
+    expect(mergeUiPrefs(DEFAULT_UI_PREFS, { previewPx: 768 }).preview).toBe('large')
+    expect(mergeUiPrefs(DEFAULT_UI_PREFS, { previewPx: 208 }).preview).toBe('normal')
+    expect(mergeUiPrefs(DEFAULT_UI_PREFS, { preview: 'normal', previewPx: 512 })).toMatchObject({ preview: 'large', previewPx: 512 })
+  })
+
+  it('keeps the size while off, and a size alone does not switch it on', () => {
+    const off = mergeUiPrefs({ ...DEFAULT_UI_PREFS, previewPx: 512, preview: 'large' }, { preview: 'off' })
+    expect(off).toMatchObject({ preview: 'off', previewPx: 512 })
+    expect(previewCssOf(off)).toBe(0)
+    expect(mergeUiPrefs(off, { previewPx: 640 })).toMatchObject({ preview: 'off', previewPx: 640 })
+    expect(previewCssOf(mergeUiPrefs(off, { preview: 'normal', previewPx: 640 }))).toBe(640)
+  })
+
+  it('lets v13 win when it changed the old value after v13.1 wrote the file', () => {
+    expect(uiPrefsOf({ preview: 'large', previewPx: 512 }).previewPx).toBe(512)
+    expect(uiPrefsOf({ preview: 'normal', previewPx: 512 })).toMatchObject({ preview: 'normal', previewPx: 256 })
+  })
+
+  it('picks the smallest bucket that is at least the size', () => {
+    expect([200, 256, 257, 384, 400, 512, 700, 768, 769, 1000, 1024].map(previewBucket)).toEqual([256, 256, 384, 384, 512, 512, 768, 768, 1024, 1024, 1024])
+  })
 })

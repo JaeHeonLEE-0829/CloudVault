@@ -376,6 +376,30 @@ export type XDriveState = {
 /** A vault item as the window names it: its vault path and whether it is a folder. */
 export type VaultItem = { path: string; isDir: boolean }
 export type MoveResult = { moved: number; total: number; failed?: { name: string; error: string } }
+/**
+ * v13.1 B1: what a move does with an item whose name the target already has. `keepBoth`: it goes as `이름 (1)` (a file
+ * `이름 (1).ext`); `merge`: a folder onto a folder is merged, any other such item is kept both. Nothing is ever replaced.
+ */
+export type MoveChoice = 'keepBoth' | 'merge'
+/** A picked item whose name the target already has (or an earlier picked item takes there), and whether each is a folder. */
+export type MoveClash = { name: string; isDir: boolean; takenIsDir: boolean }
+/** What a move with a choice did (v13.1). */
+export type MoveDone = {
+  choice: MoveChoice
+  /** Files and folders that went, each once: inside a merged folder, every one that went at its own level. */
+  items: number
+  /** Of those, how many went under a numbered name. */
+  renamed: number
+  /** Folders merged into one of the same name (inside merged folders too). */
+  merged: number
+  /** Merged folders not removed because something is still in them (or removing failed); vault paths. */
+  kept: string[]
+}
+/**
+ * 'vault:move''s answer. `moved` counts the picked items that went all the way (a merged folder only once all of it went);
+ * `failed.name` is the picked item's name, or the path below it where a merge stopped. `done`: only after a move with a choice.
+ */
+export type MoveReport = MoveResult & { done?: MoveDone }
 
 /**
  * A delete from the vault that was asked for and is not sent before `commitAt` (epoch ms); it can be taken back until then.
@@ -457,7 +481,10 @@ export type UploadView = {
 export type ThumbItem = { path: string; size: number; modTime: string }
 /** The answer for a ThumbItem in `folder`: a PNG data URL, or null when it has no thumbnail. */
 /** `css`: the css size the thumbnail was made for (32 in the list, the tile size in the icon view). */
-export type ThumbResult = ThumbItem & { folder: string; url: string | null; css: number }
+/** How a thumbnail came about (v13.1 A3): made now, taken from memory or the disk, none exists, given up on after the time limit, or the worker died. */
+export type ThumbOutcome = 'made' | 'stored' | 'none' | 'timeout' | 'failed'
+/** `outcome` and `ms` (how long making it took, when it was made or given up on) are for the progress log only. */
+export type ThumbResult = ThumbItem & { folder: string; url: string | null; css: number; outcome?: ThumbOutcome; ms?: number }
 /** The thumbnails kept on this PC: how many files, and their size together. */
 export type ThumbUsage = { count: number; bytes: number }
 
@@ -562,8 +589,13 @@ export type Api = {
   'vault:newFolder': [{ parent: string; name: string }, { path: string }]
   /** Renames one item in place; its new path. */
   'vault:rename': [{ path: string; isDir: boolean; newName: string }, { path: string }]
-  /** Moves items (all of one folder) into `target` ('' is the top); nothing moves unless every one can. */
-  'vault:move': [{ items: VaultItem[]; target: string }, MoveResult]
+  /**
+   * Moves items (all of one folder) into `target` ('' is the top); nothing moves unless every one can. Without `choice` a
+   * name the target has is refused; with one it is kept both or merged (v13.1).
+   */
+  'vault:move': [{ items: VaultItem[]; target: string; choice?: MoveChoice }, MoveReport]
+  /** v13.1 B1: which items clash with a name in `target`, asked before a move. Advisory: 'vault:move' checks again. */
+  'vault:moveClashes': [{ items: VaultItem[]; target: string }, MoveClash[]]
   /** The folders directly in a vault folder, for one move window (`dialog`) with its own fresh fs string. */
   'vault:listFolders': [{ dialog: string; path: string }, DirEntry[]]
   /** Whether deleting these goes to the Drive trash; throws why they can not all be deleted. */
@@ -670,9 +702,10 @@ export type Events = {
   'vault:thumbnail': ThumbResult
   /**
    * How far a 'vault:move' of two or more items is: sent after each item that went (`done` of `total` picked items),
-   * only to the window that asked for the move.
+   * only to the window that asked for the move. A move with a choice (v13.1) is told after every file or folder that
+   * went, one picked item too: `moved` counts them, a merge's children included.
    */
-  'vault:moveProgress': { done: number; total: number }
+  'vault:moveProgress': { done: number; total: number; moved?: number }
   /** The UI preferences changed. To the main and the transfer window. */
   'ui:changed': UiPrefs
   /** A download was recorded or a record dropped: read downloads:for again. Only to the main window. */

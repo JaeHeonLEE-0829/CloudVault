@@ -1,10 +1,10 @@
 // Renaming, moving and deleting several vault items: when a change is refused now, and the texts the screen shows
 // for it (pure). Built on delete's rules (remove.ts); names are compared by the pairing rule (pairKey).
-import { pairKey } from '../transfer/names'
+import { numbered, pairKey } from '../transfer/names'
 import { isVaultPath } from '../transfer/paths'
 import { DELETE_REFUSAL, overlapsAny, pendingIndex, refusal, refusalReason, refusalText, type DeleteContext, type PendingIndex } from './remove'
 import { ALREADY_PENDING } from './pendingDeletes'
-import type { VaultItem } from '../../shared/types'
+import type { MoveClash, VaultItem } from '../../shared/types'
 
 export type ChangeContext = DeleteContext & { pendingDeletes: readonly { path: string }[] }
 export type Problem = { name: string; reason: string }
@@ -17,14 +17,19 @@ export const MOVE_TEXT = {
   sameName: (name: string): string => `옮길 곳에 같은 이름이 있습니다: ${name}`,
   noServerMove: '이 보관함에서는 옮기기를 쓸 수 없습니다 (다시 올리게 되므로 하지 않습니다).',
   targetGone: '옮길 폴더를 찾지 못했습니다. 다시 골라 주세요.',
-  itemGone: '보관함에서 찾지 못했습니다. 목록을 새로 고쳐 주세요.'
+  itemGone: '보관함에서 찾지 못했습니다. 목록을 새로 고쳐 주세요.',
+  // v13.1: a move with a choice.
+  mergeGone: '합칠 폴더를 찾지 못했습니다. 목록을 새로 고쳐 주세요.',
+  // Review S1: one move or rename of the vault at a time; a delete waits for it too.
+  running: '옮기기나 이름 바꾸기가 진행 중입니다. 끝난 뒤에 다시 해 주세요.',
+  noNumber: (why: string): string => `이름 뒤에 번호를 붙일 수 없습니다. ${why}`
 }
 
 const lastName = (path: string): string => path.slice(path.lastIndexOf('/') + 1)
 const parentOf = (path: string): string => (path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '')
 
 /** Whether `inner` is `outer` or lies inside it (segment by segment, pairing rule). The root lies inside only the root. */
-function isInside(inner: string, outer: string): boolean {
+export function isInside(inner: string, outer: string): boolean {
   const segs = (p: string): string[] => pairKey(p).split('/').filter((s) => s !== '')
   const si = segs(inner)
   const so = segs(outer)
@@ -99,12 +104,16 @@ export function moveTargetRefusal(paths: readonly string[], target: string, ctx:
   return placeRefusal(target, ctx, 'move')
 }
 
-/** Items that can not go into `target`, each with its reason. `isDir` null: not found in the vault. */
+/**
+ * Items that can not go into `target`, each with its reason. `isDir` null: not found in the vault. `sameName: 'allow'`
+ * (a move with a choice, v13.1): a name the target already has is no reason, every other one still is.
+ */
 export function moveProblems(o: {
   items: readonly { path: string; isDir: boolean | null }[]
   target: string
   targetEntries: readonly { name: string }[]
   ctx: ChangeContext
+  sameName?: 'refuse' | 'allow'
 }): Problem[] {
   const problems: Problem[] = []
   // Pair key -> the first name that has it, each key computed once (a big move must not be quadratic).
@@ -136,6 +145,7 @@ export function moveProblems(o: {
         continue
       }
     }
+    if (o.sameName === 'allow') continue
     const key = pairKey(name)
     const clash = taken.get(key)
     if (clash !== undefined) {
@@ -147,11 +157,52 @@ export function moveProblems(o: {
   return problems
 }
 
+/**
+ * The picked items whose name (pairing rule) the target already has, or an earlier picked item takes there; each with
+ * whether it and the one it meets are folders. Items not found (`isDir` null) are left out: the move refuses them.
+ * What the screen asks about before a move (v13.1 B1); the move itself checks everything again.
+ */
+export function moveClashes(items: readonly { path: string; isDir: boolean | null }[], targetEntries: readonly { name: string; isDir: boolean }[]): MoveClash[] {
+  const taken = new Map<string, boolean>()
+  for (const e of targetEntries) {
+    const key = pairKey(e.name)
+    if (!taken.has(key)) taken.set(key, e.isDir)
+  }
+  const clashes: MoveClash[] = []
+  for (const item of items) {
+    if (item.isDir === null) continue
+    const name = lastName(item.path)
+    const key = pairKey(name)
+    const takenIsDir = taken.get(key)
+    if (takenIsDir === undefined) taken.set(key, item.isDir)
+    else clashes.push({ name, isDir: item.isDir, takenIsDir })
+  }
+  return clashes
+}
+
+/** Explorer's way of keeping both: `이름 (n)` for a folder, `이름 (n).ext` for a file (a leading dot starts no extension). */
+export function numberedName(name: string, isDir: boolean, n: number): string {
+  return isDir ? `${name} (${n})` : numbered(name, n)
+}
+
+/** The first numberedName, n = 1, 2 ..., that `taken` (compared by the pairing rule there) does not have. */
+export function keepBothName(name: string, isDir: boolean, taken: (name: string) => boolean): string {
+  for (let n = 1; ; n++) {
+    const next = numberedName(name, isDir, n)
+    if (!taken(next)) return next
+  }
+}
+
 const listed = (problems: readonly Problem[]): string => `${problems[0].name} — ${problems[0].reason}${problems.length > 1 ? ` 외 ${problems.length - 1}개` : ''}`
 
 /** One item asked for: its reason alone; else which could not be moved and how many more. */
 export function notMovedText(problems: readonly Problem[], total: number): string {
   if (total === 1) return problems[0].reason
+  return notMovedListText(problems)
+}
+
+/** Which could not be moved and how many more, whatever was asked for (a problem inside a folder to merge, by its path). */
+export function notMovedListText(problems: readonly Problem[]): string {
   return `옮기지 않았습니다. 옮길 수 없는 항목: ${listed(problems)}`
 }
 

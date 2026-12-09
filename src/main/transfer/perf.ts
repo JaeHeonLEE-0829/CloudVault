@@ -124,3 +124,7 @@ export function downloadStreams(level: PerfLevel, direction: TransferDirection):
   if (direction !== 'down' || level === 'normal') return undefined
   return { streams: 4, cutoffBytes: 64 * 1024 * 1024 }
 }
+
+/** How many thumbnails are made at a time at each level (v13.1 A3). Read once at start, like the Drive pacer: a change shows at the next start of the app. */
+export const THUMB_CONCURRENCY_BY_LEVEL: Record<PerfLevel, number> = { normal: 4, fast: 6, max: 8 }
+export const thumbConcurrency = (level: PerfLevel): number => THUMB_CONCURRENCY_BY_LEVEL[level] ?? THUMB_CONCURRENCY_BY_LEVEL.normal

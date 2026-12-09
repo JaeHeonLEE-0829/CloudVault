@@ -5,7 +5,8 @@
 // (one file or one folder of the vault to another path of it, never the top, both sides named by the one vaultTopFs string,
 // no filter: rclone moves inside Google; the caller vault/move.ts first checks that the name is free and that operations/fsinfo
 // lists Move / DirMove, so rclone does not copy and delete instead).
-// Deletes exist only as buildVaultDeleteFile / buildVaultPurge: one path inside the vault remote, never its root.
+// Deletes exist only as buildVaultDeleteFile / buildVaultPurge: one path inside the vault remote, never its root; and
+// buildVaultRmdir: one EMPTY folder (rclone's rmdir refuses any other), the source of a merge once all of it has moved.
 // Restores from the Drive trash exist only as buildTrashRestoreFile / buildTrashRestoreDir: into the vault folder of the wrapped Drive remote,
 // by a destination string rclone has never seen (a per-use `description=<nonce>`): a string it has seen may still lead to a folder
 // that has since gone to the trash (spec 2.1). freshVaultFs names a vault folder the same way, freshVaultTopFs the top of the vault.
@@ -444,4 +445,15 @@ export function buildVaultMoveDir(o: VaultMove): RcCommand {
   }
   if (o.group) params._group = o.group
   return { path: 'sync/move', params }
+}
+
+/**
+ * Removes ONE empty folder of the vault (never the top), named by the same top string as the moves: rclone's plain rmdir,
+ * which fails on a folder that still holds anything (Drive's backend lists the folder itself first). Never a purge. Used
+ * only by a merge (vault/move.ts), for its source folder once everything in it has moved and a listing shows it empty.
+ */
+export function buildVaultRmdir(o: { vaultRemote: string; fresh: FreshVault | null; path: string; protectedRemotes: string[] }): RcCommand {
+  const top = vaultTopFs(o.vaultRemote, o.fresh)
+  assertWritable(top, o.protectedRemotes)
+  return { path: 'operations/rmdir', params: { fs: top, remote: innerPath(o.path, 'folder') } }
 }

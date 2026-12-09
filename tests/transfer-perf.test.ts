@@ -134,3 +134,13 @@ describe('download streams', () => {
     expect(downloadStreams('max', 'up')).toBeUndefined()
   })
 })
+
+describe('how many thumbnails are made at a time (v13.1 A3)', () => {
+  it('follows the level: 보통 4, 빠르게 6, 최대 8', async () => {
+    const { thumbConcurrency } = await import('../src/main/transfer/perf')
+    expect(thumbConcurrency('normal')).toBe(4)
+    expect(thumbConcurrency('fast')).toBe(6)
+    expect(thumbConcurrency('max')).toBe(8)
+    expect(thumbConcurrency('other' as never)).toBe(4)
+  })
+})

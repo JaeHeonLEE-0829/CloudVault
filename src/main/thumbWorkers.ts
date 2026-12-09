@@ -18,10 +18,10 @@ type Slot = {
   idle: ReturnType<typeof setTimeout> | null
 }
 
-export function createThumbWorkers(o: { preload: string; idleMs?: number }): ThumbMaker & { closeAll(): void } {
+export function createThumbWorkers(o: { preload: string; idleMs?: number; count?: number }): ThumbMaker & { closeAll(): void } {
   const idleMs = o.idleMs ?? THUMB_IDLE_MS
   // One window for each thumbnail the scheduler makes at a time: with fewer, its later slots would have no worker.
-  const slots: Slot[] = Array.from({ length: THUMB_CONCURRENCY }, () => ({
+  const slots: Slot[] = Array.from({ length: o.count ?? THUMB_CONCURRENCY }, () => ({
     win: null,
     ready: null,
     pending: new Map(),

@@ -457,13 +457,13 @@ export class IndexService extends EventEmitter {
     }
   }
 
-  /** The first pictures and videos of each folder (at most `max`); a folder with none, and every folder while there is no index, is left out. */
+  /** The first pictures and videos of each folder (at most `max`; a folder with none of its own takes them from its subfolders, two levels deep); a folder with none, and every folder while there is no index, is left out. */
   previews(paths: readonly string[], max: number): FolderPreview[] {
     const ix = this.active
     if (!ix) return []
     const out: FolderPreview[] = []
     for (const p of paths) {
-      const items = ix.previewOf(p, max)
+      const items = ix.previewDeep(p, max)
       if (items.length > 0) out.push({ path: p, items })
     }
     return out

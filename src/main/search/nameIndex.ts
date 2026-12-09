@@ -30,6 +30,8 @@ const isInside = (from: string, to: string): boolean => to === from || to.starts
 const join = (dir: string, name: string): string => (dir === '' ? name : `${dir}/${name}`)
 
 const collator = new Intl.Collator('ko', { numeric: true })
+/** How many levels of subfolders a folder with no media of its own looks into for its tile (v13.1 A4). */
+const PREVIEW_DEPTH = 2
 
 type Cand = { dir: string; name: string; e: IndexEntry }
 const compare = (a: Cand, b: Cand): number => {
@@ -181,6 +183,37 @@ export class NameIndex {
       const e = m.get(name)!.e
       return { path: join(dir, name), size: e.size, modTime: e.modTime }
     })
+  }
+
+  /**
+   * What a folder's tile shows (v13.1 A4): its own first pictures and videos (previewOf); a folder with none of its own
+   * takes them from its subfolders, nearest first (the subfolders, then theirs; each level in name order), up to `max`.
+   * Deeper is not looked at: a "double folder" (a folder holding only a folder of the same name) shows what is in the inner one.
+   */
+  previewDeep(dir: string, max: number): ThumbItem[] {
+    const own = this.previewOf(dir, max)
+    if (own.length > 0 || max <= 0) return own
+    const out: ThumbItem[] = []
+    let level = this.subfolders(dir)
+    for (let depth = 1; depth <= PREVIEW_DEPTH && out.length < max; depth++) {
+      const next: string[] = []
+      for (const d of level) {
+        if (out.length < max) out.push(...this.previewOf(d, max - out.length))
+        if (depth < PREVIEW_DEPTH) next.push(...this.subfolders(d))
+      }
+      level = next
+    }
+    return out
+  }
+
+  /** The folders directly in `dir`, by name. */
+  private subfolders(dir: string): string[] {
+    const m = this.dirs.get(dir)
+    if (!m) return []
+    const names: string[] = []
+    for (const [name, node] of m) if (node.e.isDir) names.push(name)
+    names.sort(collator.compare)
+    return names.map((n) => join(dir, n))
   }
 
   private get(path: string): Node | undefined {

@@ -130,6 +130,29 @@ export function previewPlace(
 }
 
 /**
+ * The css size the preview picture is shown at (v13.1 A1): the chosen size, but never more than the window has room for
+ * (8 px to each edge, and the box's own 8 px frame), so the box never leaves the window. Never below 64.
+ */
+export function previewShown(css: number, view: { width: number; height: number }): number {
+  const room = Math.min(view.width, view.height) - 16 - 8
+  return Math.max(64, Math.min(css, room))
+}
+
+/**
+ * What a wheel step does while a folder's preview shows picture `index` of `count` (v13.1 A2): down = next, and at the
+ * last one it closes the preview; up = previous, and at the first one nothing happens (the list does not scroll in either
+ * case). No movement (deltaY 0) is left to the page.
+ */
+export function folderWheel(index: number, count: number, deltaY: number): 'pass' | 'next' | 'prev' | 'stay' | 'close' {
+  if (deltaY === 0 || !Number.isFinite(deltaY)) return 'pass'
+  if (deltaY > 0) return index + 1 < count ? 'next' : 'close'
+  return index > 0 ? 'prev' : 'stay'
+}
+
+/** The `1 / 4` mark of a folder preview that has more than one picture; null for a single one. */
+export const folderPreviewMark = (index: number, count: number): string | null => (count > 1 ? `${index + 1} / ${count}` : null)
+
+/**
  * What to do about the control that last had the keyboard focus in the list screen, checked after every render:
  * 'keep' (it still has the focus, or a hidden screen / an open dialog makes this the wrong moment: look again next
  * render), 'focus' (it is gone, disabled or no longer focused, and the focus is on nothing: give it to the list) or

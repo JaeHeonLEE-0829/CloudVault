@@ -4,6 +4,7 @@ export type ThemeChoice = 'system' | 'light' | 'dark'
 export type ListFont = 'small' | 'normal' | 'large'
 export type ViewMode = 'list' | 'icons'
 export type IconSize = 'medium' | 'large' | 'xlarge'
+/** The hover preview as v13 stored it. v13.1 keeps writing it (off, or the nearer of normal / large to `previewPx`) so that v13 can still read the file; `previewPx` is the real size. */
 export type PreviewSize = 'off' | 'normal' | 'large'
 /** What the vault list is ordered by (folders always come first), and which way. One choice for every folder. */
 export type SortKey = 'name' | 'modTime' | 'type' | 'size'
@@ -20,6 +21,8 @@ export type UiPrefs = {
   view: ViewMode
   iconSize: IconSize
   preview: PreviewSize
+  /** The hover preview's size in css px, PREVIEW_MIN_PX … PREVIEW_MAX_PX (v13.1 A1); kept while the preview is off. */
+  previewPx: number
   /** How long a delete can be undone (deletes only), one of UNDO_CHOICES. */
   undoSeconds: number
   /** Where downloads go without asking; set only by the folder dialog in main. */
@@ -43,6 +46,31 @@ export const UNDO_CHOICES = [5, 10, 20, 30] as const
 export const LIST_FONT_PX: Record<ListFont, number> = { small: 13, normal: 14, large: 16 }
 export const ICON_SIZE_PX: Record<IconSize, number> = { medium: 96, large: 128, xlarge: 192 }
 export const PREVIEW_PX: Record<PreviewSize, number> = { off: 0, normal: 256, large: 384 }
+export const PREVIEW_MIN_PX = 200
+export const PREVIEW_MAX_PX = 1000
+export const PREVIEW_STEP_PX = 8
+/** The four size buttons of 설정 (보통 · 크게 · 더 크게 · 아주 크게). */
+export const PREVIEW_PRESETS: readonly number[] = [256, 384, 512, 768]
+/** The sizes thumbnails are made at for a preview; a preview of another size scales the next bigger one down. */
+export const PREVIEW_BUCKETS: readonly number[] = [256, 384, 512, 768, 1024]
+
+/** The smallest bucket that is at least `css` (the biggest for anything above). */
+export function previewBucket(css: number): number {
+  return PREVIEW_BUCKETS.find((b) => b >= css) ?? PREVIEW_BUCKETS[PREVIEW_BUCKETS.length - 1]
+}
+
+/** A slider value → a whole step inside the range; null when it is not a finite number. */
+export function clampPreviewPx(v: unknown): number | null {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return null
+  const snapped = Math.round(v / PREVIEW_STEP_PX) * PREVIEW_STEP_PX
+  return Math.min(PREVIEW_MAX_PX, Math.max(PREVIEW_MIN_PX, snapped))
+}
+
+/** What v13 gets to read for `px`: the nearer of its two sizes (256 / 384). */
+export const legacyPreview = (px: number): 'normal' | 'large' => (px <= 320 ? 'normal' : 'large')
+
+/** The css size of the hover preview now; 0 = off. */
+export const previewCssOf = (p: Pick<UiPrefs, 'preview' | 'previewPx'>): number => (p.preview === 'off' ? 0 : p.previewPx)
 
 export const DEFAULT_UI_PREFS: UiPrefs = {
   theme: 'system',
@@ -51,6 +79,7 @@ export const DEFAULT_UI_PREFS: UiPrefs = {
   view: 'list',
   iconSize: 'large',
   preview: 'normal',
+  previewPx: 256,
   undoSeconds: 10,
   downloadDir: null,
   sortKey: 'name',
@@ -80,7 +109,15 @@ export function mergeUiPrefs(current: UiPrefs, patch: unknown): UiPrefs {
   if (oneOf<ListFont>(LIST_FONTS, patch.listFont)) next.listFont = patch.listFont
   if (oneOf<ViewMode>(VIEWS, patch.view)) next.view = patch.view
   if (oneOf<IconSize>(ICON_SIZES, patch.iconSize)) next.iconSize = patch.iconSize
-  if (oneOf<PreviewSize>(PREVIEWS, patch.preview)) next.preview = patch.preview
+  if (oneOf<PreviewSize>(PREVIEWS, patch.preview)) {
+    next.preview = patch.preview
+    // A bare v13 value carries its own size.
+    if (patch.preview !== 'off') next.previewPx = PREVIEW_PX[patch.preview]
+  }
+  const px = clampPreviewPx(patch.previewPx)
+  if (px !== null) next.previewPx = px
+  // The value v13 reads follows the size (so that a settings file written here still starts v13).
+  if (next.preview !== 'off') next.preview = legacyPreview(next.previewPx)
   if (numOf(UNDO_CHOICES, patch.undoSeconds)) next.undoSeconds = patch.undoSeconds
   if (patch.downloadDir === null) next.downloadDir = null
   if (oneOf<SortKey>(SORT_KEYS, patch.sortKey)) next.sortKey = patch.sortKey
@@ -94,7 +131,13 @@ export function mergeUiPrefs(current: UiPrefs, patch: unknown): UiPrefs {
 
 /** Prefs as stored (possibly partial or from an older version) → complete prefs (stored downloadDir kept if a non-empty string). */
 export function uiPrefsOf(stored: unknown): UiPrefs {
-  const base = mergeUiPrefs(DEFAULT_UI_PREFS, stored)
+  let source = stored
+  // A file v13 touched after v13.1 wrote it: when its `preview` no longer matches the stored size, v13's value wins.
+  if (isRecord(stored) && (stored.preview === 'normal' || stored.preview === 'large')) {
+    const px = clampPreviewPx(stored.previewPx)
+    if (px !== null && legacyPreview(px) !== stored.preview) source = { ...stored, previewPx: undefined }
+  }
+  const base = mergeUiPrefs(DEFAULT_UI_PREFS, source)
   if (isRecord(stored) && typeof stored.downloadDir === 'string' && stored.downloadDir !== '') base.downloadDir = stored.downloadDir
   return base
 }

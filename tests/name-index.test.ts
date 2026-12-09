@@ -285,3 +285,46 @@ describe('NameIndex: single items and folder previews (v13)', () => {
     expect(ix.previewOf('', 4)).toEqual([])
   })
 })
+
+describe('NameIndex: a folder with no pictures of its own takes them from its subfolders (v13.1 A4)', () => {
+  const build = (files: string[], dirs: string[] = []): NameIndex => {
+    const ix = new NameIndex()
+    for (const p of dirs) ix.put(p, d(p.slice(p.lastIndexOf('/') + 1)), 1)
+    for (const p of files) ix.put(p, f(p.slice(p.lastIndexOf('/') + 1), 5), 1)
+    return ix
+  }
+  const paths = (ix: NameIndex, dir: string, max = 4): string[] => ix.previewDeep(dir, max).map((i) => i.path)
+
+  it('keeps a folder\'s own pictures when it has any', () => {
+    const ix = build(['A/a.jpg', 'A/B/b.jpg'], ['A', 'A/B'])
+    expect(paths(ix, 'A')).toEqual(['A/a.jpg'])
+  })
+
+  it('shows what is in the inner folder of a double folder, and of a triple folder', () => {
+    const double = build(['사진/사진/a.jpg', '사진/사진/b.jpg'], ['사진', '사진/사진'])
+    expect(paths(double, '사진')).toEqual(['사진/사진/a.jpg', '사진/사진/b.jpg'])
+    const triple = build(['사진/사진/사진/a.jpg'], ['사진', '사진/사진', '사진/사진/사진'])
+    expect(paths(triple, '사진')).toEqual(['사진/사진/사진/a.jpg'])
+  })
+
+  it('takes the nearest first: depth 1 (in name order) before depth 2, up to four', () => {
+    const ix = build(
+      ['F/b/1.jpg', 'F/b/2.jpg', 'F/a/x/deep.jpg', 'F/c/3.jpg', 'F/c/4.jpg', 'F/c/5.jpg', 'F/a/own.png'],
+      ['F', 'F/a', 'F/b', 'F/c', 'F/a/x']
+    )
+    expect(paths(ix, 'F')).toEqual(['F/a/own.png', 'F/b/1.jpg', 'F/b/2.jpg', 'F/c/3.jpg'])
+    expect(paths(ix, 'F', 2)).toEqual(['F/a/own.png', 'F/b/1.jpg'])
+  })
+
+  it('fills from depth 2 only when depth 1 gave less than four, and does not look deeper', () => {
+    const ix = build(['G/a/1.jpg', 'G/b/y/2.jpg', 'G/a/z/3.jpg', 'G/a/z/w/too-deep.jpg'], ['G', 'G/a', 'G/b', 'G/b/y', 'G/a/z', 'G/a/z/w'])
+    expect(paths(ix, 'G')).toEqual(['G/a/1.jpg', 'G/a/z/3.jpg', 'G/b/y/2.jpg'])
+  })
+
+  it('shows nothing for an unknown folder or one with no pictures anywhere near', () => {
+    const ix = build(['H/a/b/c/deep.jpg', 'H/a/note.txt'], ['H', 'H/a', 'H/a/b', 'H/a/b/c'])
+    expect(paths(ix, 'H')).toEqual([])
+    expect(paths(ix, '없음')).toEqual([])
+    expect(ix.previewDeep('H', 0)).toEqual([])
+  })
+})
