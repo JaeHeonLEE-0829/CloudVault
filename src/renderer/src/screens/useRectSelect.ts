@@ -156,7 +156,20 @@ export function useRectSelect(body: RefObject<HTMLElement | null>, rectEl: RefOb
       const plan = endOfDrag({ began: d.began, cancel, buttonDown })
       // Esc with the button still down: the click that ends it comes later, wherever the pointer is then.
       if (plan === 'after-release') {
-        window.addEventListener('mouseup', swallowAfter, { capture: true, once: true })
+        // Review pass 2: the wait ends with that release only. If the release never reaches this window (Alt+Tab, a
+        // system prompt), a blur or the next press drops the wait, so no later, unrelated click is eaten.
+        const drop = (): void => {
+          window.removeEventListener('mouseup', onRelease, true)
+          window.removeEventListener('mousedown', drop, true)
+          window.removeEventListener('blur', drop)
+        }
+        const onRelease = (): void => {
+          drop()
+          swallowAfter()
+        }
+        window.addEventListener('mouseup', onRelease, true)
+        window.addEventListener('mousedown', drop, true)
+        window.addEventListener('blur', drop)
         return
       }
       armSwallow()
