@@ -144,8 +144,8 @@ describe('resuming a cut-off move', () => {
     expect(r.first).toMatchObject({ moved: 3, total: 4, failed: { name: 'c.txt' } })
     // The journal keeps a, b: d.txt went, but after c.txt that did not; the resume asks for both and leaves d.txt out.
     expect(r.journal).toMatchObject({ done: 2, moved: 3 })
-    expect(r.second).toEqual({ moved: 1, total: 1 })
-    expect(r.third).toEqual({ moved: 0, total: 0 })
+    expect(r.second).toEqual({ moved: 1, total: 1, went: ['r1/src/c.txt'] })
+    expect(r.third).toEqual({ moved: 0, total: 0, went: [] })
     expect(await names('r1/src')).toEqual([])
     expect(await names('r1/dst')).toEqual(['a.txt', 'b.txt', 'c.txt', 'd.txt', 'k.txt'])
   }, 60_000)
@@ -157,8 +157,8 @@ describe('resuming a cut-off move', () => {
     expect(r.journal).toMatchObject({ done: 1 })
     // b.txt went in the cut run though the journal did not hear it, and c.txt went beside it (v13.6 M2: at once):
     // nothing is left to move.
-    expect(r.second).toEqual({ moved: 0, total: 0 })
-    expect(r.third).toEqual({ moved: 0, total: 0 })
+    expect(r.second).toEqual({ moved: 0, total: 0, went: [] })
+    expect(r.third).toEqual({ moved: 0, total: 0, went: [] })
     expect(await names('r2/dst')).toEqual(['a.txt', 'b.txt', 'c.txt', 'k.txt'])
   }, 60_000)
 
@@ -181,8 +181,8 @@ describe('resuming a cut-off move', () => {
     // S, asked first, did not go all the way: the journal keeps nothing as done, and counts the four that went.
     expect(r.journal).toMatchObject({ done: 0, moved: 4 })
     // The resume leaves other.txt out (gone) and merges what is left of S.
-    expect(r.second).toMatchObject({ moved: 1, total: 1 })
-    expect(r.third).toEqual({ moved: 0, total: 0 })
+    expect(r.second).toMatchObject({ moved: 1, total: 1, went: ['r4/src/S'] })
+    expect(r.third).toEqual({ moved: 0, total: 0, went: [] })
     expect(await names('r4/src')).toEqual([])
     expect(await names('r4/dst')).toEqual(['S', 'other.txt'])
     expect(await names('r4/dst/S')).toEqual(['a.txt', 'b.txt', 'c.txt', 'd.txt', 'x.txt'])

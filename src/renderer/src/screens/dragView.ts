@@ -131,9 +131,17 @@ export function movedLine(count: number, target: string): string {
   return `${formatCount(count)}개를 ‘${folderShowName(target)}’ 폴더로 옮겼습니다`
 }
 
-/** The items a move took, in the order they were sent: it goes one by one and stops at the first that fails. */
-export function movedItems<T>(items: readonly T[], r: MoveResult): T[] {
-  return items.slice(0, Math.max(0, Math.min(r.moved, items.length)))
+/**
+ * The items a move took (review M-1). Files go several at once and in name order, so which items went is not 'the first
+ * `moved` of them': the answer names them (`went`, the picked paths that went all the way). Without it: all of them
+ * when `moved` is the whole count, else none - [되돌리기] is never offered for a guess.
+ */
+export function movedItems<T extends { path: string }>(items: readonly T[], r: MoveResult): T[] {
+  if (r.went !== undefined) {
+    const went = new Set(r.went)
+    return items.filter((i) => went.has(i.path))
+  }
+  return r.moved === items.length ? [...items] : []
 }
 
 /** One 'vault:move' call. */

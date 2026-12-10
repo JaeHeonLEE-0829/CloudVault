@@ -149,7 +149,7 @@ describe('renameVaultItem', () => {
     const d = deps(rc)
     expect(await renameVaultItem({ ...d, path: 'r4/a:b.txt', isDir: false, newName: 'c.txt', ctx })).toEqual({ path: 'r4/c.txt' })
     const r = await moveVaultItems({ ...d, paths: ['r4/d?.txt'], target: 'r4/dest', ctx })
-    expect(r).toEqual({ moved: 1, total: 1 })
+    expect(r).toEqual({ moved: 1, total: 1, went: ['r4/d?.txt'] })
     expect(await names(rc, d, 'r4')).toEqual(['c.txt', 'dest'])
     expect(await names(rc, d, 'r4/dest')).toEqual(['d?.txt', 'keep.txt'])
     expect(fileIds()).toEqual(before)
@@ -176,7 +176,7 @@ describe('moveVaultItems', () => {
     const { rc, calls } = recorder()
     const d = deps(rc)
     const r = await moveVaultItems({ ...d, paths: ['m1/src/a.txt', 'm1/src/b.txt', 'm1/src/Dir'], target: 'm1/dst', ctx })
-    expect(r).toEqual({ moved: 3, total: 3 })
+    expect(r).toEqual({ moved: 3, total: 3, went: ['m1/src/a.txt', 'm1/src/b.txt', 'm1/src/Dir'] })
     expect(await names(rc, d, 'm1/src')).toEqual([])
     expect(await names(rc, d, 'm1/dst')).toEqual(['Dir', 'a.txt', 'b.txt', 'z.txt'])
     expect(await names(rc, d, 'm1/dst/Dir')).toEqual(['c.txt'])
@@ -245,6 +245,7 @@ describe('moveVaultItems', () => {
     const d = deps(rc, { pool: 1 })
     const r = await moveVaultItems({ ...d, paths: ['m5/src/a.txt', 'm5/src/b.txt', 'm5/src/c.txt'], target: 'm5/dst', ctx })
     expect(r.moved).toBe(1)
+    expect(r.went).toEqual(['m5/src/a.txt'])
     expect(r.total).toBe(3)
     expect(r.failed?.name).toBe('b.txt')
     expect(r.failed?.error).toContain('boom from rclone')
@@ -265,7 +266,7 @@ describe('moveVaultItems', () => {
       ctx,
       onProgress: (done, total) => seen.push([done, total])
     })
-    expect(r).toEqual({ moved: 3, total: 3 })
+    expect(r).toEqual({ moved: 3, total: 3, went: ['p1/src/a.txt', 'p1/src/b.txt', 'p1/src/c.txt'] })
     expect(seen).toEqual([
       [1, 3],
       [2, 3],
@@ -281,8 +282,8 @@ describe('moveVaultItems', () => {
     const { rc } = recorder()
     const seen: [number, number][] = []
     const onProgress = (done: number, total: number): void => void seen.push([done, total])
-    expect(await moveVaultItems({ ...deps(rc), paths: ['p2/src/a.txt'], target: 'p2/dst', ctx, onProgress })).toEqual({ moved: 1, total: 1 })
-    expect(await moveVaultItems({ ...deps(rc), paths: ['p2/src/Dir'], target: 'p2/dst', ctx, onProgress })).toEqual({ moved: 1, total: 1 })
+    expect(await moveVaultItems({ ...deps(rc), paths: ['p2/src/a.txt'], target: 'p2/dst', ctx, onProgress })).toEqual({ moved: 1, total: 1, went: ['p2/src/a.txt'] })
+    expect(await moveVaultItems({ ...deps(rc), paths: ['p2/src/Dir'], target: 'p2/dst', ctx, onProgress })).toEqual({ moved: 1, total: 1, went: ['p2/src/Dir'] })
     expect(seen).toEqual([])
   })
 
@@ -304,6 +305,7 @@ describe('moveVaultItems', () => {
       onProgress: (done, total) => seen.push([done, total])
     })
     expect(r.moved).toBe(1)
+    expect(r.went).toEqual(['p3/src/a.txt'])
     expect(r.failed?.name).toBe('b.txt')
     expect(seen).toEqual([[1, 3]])
   })
@@ -322,7 +324,7 @@ describe('moveVaultItems', () => {
         throw new Error('the window is gone')
       }
     })
-    expect(r).toEqual({ moved: 2, total: 2 })
+    expect(r).toEqual({ moved: 2, total: 2, went: ['p4/src/a.txt', 'p4/src/b.txt'] })
     expect(await names(rc, d, 'p4/dst')).toEqual(['a.txt', 'b.txt', 'k.txt'])
   })
 
@@ -389,7 +391,7 @@ describe('moving onto a same name (v13.1 B)', () => {
     const d = deps(rc)
     const { list, onChange } = changesOf()
     const r = await moveVaultItems({ ...d, paths: ['k1/src/a.txt', 'k1/src/Dir', 'k1/src/solo.txt'], target: 'k1/dst', ctx, choice: 'keepBoth', onChange })
-    expect(r).toEqual({ moved: 3, total: 3, done: { choice: 'keepBoth', items: 3, renamed: 2, merged: 0, kept: [] } })
+    expect(r).toEqual({ moved: 3, total: 3, went: ['k1/src/a.txt', 'k1/src/Dir', 'k1/src/solo.txt'], done: { choice: 'keepBoth', items: 3, renamed: 2, merged: 0, kept: [] } })
     expect(await names(rc, d, 'k1/src')).toEqual([])
     expect(await names(rc, d, 'k1/dst')).toEqual(['Dir', 'Dir (1)', 'a (1).txt', 'a.txt', 'solo.txt'])
     expect(await names(rc, d, 'k1/dst/Dir')).toEqual(['y.txt'])
@@ -421,7 +423,7 @@ describe('moving onto a same name (v13.1 B)', () => {
     const { rc } = recorder()
     const d = deps(rc)
     const r = await moveVaultItems({ ...d, paths: ['k2/src/a.txt', 'k2/src/A.txt'], target: 'k2/dst', ctx, choice: 'keepBoth' })
-    expect(r).toEqual({ moved: 2, total: 2, done: { choice: 'keepBoth', items: 2, renamed: 2, merged: 0, kept: [] } })
+    expect(r).toEqual({ moved: 2, total: 2, went: ['k2/src/a.txt', 'k2/src/A.txt'], done: { choice: 'keepBoth', items: 2, renamed: 2, merged: 0, kept: [] } })
     expect(await names(rc, d, 'k2/dst')).toEqual(['A (3).txt', 'a (1).TXT', 'a (2).txt', 'a.txt'])
     expect(fileIds()).toEqual(before)
   })
@@ -446,7 +448,7 @@ describe('moving onto a same name (v13.1 B)', () => {
     const r = await moveVaultItems({ ...d, paths: ['mg/src/Album'], target: 'mg/dst', ctx, choice: 'merge', onChange, onProgress })
     // Review N4: one picked folder still tells each file that went, then the picked item.
     expect(seen).toEqual([[0, 1, 1], [0, 1, 2], [0, 1, 3], [0, 1, 4], [0, 1, 5], [1, 1, 5]])
-    expect(r).toEqual({ moved: 1, total: 1, done: { choice: 'merge', items: 5, renamed: 3, merged: 3, kept: [] } })
+    expect(r).toEqual({ moved: 1, total: 1, went: ['mg/src/Album'], done: { choice: 'merge', items: 5, renamed: 3, merged: 3, kept: [] } })
     expect(await names(rc, d, 'mg/src')).toEqual([])
     expect(await names(rc, d, 'mg/dst')).toEqual(['Album'])
     expect(await names(rc, d, 'mg/dst/Album')).toEqual(['a (1).jpg', 'a.jpg', 'keep.txt', 'only (1).txt', 'only.txt', 'sub'])
@@ -493,7 +495,7 @@ describe('moving onto a same name (v13.1 B)', () => {
     const d = deps(rc)
     // v13.6 M2: the picked folders go in name order (lower case first), whatever order they were asked in.
     const r = await moveVaultItems({ ...d, paths: ['e1/src/Photos', 'e1/src/photos'], target: 'e1/dst', ctx, choice: 'merge' })
-    expect(r).toEqual({ moved: 2, total: 2, done: { choice: 'merge', items: 2, renamed: 1, merged: 1, kept: [] } })
+    expect(r).toEqual({ moved: 2, total: 2, went: ['e1/src/Photos', 'e1/src/photos'], done: { choice: 'merge', items: 2, renamed: 1, merged: 1, kept: [] } })
     expect(await names(rc, d, 'e1/src')).toEqual([])
     expect(await names(rc, d, 'e1/dst')).toEqual(['k.txt', 'photos'])
     expect(await names(rc, d, 'e1/dst/photos')).toEqual(['a (1).jpg', 'a.jpg', 'b.jpg'])
@@ -510,7 +512,7 @@ describe('moving onto a same name (v13.1 B)', () => {
     expect(writes(calls)).toEqual([])
     const { list, onChange } = changesOf()
     const r = await moveVaultItems({ ...d, paths: ['df/Photos/Photos'], target: 'df', ctx, choice: 'merge', onChange })
-    expect(r).toEqual({ moved: 1, total: 1, done: { choice: 'merge', items: 2, renamed: 0, merged: 1, kept: [] } })
+    expect(r).toEqual({ moved: 1, total: 1, went: ['df/Photos/Photos'], done: { choice: 'merge', items: 2, renamed: 0, merged: 1, kept: [] } })
     expect(await names(rc, d, 'df')).toEqual(['Photos'])
     expect(await names(rc, d, 'df/Photos')).toEqual(['a.jpg', 'b.jpg'])
     expect(fileIds()).toEqual(before)
@@ -533,7 +535,7 @@ describe('moving onto a same name (v13.1 B)', () => {
     const d = deps(rc)
     const { list, onChange } = changesOf()
     const r = await moveVaultItems({ ...d, paths: ['tf/P/P'], target: 'tf', ctx, choice: 'merge', onChange })
-    expect(r).toEqual({ moved: 1, total: 1, done: { choice: 'merge', items: 2, renamed: 1, merged: 1, kept: [] } })
+    expect(r).toEqual({ moved: 1, total: 1, went: ['tf/P/P'], done: { choice: 'merge', items: 2, renamed: 1, merged: 1, kept: [] } })
     expect(await names(rc, d, 'tf')).toEqual(['P'])
     expect(await names(rc, d, 'tf/P')).toEqual(['P (1)', 'y.txt'])
     expect(await names(rc, d, 'tf/P/P (1)')).toEqual(['x.txt'])
@@ -544,7 +546,7 @@ describe('moving onto a same name (v13.1 B)', () => {
       { kind: 'remove', path: 'tf/P/P', isDir: true }
     ])
     const r2 = await moveVaultItems({ ...d, paths: ['tf2/P/P/P'], target: 'tf2/P', ctx, choice: 'merge' })
-    expect(r2).toEqual({ moved: 1, total: 1, done: { choice: 'merge', items: 1, renamed: 0, merged: 1, kept: [] } })
+    expect(r2).toEqual({ moved: 1, total: 1, went: ['tf2/P/P/P'], done: { choice: 'merge', items: 1, renamed: 0, merged: 1, kept: [] } })
     expect(await names(rc, d, 'tf2/P')).toEqual(['P'])
     expect(await names(rc, d, 'tf2/P/P')).toEqual(['x.txt'])
     expect(fileIds()).toEqual(before)
@@ -565,7 +567,7 @@ describe('moving onto a same name (v13.1 B)', () => {
     const d = deps(rc, { pool: 2 })
     const { list, onChange } = changesOf()
     const r = await moveVaultItems({ ...d, paths: ['h1/src/Album', 'h1/src/z.txt'], target: 'h1/dst', ctx, choice: 'merge', onChange })
-    expect(r).toEqual({ moved: 1, total: 2, failed: { name: 'Album/b.txt', error: 'boom from rclone' }, done: { choice: 'merge', items: 2, renamed: 0, merged: 0, kept: [] } })
+    expect(r).toEqual({ moved: 1, total: 2, failed: { name: 'Album/b.txt', error: 'boom from rclone' }, went: ['h1/src/z.txt'], done: { choice: 'merge', items: 2, renamed: 0, merged: 0, kept: [] } })
     expect(await names(rc, d, 'h1/dst/Album')).toEqual(['a.txt', 'k.txt'])
     expect(await names(rc, d, 'h1/dst')).toEqual(['Album', 'z.txt'])
     expect(await names(rc, d, 'h1/src')).toEqual(['Album'])
@@ -610,6 +612,7 @@ describe('moving onto a same name (v13.1 B)', () => {
     const liveCtx = (): ChangeContext => (movefiles >= 1 ? { ...ctx, batches: [upload] } : ctx)
     const r = await moveVaultItems({ ...d, paths: ['p2/src/Album'], target: 'p2/dst', ctx, liveCtx, choice: 'merge' })
     expect(r.moved).toBe(0)
+    expect(r.went).toEqual([])
     expect(r.failed).toEqual({ name: 'Album/b.txt', error: '전송 중인 항목과 겹칩니다. 전송이 끝난 뒤에 옮겨 주세요.' })
     expect(await names(rc, d, 'p2/src/Album')).toEqual(['b.txt'])
     expect(await names(rc, d, 'p2/dst/Album')).toEqual(['a.txt', 'k.txt'])
@@ -627,7 +630,7 @@ describe('moving onto a same name (v13.1 B)', () => {
     const d = deps(rc)
     const { list, onChange } = changesOf()
     const r = await moveVaultItems({ ...d, paths: ['kp/src/Album'], target: 'kp/dst', ctx, choice: 'merge', onChange })
-    expect(r).toEqual({ moved: 1, total: 1, done: { choice: 'merge', items: 1, renamed: 0, merged: 1, kept: ['kp/src/Album'] } })
+    expect(r).toEqual({ moved: 1, total: 1, went: ['kp/src/Album'], done: { choice: 'merge', items: 1, renamed: 0, merged: 1, kept: ['kp/src/Album'] } })
     expect(count(calls, 'operations/rmdir')).toBe(1)
     expect(fs.readFileSync(stray, 'utf8')).toBe('not encrypted')
     expect(await names(rc, d, 'kp/src')).toEqual(['Album'])
@@ -652,7 +655,7 @@ describe('moving onto a same name (v13.1 B)', () => {
     const d = deps(rc)
     const r = await moveVaultItems({ ...d, paths: ['r1m/src/Album'], target: 'r1m/dst', ctx, choice: 'merge' })
     expect(intruded).toBe(true)
-    expect(r).toEqual({ moved: 1, total: 1, done: { choice: 'merge', items: 2, renamed: 1, merged: 1, kept: [] } })
+    expect(r).toEqual({ moved: 1, total: 1, went: ['r1m/src/Album'], done: { choice: 'merge', items: 2, renamed: 1, merged: 1, kept: [] } })
     expect(await names(rc, d, 'r1m/dst/Album')).toEqual(['a.txt', 'b (1).txt', 'b.txt', 'k.txt'])
     // Every file there was is still there, and the one put there meanwhile too: nothing was replaced.
     const after = fileIds()
@@ -666,9 +669,30 @@ describe('moving onto a same name (v13.1 B)', () => {
     // The real rclone's own word: the move onto the taken name renamed nothing; the others did.
     const renamesOf = (group: string): unknown => calls.find((c) => c.path === 'core/stats' && c.params.group === group)?.result?.renames
     expect(moves.map((m) => renamesOf(m.params._group))).toEqual([1, 0, 1])
-    // No lookup before a file move (M1); every group was dropped.
-    expect(count(calls, 'operations/stat')).toBe(0)
+    // No lookup before a file move (M1); after the one that renamed nothing, one look at its source, files only
+    // (review S-1): still there, so the name was taken. Every group was dropped.
+    expect(calls.filter((c) => c.path === 'operations/stat').map((c) => [c.params.remote, c.params.opt])).toEqual([['r1m/src/Album/b.txt', { filesOnly: true }]])
     expect(count(calls, 'core/stats-delete')).toBe(3)
+  })
+
+  it('review S-1: a file that moved while its group’s stats were lost (rclone came back: renames 0) is told as moved, not sent again', async () => {
+    await v.inVault('s1r/src/a.txt', 'a')
+    await v.inVault('s1r/src/b.txt', 'b')
+    await v.inVault('s1r/dst/k.txt', 'k')
+    const before = fileIds()
+    // Every core/stats answers as a new rclone would for a group it never saw.
+    const { rc, calls } = recorder((p) => (p === 'core/stats' ? Promise.resolve({ renames: 0, deletes: 0 }) : undefined))
+    const d = deps(rc)
+    const { list, onChange } = changesOf()
+    const r = await moveVaultItems({ ...d, paths: ['s1r/src/a.txt', 's1r/src/b.txt'], target: 's1r/dst', ctx, choice: 'keepBoth', onChange })
+    expect(r).toEqual({ moved: 2, total: 2, went: ['s1r/src/a.txt', 's1r/src/b.txt'], done: { choice: 'keepBoth', items: 2, renamed: 0, merged: 0, kept: [] } })
+    expect(list).toHaveLength(2)
+    expect(count(calls, 'operations/movefile')).toBe(2)
+    // The real rclone's look at each moved source (files only) found nothing there.
+    expect(calls.filter((c) => c.path === 'operations/stat').map((c) => c.result?.item ?? null)).toEqual([null, null])
+    expect(await names(rc, d, 's1r/dst')).toEqual(['a.txt', 'b.txt', 'k.txt'])
+    expect(await names(rc, d, 's1r/src')).toEqual([])
+    expect(fileIds()).toEqual(before)
   })
 
   it('review S2: two picked folders merging into one folder share its taken names, so a lagging listing frees nothing', async () => {
@@ -687,7 +711,7 @@ describe('moving onto a same name (v13.1 B)', () => {
     })
     const d = deps(rc)
     const r = await moveVaultItems({ ...d, paths: ['e2/src/Photos', 'e2/src/photos'], target: 'e2/dst', ctx, choice: 'merge' })
-    expect(r).toEqual({ moved: 2, total: 2, done: { choice: 'merge', items: 2, renamed: 1, merged: 2, kept: [] } })
+    expect(r).toEqual({ moved: 2, total: 2, went: ['e2/src/Photos', 'e2/src/photos'], done: { choice: 'merge', items: 2, renamed: 1, merged: 2, kept: [] } })
     expect(movedIn).toBe(true)
     // The second a.jpg is numbered from the folder's one set of names: a.jpg was never tried again.
     expect(calls.filter((c) => c.path === 'operations/movefile').map((c) => c.params.dstRemote)).toEqual(['e2/dst/Photos/a.jpg', 'e2/dst/Photos/a (1).jpg'])
@@ -716,7 +740,7 @@ describe('moving onto a same name (v13.1 B)', () => {
     const { list, onChange } = changesOf()
     const r = await moveVaultItems({ ...d, paths: ['dd/Photos/Photos'], target: 'dd', ctx, choice: 'merge', onChange, relistMs: 5 })
     expect(stale).toBe(1)
-    expect(r).toEqual({ moved: 1, total: 1, done: { choice: 'merge', items: 1, renamed: 0, merged: 1, kept: [] } })
+    expect(r).toEqual({ moved: 1, total: 1, went: ['dd/Photos/Photos'], done: { choice: 'merge', items: 1, renamed: 0, merged: 1, kept: [] } })
     expect(count(calls, 'operations/rmdir')).toBe(1)
     expect(list.at(-1)).toEqual({ kind: 'remove', path: 'dd/Photos/Photos', isDir: true })
     expect(await names(rc, d, 'dd/Photos')).toEqual(['a.jpg'])
@@ -782,7 +806,7 @@ describe('with drive set (Ruling 13)', () => {
     const d = deps(rc, { drive })
     expect(await renameVaultItem({ ...d, path: 'd1/F', isDir: true, newName: 'F2', ctx })).toEqual({ path: 'd1/F2' })
     expect(renames).toEqual([['X:\\d1\\F', 'X:\\d1\\F2']])
-    expect(await moveVaultItems({ ...d, paths: ['d1/G', 'd1/f.txt'], target: 'd1/dest', ctx })).toEqual({ moved: 2, total: 2 })
+    expect(await moveVaultItems({ ...d, paths: ['d1/G', 'd1/f.txt'], target: 'd1/dest', ctx })).toEqual({ moved: 2, total: 2, went: ['d1/G', 'd1/f.txt'] })
     expect(renames[1]).toEqual(['X:\\d1\\G', 'X:\\d1\\dest\\G'])
     expect(renames.length).toBe(2)
     expect(count(calls, 'sync/move')).toBe(0)
@@ -908,7 +932,7 @@ describe('reasons that reach the user', () => {
       await v.inVault('t3/dst/k.txt', 'k')
       const { rc, calls } = recorder(failingDirMove)
       const r = await moveVaultItems({ ...deps(rc), paths: ['t3/src/F'], target: 't3/dst', ctx })
-      expect(r).toEqual({ moved: 0, total: 1, failed: { name: 'F', error: 'quota exceeded' } })
+      expect(r).toEqual({ moved: 0, total: 1, failed: { name: 'F', error: 'quota exceeded' }, went: [] })
       expect(forgets(calls)).toEqual(['t3/src', 't3/dst'])
       expect(count(calls, 'fscache/clear')).toBe(1)
     })
@@ -920,7 +944,7 @@ describe('reasons that reach the user', () => {
       const { rc, calls } = recorder(failingDirMove)
       const d = deps(rc)
       const r = await moveVaultItems({ ...d, paths: ['t4/src/a.txt', 't4/src/G'], target: 't4/dst', ctx })
-      expect(r).toEqual({ moved: 1, total: 2, failed: { name: 'G', error: 'quota exceeded' } })
+      expect(r).toEqual({ moved: 1, total: 2, failed: { name: 'G', error: 'quota exceeded' }, went: ['t4/src/a.txt'] })
       expect(forgets(calls)).toEqual(['t4/src', 't4/dst'])
       expect(count(calls, 'fscache/clear')).toBe(1)
       expect(await names(rc, d, 't4/dst')).toEqual(['a.txt', 'k.txt'])

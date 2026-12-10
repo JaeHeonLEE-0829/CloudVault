@@ -63,14 +63,27 @@ const messageOf = (e: unknown): string => String((e as { message?: unknown } | n
 
 /**
  * v13.6 M1: operations/movefile left the file where it was because its new path is taken (IgnoreExisting): by a file, or
- * by a folder (`isDir`: rclone said the destination is a directory). Nothing was replaced and nothing moved.
+ * by a folder (`isDir`: rclone said the destination is a directory). Nothing was replaced and nothing moved. `note`:
+ * the source could not be looked at to confirm it (review S-1); the message then says so.
  */
 export class NameTaken extends Error {
-  constructor(readonly isDir: boolean) {
-    super(MOVE_TEXT.takenMeanwhile)
+  constructor(
+    readonly isDir: boolean,
+    note?: string
+  ) {
+    super(note ? `${MOVE_TEXT.takenMeanwhile} (${note})` : MOVE_TEXT.takenMeanwhile)
     this.name = 'NameTaken'
   }
 }
+
+/**
+ * rclone's fs.ErrorIsDir, the whole message as the rc answers it (seen on crypt over the local backend, 12-10). It comes
+ * from the lookup of the new path AND from the lookup of the source, worded the same; an error that merely quotes a
+ * path holding those words is not it.
+ */
+const IS_DIR = /^\s*is a directory not a file\s*$/i
+/** Why the source could not be looked at (review S-1), for the reason a failure gives. */
+const unchecked = (e: unknown): string => `원본을 확인하지 못했습니다: ${withoutIds(messageOf(e))}`
 
 /** A per-call stats group: this run of the app's tag (no group of an earlier run is ever read as this call's) and a count. */
 const GROUP_RUN = Date.now().toString(36)
@@ -79,23 +92,57 @@ let groupSeq = 0
 /**
  * v13.6 M1: moves ONE file of the vault, never onto a name that is there, without looking first. The call has a stats
  * group of its own; its `renames` says whether the file moved (1) or rclone left it because the new path is taken (0 or
- * absent: NameTaken). A failing core/stats throws its reason (the file may have gone; the listing afterwards tells). The
- * group is dropped in any case. Exported for tests.
+ * absent: NameTaken). The group is dropped in any case. Exported for tests.
+ * Review S-1: on the rare answers that do not settle it, the SOURCE is looked at once (operations/stat, files only: a
+ * lookup, no listing), so a file that moved is never told as failed nor sent again: `renames` 0 or absent (a real clash,
+ * or rclone came back between the two calls and no longer knows the group), and a failing core/stats (rclone going
+ * away). Source gone: the file moved. Source there: NameTaken, or core/stats' reason. The lookup failing: as without it,
+ * and the reason says so. The same look tells rclone's "is a directory" about the new path from one about the source.
  */
 export async function moveVaultFile(o: MoveDeps, from: string, to: string): Promise<void> {
   const group = `cv-mv-${GROUP_RUN}-${++groupSeq}`
   const cmd = buildVaultMoveFile({ vaultRemote: o.vaultRemote, fresh: o.fresh, from, to, protectedRemotes: o.protectedRemotes, group })
+  /** Whether a file is still at `from` (throws what the lookup throws). */
+  const stillThere = async (): Promise<boolean> => {
+    const r = await o.rc<{ item?: unknown } | null>('operations/stat', { fs: cmd.params.srcFs, remote: from, opt: { filesOnly: true } })
+    return !!r?.item
+  }
   try {
     try {
       await o.rc(cmd.path, cmd.params)
     } catch (e) {
-      // A folder at the new path: rclone's lookup of the destination says so, and nothing moved.
-      if (/is a directory/i.test(messageOf(e))) throw new NameTaken(true)
+      if (!IS_DIR.test(messageOf(e))) throw e
+      // A folder at the new path (nothing moved), or a source that is a folder: only the first is a name taken.
+      let there: boolean
+      try {
+        there = await stillThere()
+      } catch (le) {
+        throw new NameTaken(true, unchecked(le))
+      }
+      if (there) throw new NameTaken(true)
       throw e
     }
-    const st = await o.rc<{ renames?: unknown } | null>('core/stats', { group, short: true })
-    const renames = st?.renames
-    if (!(typeof renames === 'number' && renames >= 1)) throw new NameTaken(false)
+    let renames: unknown
+    try {
+      renames = (await o.rc<{ renames?: unknown } | null>('core/stats', { group, short: true }))?.renames
+    } catch (e) {
+      let there: boolean
+      try {
+        there = await stillThere()
+      } catch (le) {
+        throw new Error(`${messageOf(e)} (${unchecked(le)})`)
+      }
+      if (there) throw e
+      return
+    }
+    if (typeof renames === 'number' && renames >= 1) return
+    let there: boolean
+    try {
+      there = await stillThere()
+    } catch (le) {
+      throw new NameTaken(false, unchecked(le))
+    }
+    if (there) throw new NameTaken(false)
   } finally {
     await o.rc('core/stats-delete', { group }).catch(() => undefined)
   }
@@ -129,15 +176,16 @@ async function pooled<T>(list: readonly T[], pool: number, halted: () => boolean
 const nameOrder = (a: string, b: string): number => a.localeCompare(b, 'ko') || (a < b ? -1 : a > b ? 1 : 0)
 
 /**
- * The picked items that went all the way: counted (`moved`), and as the journal keeps them (`settled`, v13.4 S6): how
- * many of the asked paths in a row from the first went, or were left out as gone already (a resume). Items go in name
- * order and several at once (M2), so the count alone could name an item still in its folder as gone; a resume asks
- * again for every path after `settled` and leaves out what is no longer there.
+ * The picked items that went all the way: counted (`moved`), named (`list()`, review M-1: the asked paths of this run
+ * that went, in the asked order; what a resume left out as gone already is not in it), and as the journal keeps them
+ * (`settled`, v13.4 S6): how many of the asked paths in a row from the first went, or were left out as gone already.
+ * Items go in name order and several at once (M2), so a count alone names neither which went nor what a resume may
+ * leave out; a resume asks again for every path after `settled` and leaves out what is no longer there.
  */
-type Tally = { went(path: string): void; readonly moved: number; readonly settled: number }
+type Tally = { went(path: string): void; list(): string[]; readonly moved: number; readonly settled: number }
 function tallyOf(paths: readonly string[], leftOut: readonly string[]): Tally {
   const gone = new Set(leftOut)
-  let moved = 0
+  const wentNow = new Set<string>()
   let settled = 0
   const advance = (): void => {
     while (settled < paths.length && gone.has(paths[settled])) settled++
@@ -145,12 +193,22 @@ function tallyOf(paths: readonly string[], leftOut: readonly string[]): Tally {
   advance()
   return {
     went(path: string): void {
-      moved++
+      wentNow.add(path)
       gone.add(path)
       advance()
     },
+    list(): string[] {
+      const seen = new Set<string>()
+      const out: string[] = []
+      for (const p of paths) {
+        if (!wentNow.has(p) || seen.has(p)) continue
+        seen.add(p)
+        out.push(p)
+      }
+      return out
+    },
     get moved(): number {
-      return moved
+      return wentNow.size
     },
     get settled(): number {
       return settled
@@ -349,7 +407,7 @@ export async function moveVaultItems(o: MoveAsk): Promise<MoveReport> {
   const { top, from, targetList } = start
   // A resumed move (S6): what is no longer in the folder has gone already; nothing left is nothing to do.
   const items = o.resume === true ? start.items.filter((i) => i.isDir !== null) : start.items
-  if (items.length === 0) return { moved: 0, total: 0 }
+  if (items.length === 0) return { moved: 0, total: 0, went: [] }
   const tally = tallyOf(
     o.paths,
     start.items.filter((i) => i.isDir === null).map((i) => i.path)
@@ -386,7 +444,7 @@ export async function moveVaultItems(o: MoveAsk): Promise<MoveReport> {
       await moveOne(o, item.path, to, item.isDir)
     } catch (e) {
       // M1: rclone left the file because the name appeared after the listing; nothing was replaced.
-      failures.push({ name: item.name, error: e instanceof NameTaken ? MOVE_TEXT.takenMeanwhile : withoutIds(messageOf(e)) })
+      failures.push({ name: item.name, error: e instanceof NameTaken ? e.message : withoutIds(messageOf(e)) })
       return
     }
     tell(o, { kind: 'move', from: item.path, to, isDir: item.isDir })
@@ -416,10 +474,12 @@ export async function moveVaultItems(o: MoveAsk): Promise<MoveReport> {
   }
   const total = items.length
   const failed = byName(failures)[0]
+  // Review M-1: which went, by name; `moved` is always its length.
+  const went = tally.list()
   // A failure under way while a stop was asked is told as the failure.
-  if (failed) return { moved: tally.moved, total, failed }
-  if (stopped) return { moved: tally.moved, total, stopped: true }
-  return { moved: total, total }
+  if (failed) return { moved: went.length, total, failed, went }
+  if (stopped) return { moved: went.length, total, stopped: true, went }
+  return { moved: went.length, total, went }
 }
 
 // ---- v13.1 B: a move with a choice (keep both / merge) ----
@@ -766,6 +826,8 @@ async function moveWithChoice(
     // A problem inside a folder to merge is named by its path below the picked items' folder.
     throw new Error(dry.problems.some((p) => p.name.includes('/')) ? notMovedListText(dry.problems) : notMovedText(dry.problems, picked.length))
   }
+  // [멈추기] pressed during a long dry walk (it is not asked inside it): seen here, before anything is written.
+  if (stopAsked(o)) return { moved: 0, total: picked.length, stopped: true, done: walkOf(false).done, went: [] }
 
   // 2. The move, from a fresh listing of the target.
   const fresh = await listOf(o.rc, top, o.target).catch((e) => {
@@ -799,8 +861,10 @@ async function moveWithChoice(
     }
   }
   const total = picked.length
+  // Review M-1: which picked items went all the way (a merged folder only once all of it went); `moved` is its length.
+  const went = tally.list()
   // A failure under way while a stop was asked is told as the failure.
-  if (failed) return { moved: tally.moved, total, failed, done: real.done }
-  if (real.stopped) return { moved: tally.moved, total, stopped: true, done: real.done }
-  return { moved: total, total, done: real.done }
+  if (failed) return { moved: went.length, total, failed, done: real.done, went }
+  if (real.stopped) return { moved: went.length, total, stopped: true, done: real.done, went }
+  return { moved: went.length, total, done: real.done, went }
 }

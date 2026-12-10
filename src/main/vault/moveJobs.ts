@@ -96,11 +96,15 @@ export class MoveJobs {
     return id
   }
 
-  /** After an item went: `done` picked items, `moved` items in all. Told at most TELL_MS apart. */
-  progress(id: string, done: number, moved: number): void {
+  /**
+   * After an item went: `done` picked items, `moved` items in all, `total` the picked items of this run (review S-2: a
+   * resume runs only on what is still in its folder, fewer than it was begun with). Told at most TELL_MS apart.
+   */
+  progress(id: string, done: number, moved: number, total?: number): void {
     const run = this.runs.get(id)
     if (!run || !live(run.job)) return
     const j = run.job
+    if (typeof total === 'number' && Number.isFinite(total) && total >= 0) j.count = Math.floor(total)
     j.done = Math.max(j.done, Math.min(Math.floor(done), j.count))
     j.moved = Math.max(j.moved, Math.floor(moved))
     const at = this.now()
@@ -115,11 +119,17 @@ export class MoveJobs {
 
   /**
    * The move ended (moveNow's finally): 'stopped' when its report says so, 'failed' with where and why when it failed
-   * or threw, else 'done'. The rate becomes the whole job's. A second end, or one of an unknown id, changes nothing.
+   * or threw, else 'done'. The rate becomes the whole job's; `count` becomes the report's `total` (review S-2). A report
+   * of nothing to do (`total` 0: a resume whose items had all gone already) leaves the list as discard does. A second
+   * end, or one of an unknown id, changes nothing.
    */
   end(id: string, how: JobEnd): void {
     const run = this.runs.get(id)
     if (!run || !live(run.job)) return
+    if ('report' in how && how.report.total <= 0 && how.report.moved <= 0) {
+      this.discard(id)
+      return
+    }
     const j = run.job
     j.endedAt = this.now()
     delete j.failedName
@@ -127,6 +137,7 @@ export class MoveJobs {
     delete j.kept
     if ('report' in how) {
       const r = how.report
+      j.count = Math.max(0, Math.floor(r.total))
       j.done = Math.max(0, r.moved)
       j.moved = Math.max(0, r.done?.items ?? r.moved)
       if (r.failed) {

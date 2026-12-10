@@ -202,10 +202,30 @@ describe('what the status line says', () => {
 
 describe('movedItems', () => {
   const items = [item('d/a'), item('d/b'), item('d/c')]
-  it('is what the move took, in the order sent: all of them, or those before the one that failed', () => {
-    expect(movedItems(items, { moved: 3, total: 3 }).map((i) => i.path)).toEqual(['d/a', 'd/b', 'd/c'])
-    expect(movedItems(items, { moved: 1, total: 3, failed: { name: 'b', error: 'x' } }).map((i) => i.path)).toEqual(['d/a'])
-    expect(movedItems(items, { moved: 0, total: 3, failed: { name: 'a', error: 'x' } })).toEqual([])
+  const paths = (r: MoveResult): string[] => movedItems(items, r).map((i) => i.path)
+  it('is the items the answer names (went), in the order asked', () => {
+    expect(paths({ moved: 3, total: 3, went: ['d/a', 'd/b', 'd/c'] })).toEqual(['d/a', 'd/b', 'd/c'])
+  })
+
+  it('an earlier item failed while a later one went: the later one is what [되돌리기] takes', () => {
+    expect(paths({ moved: 2, total: 3, failed: { name: 'b', error: 'x' }, went: ['d/a', 'd/c'] })).toEqual(['d/a', 'd/c'])
+    expect(paths({ moved: 1, total: 3, failed: { name: 'a', error: 'x' }, went: ['d/c'] })).toEqual(['d/c'])
+    expect(paths({ moved: 0, total: 3, failed: { name: 'a', error: 'x' }, went: [] })).toEqual([])
+  })
+
+  it('a stopped move: only what went, whichever of the items that were', () => {
+    expect(paths({ moved: 2, total: 3, went: ['d/b', 'd/c'] })).toEqual(['d/b', 'd/c'])
+  })
+
+  it('a path in went that was not asked is ignored', () => {
+    expect(paths({ moved: 1, total: 3, went: ['d/zzz', 'd/b'] })).toEqual(['d/b'])
+  })
+
+  it('without went: all when the count is the whole, else none - never a guess', () => {
+    expect(paths({ moved: 3, total: 3 })).toEqual(['d/a', 'd/b', 'd/c'])
+    expect(paths({ moved: 1, total: 3, failed: { name: 'b', error: 'x' } })).toEqual([])
+    expect(paths({ moved: 2, total: 3 })).toEqual([])
+    expect(paths({ moved: 0, total: 3, failed: { name: 'a', error: 'x' } })).toEqual([])
   })
 })
 

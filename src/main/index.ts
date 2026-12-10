@@ -1852,7 +1852,7 @@ function registerIpc(): void {
       const onProgress = (done: number, total: number, moved?: number, settled?: number): void => {
         if ((moved ?? done) > 0) wentAny = true
         journal?.step(settled ?? done, moved ?? done)
-        moveJobs.progress(job, done, moved ?? done)
+        moveJobs.progress(job, done, moved ?? done, total)
         if (!sender.isDestroyed()) sender.send('vault:moveProgress', { done, total, moved } satisfies Events['vault:moveProgress'])
       }
       // Each item that went, by its real new path (inside a merge: each that went at its own level), and each merged folder
@@ -1901,8 +1901,9 @@ function registerIpc(): void {
       thrown = e
       throw e
     } finally {
-      // A report (done, failed, stopped) stays in the list, nothing gone included. A throw before anything went (could
-      // not start, or the checks or the dry walk refused it) leaves the list: the vault screen already shows why.
+      // A report (done, failed, stopped) stays in the list, nothing gone included, except one of nothing to do (a resume
+      // whose items had all gone: MoveJobs.end drops it). A throw before anything went (could not start, or the checks
+      // or the dry walk refused it) leaves the list: the vault screen already shows why.
       if (r !== undefined) moveJobs.end(job, { report: r })
       else if (wentAny) moveJobs.end(job, { error: thrown })
       else moveJobs.discard(job)

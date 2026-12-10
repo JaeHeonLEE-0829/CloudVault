@@ -61,7 +61,7 @@ export function rowHeightFor(listFontPx: 13 | 14 | 16): 34 | 38 {
 }
 
 /** spec 9: shown under the list when a move did not take everything. */
-export function partialMoveLine(r: Required<MoveResult>): string {
+export function partialMoveLine(r: Pick<MoveResult, 'moved' | 'total'> & { failed: NonNullable<MoveResult['failed']> }): string {
   return `${formatCount(r.total)}개 중 ${formatCount(r.moved)}개를 옮겼습니다. 옮기지 못한 것: ${r.failed.name} — ${r.failed.error}`
 }
 

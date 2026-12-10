@@ -16,6 +16,7 @@ import type {
   SafetyState,
   Verdict
 } from '../../../shared/safety'
+import { stoppedMoveLine } from './jobView'
 import type { MoveReport } from '../../../shared/types'
 import { UNTICKED_FILES, WORK_FILES } from '../../../shared/safety'
 import { choiceLine } from './moveChoiceView'
@@ -357,6 +358,8 @@ export function resumeProgress(m: { done: number; total: number; moved?: number 
 export function resumeResult(r: MoveReport, target: string): { tone: SafetyTone; text: string } {
   if (r.total === 0 && r.moved === 0) return { tone: 'info', text: '옮길 것이 남아 있지 않았습니다. 이미 모두 옮겨졌습니다.' }
   const line = choiceLine(r, target)
+  // [멈추기] ended it: said as the vault screen says it; the main process has settled the journal, so it is not offered again.
+  if (r.stopped) return { tone: 'info', text: line ? `${stoppedMoveLine(r)} ${line}` : stoppedMoveLine(r) }
   if (r.failed) {
     return {
       tone: 'warn',

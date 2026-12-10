@@ -390,7 +390,12 @@ export type XDriveState = {
 
 /** A vault item as the window names it: its vault path and whether it is a folder. */
 export type VaultItem = { path: string; isDir: boolean }
-export type MoveResult = { moved: number; total: number; failed?: { name: string; error: string } }
+/**
+ * `went` (v13.6, review M-1): the picked paths, as they were asked, that went all the way, in the asked order. Since
+ * files go several at once and in name order, "the first `moved` of the picked items" is no longer what went; whoever
+ * needs the items (the undo) reads this. Absent only from an answer of an older shape (then nothing is assumed).
+ */
+export type MoveResult = { moved: number; total: number; failed?: { name: string; error: string }; went?: string[] }
 /**
  * v13.1 B1: what a move does with an item whose name the target already has. `keepBoth`: it goes as `이름 (1)` (a file
  * `이름 (1).ext`); `merge`: a folder onto a folder is merged, any other such item is kept both. Nothing is ever replaced.

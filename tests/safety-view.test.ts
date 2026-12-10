@@ -192,6 +192,15 @@ describe('a resumed move', () => {
     expect(failed.text).toContain('가.txt')
     expect(failed.text).toContain('원래 자리')
   })
+
+  it('a resumed move the user stopped says so, as the vault screen does, and is not called finished', () => {
+    const r = resumeResult({ moved: 2, total: 5, stopped: true }, 'a')
+    expect(r.text).toBe('멈췄습니다. 2개를 옮겼습니다.')
+    expect(r.tone).toBe('info')
+    expect(r.text).not.toContain('이어서 옮겼습니다')
+    // Stopped before anything went: still a stop, not 'nothing left'.
+    expect(resumeResult({ moved: 0, total: 5, stopped: true }, '').text).toBe('멈췄습니다. 0개를 옮겼습니다.')
+  })
 })
 
 describe('the list of backups', () => {

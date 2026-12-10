@@ -218,6 +218,41 @@ describe('MoveJobs', () => {
     expect(list.map((x) => x.id)).toEqual([...ids].reverse())
   })
 
+  it('review S-2: a resume counts what it runs on: progress takes the run’s total, the end the report’s; done never passes count', () => {
+    const { j, told } = jobs()
+    // Begun with the 5 paths the journal still names; 3 had gone already, so the move runs on 2.
+    const id = j.begin({ ...start, count: 5, resumed: true })
+    vi.advanceTimersByTime(1000)
+    j.progress(id, 1, 1, 2)
+    expect(j.list()[0]).toMatchObject({ count: 2, done: 1 })
+    j.end(id, { report: { moved: 2, total: 2, went: ['a', 'b'] } })
+    expect(j.list()[0]).toMatchObject({ status: 'done', count: 2, done: 2, resumed: true })
+    expect(told.at(-1)![0]).toMatchObject({ count: 2, done: 2 })
+    // Without progress (one item, or nothing told), the end alone sets it.
+    const b = j.begin({ ...start, count: 4 })
+    j.end(b, { report: { moved: 1, total: 1, failed: { name: 'x', error: 'boom' }, went: [] } })
+    expect(j.list().find((x) => x.id === b)).toMatchObject({ count: 1, done: 1, status: 'failed' })
+    // A total progress can not read is ignored.
+    const c = j.begin({ ...start, count: 4 })
+    j.progress(c, 1, 1, Number.NaN)
+    j.progress(c, 2, 2, -1)
+    expect(j.list().find((x) => x.id === c)).toMatchObject({ count: 4, done: 2 })
+  })
+
+  it('review S-2: a report of nothing to do (0 of 0: a resume whose items had all gone) leaves the list at once', () => {
+    const { j, told } = jobs()
+    const id = j.begin({ ...start, count: 3, resumed: true })
+    const n = told.length
+    j.end(id, { report: { moved: 0, total: 0, went: [] } })
+    expect(j.list()).toEqual([])
+    expect(told).toHaveLength(n + 1)
+    expect(told.at(-1)).toEqual([])
+    // A report with something to do but nothing gone stays (a real result).
+    const b = j.begin(start)
+    j.end(b, { report: { moved: 0, total: 3, stopped: true, went: [] } })
+    expect(j.list()).toEqual([expect.objectContaining({ id: b, status: 'stopped', count: 3, done: 0 })])
+  })
+
   it('the list is a copy: changing it changes nothing inside', () => {
     const { j } = jobs()
     const id = j.begin(start)
