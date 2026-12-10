@@ -2831,6 +2831,10 @@ button.browser-name:hover > span:last-child {
   border-bottom: 1px solid var(--border);
 }
 
+.tr-list > li {
+  min-width: 0;
+}
+
 .tr-row:last-child {
   border-bottom: 0;
 }
@@ -3001,11 +3005,13 @@ button.browser-name:hover > span:last-child {
 .tr-detail {
   font-size: 12.5px;
   color: var(--muted);
+  overflow-wrap: anywhere;
 }
 
 /* U2: the files of a running batch, one grid so the columns line up across the rows. */
 
 .tr-table {
+  min-width: 0;
   container-type: inline-size;
   margin-top: 2px;
   padding-top: 6px;
@@ -3013,6 +3019,7 @@ button.browser-name:hover > span:last-child {
 }
 
 .tr-files {
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -3030,6 +3037,7 @@ button.browser-name:hover > span:last-child {
   grid-template-columns: 16px minmax(120px, 1fr) minmax(60px, 90px) 36px 120px 76px;
   align-items: center;
   gap: 0 10px;
+  min-width: 0;
   min-height: 18px;
 }
 
@@ -3078,10 +3086,22 @@ button.browser-name:hover > span:last-child {
 
 @container (max-width: 395px) {
   .tr-file {
-    grid-template-columns: 16px minmax(120px, 1fr) minmax(60px, 90px) 36px;
+    grid-template-columns: 16px minmax(60px, 1fr) minmax(28px, 40px) 36px;
+    gap: 0 8px;
   }
 
   .tr-file-speed {
+    display: none;
+  }
+}
+
+/* The narrowest: no bar either; icon, name (ellipsis) and percent never get wider than the block. */
+@container (max-width: 240px) {
+  .tr-file {
+    grid-template-columns: 16px minmax(0, 1fr) 36px;
+  }
+
+  .tr-file-bar {
     display: none;
   }
 }
