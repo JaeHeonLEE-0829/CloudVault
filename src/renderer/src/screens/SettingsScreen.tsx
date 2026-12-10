@@ -6,7 +6,8 @@ import { setUiPrefs, useUiPrefs } from '../uiPrefs'
 import { useAction } from '../useAction'
 import { useDriveLetter } from '../useDriveLetter'
 import type { Live } from '../useLive'
-import { Button, Choice, ErrorText, Screen, cx } from '../ui'
+import { Badge, Button, Choice, ErrorText, Screen, cx } from '../ui'
+import { SETTINGS_CARD_HELP, SETTINGS_CARD_OPEN, SETTINGS_CARD_TITLE } from './safetyView'
 import { AutoShowCheck, LimitField } from './TransfersScreen'
 import DriveSettings from './DriveSettings'
 import UsageCard from './UsageCard'
@@ -60,9 +61,13 @@ type Props = {
   status: SetupStatus | null
   subscription: Live<SubscriptionState>
   backup: Live<BackupState>
+  /** Shows the troubleshooting part of the settings (v13.4). */
+  openTroubleshoot: () => void
+  /** The summary of the last start check (null until it ran), for the card that leads to 문제 해결. */
+  troubleLine: { text: string; tone: 'ok' | 'warn' | 'danger' | 'neutral' | 'info' } | null
 }
 
-export default function SettingsScreen({ transfers, active, status, subscription, backup }: Props) {
+export default function SettingsScreen({ transfers, active, status, subscription, backup, openTroubleshoot, troubleLine }: Props) {
   const prefs = useUiPrefs()
   const save = useAction(async (patch: Parameters<typeof setUiPrefs>[0]) => void (await setUiPrefs(patch)))
   const hasVault = status?.hasVault === true
@@ -202,6 +207,17 @@ export default function SettingsScreen({ transfers, active, status, subscription
           <SubscriptionCard sub={subscription} backup={backup} />
         </>
       )}
+
+      <section className="card">
+        <div className="card-head">
+          <h2>{SETTINGS_CARD_TITLE}</h2>
+          {troubleLine && <Badge tone={troubleLine.tone}>{troubleLine.text}</Badge>}
+        </div>
+        <p className="muted">{SETTINGS_CARD_HELP}</p>
+        <div className="row">
+          <Button onClick={openTroubleshoot}>{SETTINGS_CARD_OPEN}</Button>
+        </div>
+      </section>
     </Screen>
   )
 }
@@ -234,7 +250,7 @@ function PreviewSlider({ px, off, onCommit }: { px: number; off: boolean; onComm
   )
 }
 
-function Row({ label, help, children }: { label: string; help?: string; children: ReactNode }) {
+export function Row({ label, help, children }: { label: string; help?: string; children: ReactNode }) {
   return (
     <div className="set-row">
       <div className="set-label">
@@ -272,7 +288,7 @@ function IndexRow() {
 // ---------------------------------------------------------------------------
 
 /** The thumbnails kept on this PC. Counted each time the screen comes on display: browsing the vault adds to them. */
-function ThumbRow({ active }: { active: boolean }) {
+export function ThumbRow({ active }: { active: boolean }) {
   const [usage, setUsage] = useState<ThumbUsage | null>(null)
   const clear = useAction(async () => {
     try {

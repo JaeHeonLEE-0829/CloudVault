@@ -24,6 +24,17 @@ export const VAULT_CHILDREN: { view: Exclude<VaultView, 'files'>; label: string;
   { view: 'bin', label: '휴지통', hint: '보관함에서 지운 것 — 복원하거나 완전히 삭제' }
 ]
 
+/** What the settings pane shows: the settings themselves, or the troubleshooting part (v13.4). */
+export type SettingsPart = 'main' | 'troubleshoot'
+
+/** The entry under '설정' in the side menu: the troubleshooting part of the settings. */
+export const SETTINGS_CHILD = { part: 'troubleshoot' as const, label: '문제 해결', hint: '점검 결과 · 백업에서 되돌리기 · 진단 파일' }
+
+/** Which line is marked while the settings pane is on display: '설정' for its own part, the child for the other. */
+export function settingsMarked(screen: ScreenId, part: SettingsPart, line: SettingsPart): boolean {
+  return screen === 'settings' && part === line
+}
+
 /**
  * Which line of the side menu is marked: a screen's own, or on the vault screen the child whose view is on display
  * (then '보관함' itself is not marked).

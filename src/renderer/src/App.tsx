@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { MigrationState, SetupStatus, TransferState, XDriveState } from '../../shared/types'
+import type { SafetyState } from '../../shared/safety'
 import { call, subscribe } from './api'
 import { errorMessage, useAction } from './useAction'
 import { useLive } from './useLive'
@@ -12,6 +13,9 @@ import VerifyScreen from './screens/VerifyScreen'
 import VaultScreen from './screens/VaultScreen'
 import TransfersScreen from './screens/TransfersScreen'
 import SettingsScreen from './screens/SettingsScreen'
+import TroubleshootScreen from './screens/TroubleshootScreen'
+import SafetyBanner from './screens/SafetyBanner'
+import { checkSummary, navNote as safetyNote } from './screens/safetyView'
 import { navNote as transfersNote } from './screens/transferView'
 import {
   MAIN_SCREENS,
@@ -25,7 +29,10 @@ import {
   migrationFinishedOn,
   navMarked,
   openingScreen,
+  SETTINGS_CHILD,
+  settingsMarked,
   type ScreenId,
+  type SettingsPart,
   type VaultView
 } from './nav'
 
@@ -48,6 +55,7 @@ const getSubscription = () => call('sub:get')
 const getBackup = () => call('backup:get')
 const getTransfers = (): Promise<TransferState> => call('transfer:get')
 const getXDrive = (): Promise<XDriveState> => call('xdrive:get')
+const getSafety = (): Promise<SafetyState> => call('safety:state')
 
 export default function App() {
   const [screen, setScreen] = useState<ScreenId>('setup')
@@ -60,6 +68,8 @@ export default function App() {
   // The vault screen's views (v13): what the side menu last asked it to show, and what it shows now.
   const [vaultAsk, setVaultAsk] = useState<{ want: VaultView; n: number }>({ want: 'files', n: 0 })
   const [vaultView, setVaultView] = useState<VaultView>('files')
+  // The settings pane's part (v13.4): the settings, or 문제 해결 under them.
+  const [settingsPart, setSettingsPart] = useState<SettingsPart>('main')
 
   const [status, setStatus] = useState<SetupStatus | null>(null)
   const [statusError, setStatusError] = useState<string | null>(null)
@@ -72,6 +82,8 @@ export default function App() {
   const transfers = useLive('transfer:update', getTransfers)
   // What X: is doing. Kept here too: the vault screen needs it beside the transfers screen.
   const xdrive = useLive('xdrive:update', getXDrive)
+  // The safety nets' state (v13.4): the start check, safe mode, disk, a cut-off move, notices.
+  const safety = useLive('safety:changed', getSafety)
 
   const show = useCallback((id: ScreenId) => {
     setScreen(id)
@@ -115,6 +127,17 @@ export default function App() {
     [navigate]
   )
 
+  // Safe mode, the fallback page's [문제 해결] and the tray ask for the troubleshooting part: go there once, then say so.
+  const wantTrouble = safety.state?.startScreen === 'troubleshoot'
+  const setSafety = safety.set
+  useEffect(() => {
+    if (!wantTrouble) return
+    userNavigated.current = true
+    setSettingsPart('troubleshoot')
+    show('settings')
+    void call('safety:startScreenSeen').then(setSafety, () => undefined)
+  }, [wantTrouble, show, setSafety])
+
   // Once, when both first answers are in: open where the user's attention is most likely needed.
   // A later change of state must not move the user off the screen they are on.
   useEffect(() => {
@@ -142,6 +165,11 @@ export default function App() {
   const goSetup = useCallback(() => navigate('setup'), [navigate])
   const goMega = useCallback(() => navigate('mega'), [navigate])
   const goTransfers = useCallback(() => navigate('transfers'), [navigate])
+  const openTroubleshoot = useCallback(() => {
+    setSettingsPart('troubleshoot')
+    navigate('settings')
+  }, [navigate])
+  const closeTroubleshoot = useCallback(() => setSettingsPart('main'), [])
 
   const inGroup = MIGRATION_SCREENS.some((m) => m.id === screen)
   // Standing inside the group keeps it open, whatever was chosen; its head then shows as not pressable.
@@ -168,14 +196,20 @@ export default function App() {
 
   const navItem = (s: (typeof SCREENS)[number]) => {
     const note = navNote(s.id)
-    const marked = navMarked(screen, vaultView, { screen: s.id })
+    const marked = s.id === 'settings' ? settingsMarked(screen, settingsPart, 'main') : navMarked(screen, vaultView, { screen: s.id })
     const item = (
       <button
         key={s.id}
         type="button"
         className={cx('nav-item', marked && 'is-active')}
         aria-current={marked ? 'page' : undefined}
-        onClick={() => (s.id === 'vault' ? openVault('files') : navigate(s.id))}
+        onClick={() => {
+          if (s.id === 'vault') openVault('files')
+          else {
+            if (s.id === 'settings') setSettingsPart('main')
+            navigate(s.id)
+          }
+        }}
       >
         <span className="nav-text">
           <span className="nav-label">{s.label}</span>
@@ -184,6 +218,25 @@ export default function App() {
         {note && <span className={cx('nav-note', `tone-${note.tone}`)}>{note.text}</span>}
       </button>
     )
+    if (s.id === 'settings') {
+      const on = settingsMarked(screen, settingsPart, SETTINGS_CHILD.part)
+      const note = safetyNote(safety.state)
+      return (
+        <div key={s.id} className="nav-with-children">
+          {item}
+          <button
+            type="button"
+            className={cx('nav-item nav-child', on && 'is-active')}
+            aria-current={on ? 'page' : undefined}
+            title={SETTINGS_CHILD.hint}
+            onClick={openTroubleshoot}
+          >
+            <span className="nav-label">{SETTINGS_CHILD.label}</span>
+            {note && <span className={cx('nav-note', `tone-${note.tone}`)}>{note.text}</span>}
+          </button>
+        </div>
+      )
+    }
     if (s.id !== 'vault') return item
     // The views of the vault screen, one short line each under it.
     return (
@@ -257,6 +310,13 @@ export default function App() {
       </aside>
 
       <main className="main">
+        <SafetyBanner
+          safety={safety}
+          onScreen={screen === 'settings' && settingsPart === 'troubleshoot'}
+          openScreen={openTroubleshoot}
+          transfers={transfers.state}
+          xdrive={xdrive.state}
+        />
         <SubscriptionBanner sub={subscription} backup={backup} />
 
         {visited.has('setup') && (
@@ -311,13 +371,28 @@ export default function App() {
         )}
         {visited.has('settings') && (
           <div className="pane" hidden={screen !== 'settings'}>
-            <SettingsScreen
-              transfers={transfers}
-              active={screen === 'settings'}
-              status={status}
-              subscription={subscription}
-              backup={backup}
-            />
+            <div hidden={settingsPart !== 'main'}>
+              <SettingsScreen
+                transfers={transfers}
+                active={screen === 'settings' && settingsPart === 'main'}
+                status={status}
+                subscription={subscription}
+                backup={backup}
+                openTroubleshoot={openTroubleshoot}
+                troubleLine={safety.state?.check ? checkSummary(safety.state.check) : null}
+              />
+            </div>
+            {settingsPart === 'troubleshoot' && (
+              <TroubleshootScreen
+                safety={safety}
+                transfers={transfers.state}
+                xdrive={xdrive.state}
+                active={screen === 'settings'}
+                onBack={closeTroubleshoot}
+                goTransfers={goTransfers}
+                goBin={() => openVault('bin')}
+              />
+            )}
           </div>
         )}
       </main>

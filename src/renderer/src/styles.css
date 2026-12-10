@@ -3398,3 +3398,173 @@ body:has(> #root > .pw) {
   min-width: 58px;
   font-variant-numeric: tabular-nums;
 }
+
+/* ------------------------------------------------------------------ 문제 해결 (v13.4)
+   Everything wraps: at the smallest window and at 125 % zoom the text takes the full line and the buttons go below it. */
+
+.ts-act {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  max-width: 100%;
+}
+
+.ts-reason {
+  max-width: 46ch;
+}
+
+.ts-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  max-width: 100%;
+  padding: 8px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-small);
+  background: var(--surface-2);
+}
+
+.banner .ts-confirm {
+  background: var(--surface);
+}
+
+.ts-confirm-text {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.ts-confirm-buttons {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ts-lines {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ts-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 8px 0;
+  border-top: 1px solid var(--border);
+}
+
+.ts-line:first-child {
+  border-top: 0;
+}
+
+.ts-line-text {
+  flex: 1 1 220px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ts-recheck {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+
+.ts-held {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ts-held li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+
+.ts-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.ts-restore {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.ts-restore h3 {
+  font-size: 15px;
+}
+
+.ts-sets {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.ts-set {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-small);
+  cursor: pointer;
+}
+
+.ts-set.is-on {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+}
+
+.ts-set input {
+  margin-top: 3px;
+  flex: none;
+}
+
+.ts-set-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ts-files,
+.ts-conf {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ts-file-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ts-conf {
+  padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--warn-fill) 45%, transparent);
+  border-radius: var(--radius-small);
+  background: var(--warn-bg);
+}
