@@ -3568,3 +3568,95 @@ body:has(> #root > .pw) {
   border-radius: var(--radius-small);
   background: var(--warn-bg);
 }
+
+/* ------------------------------------------------------------------ 속성 (v13.5 P)
+   Compact label / value lines in two aligned columns; long values wrap, and the window scrolls inside itself. */
+
+.props {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.props-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.props-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 48px;
+  height: 48px;
+  overflow: hidden;
+}
+
+.props-icon > img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+
+.props-icon > .icon {
+  width: 36px;
+  height: 36px;
+}
+
+.props-name {
+  min-width: 0;
+  font-size: 15.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.props-rows {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 6px 14px;
+  margin: 0;
+}
+
+.props-row {
+  display: contents;
+}
+
+.props-row dt {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.props-row dd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  min-width: 0;
+  margin: 0;
+}
+
+.props-row-wide dd {
+  grid-column: 1 / -1;
+}
+
+.props-val {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.props-note {
+  flex-basis: 100%;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.props-foot {
+  flex: none;
+}

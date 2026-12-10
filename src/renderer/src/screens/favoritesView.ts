@@ -2,7 +2,8 @@
 // this PC only (favorites.json); nothing here changes the vault.
 import { childFolders, folderOptions, folderTrail, itemsIn, type Favorites } from '../../../shared/favorites'
 import { menuLabel } from '../../../shared/menuChoices'
-import type { FavoriteInfo, SearchHit, VaultItem } from '../../../shared/types'
+import type { FavoriteInfo, SearchHit, ThumbItem, VaultItem } from '../../../shared/types'
+import { thumbKind } from '../../../shared/vaultNames'
 import { formatCount } from '../format'
 
 export const FAV_ROOT_NAME = '즐겨찾기'
@@ -177,4 +178,112 @@ export function favDropHint(f: Favorites, dropAt: string | null): string | null 
   if (id === null) return null
   const name = id === '' ? FAV_ROOT_NAME : f.folders.find((x) => x.id === id)?.name
   return name === undefined ? null : `→ ‘${name}’ 즐겨찾기 폴더로 옮기기`
+}
+
+// ---------------------------------------------------------------------------
+// v13.5 F1: the pictures on the tile of a favourites folder
+// ---------------------------------------------------------------------------
+
+/** How many pictures a folder's tile shows. */
+export const FAV_TILE_MAX = 4
+/** How many levels of favourites folders below a folder its tile looks into. */
+export const FAV_TILE_LEVELS = 2
+
+const nameOrder = new Intl.Collator('ko', { numeric: true })
+
+/**
+ * Where the tile of a favourites folder takes its pictures from, found without asking anyone: `pictures`, the registered
+ * files that have a thumbnail (a picture or a video), at most FAV_TILE_MAX of them, and `folders`, registered vault
+ * folders (at most FAV_TILE_MAX) whose own first pictures may fill what is left. Its own items come first, then those
+ * of its folders (nearest first, FAV_TILE_LEVELS levels, each level's folders and items in name order).
+ */
+export function favTileSources(f: Favorites, folderId: string): { pictures: string[]; folders: string[] } {
+  const pictures: string[] = []
+  const folders: string[] = []
+  let level: string[] = [folderId]
+  for (let depth = 0; depth <= FAV_TILE_LEVELS && level.length > 0; depth++) {
+    for (const id of level) {
+      const here = itemsIn(f, id)
+        .map((i) => ({ i, name: lastPiece(i.path) }))
+        .sort((a, b) => nameOrder.compare(a.name, b.name))
+      for (const { i, name } of here) {
+        if (i.isDir) {
+          if (folders.length < FAV_TILE_MAX && !folders.includes(i.path)) folders.push(i.path)
+        } else if (pictures.length < FAV_TILE_MAX && thumbKind(name) !== null && !pictures.includes(i.path)) {
+          pictures.push(i.path)
+        }
+      }
+    }
+    level = level.flatMap((id) => childFolders(f, id).sort((a, b) => nameOrder.compare(a.name, b.name)).map((x) => x.id))
+  }
+  return { pictures, folders }
+}
+
+/** The ids of the favourites folders among the entries (their lines in the list). */
+export const favFolderIds = (entries: readonly { path: string }[]): string[] =>
+  entries.map((e) => favFolderId(e.path)).filter((id): id is string => id !== null)
+
+/**
+ * What the tiles of the favourites folders in view need to know beyond the place's own items: the registered picture
+ * files (their size and date, from favorites:info) and the real folders whose previews fill the rest. At most
+ * FAV_TILE_MAX of each per folder; nothing already in `have`.
+ */
+export function favTileNeeds(f: Favorites, folderIds: readonly string[], have: ReadonlySet<string> = new Set()): { paths: string[]; folders: string[] } {
+  const paths = new Set<string>()
+  const folders = new Set<string>()
+  for (const id of folderIds) {
+    const s = favTileSources(f, id)
+    for (const p of s.pictures) if (!have.has(p)) paths.add(p)
+    for (const p of s.folders) folders.add(p)
+  }
+  return { paths: [...paths], folders: [...folders] }
+}
+
+/**
+ * The pictures of one favourites folder's tile: its registered picture files that the index knows (an item it knows
+ * nothing of is skipped), then the first pictures of its registered real folders (`real`: vault:folderPreviews's
+ * answers), at most FAV_TILE_MAX in all, each once. Empty when it holds nothing with a picture.
+ */
+export function favTilePictures(
+  src: { pictures: readonly string[]; folders: readonly string[] },
+  info: FavoriteInfo | null,
+  real: ReadonlyMap<string, readonly ThumbItem[]>
+): ThumbItem[] {
+  const out: ThumbItem[] = []
+  const seen = new Set<string>()
+  const add = (t: ThumbItem): void => {
+    if (out.length < FAV_TILE_MAX && !seen.has(t.path)) {
+      seen.add(t.path)
+      out.push(t)
+    }
+  }
+  for (const p of src.pictures) {
+    const got = info?.items[p]
+    if (got) add({ path: p, size: got.size, modTime: got.modTime })
+  }
+  for (const folder of src.folders) for (const t of real.get(folder) ?? []) add(t)
+  return out
+}
+
+// ---------------------------------------------------------------------------
+// v13.5 F2: [옮기기] of the toolbar in the favourites view
+// ---------------------------------------------------------------------------
+
+export const FAV_MOVE_TIP = '고른 항목을 다른 즐겨찾기 폴더로 옮깁니다 (보관함의 파일은 그대로입니다)'
+export const FAV_MOVE_PICK_FIRST = '옮길 항목을 먼저 고르세요'
+export const FAV_MOVE_NO_FOLDER = '옮겨 갈 다른 즐겨찾기 폴더가 없습니다. 먼저 ‘새 폴더’로 만들어 주세요.'
+
+/**
+ * The toolbar's [옮기기] in the favourites view: on when something is picked and there is a place to put it (the top or
+ * a folder other than the one on display, never a picked folder or one inside it); off with the reason as its title.
+ * `targets` are what its menu lists.
+ */
+export function favMoveButton(
+  f: Favorites,
+  o: { picked: number; pickedFolderIds: readonly string[]; place: string | null }
+): { enabled: boolean; title: string; targets: { id: string; label: string }[] } {
+  const targets = favTargets(f, o.pickedFolderIds).filter((t) => targetFolder(t.id) !== o.place)
+  if (o.picked === 0) return { enabled: false, title: FAV_MOVE_PICK_FIRST, targets }
+  if (targets.length === 0) return { enabled: false, title: FAV_MOVE_NO_FOLDER, targets }
+  return { enabled: true, title: FAV_MOVE_TIP, targets }
 }

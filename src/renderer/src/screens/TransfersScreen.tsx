@@ -8,6 +8,7 @@ import type {
   XDriveState
 } from '../../../shared/types'
 import { driveLetter } from '../../../shared/vaultNames'
+import { OPENING_EXPLORER } from './browserMenu'
 import { call } from '../api'
 import { formatCount, formatEta, formatSpeed, formatTimeLeft } from '../format'
 import { useAction } from '../useAction'
@@ -647,6 +648,11 @@ function BatchRow({
         <ErrorText>{cancel.error}</ErrorText>
         <ErrorText>{retry.error}</ErrorText>
         <ErrorText>{openTarget.error}</ErrorText>
+        {openTarget.busy && (
+          <p className="muted small" role="status">
+            {OPENING_EXPLORER}
+          </p>
+        )}
       </div>
 
       <div className="tr-actions">

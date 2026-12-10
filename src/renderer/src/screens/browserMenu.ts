@@ -20,6 +20,8 @@ export type MenuAction =
   | 'favRemove'
   | 'favMove'
   | 'origin'
+  // v13.5: the properties window (속성).
+  | 'properties'
 export type MenuEntry = { id: MenuAction; label: string; enabled: boolean }
 
 const entry = (id: MenuAction, label: string, enabled = true): MenuEntry => ({ id, label, enabled })
@@ -28,6 +30,9 @@ const LINE: MenuChoice = { id: '', label: '', enabled: false, separator: true }
 export const REVEAL = '탐색기에서 보기'
 export const REVEAL_FOLDER = '이 폴더를 탐색기에서 열기'
 export const RECEIVED = '받은 폴더 열기'
+/** v13.5: the last line of every menu over items; over empty space it is the folder on display. */
+export const PROPERTIES = '속성'
+export const PROPERTIES_HERE = '이 폴더의 속성'
 
 /** The tooltip of a row's [탐색기에서 보기]: with the drive it goes through, or why it can not be used. */
 export function revealTitle(letter: string, mounted: boolean): string {
@@ -81,10 +86,10 @@ export function menuFor(picked: readonly { name: string; isDir: boolean }[] | nu
 export function menuFor(picked: readonly { name: string; isDir: boolean }[] | null, ctx?: MenuContext): MenuChoice[] {
   if (ctx !== undefined) {
     if (picked === null || picked.length === 0) {
-      return [...menuFor(null), LINE, entry('revealFolder', REVEAL_FOLDER, ctx.mounted)]
+      return [...menuFor(null), LINE, entry('revealFolder', REVEAL_FOLDER, ctx.mounted), LINE, entry('properties', PROPERTIES_HERE)]
     }
     if (picked.length > 1) {
-      return [entry('download', '내려받기'), LINE, ...favLines(ctx), LINE, entry('move', '옮기기'), entry('delete', '삭제')]
+      return [entry('download', '내려받기'), LINE, ...favLines(ctx), LINE, entry('move', '옮기기'), entry('delete', '삭제'), LINE, entry('properties', PROPERTIES)]
     }
     const [open, download, rename, move, del] = menuFor(picked)
     return [
@@ -98,7 +103,9 @@ export function menuFor(picked: readonly { name: string; isDir: boolean }[] | nu
       LINE,
       rename,
       move,
-      del
+      del,
+      LINE,
+      entry('properties', PROPERTIES)
     ]
   }
   if (picked === null || picked.length === 0) {
@@ -126,13 +133,21 @@ export function favMenuFor(
   picked: { folders: number; items: readonly { name: string; isDir: boolean }[]; missing: number } | null,
   ctx: Pick<MenuContext, 'mounted' | 'received' | 'targets'>
 ): MenuChoice[] {
-  if (picked === null || picked.folders + picked.items.length + picked.missing === 0) return [entry('newFolder', '새 폴더')]
+  if (picked === null || picked.folders + picked.items.length + picked.missing === 0) return [entry('newFolder', '새 폴더'), LINE, entry('properties', PROPERTIES_HERE)]
   const total = picked.folders + picked.items.length + picked.missing
   const moveTo = targetsMenu('favMove', FAV_MOVE_TO, ctx.targets)
   if (total === 1 && picked.folders === 1) {
-    return [entry('open', '열기'), entry('rename', '이름 바꾸기'), moveTo, LINE, { id: 'favRemove', label: FAV_DELETE_FOLDER, enabled: true }]
+    return [
+      entry('open', '열기'),
+      entry('rename', '이름 바꾸기'),
+      moveTo,
+      LINE,
+      { id: 'favRemove', label: FAV_DELETE_FOLDER, enabled: true },
+      LINE,
+      entry('properties', PROPERTIES)
+    ]
   }
-  if (total === 1 && picked.missing === 1) return [entry('favRemove', FAV_REMOVE)]
+  if (total === 1 && picked.missing === 1) return [entry('favRemove', FAV_REMOVE), LINE, entry('properties', PROPERTIES)]
   if (total === 1) {
     const one = picked.items[0]
     return [
@@ -144,10 +159,19 @@ export function favMenuFor(
       entry('received', RECEIVED, ctx.received),
       LINE,
       moveTo,
-      entry('favRemove', FAV_REMOVE)
+      entry('favRemove', FAV_REMOVE),
+      LINE,
+      entry('properties', PROPERTIES)
     ]
   }
-  return [entry('download', '내려받기', picked.items.length > 0 && picked.folders === 0 && picked.missing === 0), LINE, moveTo, entry('favRemove', FAV_REMOVE)]
+  return [
+    entry('download', '내려받기', picked.items.length > 0 && picked.folders === 0 && picked.missing === 0),
+    LINE,
+    moveTo,
+    entry('favRemove', FAV_REMOVE),
+    LINE,
+    entry('properties', PROPERTIES)
+  ]
 }
 
 /** 올리기 ▾ (spec 5). */
@@ -155,17 +179,18 @@ export function uploadMenu(): MenuEntry[] {
   return [entry('uploadFiles', '파일…'), entry('uploadFolders', '폴더…')]
 }
 
-export type KeyAction = 'open' | 'rename' | 'delete' | 'selectAll' | 'clear'
+export type KeyAction = 'open' | 'rename' | 'delete' | 'selectAll' | 'clear' | 'properties'
 
 /**
- * spec 2: Enter (one picked) open, F2 (one) rename, Delete (any) delete, Ctrl+A select all (not with Shift), Escape clear;
- * Alt and others null.
+ * spec 2: Enter (one picked) open, F2 (one) rename, Delete (any) delete, Ctrl+A select all (not with Shift), Escape clear,
+ * Alt+Enter properties (any number picked, none = the folder on display); other Alt keys and others null.
  */
 export function keyAction(
   e: { key: string; ctrlKey: boolean; metaKey?: boolean; altKey?: boolean; shiftKey?: boolean },
   pickedCount: number
 ): KeyAction | null {
-  if (e.altKey) return null
+  // Alt+Enter: the properties of what is picked (of the folder on display when nothing is). Other Alt keys are not ours.
+  if (e.altKey) return e.key === 'Enter' && !e.ctrlKey && e.metaKey !== true && e.shiftKey !== true ? 'properties' : null
   const mod = e.ctrlKey || e.metaKey === true
   if (mod) return e.key.toLowerCase() === 'a' && e.shiftKey !== true ? 'selectAll' : null
   switch (e.key) {
@@ -180,4 +205,32 @@ export function keyAction(
     default:
       return null
   }
+}
+
+/**
+ * v13.5 W3: the vault path to tell main when a menu is shown for exactly one item outside the folder view (search
+ * results, the favourites) and it offers [탐색기에서 보기]: main then reads that item's folder into the drive. Otherwise
+ * undefined (in the folder view the folder on display is warmed already).
+ */
+export function revealOfMenu(items: readonly MenuChoice[], over: readonly { path: string }[], folderView: boolean): string | undefined {
+  if (folderView || over.length !== 1) return undefined
+  const offers = items.some((i) => i.id === 'reveal' && i.enabled)
+  return offers && !over[0].path.includes(String.fromCharCode(92)) ? over[0].path : undefined
+}
+
+/**
+ * v13.5 F2: the menu of the favourites toolbar's [옮기기]: the same '다른 즐겨찾기 폴더로' choice as the right-click menu
+ * (its folders are a submenu: there may be hundreds). `targets`: favoritesView.favTargets.
+ */
+export function favMoveMenu(targets: MenuContext['targets']): MenuChoice[] {
+  return [targetsMenu('favMove', FAV_MOVE_TO, targets)]
+}
+
+/** v13.5 R3: what the window says while a click on show-in-Explorer / open-folder / open-file has not been answered. */
+export const OPENING_EXPLORER = '탐색기를 여는 중…'
+export const OPENING_FILE = '파일을 여는 중…'
+
+/** The line for what is handed to Windows now (keys are 'reveal:<path>', 'folder:<path>', 'open:<path>'). */
+export function shellBusyText(keys: readonly string[]): string {
+  return keys.some((k) => k.startsWith('reveal:') || k.startsWith('folder:')) ? OPENING_EXPLORER : OPENING_FILE
 }

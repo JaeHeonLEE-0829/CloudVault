@@ -57,6 +57,8 @@ import { receivedFolder, useDownloadMarks, useFavoriteInfo, useFavorites, useFol
 import { useDriveLetter } from '../useDriveLetter'
 import { EntryIcon, ThumbArt } from './EntryArt'
 import { FavNameDialog, FavRemoveDialog } from './FavoritesDialogs'
+import PropertiesDialog from './PropertiesDialog'
+import { makeSubject, type PropsSubject } from './propertiesView'
 import {
   FAV_DELETE_FOLDER,
   FAV_EMPTY,
@@ -68,12 +70,17 @@ import {
   favCrumbs,
   favDropHint,
   favFolderId,
+  favFolderIds,
   favFolderPath,
+  favMoveButton,
   favParent,
   favPaths,
   favPicked,
   favRows,
   favTargets,
+  favTileNeeds,
+  favTilePictures,
+  favTileSources,
   removeQuestion,
   starButton,
   starState,
@@ -105,11 +112,14 @@ import {
   RECEIVED,
   REVEAL,
   favMenuFor,
+  favMoveMenu,
   keyAction,
   menuChoice,
   menuFor,
   receivedTitle,
+  revealOfMenu,
   revealTitle,
+  shellBusyText,
   uploadMenu,
   type MenuAction,
   type MenuContext
@@ -556,6 +566,12 @@ function Browser({
   const [moving, setMoving] = useState<DirEntry[] | null>(null)
   const [manyDelete, setManyDelete] = useState<{ items: DirEntry[]; trash: boolean } | null>(null)
   const [picking, setPicking] = useState(false)
+  // v13.5 P: the properties window, with the thumbnail the list held for its item.
+  const [propsOpen, setPropsOpen] = useState<{ subject: PropsSubject; thumb: string | null } | null>(null)
+  // v13.5 R3: what has been handed to Windows and has not answered yet ('reveal:<path>', 'folder:<path>', 'open:<path>'): the
+  // status line says so and a second click on the same item does nothing meanwhile.
+  const [shellBusy, setShellBusy] = useState<readonly string[]>([])
+  const shellKeys = useRef<Set<string>>(new Set())
   // Why a file did not open, and what a partial move left behind; both go with the next open, move or folder change.
   const [openError, setOpenError] = useState<string | null>(null)
   const [moveNote, setMoveNote] = useState<string | null>(null)
@@ -851,7 +867,20 @@ function Browser({
   const registered = useMemo(() => registeredPaths(favorites), [favorites])
   const [vaultStamp, setVaultStamp] = useState(0)
   useEffect(() => subscribe('vault:changed', () => setVaultStamp((n) => n + 1)), [])
-  const favAsked = useMemo(() => (fav ? favPaths(favorites, favFolder) : null), [fav, favorites, favFolder])
+  // v13.5 F1: the tiles of favourites folders show pictures taken from what they hold. Which folders are in view is told
+  // from the folder lines alone (they come first, in name order, and do not depend on the index's answer), so that the
+  // pictures they need can be asked of the index together with the place's own items (at most 4 per folder in view).
+  const tilesOn = fav && drawsTiles(ui.view) && ui.folderPreviews
+  const [range, setRange] = useState<[number, number]>([0, 0])
+  const tileFolders = useMemo(
+    () => (tilesOn ? favFolderIds(sortEntries(favRows(favorites, favFolder, null).filter((r) => r.fav === 'folder'), sort).slice(range[0], range[1])) : []),
+    [tilesOn, favorites, favFolder, sort, range]
+  )
+  const tileNeeds = useMemo(() => favTileNeeds(favorites, tileFolders), [favorites, tileFolders])
+  const favAsked = useMemo(
+    () => (fav ? [...new Set([...favPaths(favorites, favFolder), ...tileNeeds.paths])] : null),
+    [fav, favorites, favFolder, tileNeeds]
+  )
   const favInfo = useFavoriteInfo(favAsked, `${indexStamp}:${index?.state === 'ready' ? index.count : ''}:${again}:${vaultStamp}`)
   const favList = useMemo(() => (fav ? sortEntries(favRows(favorites, favFolder, favInfo), sort) : []), [fav, favorites, favFolder, favInfo, sort])
   // The rows the list holds: the folder's entries, the results, or the favourites.
@@ -860,8 +889,7 @@ function Browser({
 
   const order = useMemo(() => listed.map((e) => e.path), [listed])
 
-  // Thumbnails of the rows in view, and the large one shown while the mouse rests on a row.
-  const [range, setRange] = useState<[number, number]>([0, 0])
+  // Thumbnails of the rows in view, and the large one shown while the mouse rests on a row (`range`: see above).
   // The results follow the view like a folder (v12.2): tiles in the large-icon view, the results list otherwise.
   const iconView = drawsTiles(ui.view)
   // Result tiles have thumbnails; the rows of the results list never do.
@@ -869,11 +897,26 @@ function Browser({
   const mounted = xdrive?.mounted === true
   const inView = useMemo(() => listed.slice(range[0], range[1]), [listed, range])
   // The first pictures of the folders in view, for their tiles (v13 A5): large-icon view only, and only while X: is connected.
-  const previews = useFolderPreviews({
-    visible: inView,
+  // The registered folders inside favourites folders in view are asked for as if they were in view (their pictures fill the tile).
+  const previewVisible = useMemo(
+    () =>
+      tileNeeds.folders.length === 0
+        ? inView
+        : [...inView, ...tileNeeds.folders.map((p): DirEntry => ({ name: p.slice(p.lastIndexOf('/') + 1), path: p, isDir: true, size: 0, modTime: '' }))],
+    [inView, tileNeeds]
+  )
+  const folderPreviews = useFolderPreviews({
+    visible: previewVisible,
     enabled: iconView && ui.folderPreviews && !hidden && active && mounted,
     resetKey: `${path}\n${reads}\n${indexStamp}`
   })
+  // The tiles' pictures: of vault folders as main answered, of favourites folders as favTilePictures puts them together.
+  const previews = useMemo(() => {
+    if (tileFolders.length === 0) return folderPreviews
+    const next = new Map(folderPreviews)
+    for (const id of tileFolders) next.set(favFolderPath(id), favTilePictures(favTileSources(favorites, id), favInfo, folderPreviews))
+    return next
+  }, [folderPreviews, tileFolders, favorites, favInfo])
   const visibleRows = useMemo(() => {
     if (!thumbsOn) return []
     // A favourite the index knows nothing of has no size or date to ask a thumbnail by.
@@ -1260,9 +1303,23 @@ function Browser({
   }
 
   // The files whose opening has not answered yet: a second double click or Enter on one of them opens nothing more.
-  const opening = useRef<Set<string>>(new Set())
+  /** Runs one call that hands something to Windows with its key marked busy; false when the same one is still running. */
+  const handedToWindows = async (key: string, run: () => Promise<unknown>): Promise<boolean> => {
+    if (shellKeys.current.has(key)) return false
+    shellKeys.current.add(key)
+    setShellBusy([...shellKeys.current])
+    try {
+      await run()
+    } catch (e) {
+      if (alive.current) setOpenError(errorMessage(e))
+    } finally {
+      shellKeys.current.delete(key)
+      if (alive.current) setShellBusy([...shellKeys.current])
+    }
+    return true
+  }
   const openEntry = async (entry: DirEntry): Promise<void> => {
-    if (!entry.isDir && opening.current.has(entry.path)) return
+    if (!entry.isDir && shellKeys.current.has(`open:${entry.path}`)) return
     setOpenError(null)
     setMoveNote(null)
     // A folder of the favourites is entered inside them; a registered item that is gone opens nothing.
@@ -1276,14 +1333,7 @@ function Browser({
       setPath(entry.path)
       return
     }
-    opening.current.add(entry.path)
-    try {
-      await call('vault:open', { path: entry.path })
-    } catch (e) {
-      if (alive.current) setOpenError(errorMessage(e))
-    } finally {
-      opening.current.delete(entry.path)
-    }
+    await handedToWindows(`open:${entry.path}`, () => call('vault:open', { path: entry.path }))
   }
 
   const startManyDelete = async (items: DirEntry[]): Promise<void> => {
@@ -1327,11 +1377,7 @@ function Browser({
   // Show in Explorer through the drive (v13 A2), and the folder on this PC an item was downloaded to (A3).
   const reveal = async (target: string, open: boolean): Promise<void> => {
     setOpenError(null)
-    try {
-      await call('vault:reveal', open ? { path: target, open: true } : { path: target })
-    } catch (e) {
-      if (alive.current) setOpenError(errorMessage(e))
-    }
+    await handedToWindows(`${open ? 'folder' : 'reveal'}:${target}`, () => call('vault:reveal', open ? { path: target, open: true } : { path: target }))
   }
   const openReceived = async (target: string): Promise<void> => {
     setOpenError(null)
@@ -1407,6 +1453,24 @@ function Browser({
     }
   }
 
+  /** The properties window for the picked lines (none: the folder on display, or the favourites' place on display). */
+  const openProperties = (items: DirEntry[]): void => {
+    hidePreview()
+    const subject = makeSubject({
+      rows: items,
+      fav,
+      searching,
+      path,
+      favFolder,
+      favorites,
+      registered,
+      receivedOf: (p) => receivedFolder(marks, p)
+    })
+    const one = items.length === 1 ? items[0] : null
+    const thumb = one === null || one.isDir ? null : (small.get(thumbKey(one, thumbCss(tile))) ?? small.get(thumbKey(one, thumbCss(undefined))) ?? null)
+    setPropsOpen({ subject, thumb })
+  }
+
   const act = (id: string, items: DirEntry[]): void => {
     const one = items[0]
     // Something else is started: the line a drop left (with its [되돌리기]) goes.
@@ -1456,6 +1520,9 @@ function Browser({
       case 'received':
         if (items.length === 1) void openReceived(one.path)
         break
+      case 'properties':
+        openProperties(items)
+        break
       case 'favAdd':
         if (items.length > 0) {
           void favChange(() =>
@@ -1496,7 +1563,9 @@ function Browser({
     menuOpen.current = true
     hidePreview()
     try {
-      const id = await call('vault:menu', { items, x, y })
+      // v13.5 W3: a menu for one item outside the folder view that offers [탐색기에서 보기] warms that item's folder.
+      const revealOf = revealOfMenu(items, over, folderView)
+      const id = await call('vault:menu', revealOf === undefined ? { items, x, y } : { items, x, y, revealOf })
       if (id !== null && alive.current) act(id, over)
     } catch (e) {
       if (alive.current) setOpenError(errorMessage(e))
@@ -1623,6 +1692,12 @@ function Browser({
     }
     else if (action === 'open' && searching && picked.length === 1) goToResult(picked[0] as SearchHit)
     else act(action, picked)
+  }
+
+  // v13.5 F2: [옮기기] in the favourites view: the same '다른 즐겨찾기 폴더로' choice as the right-click menu, under the button.
+  const openFavMoveMenu = (button: HTMLElement): void => {
+    const box = button.getBoundingClientRect()
+    void showMenu(favMoveMenu(favMove.targets), Math.round(box.left), Math.round(box.bottom), picked)
   }
 
   const openUploadMenu = (button: HTMLElement): void => {
@@ -2050,6 +2125,7 @@ function Browser({
               icon="reveal"
               label={REVEAL}
               title={letter === null ? REVEAL : revealTitle(letter, mounted)}
+              busy={shellBusy.includes(`reveal:${entry.path}`)}
               disabled={!mounted}
               onClick={() => void reveal(entry.path, false)}
             />
@@ -2107,6 +2183,8 @@ function Browser({
   const pickedBusy = downloading && (download?.path === '' || (picked.length === 1 && download?.path === picked[0].path))
   // In the favourites view the commands act on what is picked there: only vault items that are still there download.
   const favSel = fav ? favPicked(picked as FavRow[]) : null
+  // v13.5 F2: where the picked favourites may go, and whether [옮기기] can be used.
+  const favMove = favMoveButton(favorites, { picked: picked.length, pickedFolderIds: favSel?.folderIds ?? [], place: favFolder })
   const canDownload = picked.length > 0 && (favSel === null || (favSel.folderIds.length === 0 && favSel.missing === 0))
   // The star of the command row: adds the picked items to the favourites (their top), or takes them out when all are in.
   const star = fav
@@ -2172,7 +2250,13 @@ function Browser({
               disabled={!canDownload || downloading}
               onClick={() => void startDownload(picked)}
             />
-            <CommandButton icon="move" label="옮기기" disabled={picked.length === 0 || fav} onClick={() => act('move', picked)} />
+            <CommandButton
+              icon="move"
+              label="옮기기"
+              disabled={fav ? !favMove.enabled : picked.length === 0}
+              {...(fav ? { title: favMove.title, 'aria-haspopup': 'menu' as const } : {})}
+              onClick={(e) => (fav ? openFavMoveMenu(e.currentTarget) : act('move', picked))}
+            />
             <CommandButton
               icon="rename"
               label="이름 바꾸기"
@@ -2374,6 +2458,11 @@ function Browser({
               <ErrorText key={i}>{text}</ErrorText>
             ))}
             {openError !== null && <ErrorText>{openError}</ErrorText>}
+            {shellBusy.length > 0 && (
+              <p className="msg" role="status">
+                <Spinner /> {shellBusyText(shellBusy)}
+              </p>
+            )}
             {moveNote !== null && <ErrorText>{moveNote}</ErrorText>}
 
             {upload?.phase === 'busy' && (
@@ -2530,6 +2619,17 @@ function Browser({
           onInfo={(info) => setTrash(info.trash)}
           onScheduled={scheduled}
           onClose={() => setConfirming(null)}
+          returnFocus={() => listBox.current}
+        />
+      )}
+      {active && propsOpen && (
+        <PropertiesDialog
+          subject={propsOpen.subject}
+          favorites={favorites}
+          letter={letter}
+          mounted={mounted}
+          thumb={propsOpen.thumb}
+          onClose={() => setPropsOpen(null)}
           returnFocus={() => listBox.current}
         />
       )}
