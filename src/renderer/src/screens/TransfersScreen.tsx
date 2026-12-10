@@ -1,66 +1,67 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import type {
   ConflictPolicy,
   TransferBatch,
   TransferState,
   XDriveFile,
-  XDrivePhase,
   XDriveState
 } from '../../../shared/types'
 import { driveLetter } from '../../../shared/vaultNames'
 import { OPENING_EXPLORER } from './browserMenu'
 import { call } from '../api'
-import { formatCount, formatEta, formatSpeed, formatTimeLeft } from '../format'
+import { formatCount } from '../format'
 import { useAction } from '../useAction'
 import { useDriveLetter } from '../useDriveLetter'
 import type { Live } from '../useLive'
 import {
   Badge,
   Button,
+  ChevronIcon,
   Empty,
   ErrorText,
   IconButton,
   Loading,
   Modal,
   Notice,
-  ProgressBar,
   Screen,
   Spinner,
   cx,
   type Tone
 } from '../ui'
+import type { IconName } from '../icons'
+import { FileRows, TransferBlock } from './TransferBlock'
 import {
   ACTION_LABEL,
   RETRY_HINT,
   RETRY_OFFLINE_LABEL,
   actionAriaLabel,
   actionDisabled,
+  barTone,
   batchActions,
   batchPercent,
+  batchPieces,
+  blockBar,
   conflictPreview,
   conflictTexts,
   countedDown,
   currentCount,
-  currentFileLines,
-  currentFilesText,
   dateOnlyTexts,
   destination,
   failedNamesText,
-  filesText,
+  fileTable,
   foldLabel,
   frontIds,
   laneNotices,
   limitText,
-  moreFilesText,
   newlyAsking,
   openTargetLabel,
   parseLimit,
+  percentText,
   queueButtons,
-  showsBar,
-  statusText,
-  statusTone,
   topNotices,
-  type LimitInput
+  type BatchAction,
+  type LimitInput,
+  type LinePiece
 } from './transferView'
 import {
   AUTO_SHOW_LABEL,
@@ -70,7 +71,8 @@ import {
   limitAlsoNote,
   showsXDrive,
   xdriveConnectLabel,
-  xdriveFileStatus,
+  xdriveFilePercent,
+  xdriveFilePieces,
   xdriveHint,
   xdriveLoadFailed,
   xdriveRecentText,
@@ -306,8 +308,6 @@ export default function TransfersScreen({ live, xdrive, active, standalone }: Pr
 // X: drive
 // ---------------------------------------------------------------------------
 
-const FILE_TONE: Record<XDrivePhase, Tone> = { uploading: 'info', waiting: 'neutral', retrying: 'warn' }
-
 /** What Explorer copies into X: and how rclone uploads it, from the copy to the end. */
 function XDriveSection({ live }: { live: Live<XDriveState> }) {
   const { state: s, set } = live
@@ -390,9 +390,7 @@ function XDriveSection({ live }: { live: Live<XDriveState> }) {
       {hasRows && (
         <ul className="tr-list xd-list">
           {s.copying.map((c) => (
-            <XDriveRow key={c.path} mark="⋯" tone="neutral" path={c.path}>
-              <span className="tr-status tone-neutral">{XDRIVE_COPYING}</span>
-            </XDriveRow>
+            <XDriveRow key={c.path} mark="⋯" tone="neutral" path={c.path} pieces={[{ key: 'status', text: XDRIVE_COPYING, tone: 'neutral' }]} />
           ))}
           {s.copyingMore > 0 && <li className="xd-more">외 {formatCount(s.copyingMore)}개 복사 중</li>}
           {s.files.map((f) => (
@@ -402,9 +400,13 @@ function XDriveSection({ live }: { live: Live<XDriveState> }) {
           {s.recent.map((r) => {
             const tone = r.result === 'uploaded' ? 'ok' : 'neutral'
             return (
-              <XDriveRow key={`${r.at}:${r.path}`} mark={r.result === 'uploaded' ? '✓' : '–'} tone={tone} path={r.path}>
-                <span className={cx('tr-status', `tone-${tone}`)}>{xdriveRecentText(r)}</span>
-              </XDriveRow>
+              <XDriveRow
+                key={`${r.at}:${r.path}`}
+                mark={r.result === 'uploaded' ? '✓' : '–'}
+                tone={tone}
+                path={r.path}
+                pieces={[{ key: 'status', text: xdriveRecentText(r), tone }]}
+              />
             )
           })}
         </ul>
@@ -415,40 +417,37 @@ function XDriveSection({ live }: { live: Live<XDriveState> }) {
   )
 }
 
-function XDriveRow({ mark, tone, path, children }: { mark: string; tone: Tone; path: string; children: ReactNode }) {
+/** A row of the X: section: the same block as a batch (v13.6 U3), without buttons. */
+function XDriveRow({
+  mark,
+  tone,
+  path,
+  pieces,
+  percent
+}: {
+  mark: string
+  tone: Tone
+  path: string
+  pieces: LinePiece[]
+  /** Set while rclone's stats name the file: the thin bar and its percentage. */
+  percent?: number | null
+}) {
   return (
-    <li className="tr-row">
-      <span className={cx('tr-dir', 'xd-mark', `tone-${tone}`)} aria-hidden="true">
-        {mark}
-      </span>
-      <div className="tr-main">
-        <span className="tr-name" title={path}>
-          {path}
-        </span>
-        <div className="tr-info">{children}</div>
-      </div>
-    </li>
+    <TransferBlock
+      mark={mark}
+      markClass={`xd-mark tone-${tone}`}
+      name={path}
+      pieces={pieces}
+      bar={
+        percent == null ? null : { value: percent, tone: 'info', label: `‘${path}’ 진행률`, percent: `${Math.floor(percent)}%` }
+      }
+    />
   )
 }
 
 function XDriveFileRow({ file: f }: { file: XDriveFile }) {
-  const tone = FILE_TONE[f.phase]
-  return (
-    <XDriveRow mark="↑" tone="info" path={f.path}>
-      <span className={cx('tr-status', `tone-${tone}`)}>{xdriveFileStatus(f)}</span>
-      {/* Without a percentage (rclone's stats did not name the file) it is just '올리는 중'. */}
-      {f.phase === 'uploading' && f.percent !== undefined && (
-        <>
-          <span className="tr-bar">
-            <ProgressBar value={f.percent} tone="info" label={`‘${f.path}’ 진행률`} />
-          </span>
-          <span className="tr-num">{Math.floor(f.percent)}%</span>
-          {f.speed !== undefined && <span className="tr-num">{formatSpeed(f.speed)}</span>}
-          {f.etaSec !== undefined && <span className="tr-num">{formatEta(f.etaSec)}</span>}
-        </>
-      )}
-    </XDriveRow>
-  )
+  // Without a percentage (rclone's stats did not name the file) it is just '올리는 중'.
+  return <XDriveRow mark="↑" tone="info" path={f.path} pieces={xdriveFilePieces(f)} percent={xdriveFilePercent(f)} />
 }
 
 // ---------------------------------------------------------------------------
@@ -505,10 +504,25 @@ const ARROW = { up: '↑', down: '↓' } as const
 const DIRECTION = { up: '올리기', down: '내려받기' } as const
 
 /**
- * The batches whose files are unfolded (v13 B2). Folded is the start; what the user unfolds stays so while the app
- * runs (in this window), also when the screen is left and opened again.
+ * v13.6 U2: the batches whose table of files the user hid (shown is the start), and those whose table the user opened
+ * with '모두 보기'. What the user chose stays so while the app runs (in this window), also when the screen is left and
+ * opened again.
  */
-const unfolded = new Set<string>()
+const tableHidden = new Set<string>()
+const tableAll = new Set<string>()
+
+/** Flips `id` in `set` and returns whether it is in it now. */
+function flip(set: Set<string>, id: string): boolean {
+  if (set.has(id)) set.delete(id)
+  else set.add(id)
+  return set.has(id)
+}
+
+const ACTION_ICON: Record<Exclude<BatchAction, 'choose'>, IconName> = {
+  moveToFront: 'toFront',
+  cancel: 'close',
+  retry: 'refresh'
+}
 
 /**
  * A time left as the main process gave it, counted down here between two of its reads (v13 B1): the row shows another
@@ -559,133 +573,104 @@ function BatchRow({
   // Where the batch put its files: the vault folder on the drive (an upload), the folder on this PC (a download).
   const openTarget = useAction(() => call('transfer:openTarget', { id }))
   const openLabel = openTargetLabel(batch)
-  const tone = statusTone(batch)
   const running = batch.status === 'running'
   const failed = batch.status === 'failed'
   const failedNames = failed ? failedNamesText(batch) : null
-  // Absent between two of the batch's jobs: then no line at all.
-  const current = running ? currentFilesText(batch) : null
-  // v13 B2: every file on its way with its own bar, behind a fold (folded at first).
-  const [open, setOpen] = useState(() => unfolded.has(id))
-  const toggle = (): void => {
-    if (open) unfolded.delete(id)
-    else unfolded.add(id)
-    setOpen(!open)
-  }
-  const lines = running && open ? currentFileLines(batch) : []
-  const moreFiles = running && open ? moreFilesText(batch) : null
+  // v13.6 U2: the files on their way as a table, shown while the batch runs and sends something (absent between two of
+  // its jobs: then no table). The chevron at the end of line 3 hides it; '모두 보기' lets it show every file listed.
+  const files = running ? currentCount(batch) : 0
+  const [hidden, setHidden] = useState(() => tableHidden.has(id))
+  const [all, setAll] = useState(() => tableAll.has(id))
+  const table = files > 0 && !hidden ? fileTable(batch, all) : null
   // v13 B1: counted down between the reads, for the send and for the check before it.
   const left = useCountdown(running ? batch.eta : null)
   const checkLeft = useCountdown(batch.status === 'scanning' ? batch.checking?.eta : null)
   const now = useNow(batch.status === 'scanning' && !batch.checking && !!batch.stage)
 
+  const actions = (
+    <>
+      {openLabel !== null && (
+        <IconButton
+          quiet
+          small
+          icon={batch.direction === 'up' ? 'origin' : 'received'}
+          label={openLabel}
+          busy={openTarget.busy}
+          onClick={() => void openTarget.run()}
+        />
+      )}
+      {batchActions(batch).map((action) =>
+        action === 'choose' ? (
+          <Button key={action} small variant="primary" data-choose aria-label={actionAriaLabel(batch, action)} onClick={onChoose}>
+            {ACTION_LABEL[action]}
+          </Button>
+        ) : (
+          <IconButton
+            key={action}
+            quiet
+            small
+            danger={action === 'cancel'}
+            icon={ACTION_ICON[action]}
+            label={actionAriaLabel(batch, action)}
+            title={ACTION_LABEL[action]}
+            busy={run[action].busy}
+            disabled={actionDisabled(batch, action, isFront)}
+            onClick={() => void run[action].run()}
+          />
+        )
+      )}
+    </>
+  )
+
   return (
-    // Focusable by script only: the focus lands here when the row's conflict dialog was answered (see afterDialog).
-    <li className={cx('tr-row', batch.status === 'asking' && 'is-asking')} data-batch={id} tabIndex={-1}>
-      <span className={cx('tr-dir', `is-${batch.direction}`)} role="img" aria-label={DIRECTION[batch.direction]}>
-        {ARROW[batch.direction]}
-      </span>
-
-      <div className="tr-main">
-        <span className="tr-name" title={`${batch.name} → ${destination(batch)}`}>
-          {batch.name}
-        </span>
-        <div className="tr-info">
-          <span className={cx('tr-status', `tone-${tone}`)}>{statusText(batch, checkLeft, now)}</span>
-          {showsBar(batch) && (
-            <>
-              <span className="tr-bar">
-                <ProgressBar
-                  value={batchPercent(batch)}
-                  tone={failed ? 'danger' : batch.status === 'done' ? 'ok' : running ? 'info' : 'neutral'}
-                  label={`‘${batch.name}’ 진행률`}
-                />
-              </span>
-              <span className="tr-num">{Math.floor(batchPercent(batch))}%</span>
-              <span className="tr-num">{filesText(batch)}</span>
-            </>
-          )}
-          {running && (
-            <>
-              <span className="tr-num">{formatSpeed(batch.speed)}</span>
-              <span className="tr-num">{formatTimeLeft(left)}</span>
-            </>
-          )}
-        </div>
-        {current && (
-          <div className="tr-fold">
-            <Button variant="link" small aria-expanded={open} onClick={toggle}>
-              {foldLabel(open, currentCount(batch))}
-            </Button>
-            {!open && <span className="tr-detail">{current}</span>}
-          </div>
-        )}
-        {lines.length > 0 && (
-          <ul className="tr-files" aria-label={`‘${batch.name}’ 지금 옮기는 파일`}>
-            {lines.map((f) => (
-              <li key={f.key} className="tr-file">
-                <span className="tr-file-name" title={f.name}>
-                  {f.name}
-                </span>
-                <span className="tr-bar">
-                  <ProgressBar value={f.percent} tone="info" label={`‘${f.name}’ 진행률`} />
-                </span>
-                <span className="tr-num">{Math.floor(f.percent)}%</span>
-                {f.amount !== null && <span className="tr-num">{f.amount}</span>}
-                <span className="tr-num">{f.speed}</span>
-              </li>
-            ))}
-            {moreFiles && <li className="tr-detail">{moreFiles}</li>}
-          </ul>
-        )}
-        {failed && (
-          <>
-            {failedNames && <p className="tr-detail">{failedNames}</p>}
-            {(batch.failed > 0 || batch.failedNames.length > 0) && <p className="tr-detail">{RETRY_HINT}</p>}
-          </>
-        )}
-        <ErrorText>{moveToFront.error}</ErrorText>
-        <ErrorText>{cancel.error}</ErrorText>
-        <ErrorText>{retry.error}</ErrorText>
-        <ErrorText>{openTarget.error}</ErrorText>
-        {openTarget.busy && (
-          <p className="muted small" role="status">
-            {OPENING_EXPLORER}
-          </p>
-        )}
-      </div>
-
-      <div className="tr-actions">
-        {openLabel !== null && (
-          <IconButton small icon={batch.direction === 'up' ? 'origin' : 'received'} label={openLabel} busy={openTarget.busy} onClick={() => void openTarget.run()} />
-        )}
-        {batchActions(batch).map((action) =>
-          action === 'choose' ? (
-            <Button
-              key={action}
-              small
-              variant="primary"
-              data-choose
-              aria-label={actionAriaLabel(batch, action)}
-              onClick={onChoose}
-            >
-              {ACTION_LABEL[action]}
-            </Button>
-          ) : (
-            <Button
-              key={action}
-              small
-              busy={run[action].busy}
-              disabled={actionDisabled(batch, action, isFront)}
-              aria-label={actionAriaLabel(batch, action)}
-              onClick={() => void run[action].run()}
-            >
-              {ACTION_LABEL[action]}
-            </Button>
-          )
-        )}
-      </div>
-    </li>
+    <TransferBlock
+      rowProps={{ 'data-batch': id }}
+      asking={batch.status === 'asking'}
+      mark={ARROW[batch.direction]}
+      markClass={`is-${batch.direction}`}
+      markLabel={DIRECTION[batch.direction]}
+      name={batch.name}
+      title={`${batch.name} → ${destination(batch)}`}
+      where={destination(batch)}
+      actions={actions}
+      bar={
+        blockBar(batch)
+          ? { value: batchPercent(batch), tone: barTone(batch), label: `‘${batch.name}’ 진행률`, percent: percentText(batch) }
+          : null
+      }
+      pieces={batchPieces(batch, { left, checkLeft, now })}
+      trailing={
+        files > 0 && (
+          <button
+            type="button"
+            className="icon-btn icon-btn-small"
+            title={foldLabel(!hidden, files)}
+            aria-label={foldLabel(!hidden, files)}
+            aria-expanded={!hidden}
+            onClick={() => setHidden(flip(tableHidden, id))}
+          >
+            <ChevronIcon open={!hidden} />
+          </button>
+        )
+      }
+    >
+      {table && <FileRows batchName={batch.name} table={table} onLink={() => setAll(flip(tableAll, id))} />}
+      {failed && (
+        <>
+          {failedNames && <p className="tr-detail">{failedNames}</p>}
+          {(batch.failed > 0 || batch.failedNames.length > 0) && <p className="tr-detail">{RETRY_HINT}</p>}
+        </>
+      )}
+      <ErrorText>{moveToFront.error}</ErrorText>
+      <ErrorText>{cancel.error}</ErrorText>
+      <ErrorText>{retry.error}</ErrorText>
+      <ErrorText>{openTarget.error}</ErrorText>
+      {openTarget.busy && (
+        <p className="muted small" role="status">
+          {OPENING_EXPLORER}
+        </p>
+      )}
+    </TransferBlock>
   )
 }
 

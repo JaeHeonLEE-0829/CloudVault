@@ -25,6 +25,7 @@ export type IconName =
   | 'star'
   | 'starOff'
   | 'origin'
+  | 'toFront'
 
 const FOLDER = 'M1.75 4.5a1 1 0 0 1 1-1h3.3l1.5 1.75h5.7a1 1 0 0 1 1 1v5.75a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1z'
 const TRAY = 'M2.5 10.25v2.25a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-2.25'
@@ -123,7 +124,9 @@ const SHAPES: Record<IconName, ReactNode> = {
       <path d={FOLDER} />
       <path d="M6 9h4M8.4 7.4 10 9l-1.6 1.6" />
     </>
-  )
+  ),
+  // An arrow up to a bar: the batch goes to the head of its queue.
+  toFront: <path d="M3.5 2.75h9M8 13.25V6M4.75 9.25 8 6l3.25 3.25" />
 }
 
 export function Icon(props: { name: IconName; size?: number }) {

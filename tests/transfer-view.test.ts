@@ -4,8 +4,17 @@ import {
   RETRY_OFFLINE_LABEL,
   actionAriaLabel,
   actionDisabled,
+  barTone,
   batchActions,
   batchPercent,
+  batchPieces,
+  blockBar,
+  bytesPieceText,
+  fileRowTitle,
+  fileTable,
+  filesPieceText,
+  percentText,
+  TABLE_ROWS,
   conflictPreview,
   conflictTexts,
   COUNTDOWN_MAX_MS,
@@ -755,5 +764,121 @@ describe('the folder button of a batch (v13)', async () => {
       expect(openTargetLabel({ direction: 'up', status })).toBeNull()
       expect(openTargetLabel({ direction: 'down', status })).toBeNull()
     }
+  })
+})
+
+describe('v13.6 U1: the block of a batch', () => {
+  const running = (over: Partial<TransferBatch> = {}): TransferBatch =>
+    batch({
+      status: 'running',
+      scannedAt: 5,
+      plannedFiles: 196,
+      skipped: 3,
+      doneFiles: 120,
+      plannedBytes: 3 * 1024 ** 3,
+      doneBytes: 1024 ** 3,
+      speed: 12 * 1024 * 1024,
+      eta: 180,
+      stage: { kind: 'send', since: 1 },
+      ...over
+    })
+
+  it('a running batch: status, files, bytes, speed, time left, in that order', () => {
+    const pieces = batchPieces(running(), { left: 180 })
+    expect(pieces.map((p) => p.key)).toEqual(['status', 'files', 'bytes', 'speed', 'left'])
+    expect(pieces.map((p) => p.text)).toEqual(['암호화하며 올리는 중', '120 / 193개', '1.00 GB / 3.00 GB', formatSpeed(12 * 1024 * 1024), '약 3분 0초'])
+    expect(pieces[0]?.tone).toBe('info')
+    expect(pieces.slice(1).every((p) => p.tone === undefined)).toBe(true)
+  })
+
+  it('leaves out what does not apply: no speed at 0, no bytes when none are planned, nothing but the status before the pre-check', () => {
+    expect(batchPieces(running({ speed: 0 }), { left: null }).map((p) => p.key)).toEqual(['status', 'files', 'bytes', 'left'])
+    expect(batchPieces(running({ plannedBytes: 0, doneBytes: 0 }), { left: 5 }).map((p) => p.key)).toEqual(['status', 'files', 'speed', 'left'])
+    expect(batchPieces(batch({ status: 'waiting' })).map((p) => p.key)).toEqual(['status'])
+    expect(batchPieces(batch({ status: 'scanning' })).map((p) => p.key)).toEqual(['status'])
+  })
+
+  it('the time left is the row\'s countdown when given, "계산 중" while unknown, the batch\'s own value else', () => {
+    expect(batchPieces(running(), { left: null }).at(-1)?.text).toBe('계산 중')
+    expect(batchPieces(running({ eta: 45 })).at(-1)?.text).toBe('약 45초')
+  })
+
+  it('a finished batch has no speed or time left; one that sent everything says the bytes once', () => {
+    const done = running({ status: 'done', plannedFiles: 193, skipped: 0, doneFiles: 193, doneBytes: 3 * 1024 ** 3 })
+    expect(batchPieces(done).map((p) => p.text)).toEqual(['완료', '193 / 193개', '3.00 GB'])
+    expect(bytesPieceText(running({ status: 'done', doneBytes: 1024 ** 3 }))).toBe('1.00 GB / 3.00 GB')
+    expect(batchPieces(running({ status: 'failed', failed: 2, error: '끊김' })).map((p) => p.key)).toEqual(['status', 'files', 'bytes'])
+  })
+
+  it('bytes are held between 0 and the plan', () => {
+    expect(bytesPieceText(running({ doneBytes: 9 * 1024 ** 3 }))).toBe('3.00 GB / 3.00 GB')
+    expect(bytesPieceText(running({ doneBytes: -4 }))).toBe('0 B / 3.00 GB')
+    expect(bytesPieceText(batch({ plannedBytes: 0 }))).toBeNull()
+  })
+
+  it('the status piece of a batch that is being checked still counts the time of the comparison', () => {
+    const b = batch({ status: 'scanning', checking: { done: 10, total: 100, eta: 60 } })
+    expect(batchPieces(b, { checkLeft: 30 })[0]?.text).toBe('비교 중 10 / 100 · 약 30초')
+    expect(batchPieces(b)[0]?.text).toBe('비교 중 10 / 100 · 약 1분 0초')
+  })
+
+  it('files text with spaces; percent; bar tone', () => {
+    expect(filesPieceText(batch({ plannedFiles: 12000, doneFiles: 1500 }))).toBe('1,500 / 12,000개')
+    expect(percentText(running())).toBe('33%')
+    expect(barTone({ status: 'failed' })).toBe('danger')
+    expect(barTone({ status: 'done' })).toBe('ok')
+    expect(barTone({ status: 'running' })).toBe('info')
+    expect(barTone({ status: 'waiting' })).toBe('neutral')
+  })
+
+  it('no bar for a batch being checked, even one that has numbers of an earlier run', () => {
+    expect(blockBar(batch({ status: 'scanning', scannedAt: 5, plannedFiles: 4 }))).toBe(false)
+    expect(blockBar(batch({ status: 'running', scannedAt: 5, plannedFiles: 4 }))).toBe(true)
+    expect(blockBar(batch({ status: 'done', scannedAt: 5, plannedFiles: 5, skipped: 5 }))).toBe(false)
+    expect(blockBar(batch({ status: 'waiting' }))).toBe(false)
+  })
+})
+
+describe('v13.6 U2: the table of the files on their way', () => {
+  const files = (n: number): NonNullable<TransferBatch['current']> => Array.from({ length: n }, (_, i) => ({ name: `f${i}.jpg`, percent: i }))
+
+  it('up to 4 files: all rows, no link; only the files the batch counts are told', () => {
+    expect(TABLE_ROWS).toBe(4)
+    const t = fileTable({ current: files(4) }, false)
+    expect(t.rows.map((r) => r.name)).toEqual(['f0.jpg', 'f1.jpg', 'f2.jpg', 'f3.jpg'])
+    expect(t.link).toBeNull()
+    expect(t.note).toBeNull()
+    expect(t.scrolls).toBe(false)
+    expect(fileTable({ current: files(2), currentMore: 3 }, false).note).toBe('외 3개 전송 중')
+    expect(fileTable({}, false)).toEqual({ rows: [], scrolls: false, link: null, note: null })
+  })
+
+  it('more than 4 listed: 4 rows and a link that counts the rest, the files only counted included', () => {
+    const t = fileTable({ current: files(10), currentMore: 3 }, false)
+    expect(t.rows).toHaveLength(4)
+    expect(t.link).toEqual({ mode: 'all', text: '외 9개 모두 보기' })
+    expect(t.note).toBeNull()
+    expect(t.scrolls).toBe(false)
+  })
+
+  it('unfolded: every file listed, scrolling, a way back; the files only counted stay in the plain note', () => {
+    const t = fileTable({ current: files(10), currentMore: 3 }, true)
+    expect(t.rows).toHaveLength(10)
+    expect(t.scrolls).toBe(true)
+    expect(t.link).toEqual({ mode: 'fold', text: '접기' })
+    expect(t.note).toBe('외 3개 전송 중')
+    expect(fileTable({ current: files(10) }, true).note).toBeNull()
+  })
+
+  it('"all" changes nothing while there is nothing to unfold; the rows keep their keys (place and name)', () => {
+    expect(fileTable({ current: files(3) }, true).scrolls).toBe(false)
+    expect(fileTable({ current: files(6) }, false).rows.map((r) => r.key)).toEqual(['0:f0.jpg', '1:f1.jpg', '2:f2.jpg', '3:f3.jpg'])
+  })
+
+  it('the row\'s tooltip has every number, also those the narrow window has no column for', () => {
+    const [f] = currentFileLines({ current: [{ name: 'a.mp4', percent: 12.6, size: 2048, bytes: 1024, speed: 1024 }] })
+    expect(fileRowTitle(f!)).toBe(`a.mp4 · 12% · 1.00 KB / 2.00 KB · ${formatSpeed(1024)}`)
+    const [g] = currentFileLines({ current: [{ name: 'b', percent: 0 }] })
+    expect(fileRowTitle(g!)).toBe('b · 0%')
   })
 })

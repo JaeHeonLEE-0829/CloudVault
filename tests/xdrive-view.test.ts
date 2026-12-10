@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { formatBytes } from '../src/renderer/src/format'
+import { formatBytes, formatEta, formatSpeed } from '../src/renderer/src/format'
 import {
   AUTO_SHOW_LABEL,
   XDRIVE_COPYING,
@@ -8,6 +8,8 @@ import {
   limitAlsoNote,
   showsXDrive,
   xdriveConnectLabel,
+  xdriveFilePercent,
+  xdriveFilePieces,
   xdriveFileStatus,
   xdriveHint,
   xdriveLoadFailed,
@@ -141,5 +143,35 @@ describe('the drive letter in the section', () => {
       '탐색기로 Y: 에 넣은 파일입니다. 같은 이름이 있으면 탐색기가 묻고, 바꾸면 통째로 다시 올립니다. ‘같으면 건너뛰기’와 내용 비교는 보관함 화면에 끌어다 놓을 때만 됩니다. Y: 올리기는 일시정지할 수 없습니다 (속도 제한은 함께 걸립니다).'
     )
     expect(xdriveHint('Y:')).not.toContain('X:')
+  })
+})
+
+describe('v13.6 U3: the X: file in the same block', () => {
+  it('an uploading file with a percentage: status in its tone, speed, time left, and a bar', () => {
+    const f = file({ phase: 'uploading', percent: 41.7, speed: 2 * 1024 * 1024, etaSec: 90 })
+    expect(xdriveFilePercent(f)).toBe(41.7)
+    expect(xdriveFilePieces(f)).toEqual([
+      { key: 'status', text: '올리는 중', tone: 'info' },
+      { key: 'speed', text: formatSpeed(2 * 1024 * 1024) },
+      { key: 'left', text: formatEta(90) }
+    ])
+  })
+
+  it('without a percentage (rclone did not name the file) it is just the status and no bar', () => {
+    const f = file({ phase: 'uploading', speed: 5, etaSec: 3 })
+    expect(xdriveFilePercent(f)).toBeNull()
+    expect(xdriveFilePieces(f)).toEqual([{ key: 'status', text: '올리는 중', tone: 'info' }])
+  })
+
+  it('a waiting or retrying file has the status of its stage and no bar; the percent is held in 0..100', () => {
+    expect(xdriveFilePieces(file({ phase: 'waiting', startsInSec: 4 }))).toEqual([{ key: 'status', text: '대기 (4초 뒤 시작)', tone: 'neutral' }])
+    expect(xdriveFilePieces(file({ phase: 'retrying', tries: 1 }))[0]).toEqual({ key: 'status', text: '다시 시도 대기 (2번째)', tone: 'warn' })
+    expect(xdriveFilePercent(file({ phase: 'retrying', percent: 50 }))).toBeNull()
+    expect(xdriveFilePercent(file({ phase: 'uploading', percent: 140 }))).toBe(100)
+    expect(xdriveFilePercent(file({ phase: 'uploading', percent: -2 }))).toBe(0)
+  })
+
+  it('an unknown time left is "계산 중", a speed of 0 is left out', () => {
+    expect(xdriveFilePieces(file({ phase: 'uploading', percent: 1, speed: 0, etaSec: null })).map((p) => p.text)).toEqual(['올리는 중', '계산 중'])
   })
 })

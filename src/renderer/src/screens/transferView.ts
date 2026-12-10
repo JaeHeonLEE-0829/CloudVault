@@ -283,6 +283,113 @@ export function currentCount(b: Pick<TransferBatch, 'current' | 'currentMore'>):
   return (b.current?.length ?? 0) + (b.currentMore ?? 0)
 }
 
+// ---------------------------------------------------------------------------
+// v13.6 U: the compact block of a batch (and of a job, and of an X: file) and the table of its files
+// ---------------------------------------------------------------------------
+
+/** One piece of the muted third line of a block: 'status · files · bytes · speed · time left'. */
+export type LinePiece = {
+  key: 'status' | 'files' | 'bytes' | 'speed' | 'left' | 'detail'
+  text: string
+  /** Only the status piece has a tone of its own; the others are muted. */
+  tone?: Tone
+}
+
+/**
+ * Whether the block draws its thin bar and percentage. `showsBar` says whether the numbers are fixed; a batch that is
+ * being checked (status 'scanning') shows none either: its status line says what is going on, and the numbers of an
+ * earlier run would only mislead.
+ */
+export function blockBar(b: TransferBatch): boolean {
+  return showsBar(b) && b.status !== 'scanning'
+}
+
+/** The tone of the batch's bar. */
+export function barTone(b: Pick<TransferBatch, 'status'>): Tone {
+  return b.status === 'failed' ? 'danger' : b.status === 'done' ? 'ok' : b.status === 'running' ? 'info' : 'neutral'
+}
+
+/** '62%'. */
+export function percentText(b: TransferBatch): string {
+  return `${Math.floor(batchPercent(b))}%`
+}
+
+/** '120 / 193개': files sent / files the batch has to send. */
+export function filesPieceText(b: TransferBatch): string {
+  return `${formatCount(b.doneFiles)} / ${formatCount(filesToSend(b))}개`
+}
+
+/**
+ * '1.2 GB / 3.4 GB': the bytes sent of the bytes planned. Null when no bytes were planned. A finished batch that sent
+ * everything says the total once ('3.4 GB').
+ */
+export function bytesPieceText(b: TransferBatch): string | null {
+  if (!(b.plannedBytes > 0)) return null
+  const done = Math.min(b.plannedBytes, Math.max(0, b.doneBytes))
+  if (b.status === 'done' && done >= b.plannedBytes) return formatBytes(b.plannedBytes)
+  return `${formatBytes(done)} / ${formatBytes(b.plannedBytes)}`
+}
+
+/**
+ * The pieces of a batch's third line, in order: the status (in its tone), the files, the bytes, the speed and the
+ * time left. What does not apply is left out: files and bytes only where the bar is drawn, speed only while sending
+ * and above 0, the time left only while sending (with `left` as the row counts it down; '계산 중' while unknown).
+ */
+export function batchPieces(
+  b: TransferBatch,
+  opts: { left?: number | null; checkLeft?: number | null; now?: number } = {}
+): LinePiece[] {
+  const out: LinePiece[] = [
+    { key: 'status', text: statusText(b, opts.checkLeft === undefined ? b.checking?.eta : opts.checkLeft, opts.now), tone: statusTone(b) }
+  ]
+  if (blockBar(b)) {
+    out.push({ key: 'files', text: filesPieceText(b) })
+    const bytes = bytesPieceText(b)
+    if (bytes !== null) out.push({ key: 'bytes', text: bytes })
+  }
+  if (b.status === 'running') {
+    if (b.speed > 0) out.push({ key: 'speed', text: formatSpeed(b.speed) })
+    out.push({ key: 'left', text: formatTimeLeft(opts.left === undefined ? b.eta : opts.left) })
+  }
+  return out
+}
+
+/** Rows the table of a running batch shows before the rest is folded behind its link. */
+export const TABLE_ROWS = 4
+
+/** The table of the files on their way (U2): the rows, how it scrolls and its closing line. */
+export type FileTable = {
+  rows: FileLine[]
+  /** Unfolded with more than TABLE_ROWS files listed: the table scrolls inside its own height. */
+  scrolls: boolean
+  /** The link under the rows: '외 5개 모두 보기' (mode 'all') or '접기' (mode 'fold'). Null when nothing is folded. */
+  link: { mode: 'all' | 'fold'; text: string } | null
+  /** '외 3개 전송 중': plain text for the files on their way that the table can not show. Null when there are none. */
+  note: string | null
+}
+
+/**
+ * At most TABLE_ROWS rows; `all` (the link was used) shows every file listed. The files beyond the rows, those only
+ * counted (`currentMore`) included, are told as '외 N개'; when more than TABLE_ROWS are listed that is a link that
+ * shows them all, and once shown it is '접기' (the files only counted stay in the plain note).
+ */
+export function fileTable(b: Pick<TransferBatch, 'current' | 'currentMore'>, all: boolean): FileTable {
+  const lines = currentFileLines(b)
+  const counted = Math.max(0, b.currentMore ?? 0)
+  const canUnfold = lines.length > TABLE_ROWS
+  const rows = canUnfold && !all ? lines.slice(0, TABLE_ROWS) : lines
+  const beyond = lines.length - rows.length + counted
+  const moreText = (n: number): string => `외 ${formatCount(n)}개 전송 중`
+  if (canUnfold && !all) return { rows, scrolls: false, link: { mode: 'all', text: `외 ${formatCount(beyond)}개 모두 보기` }, note: null }
+  if (canUnfold) return { rows, scrolls: true, link: { mode: 'fold', text: '접기' }, note: counted > 0 ? moreText(counted) : null }
+  return { rows, scrolls: false, link: null, note: beyond > 0 ? moreText(beyond) : null }
+}
+
+/** The tooltip of a row of the table: every number of the file, also those the narrow window has no column for. */
+export function fileRowTitle(f: FileLine): string {
+  return [f.name, `${Math.floor(f.percent)}%`, f.amount, f.speed === '-' ? null : f.speed].filter((p): p is string => !!p).join(' · ')
+}
+
 /** The button that folds and unfolds the files of a running batch. */
 export function foldLabel(open: boolean, count: number): string {
   return open ? '파일별 진행 접기' : `파일별 진행 펼치기 (${formatCount(count)}개)`

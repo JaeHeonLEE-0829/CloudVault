@@ -2,7 +2,9 @@
 // file's stage and the lines about interrupted copies and files a previous run left. Pure functions, so they can
 // be tested without a window; TransfersScreen.tsx draws them.
 import type { XDriveFile, XDriveInterrupted, XDriveRecent, XDriveState } from '../../../shared/types'
-import { formatBytes, formatCount } from '../format'
+import { formatBytes, formatCount, formatEta, formatSpeed } from '../format'
+import type { Tone } from '../ui'
+import type { LinePiece } from './transferView'
 
 // Every text that names the drive takes its letter as the user knows it ('X:', from `driveLetter(mountPoint)`); there is
 // no default, so that a caller cannot forget it.
@@ -84,7 +86,28 @@ export function xdriveFileStatus(f: XDriveFile): string {
   }
 }
 
-/** '올라감 09:21' | '올리기 전에 지워짐 09:07' (local time). */
+const FILE_TONE: Record<XDriveFile['phase'], Tone> = { uploading: 'info', waiting: 'neutral', retrying: 'warn' }
+
+/**
+ * The pieces of an X: file's third line (U3), the same kind as a batch's: the stage (in its tone), and while rclone's
+ * stats name the file its speed and time left. Without a percentage it is just '올리는 중'.
+ */
+export function xdriveFilePieces(f: XDriveFile): LinePiece[] {
+  const out: LinePiece[] = [{ key: 'status', text: xdriveFileStatus(f), tone: FILE_TONE[f.phase] }]
+  if (xdriveFilePercent(f) !== null) {
+    if (f.speed !== undefined && f.speed > 0) out.push({ key: 'speed', text: formatSpeed(f.speed) })
+    if (f.etaSec !== undefined) out.push({ key: 'left', text: formatEta(f.etaSec) })
+  }
+  return out
+}
+
+/** How far the file's upload is (0..100), or null while there is no number to show (not uploading, or not named by rclone). */
+export function xdriveFilePercent(f: XDriveFile): number | null {
+  if (f.phase !== 'uploading' || f.percent === undefined || !Number.isFinite(f.percent)) return null
+  return Math.min(100, Math.max(0, f.percent))
+}
+
+/** '올라감 09:21' |'올리기 전에 지워짐 09:07' (local time). */
 export function xdriveRecentText(r: XDriveRecent): string {
   return `${r.result === 'uploaded' ? '올라감' : '올리기 전에 지워짐'} ${clock(r.at)}`
 }
