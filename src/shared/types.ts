@@ -283,10 +283,10 @@ export type TransferBatch = {
   dateOnly?: { count: number; seconds: number }
   dateOnlyAnswer?: 'compare' | 'same'
   /**
-   * v13.7 (review M2): of `skipped`, the files taken as identical WITHOUT a comparison because they differ from their
-   * counterpart in the date only and the answer or the setting said 'same'. Fixed at the first pre-check, as `skipped`
-   * is; absent when there are none. (Files with the same size and time, or found the same by comparing content, are not
-   * counted here.)
+   * v13.7 (review M2): the files taken as identical WITHOUT a comparison because they differ from their counterpart in
+   * the date only and the answer or the setting said 'same'. The most any run of the batch found (review pass 2, N2: a
+   * later run's such file counts as sent by an earlier run, so the mark must come from every run); absent when there were
+   * none. (Files with the same size and time, or found the same by comparing content, are not counted here.)
    */
   assumedSame?: number
   /**

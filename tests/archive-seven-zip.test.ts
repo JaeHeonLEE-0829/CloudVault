@@ -4,8 +4,8 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFile
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { SevenZip, SEVEN_ZIP_SHA256, sevenZipDir, TOOL_CHANGED, TOOL_MISSING, BAD_PASSWORD_TEXT } from '../src/main/archive/sevenZip'
-import { listFacts } from '../src/main/archive/archiveRules'
+import { killTreeWindows, SevenZip, SEVEN_ZIP_SHA256, sevenZipDir, TOOL_CHANGED, TOOL_MISSING, BAD_PASSWORD_TEXT } from '../src/main/archive/sevenZip'
+import { CUT_OFF, listFacts } from '../src/main/archive/archiveRules'
 import { makeArchive, rawZip, run7z, TOOL_DIR } from './helpers/archives'
 
 let root: string
@@ -161,6 +161,28 @@ describe('extract', () => {
     expect(child!.exitCode !== null || child!.signalCode !== null).toBe(true)
     rmSync(out, { recursive: true, force: true })
   }, 60_000)
+
+  it('review pass 2 (N4): ended from outside (taskkill /F, exit 1, no warning) is a failure, not "warnings"', async () => {
+    let child: ChildProcessWithoutNullStreams | undefined
+    const z = new SevenZip({
+      dir: TOOL_DIR,
+      spawn: (cmd, args, o) => (child = spawn(cmd, args as string[], { ...o, stdio: 'pipe' }) as ChildProcessWithoutNullStreams)
+    })
+    const out = path.join(root, 'out-killed')
+    const h = z.extract(path.join(root, 'zeros.zip'), out)
+    for (let i = 0; i < 200 && !child; i++) await new Promise((r) => setTimeout(r, 10))
+    await new Promise((r) => setTimeout(r, 100))
+    await killTreeWindows(child!.pid as number)
+    expect(await h.result).toEqual({ kind: 'failed', reason: CUT_OFF })
+    rmSync(out, { recursive: true, force: true })
+  }, 60_000)
+
+  it('review pass 2 (N4): 7-Zip’s own warning (data after the end of the archive, exit 0) is seen and kept as warnings', async () => {
+    writeFileSync(path.join(root, 'tail.zip'), Buffer.concat([readFileSync(path.join(root, 'plain.zip')), Buffer.from('DATA AFTER THE END')]))
+    const r = await zip7().extract(path.join(root, 'tail.zip'), path.join(root, 'out-tail')).result
+    expect(r).toEqual({ kind: 'ok', warnings: true })
+    expect((await zip7().extract(path.join(root, 'plain.zip'), path.join(root, 'out-clean')).result)).toEqual({ kind: 'ok', warnings: false })
+  })
 })
 
 describe('the tool check', () => {

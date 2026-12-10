@@ -76,6 +76,9 @@ describe('v13.7: the window 압축 풀기', () => {
     expect(wrapNameError('')).toBe('폴더 이름을 입력해 주세요.')
     expect(wrapNameError('   ')).toBe('폴더 이름을 입력해 주세요.')
     for (const bad of ['a/b', 'a\\b', '.', '..', 'a\u0001b']) expect(wrapNameError(bad), bad).toContain('쓸 수 없')
+    for (const bad of ['a:b', 'what?', 'a*', '"q"', 'a<b', 'a|b', '끝.', 'con', 'NUL.txt', 'com1']) {
+      expect(wrapNameError(bad), bad).toContain('쓸 수 없')
+    }
     expect(wrapNameError('가'.repeat(201))).toBe('폴더 이름은 200자를 넘을 수 없습니다.')
     expect(wrapNameError('가'.repeat(200))).toBeNull()
     expect(wrapNameError(' 여행 사진 ')).toBeNull()

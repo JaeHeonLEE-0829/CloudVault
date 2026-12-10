@@ -14,7 +14,7 @@ import { createHash } from 'node:crypto'
 import { readdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
-import { lastPercent, parseSlt, saysWrongPassword, sevenZipReason, type ArchiveEntry } from './archiveRules'
+import { CUT_OFF, extractEnd, lastPercent, parseSlt, saysWrongPassword, sevenZipReason, type ArchiveEntry } from './archiveRules'
 
 /** 7-Zip 26.06 x64 (build/7zip/README.txt). To update: the files, README.txt and these together. */
 export const SEVEN_ZIP_SHA256: Readonly<Record<string, string>> = {
@@ -85,6 +85,8 @@ export type SevenZipOptions = {
 
 /** How much of stderr is kept (its end): enough for every ERROR line of a failed run. */
 const STDERR_KEEP = 64 * 1024
+/** How much of an extraction's stdout is kept (its end): the summary and 7-Zip's warnings. */
+const STDOUT_TAIL = 16 * 1024
 
 /** A program of Windows' own folder by its full path (never looked up in the working folder or PATH). */
 export function systemTool(name: string, env: NodeJS.ProcessEnv = process.env): string {
@@ -217,13 +219,18 @@ export class SevenZip {
   }
 
   /**
-   * `7z x -y -bsp1 -bso0 -sccUTF-8 [-mcp=N] -o<out> -- <archive>`; `onPercent` hears each new percent. Exit 0 = ok, 1 =
-   * ok with warnings; a wrong password is told as such; anything else fails with 7-Zip's reason.
+   * `7z x -y -bsp1 -bso1 -sccUTF-8 [-mcp=N] -o<out> -- <archive>`; `onPercent` hears each new percent. Review pass 2
+   * (N4): `-bso1` so that 7-Zip's own warnings (printed to stdout: `WARNINGS: There are data after the end of archive`,
+   * with exit 0) are seen; the end of stdout is kept (with `-bb0` it names no entry). Exit 0 = ok, with warnings when
+   * 7-Zip told of any; exit 1 = ok with warnings when 7-Zip told of them, else 'failed' (ended from outside: CUT_OFF);
+   * a wrong password is told as such; anything else fails with 7-Zip's reason.
    */
   extract(archive: string, out: string, o: RunOptions & { password?: string; onPercent?: (n: number) => void } = {}): Handle<ExtractOutcome> {
-    const args = ['x', '-y', '-bsp1', '-bso0', '-sccUTF-8', ...cp(o.codepage), `-o${out}`, '--', archive]
+    const args = ['x', '-y', '-bsp1', '-bso1', '-bb0', '-sccUTF-8', ...cp(o.codepage), `-o${out}`, '--', archive]
     let shown = -1
+    let tail = ''
     const onStdout = (chunk: string): void => {
+      tail = (tail + chunk).slice(-STDOUT_TAIL)
       const n = lastPercent(chunk)
       if (n !== null && n !== shown) {
         shown = n
@@ -236,8 +243,11 @@ export class SevenZip {
     }
     return this.map(this.run(args, { password: o.password, onStdout, onSpawn: o.onSpawn }), (r) => {
       if (r.stopped) return { kind: 'stopped' }
-      if (r.code === 0) return { kind: 'ok', warnings: false }
-      if (r.code === 1) return { kind: 'ok', warnings: true }
+      if (r.code === 0 || r.code === 1) {
+        const end = extractEnd(r.code, tail, r.stderr)
+        if (end === 'cut') return { kind: 'failed', reason: CUT_OFF }
+        return { kind: 'ok', warnings: end === 'warnings' }
+      }
       if (o.password === undefined && r.code === 255) return { kind: 'password' }
       if (saysWrongPassword(r.stderr)) return o.password === undefined ? { kind: 'password' } : { kind: 'wrong' }
       return { kind: 'failed', reason: this.reason(r, o) }

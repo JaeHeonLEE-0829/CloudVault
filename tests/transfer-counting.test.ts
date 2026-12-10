@@ -46,6 +46,24 @@ describe('counting', () => {
     expect([b.plannedFiles, b.plannedBytes, b.scannedAt]).toEqual([3, 10, at])
   })
 
+  it('v13.7 review pass 2 (N2): assumedSame is raised on every run, and the rerun file still counts as not compared', () => {
+    const b = batch()
+    // Run 1: X is new; nothing is taken for the same.
+    plan(b, scanOf([file('x', 5), file('y', 5)], { newFiles: ['x', 'y'] }))
+    expect(b.assumedSame).toBeUndefined()
+    // The run is cut after y went. Run 2: X meanwhile has a same-size, other-date twin there, and the setting says 'same'.
+    const second = scanOf([file('x', 5), file('y', 5)], { identical: ['x', 'y'], assumedSame: ['x'] })
+    plan(b, second)
+    expect([b.plannedFiles, b.skipped, b.assumedSame]).toEqual([2, 0, 1])
+    // beginSend then counts X as sent by an earlier run: only the mark says it never arrived.
+    const r = run()
+    beginSend(b, second, r, { sends: [], unsent: [], ask: [] })
+    expect(b.doneFiles).toBe(2)
+    // A later run with fewer such files never lowers it.
+    plan(b, scanOf([file('x', 5), file('y', 5)], { identical: ['x', 'y'] }))
+    expect(b.assumedSame).toBe(1)
+  })
+
   it('beginSend counts what earlier runs sent as base', () => {
     const a = file('a', 10), c = file('c', 30)
     const b = batch({ plannedFiles: 4, plannedBytes: 60 })

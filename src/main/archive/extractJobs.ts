@@ -36,11 +36,11 @@ import {
   JOB_ID,
   KEPT,
   keptSummary,
+  landedCheck,
   listFacts,
   localVolumeName,
   needsTemp,
   newJobId,
-  notLanded,
   roomText,
   SUMMARY,
   topShape,
@@ -80,6 +80,7 @@ export const EXTRACT_TEXT = {
   already: (name: string): string => `이미 풀고 있는 압축 파일입니다: ${name}`,
   outside: '압축에서 나온 파일이 임시 폴더 밖을 가리켜 올리지 않았습니다.',
   closing: '앱을 끄는 중이라 풀 수 없습니다.',
+  notReady: '압축 풀기를 준비하는 중입니다. 잠시 뒤 다시 해 주세요.',
   listFailed: '보관함 폴더를 읽지 못해'
 } as const
 
@@ -170,6 +171,11 @@ export type ExtractDeps = {
     receive(o: { volumes: Volume[]; dir: string; group: string; onBytes: (received: number, speed: number) => void; stopped: () => boolean }): Promise<'done' | 'stopped'>
     /** The archive's volumes to the app's ordinary delete (the trash): null when handed over, else why not (`…이라`). */
     trash(paths: string[]): Promise<string | null>
+    /**
+     * Sandbox pass 1: removes ONE folder of the vault only if it holds nothing (rclone's rmdir, never a purge). Never
+     * throws: a folder that is not empty, or any failure, leaves it as it is.
+     */
+    removeEmptyFolder?(path: string): Promise<void>
   }
   queue: {
     /** Upload batches of these local paths into the vault folder; their ids. Throws the queue's sentence. */
@@ -210,6 +216,8 @@ type StoredJob = ExtractJob & {
   seen?: Record<string, BatchVerdict>
   /** Review M1: 7-Zip ended with warnings, or a listed file did not land as listed: the archive is never trashed. */
   incomplete?: true
+  /** Review pass 2 (N4): files that landed with another size than listed, removed before the upload. */
+  dropped?: number
   /** Review S2: the top-level names this job puts into its folder (a later job's new folder takes none of them). */
   reserved?: string[]
   /** Review note 10: the 7-Zip process the job runs now, and when it started. */
@@ -290,6 +298,7 @@ function shown(j: StoredJob): ExtractJob {
     marks: _m,
     seen: _s,
     incomplete: _i,
+    dropped: _dr,
     reserved: _r,
     proc: _p,
     noTrash: _x,
@@ -323,6 +332,8 @@ export class ExtractJobs {
   private toldAt = Number.NEGATIVE_INFINITY
   private timer: ReturnType<typeof setTimeout> | null = null
   private started = false
+  /** start() has ended the last run's 7-Zip and removed its folders: jobs may run (review pass 2, N3/N7). */
+  private ready = false
   private looking = false
   private lookAgain = false
 
@@ -388,9 +399,10 @@ export class ExtractJobs {
     return null
   }
 
-  /** Why no job can be queued now (the state file does not read), or null. */
+  /** Why no job can be queued now (not started yet, closing, the state file does not read), or null. */
   refusal(): string | null {
     if (this.closing) return EXTRACT_TEXT.closing
+    if (!this.started) return EXTRACT_TEXT.notReady
     return this.store.blockedBy() !== null ? EXTRACT_TEXT.blocked : null
   }
 
@@ -403,16 +415,17 @@ export class ExtractJobs {
    */
   async start(): Promise<void> {
     if (this.started) return
+    // Review pass 2 (N3): everything up to the first await is one step. The loaded jobs are in place, the file is
+    // written and the folders to remove are listed before anything waits, so that a job queued meanwhile (archive:start
+    // during the clean-up below) is neither dropped nor written over, and its temp folder is never one of those removed.
     this.started = true
     const loaded = this.store.get().jobs.filter(storedJobOk)
     const at = this.now()
     let cut = 0
     let followed = 0
+    const leftovers: { j: StoredJob; proc: { pid: number; at: number } }[] = []
     for (const j of loaded) {
-      if (j.proc) {
-        await this.endLeftover(j.proc)
-        delete j.proc
-      }
+      if (j.proc) leftovers.push({ j, proc: j.proc })
       if (!isActive(j)) continue
       if (j.phase === 'upload' && (j.status === 'running' || j.status === 'stopping')) {
         j.resumed = true
@@ -429,25 +442,40 @@ export class ExtractJobs {
       delete j.speed
       delete j.reserved
     }
-    this.jobs = loaded
+    this.jobs = [...loaded, ...this.jobs.filter((x) => !loaded.some((l) => l.id === x.id))]
     const keep = new Set(this.jobs.filter((j) => (j.phase === 'upload' && isActive(j)) || j.tempKept).map((j) => j.id))
-    let removed = 0
+    // A file that is there but does not read may name folders a failed batch still needs: none is removed then.
+    let stale: string[] = []
     try {
-      // A file that is there but does not read may name folders a failed batch still needs: none is removed then.
-      const known = this.store.blockedBy() === null
-      for (const name of known && this.fs.existsSync(this.tmpRoot) ? this.fs.readdirSync(this.tmpRoot) : []) {
-        if (keep.has(name)) continue
-        await this.removeDir(path.join(this.tmpRoot, name))
-        removed++
-      }
+      if (this.store.blockedBy() === null && this.fs.existsSync(this.tmpRoot)) stale = this.fs.readdirSync(this.tmpRoot).filter((name) => !keep.has(name))
     } catch {
       /* the next start looks again */
     }
-    if (cut || followed || removed) this.log(`압축 풀기: 지난번 작업 중단 ${cut}개, 올리기 이어서 따라감 ${followed}개, 남은 임시 폴더 지움 ${removed}개`)
     this.trim()
     this.save()
     this.tellNow()
     this.queueChanged()
+
+    let removed = 0
+    try {
+      // A 7-Zip the last run left (a crash, or a quit while it ran) is ended before its folder is removed.
+      for (const { j, proc } of leftovers) {
+        await this.endLeftover(proc)
+        if (j.proc === proc) delete j.proc
+      }
+      for (const name of stale) {
+        // Never a folder a job of this run has taken meanwhile (an id is never one of a folder that was there: freshId).
+        if (this.jobs.some((j) => j.id === name && (isActive(j) || j.tempKept))) continue
+        await this.removeDir(path.join(this.tmpRoot, name))
+        removed++
+      }
+      if (leftovers.length) this.save()
+      if (cut || followed || removed) this.log(`압축 풀기: 지난번 작업 중단 ${cut}개, 올리기 이어서 따라감 ${followed}개, 남은 임시 폴더 지움 ${removed}개`)
+    } finally {
+      // Jobs queued meanwhile start only now: no 7-Zip of this run exists while the last run's one is looked for (N7).
+      this.ready = true
+      this.pump()
+    }
   }
 
   /** Review note 10: a 7-Zip the last run left: ended when it is still running and is exactly ours. */
@@ -675,7 +703,7 @@ export class ExtractJobs {
     await this.removeDir(this.tmpOf(j.id))
     if (trashed) j.trashed = true
     if (why === null) this.end(j, 'done', doneSummary({ files, trashed }))
-    else this.end(j, 'kept', keptSummary({ files, why }))
+    else this.end(j, 'kept', keptSummary({ files, why, dropped: j.dropped }))
     this.log(`압축 풀기 끝: 파일 ${files}개${trashed ? ', 압축 파일은 휴지통으로' : why ? ', 압축 파일 남김' : ''}`)
   }
 
@@ -727,9 +755,25 @@ export class ExtractJobs {
     const dead = ids.some((id) => this.d.queue.batch(id)?.status === 'failed')
     void this.settle()
       .then(() => this.removeDir(this.tmpOf(j.id)))
+      .then(() => this.removeEmptyOwnFolder(j))
       .then(() => this.end(j, 'stopped', (arrived ? SUMMARY.stoppedArrived : SUMMARY.stopped) + (dead ? SUMMARY.stoppedDeadBatch : '')))
       .catch((e) => this.log(`압축 풀기: 멈추기 마무리 실패: ${messageOf(e)}`))
       .finally(() => this.settled(j.id))
+  }
+
+  /**
+   * Sandbox pass 1: after [멈추기] during the upload, the folder this job made in the vault — its wrap folder, or its
+   * single top folder, whose name was chosen free (not in the folder's listing, not reserved, not an upload's) — is
+   * removed when it holds nothing, so that the next run of the same archive does not go to `이름 (1)` for an empty
+   * leftover. Never for loose entries (a folder of theirs may have been there before). Says nothing either way.
+   */
+  private async removeEmptyOwnFolder(j: StoredJob): Promise<void> {
+    if (!j.upload || (j.upload.shape !== 'folder' && j.upload.shape !== 'wrapped') || !this.d.vault.removeEmptyFolder) return
+    try {
+      await this.d.vault.removeEmptyFolder(joinVault(j.folder, j.upload.name))
+    } catch {
+      /* left as it is */
+    }
   }
 
   /** An ended job's temp folder goes once none of its batches can still need it. */
@@ -741,6 +785,7 @@ export class ExtractJobs {
       await this.settle()
       await this.removeDir(this.tmpOf(j.id))
       delete j.tempKept
+      delete j.reserved
       if (j.hidden) this.jobs = this.jobs.filter((x) => x !== j)
       this.save()
     } finally {
@@ -767,7 +812,7 @@ export class ExtractJobs {
   // ---- the turn: one job at a time in receive … tidy ----
 
   private pump(): void {
-    if (this.closing || this.slot !== null) return
+    if (this.closing || !this.ready || this.slot !== null) return
     const next = this.jobs.filter((j) => j.status === 'waiting' && !this.runs.has(j.id)).sort((a, b) => a.createdAt - b.createdAt)[0]
     if (!next) return
     this.slot = next.id
@@ -883,6 +928,11 @@ export class ExtractJobs {
         const found = await this.findPassword(j, run, { archive, headers: false, probe: facts.probe, o7 })
         if (found === null) return await this.unanswered(j, run)
         password = found.password
+        // Review pass 2 (N6): after hours of asking, other jobs may have used the room: looked at again, same sentence.
+        if (found.asked) {
+          const again = roomText({ need: facts.bytes, margin: this.d.disk.margin, free: this.d.disk.free(this.tmpRoot), drive, verb: '풀지' })
+          if (again) return await this.fail(j, again)
+        }
       }
 
       // 푸는 중 (a password asked for only now — an archive that listed no entry as encrypted — is asked once). The
@@ -925,6 +975,10 @@ export class ExtractJobs {
         const found = await this.findPassword(j, run, { archive, headers: false, probe: null, o7 })
         if (found === null) return await this.unanswered(j, run)
         password = found.password
+        if (found.asked) {
+          const again = roomText({ need: facts.bytes, margin: this.d.disk.margin, free: this.d.disk.free(this.tmpRoot), drive, verb: '풀지' })
+          if (again) return await this.fail(j, again)
+        }
       }
       if (!x || x.kind === 'stopped' || halted()) return await this.stopped(j)
       if (x.kind === 'wrong' || x.kind === 'password') return await this.fail(j, SUMMARY.wrongPassword)
@@ -936,12 +990,24 @@ export class ExtractJobs {
       // 정리: links removed (never followed); what landed compared with the listing (review M1); the shape decides.
       this.step(j, 'tidy')
       const walked = this.walk(dirO)
-      j.files = walked.files
       if (walked.links > 0) this.log(`압축 풀기: 링크 ${walked.links}개를 따라가지 않고 지움`)
-      const missing = notLanded(entries, walked.landed)
-      if (x.warnings || missing > 0) {
+      const landed = landedCheck(entries, walked.landed)
+      // Review pass 2 (N4): a file that landed with another size than listed (a cut-off file) never goes up under its
+      // real name: it is removed from the temp folder before the upload, and the row says how many.
+      let dropped = 0
+      for (const f of landed.wrongSize) {
+        try {
+          this.fs.unlinkSync(path.join(dirO, ...f.pieces))
+          dropped++
+        } catch (e) {
+          throw new Error(`압축에서 나온 파일을 정리하지 못했습니다 (${(e as NodeJS.ErrnoException)?.code ?? 'error'}).`)
+        }
+      }
+      if (dropped > 0) j.dropped = dropped
+      j.files = walked.files - dropped
+      if (x.warnings || landed.missing > 0) {
         j.incomplete = true
-        this.log(`압축 풀기: 목록과 다르게 풀림 (빠진 파일 ${missing}개${x.warnings ? ', 7-Zip 경고' : ''}): 압축 파일은 남김`)
+        this.log(`압축 풀기: 목록과 다르게 풀림 (빠진 파일 ${landed.missing}개, 크기가 달라 뺀 파일 ${dropped}개${x.warnings ? ', 7-Zip 경고' : ''}): 압축 파일은 남김`)
       }
       // Review note 7: the downloaded copy goes now; the temp folder holds what goes up only.
       await this.removeDir(dirA)
@@ -949,14 +1015,15 @@ export class ExtractJobs {
       const shape = topShape(top)
       if (shape === 'empty') {
         await this.removeDir(tmp)
-        return j.incomplete ? this.end(j, 'kept', keptSummary({ files: 0, why: KEPT.incomplete })) : this.end(j, 'done', SUMMARY.empty)
+        return j.incomplete ? this.end(j, 'kept', keptSummary({ files: 0, why: KEPT.incomplete, dropped: j.dropped })) : this.end(j, 'done', SUMMARY.empty)
       }
       if (halted()) return await this.stopped(j)
       const listing = await this.d.vault.list(j.folder)
       // Review S2: a name the folder has, a name another job not over puts there, or one an unfinished upload puts there.
       const reserved = new Set<string>()
       for (const o of this.jobs) {
-        if (o !== j && isActive(o) && pairKey(o.folder) === pairKey(j.folder)) for (const n of o.reserved ?? []) reserved.add(pairKey(n))
+        // Review pass 2 (N5): also a job whose failed batch may still be tried again (its temp folder is kept).
+        if (o !== j && (isActive(o) || o.tempKept) && pairKey(o.folder) === pairKey(j.folder)) for (const n of o.reserved ?? []) reserved.add(pairKey(n))
       }
       for (const n of this.d.queue.uploadsInto?.(j.folder) ?? []) reserved.add(pairKey(n))
       const taken = (n: string): boolean => reserved.has(pairKey(n)) || listing.some((e) => pairKey(e.name) === pairKey(n))
@@ -1023,7 +1090,7 @@ export class ExtractJobs {
     j: StoredJob,
     run: Run,
     o: { archive: string; headers: boolean; probe: string | null; o7: RunOptions }
-  ): Promise<{ password: string; listed?: ListOutcome } | null> {
+  ): Promise<{ password: string; listed?: ListOutcome; asked: boolean } | null> {
     this.step(j, 'password')
     const tryOne = async (password: string): Promise<{ fits: boolean; listed?: ListOutcome } | 'stopped'> => {
       if (o.headers) {
@@ -1045,7 +1112,7 @@ export class ExtractJobs {
       if (r.fits) {
         this.d.passwords.used(c.id)
         this.log(`저장된 암호 ${saved.length}개 중 맞는 것 있음`)
-        return { password: c.password, listed: r.listed }
+        return { password: c.password, listed: r.listed, asked: false }
       }
     }
     this.log(`저장된 암호 ${saved.length}개 중 맞는 것 없음`)
@@ -1116,7 +1183,7 @@ export class ExtractJobs {
       }
       j.status = 'running'
       this.tellNow()
-      return { password: a.password, listed: r.listed }
+      return { password: a.password, listed: r.listed, asked: true }
     }
   }
 
@@ -1144,14 +1211,17 @@ export class ExtractJobs {
     this.end(j, 'failed', why)
   }
 
-  /** Ends a job: its sentence, the time, saved and told; the names it reserved are free again. */
+  /**
+   * Ends a job: its sentence, the time, saved and told. The names it reserved are free again — unless its temp folder is
+   * kept for a failed batch that may still be tried again (review pass 2, N5): those stay until the folder goes.
+   */
   private end(j: StoredJob, status: 'done' | 'kept' | 'failed' | 'stopped', summary: string): void {
     j.status = status
     j.summary = summary
     j.endedAt = this.now()
     delete j.ask
     delete j.speed
-    delete j.reserved
+    if (!j.tempKept) delete j.reserved
     delete j.proc
     if (status !== 'done' && status !== 'kept') delete j.percent
     this.trim()

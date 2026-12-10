@@ -1,14 +1,14 @@
 // v13.7: the archive jobs (extractJobs.ts) with the shipped 7z.exe, a vault that is a folder of the OS temp folder, and a
 // transfer queue the test moves by hand. Gates hold a step so that [멈추기] or the app's end can meet it there.
 import { execFileSync } from 'node:child_process'
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { crc32 } from 'node:zlib'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { ExtractJobs, planJobs, type ExtractDeps, type FolderEntry, type SevenZipLike } from '../src/main/archive/extractJobs'
 import { SevenZip, SEVEN_ZIP_SHA256, TOOL_CHANGED, type ExtractOutcome, type Handle } from '../src/main/archive/sevenZip'
-import { collisionText, diskLowText, KEPT, keptSummary, SUMMARY, unsafeText } from '../src/main/archive/archiveRules'
+import { collisionText, CUT_OFF, diskLowText, KEPT, keptSummary, roomText, SUMMARY, unsafeText } from '../src/main/archive/archiveRules'
 import type { Procs, ProcInfo } from '../src/main/archive/procs'
 import type { Volume } from '../src/main/archive/receive'
 import { formBatches } from '../src/main/transfer/batches'
@@ -211,8 +211,12 @@ class FakeQueue {
   cancels: string[] = []
   unread = false
   onChange: () => void = () => undefined
+  /** `split`: one batch per picked item (to have several batches of one job without names that pair). */
+  constructor(private readonly split = false) {}
   enqueueUpload(paths: string[], folder: string): string[] {
-    const made = formBatches('up', paths, folder, (p) => path.basename(p), Date.now(), () => `b${++n}`)
+    const made = this.split
+      ? paths.flatMap((p) => formBatches('up', [p], folder, (x) => path.basename(x), Date.now(), () => `b${++n}`))
+      : formBatches('up', paths, folder, (p) => path.basename(p), Date.now(), () => `b${++n}`)
     for (const b of made) {
       b.plannedFiles = filesUnder(b.sources)
       this.batches.set(b.id, b)
@@ -224,8 +228,11 @@ class FakeQueue {
   batch(id: string): TransferBatch | undefined {
     return this.batches.get(id)
   }
+  /** As index.ts: unfinished batches and failed ones (review pass 2, N5: [다시 시도] would still put their items there). */
   uploadsInto(folder: string): string[] {
-    return [...this.batches.values()].filter((b) => b.target === folder && ['waiting', 'scanning', 'asking', 'running'].includes(b.status)).flatMap((b) => b.sources.map((s) => path.basename(s)))
+    return [...this.batches.values()]
+      .filter((b) => b.target === folder && ['waiting', 'scanning', 'asking', 'running', 'failed'].includes(b.status))
+      .flatMap((b) => b.sources.map((s) => path.basename(s)))
   }
   cancel(id: string): void {
     this.cancels.push(id)
@@ -261,6 +268,7 @@ function harness(
     after?: { extract?: (out: string, r: ExtractOutcome) => ExtractOutcome }
     procs?: Procs
     receiveError?: Error
+    noUploadsInto?: boolean
   } = {}
 ) {
   const profile = o.profile ?? mkdtempSync(path.join(root, 'p-'))
@@ -275,6 +283,7 @@ function harness(
   const asked: string[] = []
   const used: string[] = []
   const added: { label: string; password: string }[] = []
+  const emptied: string[] = []
   const saved = o.saved ?? []
   const deps: ExtractDeps = {
     profile,
@@ -317,6 +326,12 @@ function harness(
       trash: async (paths) => {
         trash.push(paths)
         return null
+      },
+      // As rclone's rmdir: only a folder that holds nothing goes.
+      removeEmptyFolder: async (p) => {
+        emptied.push(p)
+        const dir = path.join(vault, p)
+        if (existsSync(dir) && readdirSync(dir).length === 0) rmdirSync(dir)
       }
     },
     queue: {
@@ -324,7 +339,7 @@ function harness(
       batch: (id) => queue.batch(id),
       cancel: (id) => queue.cancel(id),
       unreadable: () => queue.unread,
-      uploadsInto: (f) => queue.uploadsInto(f)
+      ...(o.noUploadsInto ? {} : { uploadsInto: (f: string) => queue.uploadsInto(f) })
     },
     disk: { free: () => (typeof o.free === 'function' ? o.free() : (o.free ?? 1e15)), drive: () => 'C:', margin: o.margin ?? 0 },
     log: (l) => void logs.push(l),
@@ -352,7 +367,7 @@ function harness(
   }
   const job = (i = 0): ExtractJob => jobs.list().find((j) => j.id === ids()[i]) as ExtractJob
   const tmpOf = (i = 0): string => path.join(profile, 'extract-tmp', ids()[i])
-  return { jobs, deps, queue, profile, vault, calls, trash, received, logs, asked, used, added, put, go, job, tmpOf, ids }
+  return { jobs, deps, queue, profile, vault, calls, trash, received, logs, asked, used, added, emptied, put, go, job, tmpOf, ids }
 }
 
 type H = ReturnType<typeof harness>
@@ -803,20 +818,34 @@ describe('the trash only when every batch is done', () => {
     expect(h.trash).toEqual([])
   })
 
-  it('review M2: several batches (names the queue keeps apart): all must be done; one short keeps the archive', async () => {
+  it('review pass 2 (N1): NFC/NFD twins are refused at the listing (what the real queue makes of them: archive-queue-twins.test.ts)', async () => {
     const h = harness()
     await h.jobs.start()
-    h.put('forms.7z')
+    const rel = h.put('forms.7z')
+    const before = statOf(h, rel)
     await h.go(['forms.7z'], { afterwards: 'trash', wrap: 'none' })
+    await ended(h)
+    expect(h.job()).toMatchObject({ status: 'failed', phase: 'check', summary: collisionText(1) })
+    expect(h.calls).toEqual(['list'])
+    expect(h.queue.enqueued).toEqual([])
+    expect(existsSync(h.tmpOf())).toBe(false)
+    archiveUntouched(h, rel, before)
+  })
+
+  it('several batches: every one must be done before the archive goes', async () => {
+    const h = harness({ queue: new FakeQueue(true) })
+    await h.jobs.start()
+    h.put('loose.7z')
+    await h.go(['loose.7z'], { afterwards: 'trash', wrap: 'none' })
     await uploading(h)
     const ids = h.job().batches ?? []
     expect(ids).toHaveLength(2)
     h.queue.set(ids[0], { status: 'done' })
     expect(h.job().status).toBe('running')
-    h.queue.set(ids[1], { status: 'done', skipped: 1, assumedSame: 1 })
+    h.queue.set(ids[1], { status: 'done' })
     await ended(h)
-    expect(h.job()).toMatchObject({ status: 'kept', summary: keptSummary({ files: 2, why: KEPT.assumed }) })
-    expect(h.trash).toEqual([])
+    expect(h.job()).toMatchObject({ status: 'done', trashed: true })
+    expect(h.trash).toEqual([['docs/loose.7z']])
   })
 
   it('the archive changed meanwhile: kept, not trashed, and the row says so', async () => {
@@ -829,10 +858,10 @@ describe('the trash only when every batch is done', () => {
   })
 
   it('review note 12: [멈추기] while a batch of the job had failed says it can not be tried again', async () => {
-    const h = harness()
+    const h = harness({ queue: new FakeQueue(true) })
     await h.jobs.start()
-    h.put('forms.7z')
-    await h.go(['forms.7z'], { wrap: 'none' })
+    h.put('loose.7z')
+    await h.go(['loose.7z'], { wrap: 'none' })
     await uploading(h)
     const [b1, b2] = h.job().batches ?? []
     h.queue.set(b1, { status: 'failed', failed: 1 })
@@ -983,7 +1012,7 @@ describe('review M1: what landed must be what the archive lists', () => {
     expect(h.calls).toEqual(['list'])
   })
 
-  const keptAfter = async (after: (out: string, r: ExtractOutcome) => ExtractOutcome, files: number) => {
+  const keptAfter = async (after: (out: string, r: ExtractOutcome) => ExtractOutcome, files: number, dropped = 0) => {
     const h = harness({ after: { extract: after } })
     await h.jobs.start()
     const rel = h.put('plain.zip')
@@ -994,21 +1023,43 @@ describe('review M1: what landed must be what the archive lists', () => {
     expect(h.queue.enqueued).toHaveLength(1)
     h.queue.set(lastBatch(h).id, { status: 'done' })
     await ended(h)
-    expect(h.job()).toMatchObject({ status: 'kept', summary: keptSummary({ files, why: KEPT.incomplete }) })
+    expect(h.job()).toMatchObject({ status: 'kept', summary: keptSummary({ files, why: KEPT.incomplete, dropped }) })
     expect(h.trash).toEqual([])
     archiveUntouched(h, rel, before)
+    return h
   }
   it('a listed file that did not land (7-Zip said nothing): what landed goes up, kept, never trashed', () =>
     keptAfter((out, r) => {
       rmSync(path.join(out, 'top', 'sub', 'b.txt'))
       return r
     }, 2))
-  it('a listed file that landed with another size: kept', () =>
-    keptAfter((out, r) => {
-      writeFileSync(path.join(out, 'top', 'a.txt'), 'other length')
-      return r
-    }, 3))
-  it('7-Zip ended with warnings (exit 1): kept', () => keptAfter((_out, r) => (r.kind === 'ok' ? { kind: 'ok', warnings: true } : r), 3))
+  it('review pass 2 (N4): a file that landed with another size is left out of the upload, and the row says how many', async () => {
+    let up = ''
+    const h = await keptAfter(
+      (out, r) => {
+        up = path.join(out, 'top')
+        writeFileSync(path.join(out, 'top', 'a.txt'), 'cut')
+        return r.kind === 'ok' ? { kind: 'ok', warnings: true } : r
+      },
+      2,
+      1
+    )
+    expect(h.queue.batch(lastBatch(h).id)?.plannedFiles).toBe(2)
+    expect(up).not.toBe('')
+  })
+  it('7-Zip told of warnings: kept', () => keptAfter((_out, r) => (r.kind === 'ok' ? { kind: 'ok', warnings: true } : r), 3))
+  it('review pass 2 (N4): an extraction ended from outside fails (nothing goes up), the archive stays', async () => {
+    const h = harness({ after: { extract: () => ({ kind: 'failed', reason: CUT_OFF }) } })
+    await h.jobs.start()
+    const rel = h.put('plain.zip')
+    const before = statOf(h, rel)
+    await h.go(['plain.zip'], { afterwards: 'trash' })
+    await ended(h)
+    expect(h.job()).toMatchObject({ status: 'failed', summary: CUT_OFF })
+    expect(h.queue.enqueued).toEqual([])
+    expect(existsSync(h.tmpOf())).toBe(false)
+    archiveUntouched(h, rel, before)
+  })
 })
 
 describe('review S1, S2, S4 and notes 6-13', () => {
@@ -1250,5 +1301,146 @@ describe('review S1, S2, S4 and notes 6-13', () => {
     h.queue.set(lastBatch(h).id, { status: 'done' })
     await ended(h)
     expect(h.job().status).toBe('done')
+  })
+})
+
+describe('review pass 2', () => {
+  it('N3: a job queued while start() still cleans up is neither dropped nor written over; it runs after, and keeps its temp folder', async () => {
+    const queue = new FakeQueue()
+    const h = harness({ queue })
+    await h.jobs.start()
+    h.put('plain.zip')
+    h.put('loose.7z')
+    await h.go(['plain.zip'])
+    await uploading(h)
+    const tmpA = h.tmpOf()
+    await h.jobs.shutdown()
+    // The last run left a 7-Zip written down, and a temp folder no job names.
+    const file = path.join(h.profile, 'extract-jobs.json')
+    const raw = JSON.parse(readFileSync(file, 'utf8'))
+    raw.jobs[0].proc = { pid: 4242, at: Date.now() }
+    writeFileSync(file, JSON.stringify(raw))
+    const stray = path.join(h.profile, 'extract-tmp', 'zz9zz9')
+    mkdirSync(path.join(stray, 'o'), { recursive: true })
+    const windows = new Gate()
+    const procs: Procs = {
+      info: async () => {
+        windows.hit()
+        await windows.opened
+        return null
+      },
+      killTree: async () => undefined
+    }
+    const again = harness({ profile: h.profile, vault: h.vault, queue, procs })
+    const starting = again.jobs.start()
+    await windows.reached
+    // start() waits on Windows: a job is queued meanwhile.
+    await again.go(['loose.7z'])
+    const fresh = (): ExtractJob | undefined => again.jobs.list().find((j) => j.name === 'loose.7z')
+    expect(fresh()?.status).toBe('waiting')
+    const onDisk = JSON.parse(readFileSync(file, 'utf8')).jobs.map((j: ExtractJob) => [j.name, j.status])
+    expect(onDisk).toEqual([
+      ['plain.zip', 'running'],
+      ['loose.7z', 'waiting']
+    ])
+    // Nothing of it runs while the last run's 7-Zip is looked for (N7).
+    expect(again.received).toEqual([])
+    windows.open()
+    await starting
+    expect(existsSync(stray)).toBe(false)
+    expect(existsSync(tmpA)).toBe(true)
+    await until(() => fresh()?.phase === 'upload')
+    expect(existsSync(path.join(h.profile, 'extract-tmp', fresh()!.id))).toBe(true)
+    expect(again.jobs.list().map((j) => j.name).sort()).toEqual(['loose.7z', 'plain.zip'])
+    expect(JSON.parse(readFileSync(file, 'utf8')).jobs).toHaveLength(2)
+    expect(JSON.parse(readFileSync(file, 'utf8')).jobs[0].proc).toBeUndefined()
+  })
+
+  it('N3: before start() nothing can be queued', async () => {
+    const h = harness()
+    h.put('plain.zip')
+    await expect(h.go(['plain.zip'])).rejects.toThrow('압축 풀기를 준비하는 중입니다.')
+  })
+
+  it('N5: while a failed batch may be tried again, its names stay taken (the next job goes to `이름 (1)`)', async () => {
+    const h = harness({ noUploadsInto: true })
+    await h.jobs.start()
+    h.put('loose.7z')
+    h.put('loose.zip')
+    await h.go(['loose.7z'])
+    await uploading(h)
+    const b = lastBatch(h).id
+    h.queue.set(b, { status: 'failed', failed: 3 })
+    await ended(h)
+    expect(h.job()).toMatchObject({ status: 'failed' })
+    await h.go(['loose.zip'])
+    await uploading(h, 1)
+    expect(h.job(1).upload).toEqual({ shape: 'wrapped', name: 'loose (1)', renamed: true })
+    // Once the failed batch has left the list, its name is free again.
+    const tmp0 = h.tmpOf(0)
+    h.queue.batches.delete(b)
+    h.queue.onChange()
+    await until(() => !existsSync(tmp0))
+    h.queue.set(lastBatch(h).id, { status: 'cancelled' })
+    await ended(h, 1)
+    await h.go(['loose.7z'])
+    await uploading(h, 2)
+    expect(h.job(2).upload?.name).toBe('loose')
+  })
+
+  it('N6: the room is looked at again when a job that asked gets its turn back (the same sentence)', async () => {
+    let free = 100 * GB
+    const h = harness({ free: () => free, margin: 2 * GB })
+    await h.jobs.start()
+    h.put('enc.7z')
+    await h.go(['enc.7z'])
+    await until(() => h.job().status === 'asking')
+    const unpacked = h.job().unpacked as number
+    free = 2 * GB
+    expect(await h.jobs.answer({ id: h.job().id, password: ENC_PW })).toEqual({ ok: true })
+    await ended(h)
+    expect(h.job()).toMatchObject({ status: 'failed', summary: roomText({ need: unpacked, margin: 2 * GB, free: 2 * GB, drive: 'C:', verb: '풀지' }) })
+    expect(h.calls).not.toContain('extract')
+    expect(existsSync(h.tmpOf())).toBe(false)
+  })
+
+  it('sandbox: stopped during the upload, the folder this job made goes when it holds nothing (never a loose one)', async () => {
+    const h = harness()
+    await h.jobs.start()
+    h.put('plain.zip')
+    const stopUploading = async (i: number, make?: (dir: string) => void): Promise<void> => {
+      await uploading(h, i)
+      const dir = path.join(h.vault, 'docs', h.job(i).upload!.name)
+      mkdirSync(dir)
+      make?.(dir)
+      const b = lastBatch(h).id
+      h.queue.set(b, { status: 'running' })
+      h.jobs.stop(h.job(i).id)
+      h.queue.set(b, { status: 'cancelled', stopping: undefined })
+      await ended(h, i)
+    }
+    // The batch had made the folder and nothing more: it goes, and the next run takes the same name again.
+    await h.go(['plain.zip'])
+    await stopUploading(0)
+    expect(h.emptied).toEqual(['docs/top'])
+    expect(existsSync(path.join(h.vault, 'docs', 'top'))).toBe(false)
+    // Something arrived in it: it stays (rmdir refuses a folder that holds anything).
+    await h.go(['plain.zip'])
+    await stopUploading(1, (dir) => writeFileSync(path.join(dir, 'a.txt'), 'hello'))
+    expect(h.job(1).upload?.name).toBe('top')
+    expect(h.emptied).toEqual(['docs/top', 'docs/top'])
+    expect(readFileSync(path.join(h.vault, 'docs', 'top', 'a.txt'), 'utf8')).toBe('hello')
+    // A loose job never asks for it: its folders may have been there before.
+    const l = harness()
+    await l.jobs.start()
+    l.put('loose.7z')
+    await l.go(['loose.7z'], { wrap: 'none' })
+    await uploading(l)
+    const b = lastBatch(l).id
+    l.queue.set(b, { status: 'running' })
+    l.jobs.stop(l.job().id)
+    l.queue.set(b, { status: 'cancelled', stopping: undefined })
+    await ended(l)
+    expect(l.emptied).toEqual([])
   })
 })

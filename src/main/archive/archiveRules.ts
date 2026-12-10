@@ -115,16 +115,21 @@ export function writtenPieces(p: string): string[] {
     .map(windowsPiece)
 }
 
-/** How Windows compares names (letter case only: NTFS keeps NFC and NFD apart). */
-const winKey = (pieces: readonly string[]): string => pieces.join('\\').toLowerCase()
+/**
+ * How a name meets another one on its way into the vault: on this PC by letter case (NTFS), and in the vault by NFC and
+ * letter case (the queue's pairing rule, pairKey). Review pass 2 (N1): the union of both rules, so that NFC/NFD twins
+ * (a macOS-made archive with names added on Windows) are refused too — the queue would take one twin for the other.
+ */
+const winKey = (pieces: readonly string[]): string => pieces.join('\\').normalize('NFC').toLowerCase()
 
 export const collisionText = (n: number): string => `이 PC 에서는 이름이 겹치는 파일이 압축 안에 있어 풀지 않았습니다 (${n}쌍).`
 
 /**
- * Pairs of listed entries that would land on one place on Windows, read from the LISTING before anything is extracted:
- * two files whose written paths are the same but for letter case (`a.h` and `A.h` from a Linux archive), a path listed
- * twice, names 7-Zip turns into one (`a:b` and `a_b`), or a file where a folder goes. Folders meeting folders are not
- * counted (they simply merge). 7-Zip would write the second over the first without an error.
+ * Pairs of listed entries that would land on one place on Windows or in the vault, read from the LISTING before
+ * anything is extracted: two files whose written paths are the same but for letter case (`a.h` and `A.h` from a Linux
+ * archive) or Unicode form (NFC/NFD), a path listed twice, names 7-Zip turns into one (`a:b` and `a_b`), or a file where
+ * a folder goes. Folders meeting folders are not counted (they simply merge). 7-Zip would write the second over the
+ * first without an error, and the queue would take one twin for the other.
  */
 export function collisionPairs(entries: readonly ArchiveEntry[]): number {
   const files = new Map<string, number>()
@@ -151,7 +156,17 @@ export type LandedFile = { pieces: string[]; size: number }
  * differs in letter case only is the same folder on Windows (two listed folders `A` and `a` merge harmlessly).
  */
 export function notLanded(entries: readonly ArchiveEntry[], landed: readonly LandedFile[]): number {
-  type Node = { dirs: Map<string, Node>; files: Map<string, { size: number; claimed: boolean }> }
+  return landedCheck(entries, landed).missing
+}
+
+/**
+ * notLanded with what fell short: `missing` counts every listed file that did not land as listed; `wrongSize` are the
+ * landed files found at a listed file's place with another size (review pass 2, N4: such a file — the cut-off last file
+ * of an extraction ended from outside — is never uploaded under its real name).
+ */
+export function landedCheck(entries: readonly ArchiveEntry[], landed: readonly LandedFile[]): { missing: number; wrongSize: LandedFile[] } {
+  type Slot = { file: LandedFile; claimed: boolean }
+  type Node = { dirs: Map<string, Node>; files: Map<string, Slot> }
   const node = (): Node => ({ dirs: new Map(), files: new Map() })
   const root = node()
   for (const f of landed) {
@@ -161,9 +176,10 @@ export function notLanded(entries: readonly ArchiveEntry[], landed: readonly Lan
       if (!next) at.dirs.set(d, (next = node()))
       at = next
     }
-    at.files.set(f.pieces[f.pieces.length - 1], { size: f.size, claimed: false })
+    at.files.set(f.pieces[f.pieces.length - 1], { file: f, claimed: false })
   }
   let missing = 0
+  const wrongSize = new Set<LandedFile>()
   for (const e of entries) {
     if (e.isDir) continue
     const pieces = writtenPieces(e.path)
@@ -173,14 +189,22 @@ export function notLanded(entries: readonly ArchiveEntry[], landed: readonly Lan
       const exact: Node | undefined = at.dirs.get(d)
       at = exact ?? [...at.dirs.entries()].find(([name]) => name.toLowerCase() === d.toLowerCase())?.[1]
     }
-    const file = at?.files.get(pieces[pieces.length - 1])
-    if (!file || file.claimed || file.size !== e.size) {
+    const slot = at?.files.get(pieces[pieces.length - 1])
+    if (!slot || slot.claimed || slot.file.size !== e.size) {
       missing++
+      if (slot && !slot.claimed && slot.file.size !== e.size) wrongSize.add(slot.file)
       continue
     }
-    file.claimed = true
+    slot.claimed = true
   }
-  return missing
+  // A file another listed entry of its size answered for after all is not one of them.
+  return { missing, wrongSize: [...wrongSize].filter((f) => !isClaimed(root, f)) }
+
+  function isClaimed(r: Node, f: LandedFile): boolean {
+    let at: Node | undefined = r
+    for (const d of f.pieces.slice(0, -1)) at = at?.dirs.get(d)
+    return at?.files.get(f.pieces[f.pieces.length - 1])?.claimed === true
+  }
 }
 
 /** `-mcp=` of the window's choice (zip only); null: 7-Zip's own. */
@@ -330,7 +354,9 @@ export function batchVerdict(b: TransferBatch): BatchVerdict | null {
   const byAnswer = b.policy === 'skip' ? (b.conflicts?.length ?? 0) : 0
   const assumed = Math.max(0, b.assumedSame ?? 0)
   const arrived = b.doneFiles + Math.max(0, b.skipped - byAnswer - assumed)
-  const short: Short | null = byAnswer > 0 ? 'skipped' : assumed > 0 ? 'assumed' : arrived < b.plannedFiles ? 'unsent' : null
+  // Review pass 2 (N2): the answer 'same' to the date-only question is itself the mark (whatever run it applied to).
+  const guessed = assumed > 0 || b.dateOnlyAnswer === 'same'
+  const short: Short | null = byAnswer > 0 ? 'skipped' : guessed ? 'assumed' : arrived < b.plannedFiles ? 'unsent' : null
   return { status: 'done', planned: b.plannedFiles, short }
 }
 
@@ -411,7 +437,26 @@ export function doneSummary(o: { files: number; trashed: boolean }): string {
   return `풀었습니다 · 파일 ${o.files}개${o.trashed ? ' · 압축 파일은 휴지통으로' : ''}`
 }
 
-/** A job that went through but left its archive (status 'kept'): `풀었습니다 · 파일 N개 · <why> 압축 파일을 남겨 두었습니다`. */
-export function keptSummary(o: { files: number; why: string }): string {
-  return `풀었습니다 · 파일 ${o.files}개 · ${o.why} 압축 파일을 남겨 두었습니다`
+/**
+ * A job that went through but left its archive (status 'kept'): `풀었습니다 · 파일 N개 · <why> 압축 파일을 남겨 두었습니다`,
+ * and (review pass 2, N4) ` · 크기가 맞지 않는 파일 M개는 올리지 않았습니다` when such files were left out.
+ */
+export function keptSummary(o: { files: number; why: string; dropped?: number }): string {
+  const dropped = o.dropped && o.dropped > 0 ? ` · 크기가 맞지 않는 파일 ${o.dropped}개는 올리지 않았습니다` : ''
+  return `풀었습니다 · 파일 ${o.files}개 · ${o.why} 압축 파일을 남겨 두었습니다${dropped}`
+}
+
+/** Review pass 2 (N4): an extraction that 7-Zip did not end itself (exit 1 without any warning of its own). */
+export const CUT_OFF = '7-Zip 이 끝까지 풀지 못하고 멈췄습니다 (밖에서 끝난 것 같습니다). 압축 파일은 그대로입니다.'
+
+/**
+ * Review pass 2 (N4), measured with 7-Zip 26.06: a process ended from outside (taskkill, Task Manager, a guard program)
+ * exits with 1 and has written no warning, while 7-Zip's own warnings (`WARNINGS:` / `WARNING:`) are printed — to stdout
+ * with `-bso1` (e.g. `There are data after the end of archive`, with exit 0) or to stderr. 'warnings': 7-Zip told of
+ * something (the job keeps the archive); 'cut': exit 1 with nothing told (the job fails); 'clean': exit 0, nothing told.
+ */
+export function extractEnd(code: 0 | 1, stdoutTail: string, stderr: string): 'clean' | 'warnings' | 'cut' {
+  const told = /WARNING/i.test(stdoutTail) || /WARNING/i.test(stderr)
+  if (told) return 'warnings'
+  return code === 0 ? 'clean' : 'cut'
 }

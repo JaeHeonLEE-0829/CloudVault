@@ -197,6 +197,11 @@ export function missingError(names: string[]): string {
 
 /** The first pre-check fixes what the batch is about; later runs (after a restart) keep those numbers. */
 export function plan(batch: TransferBatch, scan: ScanResult): void {
+  // v13.7 review pass 2 (N2): raised on EVERY run. A file a later run takes for the same without a comparison (its date
+  // only differs, and the setting or the answer said 'same') is counted from then on as sent by an earlier run
+  // (beginSend's baseFiles): the mark is what tells an archive job that it never arrived.
+  const assumed = scan.assumedSame?.length ?? 0
+  if (assumed > (batch.assumedSame ?? 0)) batch.assumedSame = assumed
   if (batch.scannedAt !== undefined) return
   const identical = new Set(scan.identical)
   let bytes = 0
@@ -206,9 +211,6 @@ export function plan(batch: TransferBatch, scan: ScanResult): void {
   batch.plannedFiles = scan.totalFiles + scan.missing.length
   batch.plannedBytes = bytes
   batch.skipped = scan.identical.length
-  // v13.7 (review M2): of those, the ones taken as identical without a comparison.
-  if (scan.assumedSame?.length) batch.assumedSame = scan.assumedSame.length
-  else delete batch.assumedSame
 }
 
 /** The numbers a run starts from, and the names it already knows to have failed. */

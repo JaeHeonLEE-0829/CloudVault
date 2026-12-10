@@ -32,7 +32,7 @@ import { checkPassword, PASSWORDS_FILE, PasswordStore } from './archive/password
 import { receiveVolumes } from './archive/receive'
 import { windowsProcs } from './archive/procs'
 import { pairKey } from './transfer/names'
-import { pickedArchives } from '../shared/archiveNames'
+import { pickedArchives, wrapNameProblem } from '../shared/archiveNames'
 import { migrationMoving, pauseMigrationAtQuit, refusalFor, type ActiveWork } from './safety/busyRule'
 import { needsJournal, remainingPaths } from './safety/moveJournal'
 import { HEALTHY_MS, relaunchArgv, restartArgs } from './safety/runMarker'
@@ -44,7 +44,7 @@ import { vocabFrom } from './safety/mask'
 import type { CheckReport, DiskLevel, DiskState, HeldWork, SafetyAction } from '../shared/safety'
 import { RcloneDaemon } from './rclone/daemon'
 import { atMost, sleep } from './rclone/client'
-import { freshVaultFs, freshVaultTopFs, joinFs, vaultTopFs, type FreshVault } from './rclone/commands'
+import { buildVaultRmdir, freshVaultFs, freshVaultTopFs, joinFs, vaultTopFs, type FreshVault } from './rclone/commands'
 import { classifyError, isTransient, MigrationQueue, type FastRunner } from './migration/queue'
 import { BIG_FILE_MIN, runFast } from './migration/fast'
 import { MegaCmd } from './megacmd'
@@ -1162,6 +1162,27 @@ async function trashArchive(paths: string[]): Promise<string | null> {
   return null
 }
 
+/**
+ * Sandbox pass 1: after [멈추기] during the upload, the folder the job made (its wrap or single top folder) is removed when
+ * it holds nothing — rclone's rmdir only, which refuses a folder with anything in it; never a purge. Not while any delete
+ * rule refuses the path (a transfer, a restore, X: still uploading or copying into it, a pending delete, a move or a
+ * migration/check running) nor while quitting. Every failure leaves the folder and says nothing.
+ */
+async function removeEmptyExtractFolder(p: string): Promise<void> {
+  try {
+    if (quitting || vaultChanging || p === '' || !isVaultPath(p)) return
+    const ctx = changeContext()
+    if (refusalReason(p, ctx) !== null || pendingDeletes.list().some((d) => overlaps(d.path, p))) return
+    const cmd = buildVaultRmdir({ vaultRemote: settings.vaultRemote, fresh: await freshVault(), path: p, protectedRemotes: await protectedNow() })
+    await daemon.rc(cmd.path, cmd.params)
+    appLog('압축 풀기: 멈춘 작업이 만든 빈 폴더를 지움')
+    vaultChanged({ kind: 'remove', path: p, isDir: true })
+    await forgetFolder(parentOf(p)).catch(() => undefined)
+  } catch {
+    /* not empty, or not removable now: it stays */
+  }
+}
+
 /** The archive jobs changed: both windows hear it; the PC stays awake while one works; an asking one is brought forward. */
 function extractTold(jobs: ExtractJob[]): void {
   send('archive:jobs', jobs)
@@ -1213,7 +1234,8 @@ function makeExtractJobs(): void {
           onBytes: o.onBytes,
           stopped: o.stopped
         }),
-      trash: trashArchive
+      trash: trashArchive,
+      removeEmptyFolder: removeEmptyExtractFolder
     },
     queue: {
       enqueueUpload: (localPaths, vaultFolder) => {
@@ -1224,9 +1246,10 @@ function makeExtractJobs(): void {
       cancel: (id) => transferQueue.cancel(id),
       unreadable: () => transferQueue.unreadable,
       // Review S2: what unfinished uploads put directly into that folder (each top item, under its kept-both name).
+      // Review pass 2 (N5): a failed batch too, as long as it is in the list: [다시 시도] would still put its items there.
       uploadsInto: (folder) =>
         transferQueue.state.batches
-          .filter((b) => b.direction === 'up' && UNFINISHED.includes(b.status) && pairKey(b.target) === pairKey(folder))
+          .filter((b) => b.direction === 'up' && (UNFINISHED.includes(b.status) || b.status === 'failed') && pairKey(b.target) === pairKey(folder))
           .flatMap((b) =>
             b.sources.map((s) => {
               const base = path.win32.basename(s)
@@ -1281,7 +1304,10 @@ function registerArchiveIpc(): void {
     let wrapName: string | undefined
     if (wrap === 'typed') {
       if (planned.length !== 1) throw new Error(EXTRACT_REFUSAL.typedOne)
-      wrapName = checkFolderName(a?.wrapName)
+      // Review pass 2: the one rule the window uses too (it must be a folder name this PC's drive letter can hold).
+      const bad = wrapNameProblem(a?.wrapName)
+      if (bad !== null) throw new Error(bad)
+      wrapName = String(a?.wrapName).trim()
     }
     const bytes = planned.reduce((n, p) => n + p.bytes, 0)
     const why = await extractRefusal(

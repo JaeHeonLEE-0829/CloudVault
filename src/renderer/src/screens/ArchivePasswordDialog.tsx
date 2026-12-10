@@ -91,7 +91,7 @@ export function ArchivePasswordDialog(p: { job: ExtractJob; returnFocus?: () => 
             spellCheck={false}
             value={password}
             readOnly={trying}
-            aria-invalid={ask || undefined}
+            aria-invalid={(ask && !trying) || undefined}
             onChange={(e) => setPassword(e.target.value)}
           />
         </label>

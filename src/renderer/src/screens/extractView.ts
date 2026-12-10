@@ -17,6 +17,7 @@ import type {
   VaultItem,
   VaultJob
 } from '../../../shared/types'
+import { wrapNameProblem } from '../../../shared/archiveNames'
 import { formatBytes, formatCount, formatDateTime, formatSpeed } from '../format'
 import { folderLabel } from './browserView'
 import { batchPercent, formatElapsed, type LinePiece } from './transferView'
@@ -113,20 +114,13 @@ export function tempLine(temp: ExtractCheck['temp']): string {
   return temp.free === null ? `임시 공간 ${temp.drive}` : `임시 공간 ${temp.drive} 남은 공간 ${formatBytes(temp.free)}`
 }
 
-// The rules of a new folder's name (main/vault/mkdir.ts checkFolderName), so the field can say so before [풀기];
-// archive:start checks again and its refusal shows in the window's error line.
-export const NAME_EMPTY = '폴더 이름을 입력해 주세요.'
-export const NAME_BAD = '폴더 이름에 / 나 \\ 는 쓸 수 없고, . 이나 .. 만으로는 만들 수 없습니다.'
-export const NAME_LONG = '폴더 이름은 200자를 넘을 수 없습니다.'
-
-/** Why a typed folder name can not be used, or null. */
+/**
+ * Why a typed folder name can not be used, or null. One rule for both sides (shared/archiveNames wrapNameProblem), so
+ * the field says before [풀기] exactly what archive:start would refuse: also what this PC's drive can not show
+ * (`: * ? " < > |`, a dot or space at the end, device names).
+ */
 export function wrapNameError(name: string): string | null {
-  const n = name.trim()
-  if (n === '') return NAME_EMPTY
-  // eslint-disable-next-line no-control-regex
-  if (/[\\/\u0000-\u001f\u007f]/.test(n) || n === '.' || n === '..') return NAME_BAD
-  if ([...n].length > 200) return NAME_LONG
-  return null
+  return wrapNameProblem(name)
 }
 
 /** The wrap the request carries: 'typed' only with one archive (else the default way, by the archive's name). */

@@ -118,6 +118,33 @@ export function wrapNameOf(name: string): string {
   return base.trim() === '' ? name : base
 }
 
+/** The sentences of wrapNameProblem (the first, second and last as the vault's own folder names say them). */
+export const WRAP_NAME_TEXT = {
+  empty: '폴더 이름을 입력해 주세요.',
+  bad: '폴더 이름에 / 나 \\ 는 쓸 수 없고, . 이나 .. 만으로는 만들 수 없습니다.',
+  windows: '폴더 이름에 : * ? " < > | 는 쓸 수 없고, 마침표나 빈칸으로 끝나거나 con, nul, com1 같은 장치 이름일 수 없습니다.',
+  long: '폴더 이름은 200자를 넘을 수 없습니다.'
+} as const
+
+/** Device names Windows reserves, with or without an extension (`con`, `nul.txt`, `com1`, `lpt9.tar.gz`, `conin$`). */
+const DEVICE_NAME = /^(con|prn|aux|nul|com[0-9]|lpt[0-9]|conin\$|conout\$)(\..*)?$/i
+
+/**
+ * Review pass 2: the one rule for the folder name typed in `이름을 정해 폴더를 만들어 풀기`, used by the window and by the
+ * main process. The name is checked as it will be used: trimmed. It must be able to exist as a folder on this PC's
+ * drive letter too: not empty, not `.` / `..`, none of `\ / : * ? " < > |` nor a control character, no dot or space at
+ * its end, no reserved device name, at most 200 characters. null: usable; else the sentence for the window.
+ */
+export function wrapNameProblem(name: unknown): string | null {
+  const n = typeof name === 'string' ? name.trim() : ''
+  if (n === '') return WRAP_NAME_TEXT.empty
+  // eslint-disable-next-line no-control-regex
+  if (/[\\/\u0000-\u001f\u007f]/.test(n) || n === '.' || n === '..') return WRAP_NAME_TEXT.bad
+  if (/[:*?"<>|]/.test(n) || /[. ]$/.test(n) || DEVICE_NAME.test(n)) return WRAP_NAME_TEXT.windows
+  if ([...n].length > 200) return WRAP_NAME_TEXT.long
+  return null
+}
+
 const lastPiece = (p: string): string => p.slice(p.lastIndexOf('/') + 1)
 const parentOf = (p: string): string => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '')
 

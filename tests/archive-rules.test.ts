@@ -9,6 +9,8 @@ import {
   KEPT,
   keptSummary,
   notLanded,
+  landedCheck,
+  extractEnd,
   windowsPiece,
   writtenPieces,
   type ArchiveEntry,
@@ -170,6 +172,11 @@ describe('uploadOutcome', () => {
     expect(uploadOutcome(['2', '3', '1'], of([skip, assumed, unsent]), {})).toEqual({ kind: 'done', planned: 9, short: 'skipped' })
     expect(uploadOutcome(['3', '2'], of([assumed, unsent]), {})).toEqual({ kind: 'done', planned: 6, short: 'assumed' })
     expect(batchVerdict(b('4', { status: 'running' }))).toBeNull()
+    // Review pass 2 (N2): a rerun's guess is counted as sent by an earlier run (skipped 0) — the mark alone says so.
+    expect(batchVerdict(b('5', { plannedFiles: 2, doneFiles: 2, skipped: 0, assumedSame: 1 }))).toEqual({ status: 'done', planned: 2, short: 'assumed' })
+    // The answer 'same' to the date-only question is a guess too, whatever run it applied to.
+    expect(batchVerdict(b('6', { plannedFiles: 2, doneFiles: 2, dateOnlyAnswer: 'same' }))).toEqual({ status: 'done', planned: 2, short: 'assumed' })
+    expect(batchVerdict(b('7', { plannedFiles: 2, doneFiles: 2, dateOnlyAnswer: 'compare' }))).toEqual({ status: 'done', planned: 2, short: null })
   })
   it('names why it failed; no batch at all is never done', () => {
     expect(uploadOutcome(['1'], of([b('1', { status: 'failed', failed: 2 })]), {})).toEqual({ kind: 'failed', why: 'failed' })
@@ -230,8 +237,10 @@ describe('review M1: what 7-Zip writes on Windows, collisions, and what landed',
     expect(collisionPairs([f('a:b'), f('a_b'), f('a?b')])).toBe(2)
     expect(collisionPairs([f('docs'), f('Docs\\x.txt')])).toBe(1)
     expect(collisionPairs([d('A'), d('a'), f('A\\x.txt'), f('a\\y.txt')])).toBe(0)
-    // NTFS keeps NFC and NFD apart.
-    expect(collisionPairs([f('한글.txt'.normalize('NFC')), f('한글.txt'.normalize('NFD'))])).toBe(0)
+    // Review pass 2 (N1): NTFS keeps NFC and NFD apart, but the vault pairs them: refused too (also inside folders).
+    expect(collisionPairs([f('한글.txt'.normalize('NFC')), f('한글.txt'.normalize('NFD'))])).toBe(1)
+    expect(collisionPairs([f(`${'폴더'.normalize('NFC')}\\a.txt`), f(`${'폴더'.normalize('NFD')}\\a.txt`)])).toBe(1)
+    expect(collisionPairs([f(`${'폴더'.normalize('NFC')}\\a.txt`), f(`${'폴더'.normalize('NFD')}\\b.txt`)])).toBe(0)
     expect(collisionText(2)).toBe('이 PC 에서는 이름이 겹치는 파일이 압축 안에 있어 풀지 않았습니다 (2쌍).')
   })
 
@@ -250,5 +259,24 @@ describe('review M1: what 7-Zip writes on Windows, collisions, and what landed',
     expect(notLanded([f('top\\a.txt', 5), f('top\\a.txt', 5)], landed)).toBe(1)
     // Folders that differ in letter case only are one folder on Windows.
     expect(notLanded([f('top2\\x.txt', 1)], landed)).toBe(0)
+  })
+
+  it('review pass 2 (N4): landedCheck names the files that landed with another size (never uploaded under their name)', () => {
+    const cut: LandedFile = { pieces: ['top', 'big.bin'], size: 10 }
+    const ok: LandedFile = { pieces: ['top', 'a.txt'], size: 5 }
+    expect(landedCheck([f('top\\big.bin', 999), f('top\\a.txt', 5)], [cut, ok])).toEqual({ missing: 1, wrongSize: [cut] })
+    // A landed file another listed entry of its size answers for is not one of them (a path listed twice).
+    expect(landedCheck([f('top\\a.txt', 9), f('top\\a.txt', 5)], [ok])).toEqual({ missing: 1, wrongSize: [] })
+    expect(landedCheck([f('top\\gone.txt', 1)], [ok])).toEqual({ missing: 1, wrongSize: [] })
+  })
+
+  it('review pass 2 (N4): an exit 1 with no warning of 7-Zip’s own is an extraction ended from outside', () => {
+    expect(extractEnd(1, '\r\n 35% 2\r', '')).toBe('cut')
+    expect(extractEnd(1, 'WARNINGS:\r\nThere are data after the end of archive\r\n', '')).toBe('warnings')
+    expect(extractEnd(1, '', 'WARNING: Cannot set the time\r\n')).toBe('warnings')
+    expect(extractEnd(0, 'Everything is Ok\r\n', '')).toBe('clean')
+    // 7-Zip's own warning with exit 0 (data after the end of the archive was not extracted): not clean either.
+    expect(extractEnd(0, 'WARNINGS:\r\nThere are data after the end of archive\r\n', '')).toBe('warnings')
+    expect(keptSummary({ files: 4, why: KEPT.incomplete, dropped: 1 })).toBe('풀었습니다 · 파일 4개 · 압축 안의 일부를 풀지 못해 압축 파일을 남겨 두었습니다 · 크기가 맞지 않는 파일 1개는 올리지 않았습니다')
   })
 })

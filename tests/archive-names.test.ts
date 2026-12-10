@@ -1,6 +1,6 @@
 // v13.7: which vault files are archives, the volumes of a split set, and the menu line `압축 풀기…`.
 import { describe, expect, it } from 'vitest'
-import { archiveName, extractMenu, LATER_VOLUME, MANY_FOLDERS, NOT_ARCHIVE, pickedArchives, volumesOf, wrapNameOf } from '../src/shared/archiveNames'
+import { archiveName, extractMenu, LATER_VOLUME, MANY_FOLDERS, NOT_ARCHIVE, pickedArchives, volumesOf, WRAP_NAME_TEXT, wrapNameOf, wrapNameProblem } from '../src/shared/archiveNames'
 
 describe('archiveName', () => {
   it('knows single archives and the first volumes of sets', () => {
@@ -53,6 +53,45 @@ describe('volumesOf', () => {
     const nfd = '한글'.normalize('NFD')
     expect(volumesOf('한글.7z.001', ['한글.7z.001', `${nfd}.7Z.002`]).volumes).toHaveLength(2)
   })
+})
+
+it('review pass 2: wrapNameProblem — one rule for the typed folder name, for both sides', () => {
+  const { empty, bad, windows, long } = WRAP_NAME_TEXT
+  const cases: [unknown, string | null][] = [
+    ['사진 모음', null],
+    ['  사진  ', null],
+    ['a.b', null],
+    ['CONTENT', null],
+    ['com10', null],
+    ['', empty],
+    ['   ', empty],
+    [undefined, empty],
+    ['.', bad],
+    ['..', bad],
+    ['a/b', bad],
+    ['a\\b', bad],
+    ['a\u0001b', bad],
+    ['a\tb', bad],
+    ['a:b', windows],
+    ['a*b', windows],
+    ['a?b', windows],
+    ['a"b', windows],
+    ['a<b', windows],
+    ['a>b', windows],
+    ['a|b', windows],
+    ['끝.', windows],
+    ['con', windows],
+    ['NUL.txt', windows],
+    ['com1', windows],
+    ['LPT9.tar.gz', windows],
+    ['conin$', windows],
+    ['가'.repeat(200), null],
+    ['가'.repeat(201), long]
+  ]
+  for (const [name, want] of cases) expect([name, wrapNameProblem(name)]).toEqual([name, want])
+  // The existing wording of the window and of the vault's own folder names is kept.
+  expect(empty).toBe('폴더 이름을 입력해 주세요.')
+  expect(long).toBe('폴더 이름은 200자를 넘을 수 없습니다.')
 })
 
 it('wrapNameOf drops the archive suffix', () => {
