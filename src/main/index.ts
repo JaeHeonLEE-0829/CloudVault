@@ -1832,6 +1832,8 @@ function registerIpc(): void {
     const job = moveJobs.begin({ choice, name: lastPiece(paths[0]), count: paths.length, target: a.target, resumed: resume })
     let r: MoveReport | undefined
     let thrown: unknown
+    // Whether anything went (an item moved, or a merged folder was removed): a throw before that leaves no job.
+    let wentAny = false
     try {
       const deps = await moveDeps().catch((e) => {
         throw new Error(moveFailed(String(e?.message ?? e)))
@@ -1848,6 +1850,7 @@ function registerIpc(): void {
       // (v13.6): items now go in name order and several at once, so only the run of asked paths from the first that all
       // went may be left out by a resume.
       const onProgress = (done: number, total: number, moved?: number, settled?: number): void => {
+        if ((moved ?? done) > 0) wentAny = true
         journal?.step(settled ?? done, moved ?? done)
         moveJobs.progress(job, done, moved ?? done)
         if (!sender.isDestroyed()) sender.send('vault:moveProgress', { done, total, moved } satisfies Events['vault:moveProgress'])
@@ -1867,7 +1870,10 @@ function registerIpc(): void {
           liveCtx: changeContext,
           choice,
           onProgress,
-          onChange: (c) => changes.push(c),
+          onChange: (c) => {
+            wentAny = true
+            changes.push(c)
+          },
           // v13.6 M3: [멈추기] of the transfer tab, asked before each item starts.
           stop: () => moveJobs.stopAsked(job),
           ...(resume ? { resume: true } : {})
@@ -1895,7 +1901,11 @@ function registerIpc(): void {
       thrown = e
       throw e
     } finally {
-      moveJobs.end(job, r !== undefined ? { report: r } : { error: thrown })
+      // A report (done, failed, stopped) stays in the list, nothing gone included. A throw before anything went (could
+      // not start, or the checks or the dry walk refused it) leaves the list: the vault screen already shows why.
+      if (r !== undefined) moveJobs.end(job, { report: r })
+      else if (wentAny) moveJobs.end(job, { error: thrown })
+      else moveJobs.discard(job)
     }
   }
   // v13.4 S6: [이어서 하기] / [그대로 두기] of a move that was cut off.

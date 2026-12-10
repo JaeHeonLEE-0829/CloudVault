@@ -160,6 +160,64 @@ describe('MoveJobs', () => {
     expect(told.at(-1)!.map((x) => x.id)).toEqual([b])
   })
 
+  it('follow-up 1: a move that threw before anything went is discarded: gone from the list at once, told at once', () => {
+    const { j, told } = jobs()
+    const keep = j.begin({ ...start, name: 'keep' })
+    const id = j.begin(start)
+    vi.advanceTimersByTime(TELL_MS)
+    j.progress(keep, 1, 1)
+    // A progress waiting, then the discard: told at once, and the waiting one is not told after it.
+    vi.advanceTimersByTime(10)
+    j.progress(keep, 2, 2)
+    const n = told.length
+    expect(j.discard(id)).toBe(true)
+    expect(told).toHaveLength(n + 1)
+    expect(told.at(-1)!.map((x) => x.id)).toEqual([keep])
+    expect(told.at(-1)![0]).toMatchObject({ done: 2, moved: 2 })
+    vi.advanceTimersByTime(TELL_MS * 4)
+    expect(told).toHaveLength(n + 1)
+    expect(j.list().map((x) => x.id)).toEqual([keep])
+    // Gone for good: no stop, no end, no progress brings it back.
+    expect(j.stopAsked(id)).toBe(false)
+    expect(j.requestStop(id)).toBe(false)
+    j.progress(id, 1, 1)
+    j.end(id, { error: new Error('late') })
+    expect(j.list().map((x) => x.id)).toEqual([keep])
+    // A stopping job can be discarded too.
+    expect(j.requestStop(keep)).toBe(true)
+    expect(j.discard(keep)).toBe(true)
+    expect(j.list()).toEqual([])
+  })
+
+  it('follow-up 1: discarding an unknown or finished id changes nothing and tells nothing', () => {
+    const { j, told } = jobs()
+    const id = j.begin(start)
+    j.end(id, { report: { moved: 0, total: 3, failed: { name: '사진.jpg', error: 'boom' } } })
+    const n = told.length
+    expect(j.discard('move-999')).toBe(false)
+    expect(j.discard(id)).toBe(false)
+    expect(told).toHaveLength(n)
+    // A report with nothing gone is a real result and stays.
+    expect(j.list()).toEqual([expect.objectContaining({ id, status: 'failed', failedName: '사진.jpg', done: 0, moved: 0 })])
+  })
+
+  it('follow-up 1: discarded jobs do not count toward the FINISHED_KEPT kept', () => {
+    const { j } = jobs()
+    const ids: string[] = []
+    for (let i = 0; i < FINISHED_KEPT; i++) {
+      vi.advanceTimersByTime(10)
+      const id = j.begin({ ...start, name: `n${i}` })
+      ids.push(id)
+      j.end(id, { report: { moved: 3, total: 3 } })
+      // Between every two kept ones, one refused before anything went.
+      vi.advanceTimersByTime(10)
+      j.discard(j.begin({ ...start, name: `refused${i}` }))
+    }
+    const list = j.list()
+    expect(list).toHaveLength(FINISHED_KEPT)
+    expect(list.map((x) => x.id)).toEqual([...ids].reverse())
+  })
+
   it('the list is a copy: changing it changes nothing inside', () => {
     const { j } = jobs()
     const id = j.begin(start)

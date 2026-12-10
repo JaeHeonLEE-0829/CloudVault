@@ -1,8 +1,9 @@
 // v13.6 T1: the moves and merges inside the vault as jobs of the transfer tab (and the transfer window). In memory only:
 // never in transfers.json, never part of TransferState. index.ts begins one in moveNow for every move (vault:move and
 // safety:resumeMove), feeds it from onProgress, asks it whether to stop (move.ts `stop`) and ends it in moveNow's
-// finally. Every change goes to the listener ('vault:jobs'): at most TELL_MS apart while a job runs, at once when one
-// begins, is asked to stop, ends, or the list is cleared. The newest FINISHED_KEPT finished jobs are kept.
+// finally (or drops it there: a move that threw before anything went). Every change goes to the listener ('vault:jobs'):
+// at most TELL_MS apart while a job runs, at once when one begins, is asked to stop, ends or is dropped, or the list is
+// cleared. The newest FINISHED_KEPT finished jobs are kept.
 import type { MoveChoice, MoveReport, VaultJob } from '../../shared/types'
 import { withoutIds } from '../upload/pickerErrors'
 
@@ -149,6 +150,19 @@ export class MoveJobs {
     run.samples = []
     this.trim()
     this.tellNow()
+  }
+
+  /**
+   * Follow-up 1: a move that threw before anything went (it could not start, or the checks or the dry walk refused it;
+   * the vault screen shows why) leaves the list at once instead of ending as 'failed'. Only a running or stopping job;
+   * false (nothing changes, nothing told) for an unknown or finished id.
+   */
+  discard(id: string): boolean {
+    const run = this.runs.get(id)
+    if (!run || !live(run.job)) return false
+    this.runs.delete(id)
+    this.tellNow()
+    return true
   }
 
   /** [멈추기]: a running job becomes 'stopping' until it ends. False (nothing changes) for an unknown or finished id. */
