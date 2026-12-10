@@ -1,7 +1,7 @@
 // Keeping the drive's listings warm (v13.5 W2-W4): so that "탐색기에서 보기" finds the folder already listed by the mount,
 // main asks rclone once to read the folder on display into the mount's directory cache (rc vfs/refresh, not
 // recursive), after the user has stayed 1.5 s; and the parent of the one item whose menu offers reveal outside the
-// folder view (search results, favourites), at once. The cache then lasts 6 h (W1: RCLONE_DIR_CACHE_TIME in the
+// folder view (search results, favourites), at once. The cache then lasts 1 h (W1: RCLONE_DIR_CACHE_TIME in the
 // daemon's environment), with Drive's changes polled every minute.
 //
 // Rules (pure; the clock and the timer are passed in):
@@ -15,7 +15,7 @@
 
 export const WARM_DWELL_MS = 1500
 /** As long as the mount keeps a listing (W1). */
-export const WARM_KEEP_MS = 6 * 60 * 60 * 1000
+export const WARM_KEEP_MS = 60 * 60 * 1000
 
 export type WarmOutcome = 'ok' | 'missing' | 'failed'
 

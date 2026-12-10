@@ -86,7 +86,7 @@ describe('the folder on display', () => {
     expect(s.calls).toEqual(['a'])
   })
 
-  it('after 6 h it may be read again (as long as the mount keeps a listing)', async () => {
+  it('after the keep time it may be read again (as long as the mount keeps a listing)', async () => {
     const s = setup()
     s.w.intent('a')
     await s.finish()

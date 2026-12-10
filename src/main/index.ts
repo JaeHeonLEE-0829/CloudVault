@@ -2364,7 +2364,11 @@ function registerIpc(): void {
     return transferQueue.state
   })
   handle('transfer:cancel', (a) => {
+    // Review S1: a waiting upload batch leaves the list without an end of its own, and an earlier run of it may have
+    // sent part of its files: the drive forgets its folder here (the other endings do it in `notify`).
+    const leaving = transferQueue.state.batches.find((b) => b.id === a?.id)
     transferQueue.cancel(a.id)
+    if (leaving?.direction === 'up' && leaving.status === 'waiting') void forgetFolder(leaving.target).catch(() => undefined)
     return transferQueue.state
   })
   handle('transfer:retry', (a) => {
@@ -3637,8 +3641,12 @@ async function boot(): Promise<void> {
   // The window drops what it kept of these folders (the pictures on a folder's tile).
   vaultChangeListeners.push((c) => send('vault:changed', { folders: changedFolders(c) }))
   // v13.5 W2/W4: what the app changed (moves and renames forget the drive's folders inside move.ts) is read again at
-  // its next visit.
-  vaultChangeListeners.push((c) => warm.changed(changedFolders(c)))
+  // its next visit. Not an 'add' (review M1): a file that arrived through the drive is in the drive's listing already
+  // (clearing the mark made the app re-read the folder from Drive for every file Explorer copied in), and every add
+  // the app makes itself is followed by its own forgetFolder.
+  vaultChangeListeners.push((c) => {
+    if (c.kind !== 'add') warm.changed(changedFolders(c))
+  })
 
   queue = new MigrationQueue({
     rc: () => daemon.rc,
@@ -3735,8 +3743,9 @@ async function boot(): Promise<void> {
         void rememberDownloads(b).catch(() => appLog('받은 곳 기록 실패'))
       }
       // X: shows what was uploaded through the app now, not when its directory cache runs out (spec 5.4). A failed
-      // upload batch has usually uploaded part of its files.
-      if ((b.status === 'done' || b.status === 'failed') && b.direction === 'up') {
+      // upload batch has usually uploaded part of its files — and so has one that was cancelled or stopped to ask
+      // (review S1: with the drive's listing kept for an hour, those must not wait for it to run out).
+      if (b.direction === 'up') {
         void forgetFolder(b.target).catch(() => undefined)
       }
       // A finished upload shows its top items in the listing at once, whatever Drive's listing says (spec 4).
