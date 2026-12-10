@@ -762,14 +762,21 @@ export class ThumbnailService {
 
   /** The jobs waiting in `lane`, in order: those put at the front (newest first), then (background) the ready ones, then the list. */
   private *walk(lane: Lane): Generator<Job> {
+    // v13.8.1: the lists as they are when the walk begins. A step of the caller between two yields may take a job out
+    // (start, unqueue), and that can clean the lane: `leave` puts shorter lists in place of these. Indexing into the new
+    // head with an old index read past its end ("reading 'job'" of undefined, crash.log 2026-12-10). The old lists stay
+    // whole, and `live` tells for each entry whether it still stands for a waiting job.
     const l = this.lanes[lane]
-    for (let i = l.head.length - 1; i >= 0; i--) if (this.live(l.head[i], lane)) yield l.head[i].job
+    const head = l.head
+    const tail = l.tail
+    for (let i = head.length - 1; i >= 0; i--) if (this.live(head[i], lane)) yield head[i].job
     if (lane === 'background') {
       for (const q of [this.bgReady.direct, this.bgReady.shell]) {
-        for (let i = q.at; i < q.list.length; i++) if (this.live(q.list[i], lane)) yield q.list[i].job
+        const list = q.list
+        for (let i = q.at; i < list.length; i++) if (this.live(list[i], lane)) yield list[i].job
       }
     }
-    for (const e of l.tail) if (this.live(e, lane)) yield e.job
+    for (const e of tail) if (this.live(e, lane)) yield e.job
   }
 
   /** All jobs waiting in a lane: for replacing a list (once per want or per background list), never per scheduling step. */
