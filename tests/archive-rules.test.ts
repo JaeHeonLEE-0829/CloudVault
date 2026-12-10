@@ -275,6 +275,10 @@ describe('review M1: what 7-Zip writes on Windows, collisions, and what landed',
     expect(extractEnd(1, 'WARNINGS:\r\nThere are data after the end of archive\r\n', '')).toBe('warnings')
     expect(extractEnd(1, '', 'WARNING: Cannot set the time\r\n')).toBe('warnings')
     expect(extractEnd(0, 'Everything is Ok\r\n', '')).toBe('clean')
+    // Review pass 3: an entry's name in a progress line is not a warning (clean stays clean, a kill stays a kill).
+    expect(extractEnd(0, '\r 80% 4 - docs\\warning.txt\r 90% 5 - WARNINGS: old.md\rEverything is Ok\r\n', '')).toBe('clean')
+    expect(extractEnd(1, '\r 35% 2 - Warnings: 3.txt\r', '')).toBe('cut')
+    expect(extractEnd(0, 'Everything is Ok\r\n\r\nWarnings: 1\r\n', '')).toBe('warnings')
     // 7-Zip's own warning with exit 0 (data after the end of the archive was not extracted): not clean either.
     expect(extractEnd(0, 'WARNINGS:\r\nThere are data after the end of archive\r\n', '')).toBe('warnings')
     expect(keptSummary({ files: 4, why: KEPT.incomplete, dropped: 1 })).toBe('풀었습니다 · 파일 4개 · 압축 안의 일부를 풀지 못해 압축 파일을 남겨 두었습니다 · 크기가 맞지 않는 파일 1개는 올리지 않았습니다')

@@ -250,6 +250,9 @@ export class SevenZip {
       }
       if (o.password === undefined && r.code === 255) return { kind: 'password' }
       if (saysWrongPassword(r.stderr)) return o.password === undefined ? { kind: 'password' } : { kind: 'wrong' }
+      // Sandbox pass 3: ended from outside with another code than 7-Zip's own (2, 7, 8, 255) and nothing said — e.g.
+      // 4294967295 from a forced end. The same sentence as the exit-1 kind, not a bare number.
+      if (![2, 7, 8, 255].includes(r.code) && r.stderr.trim() === '') return { kind: 'failed', reason: CUT_OFF }
       return { kind: 'failed', reason: this.reason(r, o) }
     })
   }

@@ -456,7 +456,11 @@ export const CUT_OFF = '7-Zip 이 끝까지 풀지 못하고 멈췄습니다 (�
  * something (the job keeps the archive); 'cut': exit 1 with nothing told (the job fails); 'clean': exit 0, nothing told.
  */
 export function extractEnd(code: 0 | 1, stdoutTail: string, stderr: string): 'clean' | 'warnings' | 'cut' {
-  const told = /WARNING/i.test(stdoutTail) || /WARNING/i.test(stderr)
-  if (told) return 'warnings'
+  // Review pass 3: only 7-Zip's own lines count (`WARNINGS:` / `WARNING: …` at the start of a line, or its summary
+  // `Warnings: N`). The progress lines (`-bsp1`) carry the current entry's path after the percent, so a file named
+  // `warning.txt` must not be read as a warning — it would keep the archive for no reason, or hide an outside kill.
+  const told = (text: string): boolean =>
+    text.split(/[\r\n\b]+/).some((line) => /^\s*(WARNINGS?:|Warnings:\s*[1-9])/.test(line))
+  if (told(stdoutTail) || told(stderr)) return 'warnings'
   return code === 0 ? 'clean' : 'cut'
 }

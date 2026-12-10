@@ -1,5 +1,5 @@
 // v13.7: the 7-Zip wrapper against the shipped 7z.exe, with archives made in an OS temp folder by the test.
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -173,6 +173,22 @@ describe('extract', () => {
     for (let i = 0; i < 200 && !child; i++) await new Promise((r) => setTimeout(r, 10))
     await new Promise((r) => setTimeout(r, 100))
     await killTreeWindows(child!.pid as number)
+    expect(await h.result).toEqual({ kind: 'failed', reason: CUT_OFF })
+    rmSync(out, { recursive: true, force: true })
+  }, 60_000)
+
+  it('sandbox pass 3: a forced end with another exit code (Stop-Process, 4294967295) reads as the same cut-off', async () => {
+    let child: ChildProcessWithoutNullStreams | undefined
+    const z = new SevenZip({
+      dir: TOOL_DIR,
+      spawn: (cmd, args, o) => (child = spawn(cmd, args as string[], { ...o, stdio: 'pipe' }) as ChildProcessWithoutNullStreams)
+    })
+    const out = path.join(root, 'out-forced')
+    const h = z.extract(path.join(root, 'zeros.zip'), out)
+    for (let i = 0; i < 200 && !child; i++) await new Promise((r) => setTimeout(r, 10))
+    await new Promise((r) => setTimeout(r, 100))
+    const ps = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    execFileSync(ps, ['-NoProfile', '-NonInteractive', '-Command', `Stop-Process -Id ${child!.pid as number} -Force`])
     expect(await h.result).toEqual({ kind: 'failed', reason: CUT_OFF })
     rmSync(out, { recursive: true, force: true })
   }, 60_000)
