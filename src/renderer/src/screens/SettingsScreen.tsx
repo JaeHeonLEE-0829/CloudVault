@@ -11,6 +11,7 @@ import { SETTINGS_CARD_HELP, SETTINGS_CARD_OPEN, SETTINGS_CARD_TITLE } from './s
 import { AutoShowCheck, LimitField } from './TransfersScreen'
 import DriveSettings from './DriveSettings'
 import UsageCard from './UsageCard'
+import { ArchivePasswordsCard, ToolsCard } from './ArchivePasswordsCard'
 import {
   DATE_ONLY_CHOICES,
   DATE_ONLY_HELP,
@@ -208,6 +209,8 @@ export default function SettingsScreen({ transfers, active, status, subscription
         </>
       )}
 
+      {hasVault && <ArchivePasswordsCard active={active} />}
+
       <section className="card">
         <div className="card-head">
           <h2>{SETTINGS_CARD_TITLE}</h2>
@@ -218,6 +221,8 @@ export default function SettingsScreen({ transfers, active, status, subscription
           <Button onClick={openTroubleshoot}>{SETTINGS_CARD_OPEN}</Button>
         </div>
       </section>
+
+      <ToolsCard />
     </Screen>
   )
 }

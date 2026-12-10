@@ -99,11 +99,11 @@ export type SafetyState = {
 export type BackupReason = 'daily' | 'new-build' | 'before-restore' | 'manual'
 
 /**
- * Files that hold work in progress (the transfer list, the MEGA migration): restoring one brings back old, unfinished
+ * Files that hold work in progress (the transfer list, the MEGA migration, v13.7 the archive jobs): restoring one brings back old, unfinished
  * work. They are never ticked by default, and a restore or heal that put one back holds that work at the next start
  * until the user starts it (as safe mode does).
  */
-export const WORK_FILES: readonly string[] = ['transfers.json', 'migration.json']
+export const WORK_FILES: readonly string[] = ['transfers.json', 'migration.json', 'extract-jobs.json']
 /** Not ticked when a set is opened (the work files, and the drive's record, whose old count can connect the drive). */
 export const UNTICKED_FILES: readonly string[] = [...WORK_FILES, 'xdrive.json']
 

@@ -39,6 +39,8 @@ export type ActiveWork = {
   deletes: number
   /** A move or rename in the vault. */
   moving: boolean
+  /** v13.7: archive jobs before their upload (a restart of rclone or of the app would cut them). */
+  extracting?: number
 }
 
 const AFTER = '끝난 뒤 다시 눌러 주세요.'
@@ -52,6 +54,7 @@ export function refusalFor(action: SafetyAction, w: ActiveWork, letter: string):
   if (w.xdrivePending > 0) return `${letter} 에 넣은 파일 ${w.xdrivePending}개가 아직 올라가는 중이라 지금은 할 수 없습니다. 다 올라간 뒤 다시 눌러 주세요.`
   if (w.moving) return `옮기기나 이름 바꾸기가 진행 중이라 지금은 할 수 없습니다. ${AFTER}`
   if (!all) return null
+  if ((w.extracting ?? 0) > 0) return `압축을 푸는 중이라 지금은 할 수 없습니다. 끝나거나 멈춘 뒤 다시 눌러 주세요.`
   if (w.migrating) return 'MEGA에서 옮기는 중이라 지금은 할 수 없습니다. 일시정지한 뒤 다시 눌러 주세요.'
   if (w.verifying) return `검증하는 중이라 지금은 할 수 없습니다. ${AFTER}`
   if (w.backingUp) return `이 PC에 저장하는 중이라 지금은 할 수 없습니다. ${AFTER}`

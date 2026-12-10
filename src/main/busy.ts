@@ -15,6 +15,8 @@ export type Work = {
   backingUp: boolean
   restoring: boolean
   pendingDeletes: number
+  /** v13.7: archive jobs before their upload (received, checked, asking or extracted now, or waiting for their turn). */
+  extracting?: number
 }
 
 export function isBusy(w: Work): boolean {
@@ -26,7 +28,8 @@ export function isBusy(w: Work): boolean {
     w.verifying ||
     w.backingUp ||
     w.restoring ||
-    w.pendingDeletes > 0
+    w.pendingDeletes > 0 ||
+    (w.extracting ?? 0) > 0
   )
 }
 
@@ -47,6 +50,9 @@ export function quitLines(w: Work, letter: string): string[] {
   if (w.backingUp) lines.push('이 PC에 저장하는 중입니다. 멈추며, 같은 폴더를 다시 고르면 이어서 받습니다.')
   if (w.restoring) lines.push('휴지통에서 복원하거나 완전히 삭제하는 중입니다. 하던 항목까지만 하고 멈춥니다.')
   if (w.pendingDeletes > 0) lines.push(`삭제 예정 ${w.pendingDeletes}개는 취소됩니다 (지워지지 않습니다).`)
+  if ((w.extracting ?? 0) > 0) {
+    lines.push(`압축 풀기 ${w.extracting}개가 끝나지 않았습니다. 멈추며, 다음에 다시 풀어야 합니다 (압축 파일은 그대로입니다).`)
+  }
   return lines
 }
 

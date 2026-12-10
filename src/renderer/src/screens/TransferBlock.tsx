@@ -21,8 +21,8 @@ export type BlockBar = {
 }
 
 export type TransferBlockProps = {
-  /** The mark in front of the name: '↑' '↓' '⇄' '✓' ... */
-  mark: string
+  /** The mark in front of the name: '↑' '↓' '⇄' '✓' ... or an icon. */
+  mark: ReactNode
   /** Its tone class: 'is-up' 'is-down' or 'tone-…'. */
   markClass: string
   /** Its accessible name (the mark is an image then); without it the mark is decoration. */

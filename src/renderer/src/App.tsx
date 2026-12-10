@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { MigrationState, SetupStatus, TransferState, VaultJob, XDriveState } from '../../shared/types'
+import type { MigrationState, SetupStatus, ExtractJob, TransferState, VaultJob, XDriveState } from '../../shared/types'
 import type { SafetyState } from '../../shared/safety'
 import { call, subscribe } from './api'
 import { errorMessage, useAction } from './useAction'
@@ -56,6 +56,7 @@ const getBackup = () => call('backup:get')
 const getTransfers = (): Promise<TransferState> => call('transfer:get')
 const getXDrive = (): Promise<XDriveState> => call('xdrive:get')
 const getJobs = (): Promise<VaultJob[]> => call('vault:jobs')
+const getExtractJobs = (): Promise<ExtractJob[]> => call('archive:jobs')
 const getSafety = (): Promise<SafetyState> => call('safety:state')
 
 export default function App() {
@@ -83,6 +84,8 @@ export default function App() {
   const transfers = useLive('transfer:update', getTransfers)
   // The vault's moves and merges (v13.6), shown in the transfer list: kept here for the menu note, like `transfers`.
   const jobs = useLive('vault:jobs', getJobs)
+  // The archives being extracted (v13.7): kept here too, for the menu note and both lists.
+  const extract = useLive('archive:jobs', getExtractJobs)
   // What X: is doing. Kept here too: the vault screen needs it beside the transfers screen.
   const xdrive = useLive('xdrive:update', getXDrive)
   // The safety nets' state (v13.4): the start check, safe mode, disk, a cut-off move, notices.
@@ -161,7 +164,7 @@ export default function App() {
       const done = steps.filter(Boolean).length
       return done === steps.length ? { text: '완료', tone: 'ok' } : { text: `${done}/${steps.length}`, tone: 'warn' }
     }
-    if (id === 'transfers') return transfersNote(transfers.state, jobs.state ?? [])
+    if (id === 'transfers') return transfersNote(transfers.state, jobs.state ?? [], extract.state ?? [])
     return null
   }
 
@@ -369,7 +372,7 @@ export default function App() {
         )}
         {visited.has('transfers') && (
           <div className="pane" hidden={screen !== 'transfers'}>
-            <TransfersScreen live={transfers} xdrive={xdrive} jobs={jobs} active={screen === 'transfers'} />
+            <TransfersScreen live={transfers} xdrive={xdrive} jobs={jobs} extract={extract} active={screen === 'transfers'} />
           </div>
         )}
         {visited.has('settings') && (

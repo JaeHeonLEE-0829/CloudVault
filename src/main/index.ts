@@ -9,6 +9,7 @@ import {
   Notification,
   powerMonitor,
   powerSaveBlocker,
+  safeStorage,
   screen,
   shell,
   Tray,
@@ -23,7 +24,13 @@ import { SafetyService } from './safety/service'
 import { maySave, readSettings, writeSettings } from './settingsFile'
 import { appendBounded, crashEntry, errorLine, isWindowGone, type CrashKind } from './safety/crashLog'
 import { guardWindow, type WindowKind } from './safety/windowGuard'
-import { DiskGuard, driveOf, noRoomText } from './safety/diskGuard'
+import { CRITICAL_BYTES, DiskGuard, driveOf, noRoomText } from './safety/diskGuard'
+import { ExtractJobs, planJobs, type FolderEntry, type PlannedArchive } from './archive/extractJobs'
+import { roomText } from './archive/archiveRules'
+import { SevenZip, sevenZipDir } from './archive/sevenZip'
+import { checkPassword, PASSWORDS_FILE, PasswordStore } from './archive/passwords'
+import { receiveVolumes } from './archive/receive'
+import { pickedArchives } from '../shared/archiveNames'
 import { migrationMoving, pauseMigrationAtQuit, refusalFor, type ActiveWork } from './safety/busyRule'
 import { needsJournal, remainingPaths } from './safety/moveJournal'
 import { HEALTHY_MS, relaunchArgv, restartArgs } from './safety/runMarker'
@@ -123,7 +130,7 @@ import {
   type CacheDirs,
   type Scan
 } from './vault/interrupted'
-import { deleteInfo, deleteVaultPath, refusal, usesTrash, type DeleteContext } from './vault/remove'
+import { deleteInfo, deleteVaultPath, overlaps, refusal, refusalReason, refusalText, usesTrash, type DeleteContext } from './vault/remove'
 import { PendingDeletes } from './vault/pendingDeletes'
 import { DeletedLog, deletedRecord } from './vault/deletedLog'
 import { freshNonce, liveItem, trashSource, trashStatus, type RestoreContext } from './vault/trash'
@@ -140,7 +147,10 @@ import { INBOX_DIR } from '../shared/shellContract'
 import type {
   Api,
   ThumbItem,
+  ArchivePasswords,
   Events,
+  ExtractCheck,
+  ExtractJob,
   FastSettings,
   MenuChoice,
   MountState,
@@ -263,6 +273,12 @@ let startAbandoned = false
 let rcloneGeneration = 0
 /** The free-space guard (S5), made in boot(). */
 let diskGuard: DiskGuard | undefined
+/** v13.7: the shipped 7-Zip, the saved archive passwords and the archive jobs (made in boot, after the transfer queue). */
+let sevenZip: SevenZip | undefined
+let archivePasswords: PasswordStore | undefined
+let extractJobs: ExtractJobs | undefined
+/** Whether an archive job asked when the jobs were last told (its asking flashed the transfer window). */
+let extractAsking = false
 /** rclone's cache folder, as rclone said at start (S3 writable check, S5 drives). */
 let rcloneCacheDir: string | null = null
 /** The IPC channels handle() registered: the diagnostics keep these words as they are. */
@@ -551,6 +567,9 @@ function send<K extends keyof Events>(event: K, payload: Events[K]): void {
   }
 }
 
+/** v13.7: channels about archive passwords: app.log gets neither their calls nor the text of a failure (only that one failed). */
+const SECRET_CHANNELS: readonly string[] = ['archive:password', 'archive:passwords', 'archive:passwordAdd', 'archive:passwordRemove']
+
 /** Reads that are not named like one but come as often (several on every window focus); their failures still log. */
 const QUIET_CHANNELS: readonly string[] = [
   'fs:list',
@@ -569,6 +588,8 @@ const QUIET_CHANNELS: readonly string[] = [
   'vault:unmountCheck',
   // v13.6: read by both windows whenever the transfer list is shown.
   'vault:jobs',
+  // v13.7: the same for the archive jobs.
+  'archive:jobs',
   'vault:folderPreviews',
   'downloads:for',
   'favorites:info',
@@ -577,7 +598,9 @@ const QUIET_CHANNELS: readonly string[] = [
   // v13.4: read by the window whenever the troubleshooting screen or a banner looks.
   'safety:state',
   'safety:canRun',
-  'safety:backups'
+  'safety:backups',
+  // v13.7 (design "Saved passwords": nothing about passwords is logged): neither their calls nor, below, their reasons.
+  ...SECRET_CHANNELS
 ]
 
 /** The body of a drag-and-drop or picked upload: refused while quitting or for bad paths (the queue turns the drive top down). */
@@ -636,7 +659,7 @@ function handle<K extends keyof Api>(
       return { ok: true, value }
     } catch (e: any) {
       const error = String(e?.message ?? e)
-      appLog(`${channel} 실패 (${Date.now() - started}ms${extra()}): ${error}`)
+      appLog(`${channel} 실패 (${Date.now() - started}ms${extra()})${SECRET_CHANNELS.includes(channel) ? '' : `: ${error}`}`)
       return { ok: false, error }
     }
   })
@@ -882,7 +905,9 @@ function work(): Work {
     backingUp: backup.state.running,
     restoring: bin.running() !== null,
     // A delete being sent can not be cancelled by quitting: it is not one of those that are dropped.
-    pendingDeletes: pendingDeletes.list().filter((d) => !d.sending).length
+    pendingDeletes: pendingDeletes.list().filter((d) => !d.sending).length,
+    // v13.7: archive jobs before their upload (an uploading one's batches are counted above).
+    extracting: extractJobs?.working() ?? 0
   }
 }
 
@@ -902,7 +927,9 @@ function activeWork(fresh: boolean): ActiveWork {
     backingUp: backup.state.running,
     binRun: bin.running() !== null,
     deletes: pendingDeletes.list().length,
-    moving: vaultChanging
+    moving: vaultChanging,
+    // v13.7: an archive being received, checked or extracted (a restart would cut it).
+    extracting: extractJobs?.working() ?? 0
   }
 }
 
@@ -919,8 +946,8 @@ function refusalNow(action: SafetyAction, fresh = true): string | null {
  */
 let migrationHeld = false
 
-/** Activity that opens the transfer window by itself: X: copying, waiting or uploading, or an unfinished batch. */
-const transferActive = (): boolean => xdrive.active() || unfinishedBatches() > 0
+/** Activity that opens the transfer window by itself: X: copying, waiting or uploading, an unfinished batch, an archive job. */
+const transferActive = (): boolean => xdrive.active() || unfinishedBatches() > 0 || (extractJobs?.working() ?? 0) > 0
 
 /**
  * v13.2 T3: background thumbnails wait while a transfer batch, a file copied onto the drive or a bin run is under way
@@ -1019,6 +1046,275 @@ async function moveDeps(): Promise<MoveDeps> {
 
 /** The move window's own top-of-vault string (one window at a time); a new id makes a new one. */
 let browserDialog: { id: string; top: Promise<string> } | undefined
+
+// ---- v13.7: extracting archives (src/main/archive). Main's part: the guards, the listing, the download, the trash. ----
+
+const EXTRACT_REFUSAL = {
+  safeMode: '안전 모드에서는 압축을 풀 수 없습니다. 보통으로 다시 시작한 뒤 해 주세요.',
+  offline: '인터넷에 연결되지 않아 지금은 풀 수 없습니다. 연결된 뒤 다시 해 주세요.',
+  login: 'Google 로그인이 만료되어 지금은 풀 수 없습니다. 다시 로그인한 뒤 해 주세요.',
+  moving: '옮기기나 이름 바꾸기가 진행 중이라 지금은 풀 수 없습니다. 끝난 뒤에 다시 해 주세요.',
+  pending: '삭제 예정이거나 지우는 중인 항목과 겹칩니다. 끝난 뒤에 풀어 주세요.',
+  typedOne: '이름을 정해 풀기는 압축 파일을 하나만 골랐을 때 쓸 수 있습니다.',
+  notReady: '압축 풀기를 아직 쓸 수 없습니다. 잠시 뒤 다시 해 주세요.',
+  listFailed: (why: string): string => `보관함 폴더를 읽지 못해 풀 수 없습니다: ${withoutIds(why)}`,
+  // A delete, move or rename of an archive (or a folder holding it) that a job is extracting.
+  busy: '압축을 푸는 중인 파일이나 그 폴더라 지금은 할 수 없습니다. 끝나거나 멈춘 뒤에 해 주세요.'
+} as const
+
+/** Why a delete, move or rename of `paths` is refused while an archive job not over uses them, or null. */
+function extractTouchRefusal(paths: readonly unknown[]): string | null {
+  const jobs = extractJobs
+  if (!jobs) return null
+  return paths.some((p) => typeof p === 'string' && isVaultPath(p) && jobs.touches(p, overlaps)) ? EXTRACT_REFUSAL.busy : null
+}
+
+/** The entries directly in a vault folder, read by a string rclone has not seen (a folder gone to the trash is not listed). */
+async function listVaultFolder(folder: string): Promise<FolderEntry[]> {
+  const list = await vault.listFs(daemon.rc, vaultTopFs(settings.vaultRemote, await freshVault()), folder)
+  return list.map((e) => ({ name: e.name, isDir: e.isDir, size: e.size, modTime: e.modTime }))
+}
+
+/** The free bytes of the drive holding `dir` (the disk guard's reading, with its test override), null when not known. */
+const freeBytesOf = (dir: string): number | null => (diskGuard ? diskGuard.freeOf(dir) : (freeOn(dir) ?? null))
+
+/**
+ * Why archives of `folder` (their volumes `paths`, `bytes` together) can not be extracted now: safe mode, the vault not
+ * reachable as far as the app knows (no connection, the sign-in ran out), a move or another change of that folder (a
+ * pending delete, a restore, a transfer or an X: upload of the archive), the transfer list unreadable, the jobs file
+ * unreadable, too little room for the archive, a changed tool. null: it may start.
+ */
+async function extractRefusal(folder: string, paths: readonly string[], bytes: number): Promise<string | null> {
+  if (quitting) return QUITTING
+  if (!booted || !extractJobs || !sevenZip) return PREPARING
+  if (safety?.safeMode.on) return EXTRACT_REFUSAL.safeMode
+  if (transferQueue.unreadable) return STATE_UNREADABLE
+  if (transferQueue.state.offline) return EXTRACT_REFUSAL.offline
+  const blocked = transferQueue.state.blocked
+  if (blocked.up === 'needs-login' || blocked.down === 'needs-login') return EXTRACT_REFUSAL.login
+  if (vaultChanging) return EXTRACT_REFUSAL.moving
+  const ctx = changeContext()
+  const place = placeRefusal(folder, ctx, 'mkdir')
+  if (place !== null) return place.replace('만들어', '풀어')
+  for (const p of paths) {
+    const reason = refusalReason(p, ctx)
+    // A migration or a check that runs, and files X: left from a previous run, do not touch this archive.
+    if (reason !== null && reason !== 'busy' && reason !== 'leftover') return refusalText(reason, ctx.xdrive.letter).replace('지울', '풀').replace('지워', '풀어')
+    if (pendingDeletes.list().some((d) => overlaps(d.path, p))) return EXTRACT_REFUSAL.pending
+  }
+  const jobsWhy = extractJobs.refusal()
+  if (jobsWhy) return jobsWhy
+  const room = roomText({ need: bytes, margin: CRITICAL_BYTES, free: freeBytesOf(userData()), drive: driveOf(userData()), verb: '받지' })
+  if (room) return room
+  try {
+    await sevenZip.verify()
+  } catch (e: any) {
+    return String(e?.message ?? e)
+  }
+  return null
+}
+
+/** The picked archives of a window's request: their folder and plan (one listing), or the sentence why not. */
+async function extractPlan(items: unknown): Promise<{ folder: string; planned: PlannedArchive[] }> {
+  const picked = pickedArchives(vaultItemsOf(items))
+  if (picked.refusal !== null) throw new Error(picked.refusal)
+  const folder = parentOf(picked.archives[0])
+  let listing: FolderEntry[]
+  try {
+    listing = await listVaultFolder(folder)
+  } catch (e: any) {
+    throw new Error(EXTRACT_REFUSAL.listFailed(String(e?.message ?? e)))
+  }
+  const plan = planJobs(picked.archives, listing)
+  if ('refusal' in plan) throw new Error(plan.refusal)
+  return { folder, planned: plan.planned }
+}
+
+/**
+ * The trash step of a job that went through (design step 7): the archive's volumes go to the app's ordinary delete, with
+ * its undo time, only when deletes go to the Drive trash and nothing refuses them now. null when handed over, else the
+ * few words why not (the row says `압축 파일은 그대로 두었습니다 (<why>)`).
+ */
+async function trashArchive(paths: string[]): Promise<string | null> {
+  if (quitting) return '앱을 끄는 중이라'
+  let trash: boolean
+  try {
+    trash = await usesTrash(daemon.rc, settings.driveRemote)
+  } catch {
+    return '휴지통 설정을 읽지 못해'
+  }
+  if (!trash) return '휴지통을 쓰지 않는 보관함이라'
+  if (vaultChanging) return '옮기기가 진행 중이라'
+  const items = paths.map((p) => ({ path: p, isDir: false }))
+  const problems = manyDeleteProblems(items, changeContext())
+  if (problems.length > 0) {
+    appLog(`압축 풀기: 압축 파일을 휴지통으로 보내지 않음 (${problems.length}개가 다른 일과 겹침)`)
+    return '다른 작업과 겹쳐'
+  }
+  pendingDeletes.addMany(
+    items.map((i) => ({ path: i.path, name: lastPiece(i.path), isDir: false })),
+    uiPrefs().undoSeconds * 1000
+  )
+  appLog(`압축 풀기: 압축 파일 ${paths.length}개를 휴지통으로 보내기 예정`)
+  return null
+}
+
+/** The archive jobs changed: both windows hear it; the PC stays awake while one works; an asking one is brought forward. */
+function extractTold(jobs: ExtractJob[]): void {
+  send('archive:jobs', jobs)
+  try {
+    keepAwakeForExtract((extractJobs?.working() ?? 0) > 0)
+    autoShowTransfers()
+    const asking = jobs.some((j) => j.status === 'asking')
+    // The flashing a job's question started stops once none asks (a batch that asks keeps its own).
+    if (extractAsking && !asking && !transferQueue.state.batches.some((b) => b.status === 'asking')) flashTransferWindow(false)
+    extractAsking = asking
+  } catch {
+    /* a listener's failure must not reach the jobs */
+  }
+}
+
+/** A job began to ask for its password: as for an asking batch, the transfer window comes forward, flashes, and a notification. */
+function extractAsked(job: ExtractJob): void {
+  if (quitting) return
+  try {
+    showTransferWindowQuietly()
+    flashTransferWindow(true)
+  } catch {
+    /* the notification still tells */
+  }
+  toast(() => ({ title: '암호가 필요합니다', body: `${job.name} — 전송 목록에서 [암호 입력] 을 눌러 주세요.` }), 'transfer-window')
+}
+
+/** Made in boot() once the transfer queue exists; start() follows after the queue has started (its batches restored). */
+function makeExtractJobs(): void {
+  const dir = sevenZipDir({ packaged: app.isPackaged, resourcesPath: process.resourcesPath, appPath: app.getAppPath() })
+  sevenZip = new SevenZip({ dir, hide: [userData()] })
+  archivePasswords = new PasswordStore({ file: path.join(userData(), PASSWORDS_FILE), safe: safeStorage })
+  const passwords = archivePasswords
+  extractJobs = new ExtractJobs({
+    profile: userData(),
+    sevenZip,
+    passwords,
+    vault: {
+      list: listVaultFolder,
+      receive: async (o) =>
+        receiveVolumes({
+          // Through daemon.rc at each call: a restarted rclone has another address (the job then fails as cut off).
+          rc: (p, a) => daemon.rc(p, a),
+          srcFs: vaultTopFs(settings.vaultRemote, await freshVault()),
+          volumes: o.volumes,
+          dir: o.dir,
+          group: o.group,
+          protectedRemotes: await protectedNow(),
+          onBytes: o.onBytes,
+          stopped: o.stopped
+        }),
+      trash: trashArchive
+    },
+    queue: {
+      enqueueUpload: (localPaths, vaultFolder) => {
+        if (quitting) throw new Error(QUITTING)
+        return transferQueue.enqueueUpload(checkLocalPaths(localPaths), vaultFolder).map((b) => b.id)
+      },
+      batch: (id) => transferQueue.state.batches.find((b) => b.id === id),
+      cancel: (id) => transferQueue.cancel(id),
+      unreadable: () => transferQueue.unreadable
+    },
+    disk: { free: freeBytesOf, drive: driveOf, margin: CRITICAL_BYTES },
+    // Electron's own fs takes a file named *.asar for a folder: what came out of an archive is walked and removed with
+    // its untouched copy (stagefs.ts).
+    fs: {
+      readdirSync: originalFs.readdirSync,
+      lstatSync: originalFs.lstatSync,
+      mkdirSync: originalFs.mkdirSync,
+      renameSync: originalFs.renameSync,
+      unlinkSync: originalFs.unlinkSync,
+      rmdirSync: originalFs.rmdirSync,
+      existsSync: originalFs.existsSync,
+      rmTree: (d) => originalFs.promises.rm(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+    },
+    log: appLog,
+    tell: extractTold,
+    asked: extractAsked,
+    passwordsChanged: () => send('archive:passwords', passwords.view())
+  })
+}
+
+function registerArchiveIpc(): void {
+  handle('archive:check', async (a): Promise<ExtractCheck> => {
+    const { folder, planned } = await extractPlan(a?.items)
+    const bytes = planned.reduce((n, p) => n + p.bytes, 0)
+    return {
+      folder,
+      archives: planned.map((p) => ({ path: p.path, name: p.name, volumes: p.volumes.length, bytes: p.bytes })),
+      bytes,
+      temp: { drive: driveOf(userData()), free: freeBytesOf(userData()) },
+      refusal: await extractRefusal(
+        folder,
+        planned.flatMap((p) => p.volumes.map((v) => v.path)),
+        bytes
+      ),
+      canSave: archivePasswords?.canSave() ?? false
+    }
+  })
+  handle('archive:start', async (a, _sender, note) => {
+    if (!extractJobs) throw new Error(EXTRACT_REFUSAL.notReady)
+    const { folder, planned } = await extractPlan(a?.items)
+    const wrap = a?.wrap === 'typed' || a?.wrap === 'none' ? a.wrap : 'archive'
+    let wrapName: string | undefined
+    if (wrap === 'typed') {
+      if (planned.length !== 1) throw new Error(EXTRACT_REFUSAL.typedOne)
+      wrapName = checkFolderName(a?.wrapName)
+    }
+    const bytes = planned.reduce((n, p) => n + p.bytes, 0)
+    const why = await extractRefusal(
+      folder,
+      planned.flatMap((p) => p.volumes.map((v) => v.path)),
+      bytes
+    )
+    if (why) throw new Error(why)
+    note(`압축 ${planned.length}개`)
+    return extractJobs.add(planned, {
+      afterwards: a?.afterwards === 'trash' ? 'trash' : 'keep',
+      wrap,
+      ...(wrapName !== undefined ? { wrapName } : {}),
+      codepage: a?.codepage === 'ko' || a?.codepage === 'ja' || a?.codepage === 'utf8' ? a.codepage : 'auto'
+    })
+  })
+  handle('archive:jobs', () => extractJobs?.list() ?? [])
+  handle('archive:jobStop', (a) => {
+    if (typeof a?.id === 'string') extractJobs?.stop(a.id)
+    return extractJobs?.list() ?? []
+  })
+  handle('archive:jobsClear', () => {
+    extractJobs?.clearFinished()
+    return extractJobs?.list() ?? []
+  })
+  // The password is never logged, kept or sent back: handle() writes the channel and the time only.
+  handle('archive:password', async (a) => {
+    const jobs = extractJobs
+    if (!jobs || typeof a?.id !== 'string') return { result: 'gone' as const }
+    if ('skip' in a && a.skip === true) return { result: await jobs.answer({ id: a.id, skip: true }) }
+    const given = a as { id: string; password?: unknown; save?: unknown; label?: unknown }
+    const password = checkPassword(given.password)
+    const label = typeof given.label === 'string' ? given.label : ''
+    return { result: await jobs.answer({ id: a.id, password, save: given.save === true, label }) }
+  })
+  const passwordsView = (): ArchivePasswords => archivePasswords?.view() ?? { canSave: false, items: [] }
+  handle('archive:passwords', passwordsView)
+  handle('archive:passwordAdd', (a) => {
+    if (!archivePasswords) throw new Error(EXTRACT_REFUSAL.notReady)
+    const v = archivePasswords.add(a?.label, a?.password)
+    send('archive:passwords', v)
+    return v
+  })
+  handle('archive:passwordRemove', (a) => {
+    const v = archivePasswords ? archivePasswords.remove(a?.id) : passwordsView()
+    send('archive:passwords', v)
+    return v
+  })
+}
 
 /** The last piece of a vault path. */
 const lastPiece = (p: string): string => p.slice(p.lastIndexOf('/') + 1)
@@ -1754,7 +2050,7 @@ function registerIpc(): void {
   })
   handle('vault:delete', (a) => {
     if (vaultChanging) throw new Error(MOVE_TEXT.running)
-    const why = refusal(a?.path, deleteContext())
+    const why = refusal(a?.path, deleteContext()) ?? extractTouchRefusal([a?.path])
     if (why) throw new Error(why)
     pendingDeletes.add({ path: a.path, name: a.name, isDir: a.isDir === true }, uiPrefs().undoSeconds * 1000)
     return pendingDeletes.list()
@@ -1788,6 +2084,8 @@ function registerIpc(): void {
     if (quitting) throw new Error(QUITTING)
     if (!isVaultPath(a?.path) || a.path === '' || typeof a?.newName !== 'string') throw new Error(BAD_VAULT_PATH)
     if (vaultChanging) throw new Error(MOVE_TEXT.running)
+    const extracting = extractTouchRefusal([a.path])
+    if (extracting) throw new Error(extracting)
     vaultChanging = true
     try {
       const deps = await moveDeps().catch((e) => {
@@ -1813,6 +2111,8 @@ function registerIpc(): void {
     if (!isVaultPath(a?.target)) throw new Error(BAD_VAULT_PATH)
     // Review S1: one move or rename at a time. Set before the first await, so a second call can not slip in between.
     if (vaultChanging) throw new Error(MOVE_TEXT.running)
+    const extracting = extractTouchRefusal(items.map((i) => i.path))
+    if (extracting) throw new Error(extracting)
     vaultChanging = true
     try {
       return await moveNow(a, items, sender)
@@ -2000,6 +2300,8 @@ function registerIpc(): void {
     const items = vaultItemsOf(a?.items)
     const problems = manyDeleteProblems(items, changeContext())
     if (problems.length > 0) throw new Error(notDeletedText(problems))
+    const extracting = extractTouchRefusal(items.map((i) => i.path))
+    if (extracting) throw new Error(extracting)
     return { trash: await usesTrash(daemon.rc, settings.driveRemote) }
   })
   handle('vault:deleteMany', (a) => {
@@ -2009,6 +2311,8 @@ function registerIpc(): void {
     // Checked again: the window may have been open a while.
     const problems = manyDeleteProblems(items, changeContext())
     if (problems.length > 0) throw new Error(notDeletedText(problems))
+    const extracting = extractTouchRefusal(items.map((i) => i.path))
+    if (extracting) throw new Error(extracting)
     pendingDeletes.addMany(
       items.map((i) => ({ path: i.path, name: lastPiece(i.path), isDir: i.isDir })),
       uiPrefs().undoSeconds * 1000
@@ -2783,6 +3087,12 @@ function knownNames(): string[] {
   } catch {
     /* nothing from it */
   }
+  try {
+    // v13.7: the archives being (or lately) extracted, their folders and what went up.
+    for (const n of extractJobs?.names() ?? []) pieces(n)
+  } catch {
+    /* nothing from it */
+  }
   for (const v of [os.userInfo().username, os.hostname(), settings.vaultFolder]) if (v && v.length >= 3) out.add(v)
   return [...out].slice(0, 20_000)
 }
@@ -2826,7 +3136,14 @@ async function buildDiagnostics(withRcloneLog: boolean): Promise<string> {
     ['백업', s ? `${s.backups.info().count}개, rclone 설정 사본 ${s.backups.info().rcloneConfCopies}개` : '알 수 없음'],
     ['끊긴 옮기기', s?.move ? `${s.move.paths.length}개 중 ${s.move.done}개 완료` : '없음'],
     ['예상하지 못한 오류', `${s?.state().unexpected?.count ?? 0}번`],
-    ['디스크', diskGuard ? `${diskGuard.now.level} (${diskGuard.now.drive ?? '?'})` : '알 수 없음']
+    ['디스크', diskGuard ? `${diskGuard.now.level} (${diskGuard.now.drive ?? '?'})` : '알 수 없음'],
+    // v13.7: job counts and the tool's check only (never a name, a path or anything about a password).
+    [
+      '압축 풀기',
+      extractJobs && sevenZip
+        ? `작업 ${Object.entries(extractJobs.counts()).map(([status, n]) => `${status} ${n}`).join(', ') || '없음'}, 도구 확인 ${{ ok: '정상', changed: '바뀜', missing: '없음', unchecked: '아직 안 함' }[sevenZip.verdict]}`
+        : '알 수 없음'
+    ]
   ]
   return diagnosticsText({
     at: Date.now(),
@@ -2843,7 +3160,8 @@ async function buildDiagnostics(withRcloneLog: boolean): Promise<string> {
     runs: s?.marker.runs ?? [],
     check: s?.state().check ?? null,
     settings,
-    files: scanStateFiles(userData()),
+    // v13.7: the saved archive passwords' file is left out of the diagnostics altogether (design "Saved passwords").
+    files: scanStateFiles(userData()).filter((f) => f.name !== PASSWORDS_FILE),
     counts,
     appLog: readTail(path.join(logs, 'app.log'), 256 * 1024),
     crashLog: readTail(crashLogPath(), 256 * 1024),
@@ -3305,6 +3623,8 @@ const keepAwakeForTransfers = awakeKeeper()
 const keepAwakeForXDrive = awakeKeeper()
 /** A run of the bin (restore, delete for good, empty), while it goes (spec 4.3). */
 const keepAwakeForRestore = awakeKeeper()
+/** v13.7: an archive job before its upload (receiving, extracting), while it works. */
+const keepAwakeForExtract = awakeKeeper()
 
 /** The quit question that is open (and the shutdown it may lead to), shared by every '종료' meanwhile. */
 let quitQuestion: Promise<void> | undefined
@@ -3389,6 +3709,8 @@ async function shutdown(): Promise<void> {
   // Quitting drops the deletes not sent yet: they are never sent (spec 5.5).
   pendingDeletes.cancelAll()
   quitting = true
+  // v13.7: an archive job ends where it is (7-Zip ended, the download's job stopped); the next start says it was cut.
+  await atMost(extractJobs?.shutdown(), SHUTDOWN_STEP_MS)
   // No reminder of an unanswered question is given any more (it never throws).
   attention?.stop()
   try {
@@ -3860,6 +4182,8 @@ async function boot(): Promise<void> {
     }
     // A batch that no longer asks is not reminded, and with none asking the flashing stops (it never throws).
     telling.update(state)
+    // v13.7: an uploading archive job follows its batches (it never throws).
+    extractJobs?.queueChanged()
     thumbsHoldChanged()
     try {
       // An expired sign-in puts the batch back to waiting without a notify: a hidden window would hear nothing.
@@ -3875,8 +4199,17 @@ async function boot(): Promise<void> {
     }
   })
 
+  // v13.7: the archive jobs, before any channel (they read the queue; start() follows once the queue has started).
+  try {
+    makeExtractJobs()
+  } catch (e: any) {
+    // The rest of the app works without it; its channels say it is not ready.
+    appLog(`압축 풀기 준비 실패: ${errorLine(e)}`)
+  }
+
   registerIpc()
   registerSafetyIpc()
+  registerArchiveIpc()
 
   tray = new Tray(nativeImage.createFromPath(appIcon))
   tray.setToolTip('CloudVault')
@@ -3938,6 +4271,9 @@ async function boot(): Promise<void> {
   }
   // Nothing was held back: safe mode does not list it.
   if (held('transfers') && transferQueue.heldCount === 0 && !queue.shouldAutoResume) safety?.release('transfers')
+  // v13.7: the archive jobs of the last run, now that the queue holds its batches again: a job cut before its upload ends
+  // as interrupted (nothing of it resumes by itself, in safe mode or not); an uploading one follows its batches.
+  void extractJobs?.start().catch((e: unknown) => appLog(`압축 풀기 시작 실패: ${errorLine(e)}`))
   try {
     xdrive.start()
   } catch (e: any) {

@@ -18,6 +18,7 @@ import { FAV_LOCAL_NOTE, registeredPaths, type Favorites } from '../../../shared
 import { call, pathForFile, subscribe } from '../api'
 import { formatBytes, formatCount, formatDateTime } from '../format'
 import { errorMessage, useAction } from '../useAction'
+import { ExtractDialog } from './ExtractDialog'
 import { MOVE_SEEN_IN_TRANSFERS, jobStopText, runningJob, stoppedChoiceLine, stoppedMoveLine } from './jobView'
 import {
   Button,
@@ -567,6 +568,8 @@ function Browser({
   const [manyDelete, setManyDelete] = useState<{ items: DirEntry[]; trash: boolean } | null>(null)
   const [picking, setPicking] = useState(false)
   // v13.5 P: the properties window, with the thumbnail the list held for its item.
+  // v13.7: the picked archives of the window `압축 풀기`.
+  const [extracting, setExtracting] = useState<VaultItem[] | null>(null)
   const [propsOpen, setPropsOpen] = useState<{ subject: PropsSubject; thumb: string | null } | null>(null)
   // v13.5 R3: what has been handed to Windows and has not answered yet ('reveal:<path>', 'folder:<path>', 'open:<path>'): the
   // status line says so and a second click on the same item does nothing meanwhile.
@@ -1522,6 +1525,12 @@ function Browser({
         break
       case 'properties':
         openProperties(items)
+        break
+      case 'extract':
+        if (items.length > 0) {
+          setMoveNote(null)
+          setExtracting(items.map((i) => ({ path: i.path, isDir: i.isDir })))
+        }
         break
       case 'favAdd':
         if (items.length > 0) {
@@ -2616,6 +2625,7 @@ function Browser({
           }}
         />
       )}
+      {active && extracting && <ExtractDialog items={extracting} onStarted={() => setExtracting(null)} onClose={() => setExtracting(null)} />}
       {active && dropClash && (
         <ClashDialog
           clashes={dropClash.clashes}

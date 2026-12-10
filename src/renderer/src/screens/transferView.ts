@@ -1,7 +1,7 @@
 // What the transfers screen shows: the text and numbers of a batch's row (and the files it sends right now), its
 // buttons, the notices above the list, the menu note and the check of the speed-limit fields. Pure functions, so
 // they can be tested without a window; TransfersScreen.tsx draws them. The X: section has its own: xdriveView.ts.
-import type { TransferBatch, TransferState, VaultJob } from '../../../shared/types'
+import type { ExtractJob, TransferBatch, TransferState, VaultJob } from '../../../shared/types'
 import { formatBytes, formatCount, formatSpeed, formatTimeLeft } from '../format'
 import type { Tone } from '../ui'
 
@@ -586,14 +586,19 @@ export function newlyAsking(before: ReadonlySet<string>, batches: readonly Trans
 /** The note beside '전송' in the menu: what needs the user comes first. */
 export function navNote(
   s: TransferState | null,
-  jobs: readonly Pick<VaultJob, 'status'>[] = []
+  jobs: readonly Pick<VaultJob, 'status'>[] = [],
+  extracts: readonly Pick<ExtractJob, 'status'>[] = []
 ): { text: string; tone: Exclude<Tone, 'danger'> } | null {
   // v13.6: a move or merge that goes (or is being stopped) counts like a running batch.
-  const jobGoes = jobs.some((j) => j.status === 'running' || j.status === 'stopping')
-  if (!s) return jobGoes ? { text: '진행 중', tone: 'info' } : null
+  // v13.7: so does an extract job that is not over (waiting, going, being stopped); one that asks for a password is a question.
+  const jobGoes =
+    jobs.some((j) => j.status === 'running' || j.status === 'stopping') ||
+    extracts.some((j) => j.status === 'waiting' || j.status === 'running' || j.status === 'stopping')
+  const extractAsks = extracts.some((j) => j.status === 'asking')
+  if (!s) return extractAsks ? { text: '답 필요', tone: 'warn' } : jobGoes ? { text: '진행 중', tone: 'info' } : null
   const has = (status: TransferBatch['status']): boolean => s.batches.some((b) => b.status === status)
   const { up, down } = s.blocked
-  if (has('asking')) return { text: '답 필요', tone: 'warn' }
+  if (has('asking') || extractAsks) return { text: '답 필요', tone: 'warn' }
   if (up === 'needs-login' || down === 'needs-login') return { text: '로그인 필요', tone: 'warn' }
   // Both lanes rest until Google Drive can be reached again.
   if (s.offline) return { text: '연결 대기', tone: 'warn' }

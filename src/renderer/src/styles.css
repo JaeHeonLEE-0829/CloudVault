@@ -2868,6 +2868,15 @@ button.browser-name:hover > span:last-child {
   color: var(--ok);
 }
 
+.tr-mark .icon {
+  display: block;
+  margin: 0 auto;
+}
+
+.tr-mark.is-extract {
+  color: var(--kind-archive);
+}
+
 .tr-mark.is-move {
   color: var(--accent-text);
 }
@@ -3854,4 +3863,61 @@ body:has(> #root > .pw) {
 
 .props-foot {
   flex: none;
+}
+
+/* v13.7: the window 압축 풀기, the password window and the saved passwords. */
+
+.extract-form {
+  gap: 10px;
+}
+
+.extract-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 8px 12px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-small);
+}
+
+.extract-group legend {
+  padding: 0 6px;
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.extract-group input[type='text'] {
+  margin-left: 24px;
+}
+
+.extract-details {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.saved-passwords {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-small);
+  background: var(--surface-2);
+}
+
+.saved-password {
+  justify-content: space-between;
+  flex-wrap: nowrap;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.saved-password:last-child {
+  border-bottom: 0;
+}
+
+.saved-password-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }

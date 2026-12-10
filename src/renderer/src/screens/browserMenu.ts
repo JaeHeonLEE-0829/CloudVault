@@ -1,6 +1,8 @@
 // Which context-menu items and keys apply in the vault list (pure; the main process shows the menu).
 import { isExecutableName } from '../../../shared/vaultNames'
 import type { MenuChoice } from '../../../shared/types'
+import { extractMenu } from '../../../shared/archiveNames'
+import { menuLabel } from './extractView'
 import { FAV_ADD, FAV_DELETE_FOLDER, FAV_MOVE_TO, FAV_ORIGIN, FAV_REMOVE } from './favoritesView'
 
 export type MenuAction =
@@ -22,6 +24,8 @@ export type MenuAction =
   | 'origin'
   // v13.5: the properties window (속성).
   | 'properties'
+  // v13.7: extract the picked archives.
+  | 'extract'
 export type MenuEntry = { id: MenuAction; label: string; enabled: boolean }
 
 const entry = (id: MenuAction, label: string, enabled = true): MenuEntry => ({ id, label, enabled })
@@ -33,6 +37,12 @@ export const RECEIVED = '받은 폴더 열기'
 /** v13.5: the last line of every menu over items; over empty space it is the folder on display. */
 export const PROPERTIES = '속성'
 export const PROPERTIES_HERE = '이 폴더의 속성'
+
+/** v13.7: the line `압축 풀기…` above `속성` when every picked item is an archive; disabled (with the reason in its label) when it can not be extracted as picked. */
+function extractLines(picked: readonly { name: string; isDir: boolean; path?: string }[]): MenuChoice[] {
+  const m = extractMenu(picked.map((p) => ({ path: p.path ?? p.name, isDir: p.isDir })))
+  return m.show ? [entry('extract', menuLabel(m.enabled, m.reason), m.enabled)] : []
+}
 
 /** The tooltip of a row's [탐색기에서 보기]: with the drive it goes through, or why it can not be used. */
 export function revealTitle(letter: string, mounted: boolean): string {
@@ -81,15 +91,15 @@ function favLines(ctx: MenuContext): MenuChoice[] {
  * spec 4: over the picked rows (one or several), or over empty space (null). With `ctx` (v13): the lines to show an
  * item in Explorer, to open where it was downloaded to, and for the favourites.
  */
-export function menuFor(picked: readonly { name: string; isDir: boolean }[] | null): MenuEntry[]
-export function menuFor(picked: readonly { name: string; isDir: boolean }[] | null, ctx: MenuContext): MenuChoice[]
-export function menuFor(picked: readonly { name: string; isDir: boolean }[] | null, ctx?: MenuContext): MenuChoice[] {
+export function menuFor(picked: readonly { name: string; isDir: boolean; path?: string }[] | null): MenuEntry[]
+export function menuFor(picked: readonly { name: string; isDir: boolean; path?: string }[] | null, ctx: MenuContext): MenuChoice[]
+export function menuFor(picked: readonly { name: string; isDir: boolean; path?: string }[] | null, ctx?: MenuContext): MenuChoice[] {
   if (ctx !== undefined) {
     if (picked === null || picked.length === 0) {
       return [...menuFor(null), LINE, entry('revealFolder', REVEAL_FOLDER, ctx.mounted), LINE, entry('properties', PROPERTIES_HERE)]
     }
     if (picked.length > 1) {
-      return [entry('download', '내려받기'), LINE, ...favLines(ctx), LINE, entry('move', '옮기기'), entry('delete', '삭제'), LINE, entry('properties', PROPERTIES)]
+      return [entry('download', '내려받기'), LINE, ...favLines(ctx), LINE, entry('move', '옮기기'), entry('delete', '삭제'), LINE, ...extractLines(picked), entry('properties', PROPERTIES)]
     }
     const [open, download, rename, move, del] = menuFor(picked)
     return [
@@ -105,6 +115,7 @@ export function menuFor(picked: readonly { name: string; isDir: boolean }[] | nu
       move,
       del,
       LINE,
+      ...extractLines(picked),
       entry('properties', PROPERTIES)
     ]
   }

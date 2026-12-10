@@ -1,7 +1,8 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import type {
   ConflictPolicy,
   TransferBatch,
+  ExtractJob,
   TransferState,
   VaultJob,
   XDriveFile,
@@ -31,13 +32,31 @@ import {
 } from '../ui'
 import type { IconName } from '../icons'
 import { FileRows, TransferBlock } from './TransferBlock'
+import { Icon } from '../icons'
+import { ArchivePasswordDialog } from './ArchivePasswordDialog'
+import {
+  EXTRACT_MARK_LABEL,
+  EXTRACT_STOP_LABEL,
+  PASSWORD_BUTTON,
+  clearPlanAll,
+  extractBar,
+  extractButtons,
+  extractPieces,
+  extractStopAriaLabel,
+  extractTone,
+  extractWhere,
+  finishedJobRows,
+  itemCountAll,
+  newlyAskingJob,
+  passwordAriaLabel,
+  topJobRows,
+  type JobRowRef
+} from './extractView'
 import {
   CARD_TITLE,
   JOB_MARK,
   JOB_MARK_LABEL,
   JOB_STOP_LABEL,
-  clearPlan,
-  itemCount,
   jobBar,
   jobNotes,
   jobPieces,
@@ -45,8 +64,7 @@ import {
   jobStopButton,
   jobTitle,
   jobTone,
-  jobWhere,
-  jobsSplit
+  jobWhere
 } from './jobView'
 import {
   ACTION_LABEL,
@@ -110,13 +128,15 @@ type Props = {
   xdrive: Live<XDriveState>
   /** The vault's moves and merges (v13.6); owned by the window, like `live`. */
   jobs: Live<VaultJob[]>
+  /** The archives being extracted (v13.7); owned by the window, like `jobs`. */
+  extract: Live<ExtractJob[]>
   /** True while this screen is the one on display. Its dialogs exist only then (see Modal). */
   active: boolean
   /** Drawn alone in the transfer window: it has no [전송 창으로 보기]. */
   standalone?: boolean
 }
 
-export default function TransfersScreen({ live, xdrive, jobs: jobsLive, active, standalone }: Props) {
+export default function TransfersScreen({ live, xdrive, jobs: jobsLive, extract: extractLive, active, standalone }: Props) {
   const { state, set } = live
   const retryLoad = useAction(live.reload)
   const [choosing, setChoosing] = useState<string | null>(null)
@@ -125,12 +145,18 @@ export default function TransfersScreen({ live, xdrive, jobs: jobsLive, active, 
   const pause = useAction(async () => set(await call('transfer:pause')))
   const resume = useAction(async () => set(await call('transfer:resume')))
   const jobs = jobsLive.state ?? []
-  const { active: activeJobs, finished: finishedJobList } = jobsSplit(jobs)
+  const extractJobs = extractLive.state ?? []
+  const topRows = topJobRows(jobs, extractJobs)
+  const endRows = finishedJobRows(jobs, extractJobs)
+  // The password window of an extract job that asks (closes by itself once the job no longer asks).
+  const [passwordFor, setPasswordFor] = useState<string | null>(null)
+  const passwordJob = extractJobs.find((j) => j.id === passwordFor && j.status === 'asking') ?? null
   // [끝난 항목 지우기] clears the queue's finished batches and the finished jobs; each only when it has some.
-  const clearing = clearPlan(state ? queueButtons(state).clear : false, jobs)
+  const clearing = clearPlanAll(state ? queueButtons(state).clear : false, jobs, extractJobs)
   const clear = useAction(async () => {
     if (clearing.queue) set(await call('transfer:clearFinished'))
-    if (clearing.jobs) jobsLive.set(await call('vault:jobsClear'))
+    if (clearing.moves) jobsLive.set(await call('vault:jobsClear'))
+    if (clearing.extracts) extractLive.set(await call('archive:jobsClear'))
   })
   const retryOffline = useAction(async () => set(await call('transfer:retryOffline')))
   const openWindow = useAction(() => call('window:openTransfers'))
@@ -141,6 +167,23 @@ export default function TransfersScreen({ live, xdrive, jobs: jobsLive, active, 
   useEffect(() => {
     if (choosing !== null && state && !asking) setChoosing(null)
   }, [choosing, state, asking])
+
+  const jobRow = (row: JobRowRef): ReactNode =>
+    row.kind === 'move' ? (
+      <JobRow key={row.job.id} job={row.job} onApplied={jobsLive.set} />
+    ) : (
+      <ExtractRow key={row.job.id} job={row.job} batches={state?.batches ?? []} onApplied={extractLive.set} onPassword={() => setPasswordFor(row.job.id)} />
+    )
+
+  // An extract job that starts to ask for a password is brought into view the same way.
+  const askedJobsBefore = useRef<ReadonlySet<string>>(new Set())
+  useEffect(() => {
+    const { show, asking: now } = newlyAskingJob(askedJobsBefore.current, extractJobs)
+    askedJobsBefore.current = now
+    if (show === null) return
+    const row = Array.from(listRef.current?.querySelectorAll<HTMLElement>('li[data-job]') ?? []).find((li) => li.dataset.job === show)
+    row?.scrollIntoView({ block: 'start' })
+  }, [extractJobs])
 
   // A batch that starts to ask is brought to the top of what is in view (its row has the accent frame): the window was
   // just put in front of the user for it, and the row must not be somewhere below the fold. The focus is not moved.
@@ -242,8 +285,8 @@ export default function TransfersScreen({ live, xdrive, jobs: jobsLive, active, 
         <div className="card-head">
           <div className="row">
             <h2>{CARD_TITLE}</h2>
-            {state && itemCount(state.batches.length, jobs.length) > 0 && (
-              <span className="muted">{formatCount(itemCount(state.batches.length, jobs.length))}개 항목</span>
+            {state && itemCountAll(state.batches.length, jobs.length, extractJobs.length) > 0 && (
+              <span className="muted">{formatCount(itemCountAll(state.batches.length, jobs.length, extractJobs.length))}개 항목</span>
             )}
           </div>
           {queueActions}
@@ -277,16 +320,14 @@ export default function TransfersScreen({ live, xdrive, jobs: jobsLive, active, 
               </Notice>
             ))}
 
-            {state.batches.length === 0 && jobs.length === 0 ? (
+            {state.batches.length === 0 && jobs.length === 0 && extractJobs.length === 0 ? (
               // The list of a state file that could not be read is unknown, not empty: the notice at the top says so.
               !state.unreadable && (
                 <Empty>전송한 것이 없습니다. ‘보관함’ 화면에 파일을 끌어다 놓거나 [내려받기]를 눌러 보세요.</Empty>
               )
             ) : (
               <ul className="tr-list" ref={listRef} tabIndex={-1}>
-                {activeJobs.map((j) => (
-                  <JobRow key={j.id} job={j} onApplied={jobsLive.set} />
-                ))}
+                {topRows.map((row) => jobRow(row))}
                 {state.batches.map((b) => (
                   <BatchRow
                     key={b.id}
@@ -297,9 +338,7 @@ export default function TransfersScreen({ live, xdrive, jobs: jobsLive, active, 
                     onChoose={() => setChoosing(b.id)}
                   />
                 ))}
-                {finishedJobList.map((j) => (
-                  <JobRow key={j.id} job={j} onApplied={jobsLive.set} />
-                ))}
+                {endRows.map((row) => jobRow(row))}
               </ul>
             )}
           </>
@@ -325,6 +364,14 @@ export default function TransfersScreen({ live, xdrive, jobs: jobsLive, active, 
           returnFocus={() => afterDialog(asking.id)}
           onApplied={set}
           onClose={() => setChoosing(null)}
+        />
+      )}
+      {active && passwordJob && (
+        <ArchivePasswordDialog
+          key={passwordJob.id}
+          job={passwordJob}
+          returnFocus={() => listRef.current?.querySelector<HTMLElement>(`li[data-job="${passwordJob.id}"]`) ?? listRef.current}
+          onClose={() => setPasswordFor(null)}
         />
       )}
       {state && active && editingLimits && (
@@ -586,6 +633,54 @@ function useNow(active: boolean): number {
     return () => clearInterval(timer)
   }, [active])
   return active ? now : Date.now()
+}
+
+/** An archive being extracted (v13.7): the same block as a batch; its upload is an ordinary batch row below. */
+function ExtractRow({
+  job,
+  batches,
+  onApplied,
+  onPassword
+}: {
+  job: ExtractJob
+  batches: TransferState['batches']
+  onApplied: (list: ExtractJob[]) => void
+  onPassword: () => void
+}) {
+  const stop = useAction(async () => onApplied(await call('archive:jobStop', { id: job.id })))
+  const buttons = extractButtons(job)
+  const going = job.status === 'running' || job.status === 'stopping'
+  const now = useNow(going)
+  const bar = extractBar(job, batches)
+  return (
+    <TransferBlock
+      rowProps={{ 'data-job': job.id }}
+      asking={job.status === 'asking'}
+      mark={<Icon name="archive" />}
+      markClass="is-extract"
+      markLabel={EXTRACT_MARK_LABEL}
+      name={job.name}
+      where={extractWhere(job)}
+      actions={
+        <>
+          {buttons.password && (
+            <Button small variant="primary" aria-label={passwordAriaLabel(job)} onClick={onPassword}>
+              {PASSWORD_BUTTON}
+            </Button>
+          )}
+          {buttons.stop && (
+            <Button small busy={job.status === 'stopping' || stop.busy} disabled={buttons.stop.disabled} aria-label={extractStopAriaLabel(job)} onClick={() => void stop.run()}>
+              {EXTRACT_STOP_LABEL}
+            </Button>
+          )}
+        </>
+      }
+      bar={bar && { ...bar, tone: extractTone(job), label: `‘${job.name}’ 진행률` }}
+      pieces={extractPieces(job, now)}
+    >
+      <ErrorText>{stop.error}</ErrorText>
+    </TransferBlock>
+  )
 }
 
 /** A move or merge inside the vault (v13.6 T2): the same block as a batch, with [멈추기] while it goes. */

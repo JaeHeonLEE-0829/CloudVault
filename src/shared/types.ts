@@ -452,6 +452,114 @@ export type VaultJob = {
   kept?: number
 }
 
+// ---- v13.7: extracting archives (zip, 7z, rar) inside the app (main: src/main/archive/*) ----
+
+/** `푼 뒤 압축 파일`: left where it is (default), or sent to the trash once everything is confirmed uploaded. */
+export type ExtractAfterwards = 'keep' | 'trash'
+/**
+ * When the archive's top level is not one single folder: a folder named after the archive (default), a folder with the
+ * typed name (`wrapName`; only when one archive is picked), or the entries straight into the archive's folder.
+ */
+export type ExtractWrap = 'archive' | 'typed' | 'none'
+/** `파일 이름 글자 (zip)`: 7-Zip's own choice (default), or the code page of an old zip's names (949 / 932 / 65001). */
+export type ExtractCodepage = 'auto' | 'ko' | 'ja' | 'utf8'
+
+/** [풀기] of the window: one job per picked archive (a split set counts once, by its first volume). */
+export type ExtractRequest = {
+  /** Archive files of ONE vault folder (first volumes; a later volume of a picked set is dropped, one alone refused). */
+  items: VaultItem[]
+  afterwards: ExtractAfterwards
+  wrap: ExtractWrap
+  /** Only with wrap 'typed' and one archive; checked like a new folder's name. */
+  wrapName?: string
+  codepage: ExtractCodepage
+}
+
+/** What the window shows before [풀기] (archive:check). Advisory: archive:start checks everything again. */
+export type ExtractCheck = {
+  /** The archives' folder, where they are extracted ('' = the top of the vault). */
+  folder: string
+  /** Each picked archive with its volumes (1 = a single file) and their bytes together. */
+  archives: { path: string; name: string; volumes: number; bytes: number }[]
+  /** All of them together. */
+  bytes: number
+  /** The drive of the app's temp folder ('C:') and its free bytes (null: not known). */
+  temp: { drive: string; free: number | null }
+  /** Why [풀기] would be refused now (the first reason that applies), or null. */
+  refusal: string | null
+  /** Saved passwords work on this PC (Windows account encryption is available). */
+  canSave: boolean
+}
+
+/** The steps of a job: 받는 중 · 확인 중 · 암호 · 푸는 중 · 정리 · 올리는 중 (the end is the status). */
+export type ExtractPhase = 'receive' | 'check' | 'password' | 'extract' | 'tidy' | 'upload'
+/**
+ * waiting: queued behind another job · running · asking: waits for the password window · stopping: [멈추기] was
+ * pressed and it has not ended yet · done · failed · stopped ([멈추기], or the password was skipped).
+ */
+export type ExtractStatus = 'waiting' | 'running' | 'asking' | 'stopping' | 'done' | 'failed' | 'stopped'
+
+/**
+ * v13.7: one archive being extracted, as a job of the transfer tab (main: archive/extractJobs.ts). Kept in
+ * extract-jobs.json (never a password). One job at a time goes through receive … tidy; others wait in order. From
+ * 'upload' on, the job follows its transfer batches (ordinary rows of the list) and the next job may start.
+ */
+export type ExtractJob = {
+  id: string
+  /** The archive (its first volume): name and vault path. `folder`: where it is extracted (its own folder; '' = top). */
+  name: string
+  path: string
+  folder: string
+  /** Files of the set (1 = a single archive) and their bytes together. */
+  volumes: number
+  bytes: number
+  afterwards: ExtractAfterwards
+  status: ExtractStatus
+  /** The step it is in, or was in when it ended ('receive' while waiting). */
+  phase: ExtractPhase
+  /** receive: bytes received of `bytes`, and bytes a second (absent until known). */
+  received?: number
+  speed?: number
+  /** extract: 0-100, as 7-Zip tells it. */
+  percent?: number
+  /** Known after 'check': files in the archive, their unpacked bytes, whether any entry is encrypted. */
+  files?: number
+  unpacked?: number
+  encrypted?: boolean
+  /**
+   * Only while 'asking': the password window is wanted. `wrong`: the last password given did not fit (the window says
+   * `암호가 맞지 않습니다.`). `canSave`: `이 암호 저장` can be offered (false: saving is off on this PC, the window says so).
+   */
+  ask?: { wrong: boolean; canSave: boolean }
+  /** From 'upload' on: the ids of the job's transfer batches (TransferState.batches), first one first. */
+  batches?: string[]
+  /**
+   * From 'upload' on: what goes up. 'folder': the archive's single top folder as it is; 'wrapped': everything inside a
+   * new folder; 'loose': the entries straight into `folder`. `name`: the folder's name in the vault (or the first
+   * entry's); `renamed`: the name was taken there, so it got the next free `이름 (n)`.
+   */
+  upload?: { shape: 'folder' | 'wrapped' | 'loose'; name: string; renamed: boolean }
+  /** Ended (done, failed, stopped): the row's sentence, ready to show (no ids, no paths of this PC, never a password). */
+  summary?: string
+  /** 7-Zip finished with warnings (exit 1). */
+  warnings?: true
+  /** The archive and its volumes were handed to the app's ordinary delete (to the trash, with its undo time). */
+  trashed?: true
+  createdAt: number
+  startedAt?: number
+  endedAt?: number
+  /** It was uploading when the app was closed and goes on following its batches after the restart. */
+  resumed?: true
+}
+
+/** The answer of the password window: a password to try (and maybe save), or [이 압축은 건너뛰기]. */
+export type ExtractPasswordAnswer = { id: string; password: string; save?: boolean; label?: string } | { id: string; skip: true }
+
+/** A saved archive password as the screens see it: never its value. */
+export type ArchivePassword = { id: string; label: string; addedAt: number; usedAt?: number }
+/** `canSave` false: Windows account encryption is not available, so nothing can be saved (the settings say so). */
+export type ArchivePasswords = { canSave: boolean; items: ArchivePassword[] }
+
 /**
  * A delete from the vault that was asked for and is not sent before `commitAt` (epoch ms); it can be taken back until then.
  * `sending`: the delete has been sent and can no longer be taken back (true from the moment its ten seconds are over until its outcome).
@@ -702,6 +810,28 @@ export type Api = {
   'vault:jobStop': [{ id: string }, VaultJob[]]
   /** Drops the finished jobs (the screen's [끝난 항목 지우기] calls it beside transfer:clearFinished). Resolves to the list. */
   'vault:jobsClear': [void, VaultJob[]]
+  // ---- v13.7 archive extraction (main: src/main/archive/*) ----
+  /** What the 압축 풀기 window shows: the archives with their volumes and sizes, the temp drive's room, a refusal. */
+  'archive:check': [{ items: VaultItem[] }, ExtractCheck]
+  /** [풀기]: queues one job per archive; throws the sentence when refused. Resolves to the job list. */
+  'archive:start': [ExtractRequest, ExtractJob[]]
+  /** Active jobs first (in order), then the newest 30 ended ones (newest first). The event 'archive:jobs' sends the same. */
+  'archive:jobs': [void, ExtractJob[]]
+  /** [멈추기] of a waiting, running or asking job. An unknown or ended id changes nothing. Resolves to the list. */
+  'archive:jobStop': [{ id: string }, ExtractJob[]]
+  /** Drops the ended jobs from the list (the screen's [끝난 항목 지우기] calls it beside the others). */
+  'archive:jobsClear': [void, ExtractJob[]]
+  /**
+   * The password window's answer. Resolves once it was tried: 'fits' (the job goes on), 'wrong' (it still asks, with
+   * `ask.wrong`), 'skipped' (the job ended as stopped), 'gone' (the job no longer asks). The password is never kept
+   * beyond the job, except encrypted with `save`.
+   */
+  'archive:password': [ExtractPasswordAnswer, { result: 'fits' | 'wrong' | 'skipped' | 'gone' }]
+  /** The saved passwords: labels and dates only. The event 'archive:passwords' sends the same after a change. */
+  'archive:passwords': [void, ArchivePasswords]
+  /** 설정 › 압축 파일 암호 › [암호 추가]. Throws the sentence when saving is off or the value is empty. */
+  'archive:passwordAdd': [{ label: string; password: string }, ArchivePasswords]
+  'archive:passwordRemove': [{ id: string }, ArchivePasswords]
   /** The folders directly in a vault folder, for one move window (`dialog`) with its own fresh fs string. */
   'vault:listFolders': [{ dialog: string; path: string }, DirEntry[]]
   /** Whether deleting these goes to the Drive trash; throws why they can not all be deleted. */
@@ -897,6 +1027,13 @@ export type Events = {
    * times a second while one runs, at once when one begins, is asked to stop or ends, and when the list is cleared.
    */
   'vault:jobs': VaultJob[]
+  /**
+   * v13.7: the archive jobs changed (as 'archive:jobs' answers). To the main and the transfer window; at most four times
+   * a second while one runs, at once when one begins, asks, is asked to stop, ends, and when the list is cleared.
+   */
+  'archive:jobs': ExtractJob[]
+  /** v13.7: the saved archive passwords changed (labels only). Only to the main window. */
+  'archive:passwords': ArchivePasswords
   /** The UI preferences changed. To the main and the transfer window. */
   'ui:changed': UiPrefs
   /** A download was recorded or a record dropped: read downloads:for again. Only to the main window. */

@@ -53,7 +53,21 @@ export const STATE_FILES: readonly StateFile[] = [
   // migration.json: migration/queue.ts (a broken one starts clean). An old copy could resume the migration: on click only.
   { name: 'migration.json', label: 'MEGA 옮기기 기록', heal: 'ask', valid: (r) => isObject(r) && Array.isArray(r.items), count: (r) => arrayLength(r.items) },
   // verify-reports.json: verify/report.ts (a list of results).
-  { name: 'verify-reports.json', label: '검증 결과', heal: 'auto', valid: Array.isArray, count: (r) => arrayLength(r) }
+  { name: 'verify-reports.json', label: '검증 결과', heal: 'auto', valid: Array.isArray, count: (r) => arrayLength(r) },
+  // v13.7 extract-jobs.json: archive/extractJobs.ts (version 1 and its jobs). An old copy could follow old batches to the
+  // trash step: on the user's click only (and a work file: unticked, held after a restore).
+  { name: 'extract-jobs.json', label: '압축 풀기 기록', heal: 'ask', valid: (r) => versionOne(r, ['jobs']), count: (r) => arrayLength(r.jobs) },
+  // v13.7 archive-passwords.json: archive/passwords.ts (a list; every value encrypted for this Windows account). Kept in
+  // the backups; never in the diagnostics file (index.ts leaves it out of the file list).
+  {
+    name: 'archive-passwords.json',
+    label: '압축 파일 암호',
+    heal: 'auto',
+    valid: (r) =>
+      Array.isArray(r) &&
+      r.every((x) => isObject(x) && typeof x.id === 'string' && typeof x.label === 'string' && typeof x.secret === 'string' && typeof x.addedAt === 'number'),
+    count: (r) => arrayLength(r)
+  }
 ]
 
 export const RCLONE_CONF = 'rclone.conf'
