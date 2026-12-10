@@ -3,6 +3,7 @@ import type { UiPrefs } from './uiPrefs'
 import type { Favorites } from './favorites'
 import type { BinDeleteResult, BinListing, BinProgress, BinRestoreResult, BinRunning } from './recycleBin'
 import type { BackupSetView, CheckReport, HeldWork, SafetyAction, SafetyState } from './safety'
+import type { FileKind } from './fileKinds'
 
 export type RemoteInfo = { name: string; type: string }
 
@@ -536,6 +537,25 @@ export type DownloadMarks = { under: string | null; own: Record<string, string> 
 /** The first pictures and videos directly in a vault folder (at most four), for its tile. */
 export type FolderPreview = { path: string; items: ThumbItem[] }
 
+/**
+ * v13.5 P2: the combined count of a selection, from the name index in one pass. `picked`: the picks themselves, once
+ * each (a pick inside another picked folder is left out: it is counted with that folder). `files` / `folders` / `bytes`:
+ * the picked files and everything under the picked folders (the picked folders themselves are not in `folders`).
+ * `kinds`: the files counted, by kind (only kinds that occur). `unknown`: picks the index holds nothing for.
+ */
+export type PropertiesTotals = {
+  picked: { files: number; folders: number }
+  files: number
+  folders: number
+  bytes: number
+  kinds: Partial<Record<FileKind, number>>
+  unknown: number
+}
+/** What the index knows of one picked path; null: nothing (missing, or not indexed yet). A folder's own size is 0. */
+export type PropertiesItem = { isDir: boolean; size: number; modTime: string } | null
+/** `index`: the index's state and when it was built (the "색인 기준" line); `totals` null while there is no index. */
+export type PropertiesView = { index: IndexStatus; items: Record<string, PropertiesItem>; totals: PropertiesTotals | null }
+
 /** What the name index knows of registered favourites: `known` false = no index to ask (nothing is called missing). */
 export type FavoriteInfo = { known: boolean; items: Record<string, { size: number; modTime: string } | null> }
 
@@ -683,8 +703,13 @@ export type Api = {
   'vault:open': [{ path: string }, void]
   /** Shows the file or folder picker and queues what was chosen; `null`: the picker was closed. */
   'vault:pickUpload': [{ kind: 'files' | 'folders'; vaultFolder: string }, { count: number; state: TransferState } | null]
-  /** Pops a native menu; resolves with the chosen item's id, or `null` when it closed without a choice. */
-  'vault:menu': [{ items: MenuChoice[]; x?: number; y?: number }, string | null]
+  /**
+   * Pops a native menu; resolves with the chosen item's id, or `null` when it closed without a choice. `x`/`y`: where,
+   * in the window's CSS pixels (a toolbar button's corner works as well as a right-click point). `revealOf` (v13.5 W3):
+   * the vault path of the one item the menu is for, when the menu is shown outside the folder view (search results,
+   * favourites) and offers "탐색기에서 보기" — main reads that item's folder into the drive at once.
+   */
+  'vault:menu': [{ items: MenuChoice[]; x?: number; y?: number; revealOf?: string }, string | null]
   /** The rows in view that may have thumbnails: answers those known now; the rest come as 'vault:thumbnail'. */
   'vault:wantThumbnails': [ThumbWant, ThumbResult[]]
   /**
@@ -727,6 +752,18 @@ export type Api = {
   'favorites:renameFolder': [{ id: string; name: string }, Favorites]
   'favorites:removeFolders': [{ ids: string[] }, Favorites]
   'favorites:info': [{ paths: string[] }, FavoriteInfo]
+
+  // ---- v13.5 properties window ----
+  /**
+   * P2: what the name index knows of each picked vault path ('' = the top: the whole vault), and one combined count of
+   * them all (one pass, nothing counted twice). At most 5,000 paths. No Drive call.
+   */
+  'vault:properties': [{ paths: string[] }, PropertiesView]
+  /**
+   * P3: a picture's pixel size, from one ranged read of its first 256 KB (under the thumbnail rate); null for a file that
+   * is not a picture, a header beyond 256 KB, or a read that could not be made. Remembered for the run.
+   */
+  'vault:pictureSize': [{ path: string; size: number; modTime: string }, { width: number; height: number } | null]
 
   // ---- v13.4 safety nets (src/shared/safety.ts; main: src/main/safety/*) ----
   /** Everything the troubleshooting screen and the banners show; 'safety:changed' sends the same. */

@@ -49,6 +49,9 @@ export const THUMB_SHELL_SLOTS = 4
 export const THUMB_GIVE_UP_MS = 15_000
 /** A direct read (and its decode) is given up on after this long, plus a second for every MB of the file. */
 export const THUMB_DIRECT_GIVE_UP_MS = 30_000
+/** v13.5 P3: how long a picture-size read waits for a token of the bucket, and how long the read itself may take. */
+export const HEAD_WAIT_MS = 5000
+export const HEAD_GIVE_UP_MS = 15_000
 /** A decode that takes longer than this hangs: the decode window is replaced. */
 export const THUMB_DECODE_HANG_MS = 20_000
 /** Decodes at a time, and the pixels they may hold together (a 12 MP photo is 48 MB decoded; one bigger goes alone). */
@@ -1202,6 +1205,47 @@ export class ThumbnailService {
   private release(r: Running): void {
     this.bytesHeld -= r.holding
     r.holding = 0
+  }
+
+  /**
+   * v13.5 P3: the first `bytes` of a vault file (a picture's header, for its size) in one ranged read, under the same
+   * token bucket and refusal pause as the thumbnails: one token, as a row in view takes. Null when it can not be read now
+   * (no direct read, a pause, no token within HEAD_WAIT_MS, refused, failed). A refusal counts as the thumbnails' do.
+   */
+  async readHead(item: ThumbItem, bytes: number): Promise<Uint8Array | null> {
+    const fetcher = this.deps.fetcher
+    if (!fetcher?.head || !fetcher.ready()) return null
+    const deadline = Date.now() + HEAD_WAIT_MS
+    for (;;) {
+      const now = Date.now()
+      const rate = this.rate()
+      this.bucket.set(rate.perSecond, rate.burst, now)
+      if (this.backoff.pausedUntil(now) !== null) return null
+      if (this.bucket.take(now)) break
+      const wait = this.bucket.waitMs(now)
+      if (!Number.isFinite(wait) || now + wait > deadline) return null
+      await new Promise((resolve) => setTimeout(resolve, Math.max(10, wait)))
+    }
+    const abort = new AbortController()
+    const timer = setTimeout(() => abort.abort(), HEAD_GIVE_UP_MS)
+    ;(timer as { unref?: () => void }).unref?.()
+    try {
+      const r = await fetcher.head(item.path, { bytes, signal: abort.signal })
+      if (r.ok) {
+        this.backoff.ok()
+        return r.bytes
+      }
+      if (r.refused) {
+        const now = Date.now()
+        if (this.backoff.refused(now)) this.pauseBegan = now
+        this.pausedNow(now)
+      }
+      return null
+    } catch {
+      return null
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   // ---------------------------------------------------------------------------------------------------------------

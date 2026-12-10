@@ -5,7 +5,8 @@
 // of its own path. '' is the top of the vault.
 import { matchRank, matchesWords, nameKey, queryWords } from '../../shared/searchText'
 import { showsOnX, thumbKind } from '../../shared/vaultNames'
-import type { DirEntry, SearchHit, ThumbItem } from '../../shared/types'
+import { fileKind } from '../../shared/fileKinds'
+import type { DirEntry, PropertiesTotals, SearchHit, ThumbItem } from '../../shared/types'
 import type { VaultChange } from '../vault/recentChanges'
 
 export const SEARCH_MAX = 500
@@ -202,6 +203,67 @@ export class NameIndex {
         if (depth < PREVIEW_DEPTH) next.push(...this.subfolders(d))
       }
       level = next
+    }
+    return out
+  }
+
+  /**
+   * v13.5 P2: one combined count of picked paths ('' = the top: everything). A pick is a folder when the index has it
+   * as one or knows something inside it. Duplicates, and picks inside a picked folder, are counted once (with that
+   * folder). Picked files are counted from their own entries; everything under the picked folders in ONE pass over the
+   * index (each folder's place under a pick is looked up once).
+   */
+  totals(paths: readonly string[]): PropertiesTotals {
+    const out: PropertiesTotals = { picked: { files: 0, folders: 0 }, files: 0, folders: 0, bytes: 0, kinds: {}, unknown: 0 }
+    const picks: { path: string; isDir: boolean; e?: IndexEntry }[] = []
+    for (const p of new Set(paths)) {
+      if (p === '') {
+        picks.push({ path: '', isDir: true })
+        continue
+      }
+      const e = this.entry(p)
+      if (e) picks.push({ path: p, isDir: e.isDir, e })
+      else if (this.dirs.has(p)) picks.push({ path: p, isDir: true })
+      else out.unknown++
+    }
+    const roots = new Set(picks.filter((k) => k.isDir).map((k) => k.path))
+    // Whether a folder lies under (or is) a picked folder; each folder's answer is kept.
+    const memo = new Map<string, boolean>()
+    const under = (dir: string): boolean => {
+      if (roots.has('')) return true
+      const hit = memo.get(dir)
+      if (hit !== undefined) return hit
+      const yes = roots.has(dir) || (dir !== '' && under(parentOf(dir)))
+      memo.set(dir, yes)
+      return yes
+    }
+    const kind = (name: string): void => {
+      const k = fileKind(name)
+      out.kinds[k] = (out.kinds[k] ?? 0) + 1
+    }
+    for (const k of picks) {
+      // Inside another picked folder: counted with it.
+      if (k.path !== '' && under(parentOf(k.path))) continue
+      if (k.isDir) {
+        out.picked.folders++
+        continue
+      }
+      out.picked.files++
+      out.files++
+      out.bytes += k.e?.size ?? 0
+      kind(lastPiece(k.path))
+    }
+    if (roots.size === 0) return out
+    for (const [dir, m] of this.dirs) {
+      if (!under(dir)) continue
+      for (const [name, node] of m) {
+        if (node.e.isDir) out.folders++
+        else {
+          out.files++
+          out.bytes += node.e.size
+          kind(name)
+        }
+      }
     }
     return out
   }

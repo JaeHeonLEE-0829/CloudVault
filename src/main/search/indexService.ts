@@ -9,7 +9,7 @@
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import path from 'node:path'
-import type { DirEntry, FavoriteInfo, FolderPreview, IndexStatus, SearchResult } from '../../shared/types'
+import type { DirEntry, FavoriteInfo, FolderPreview, IndexStatus, PropertiesView, SearchResult } from '../../shared/types'
 import { waitJob, type RcCaller } from '../rclone/client'
 import { RECENT_MS, type VaultChange } from '../vault/recentChanges'
 import { INDEX_FILE, loadIndex, saveIndex } from './indexFile'
@@ -467,6 +467,24 @@ export class IndexService extends EventEmitter {
       if (items.length > 0) out.push({ path: p, items })
     }
     return out
+  }
+
+  /**
+   * v13.5 P2: the properties window's numbers: what the index knows of each path ('' = the top), the combined count of
+   * them all (NameIndex.totals), and the index's state (null totals while there is none). No Drive call.
+   */
+  properties(paths: readonly string[]): PropertiesView {
+    const ix = this.active
+    const items: PropertiesView['items'] = {}
+    for (const p of paths) {
+      if (!ix) items[p] = null
+      else if (p === '') items[p] = { isDir: true, size: 0, modTime: '' }
+      else {
+        const e = ix.entry(p)
+        items[p] = e ? { isDir: e.isDir, size: e.size, modTime: e.modTime } : ix.hasFolder(p) ? { isDir: true, size: 0, modTime: '' } : null
+      }
+    }
+    return { index: this.status(), items, totals: ix ? ix.totals(paths) : null }
   }
 
   /** What the index knows of each path: its size and date, or null when it holds no such item. `known` false: no index. */

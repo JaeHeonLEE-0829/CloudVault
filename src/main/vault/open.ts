@@ -15,6 +15,39 @@ export const OPEN_TEXT = {
 
 export const openFailed = (why: string): string => `열지 못했습니다: ${why}`
 
+/**
+ * v13.5 R2: how long a click waits for the look at the drive before Windows is asked anyway. A stat through the mount
+ * of a folder it has not listed makes rclone list the whole folder from Drive (0.5-1.5 s per 1,000 entries).
+ */
+export const LOOK_MS = 250
+
+/** What the look at the drive came to: there, missing (in time), or no answer in time (`late`). `ms`: how long it took. */
+export type Look = { answer: 'there' | 'missing' | 'late'; ms: number }
+
+/**
+ * Races the look at the drive (`exists`) against `ms` (the timer injected: `after`). Only a "missing" that came in time
+ * refuses; "there" and no answer in time go on to Windows (a late answer is ignored). A look that fails counts as
+ * missing, as before.
+ */
+export async function quickLook(
+  exists: () => Promise<boolean>,
+  o: { ms?: number; now: () => number; after: (ms: number) => Promise<void> }
+): Promise<Look> {
+  const started = o.now()
+  const look = exists().then(
+    (yes): Look['answer'] => (yes ? 'there' : 'missing'),
+    (): Look['answer'] => 'missing'
+  )
+  const answer = await Promise.race([look, o.after(o.ms ?? LOOK_MS).then((): Look['answer'] => 'late')])
+  return { answer, ms: o.now() - started }
+}
+
+/** The pure decision of R2: Windows is asked unless the look said "missing" in time. */
+export const goesOn = (look: Look): boolean => look.answer !== 'missing'
+
+/** The app.log note of a look (R4): `확인 N ms` / `확인 생략` (no answer in time). Never a name. */
+export const lookNote = (look: Look): string => (look.answer === 'late' ? '확인 생략' : `확인 ${look.ms} ms`)
+
 /** In this order: an executable name, X: not this app's mount, a name the app does not follow onto X:; else its X: path. */
 export function openTarget(o: { path: string; mounted: boolean; mountPoint: string }): { xPath: string } | { refused: string } {
   const letter = driveLetter(o.mountPoint)

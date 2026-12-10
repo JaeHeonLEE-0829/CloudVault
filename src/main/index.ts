@@ -45,7 +45,10 @@ import * as vault from './vault/mount'
 import originalFs from 'original-fs'
 import { checkFolderName, makeBrowserFolder, makeVaultFolder } from './vault/mkdir'
 import { MOVE_TEXT, manyDeleteProblems, notDeletedText, placeRefusal, vaultItemsOf, type ChangeContext } from './vault/changeRules'
-import { openFailed, openTargetChecked, revealTarget } from './vault/open'
+import { goesOn, lookNote, openFailed, openTargetChecked, quickLook, revealTarget } from './vault/open'
+import { WarmScheduler, refreshOutcome, refreshParams } from './vault/warm'
+import { imageSize } from './vault/thumbRules'
+import { fileKind } from '../shared/fileKinds'
 import { fromLocalPath } from './vault/rcloneNames'
 import { changedFolders } from './vault/folderChanges'
 import {
@@ -607,21 +610,30 @@ function thumbItemOk(it: unknown): it is ThumbItem {
   )
 }
 
-/** `sender` is the window contents that asked (for a handler that reports back to that window alone). */
-function handle<K extends keyof Api>(channel: K, fn: (arg: Api[K][0], sender: WebContents) => Promise<Api[K][1]> | Api[K][1]): void {
+/**
+ * `sender` is the window contents that asked (for a handler that reports back to that window alone). `note` (v13.5 R4)
+ * adds a few words to the call's line in app.log (`완료 (Nms, <note>)`): times and counts only, never a name.
+ */
+function handle<K extends keyof Api>(
+  channel: K,
+  fn: (arg: Api[K][0], sender: WebContents, note: (words: string) => void) => Promise<Api[K][1]> | Api[K][1]
+): void {
   // Polled or trivial reads would drown the log.
   const quiet = /:(get|status|mountState|usage)$/.test(channel) || QUIET_CHANNELS.includes(channel)
   channelNames.push(channel)
   ipcMain.handle(channel, async (e, arg): Promise<Result<Api[K][1]>> => {
     const started = Date.now()
+    const notes: string[] = []
+    const note = (words: string): void => void notes.push(words)
+    const extra = (): string => (notes.length ? `, ${notes.join(', ')}` : '')
     if (!quiet) appLog(`${channel} 시작`)
     try {
-      const value = await fn(arg, e.sender)
-      if (!quiet) appLog(`${channel} 완료 (${Date.now() - started}ms)`)
+      const value = await fn(arg, e.sender, note)
+      if (!quiet) appLog(`${channel} 완료 (${Date.now() - started}ms${extra()})`)
       return { ok: true, value }
     } catch (e: any) {
       const error = String(e?.message ?? e)
-      appLog(`${channel} 실패 (${Date.now() - started}ms): ${error}`)
+      appLog(`${channel} 실패 (${Date.now() - started}ms${extra()}): ${error}`)
       return { ok: false, error }
     }
   })
@@ -711,6 +723,9 @@ async function connectDriveOnce(): Promise<void> {
   }
   await vault.mount(daemon.rc, settings.vaultRemote, settings.mountPoint)
   driveWanted = true
+  connectedAt = Date.now()
+  // The watcher learns at once that the drive is there (R1 reads its state).
+  void xdrive.poll().catch(() => undefined)
   void checkCachePath(dirs)
 }
 
@@ -726,6 +741,55 @@ const onDrive = (xPath: string): Promise<boolean> =>
     () => true,
     () => false
   )
+
+/**
+ * v13.5 R1: whether X: is this app's mount, from what main holds (the watcher's last look; a connect the app made just
+ * now, before the watcher looked again, counts too) — no rc call while the user waits.
+ */
+function driveConnectedNow(): boolean {
+  try {
+    return xdrive.state.mounted || (driveWanted && connectedAt > 0 && Date.now() - connectedAt < 10_000)
+  } catch {
+    return false
+  }
+}
+/** When the app last connected X: (ms; 0 never). */
+let connectedAt = 0
+
+/**
+ * v13.5 R2/R4: the look at the drive for a click, at most LOOK_MS: Windows is asked unless it answered "missing" in
+ * time. `note` gets what the look came to, for the call's line in app.log.
+ */
+const quickOnDrive =
+  (note: (words: string) => void) =>
+  async (xPath: string): Promise<boolean> => {
+    const look = await quickLook(() => onDrive(xPath), { now: Date.now, after: (ms) => sleep(ms) })
+    note(lookNote(look))
+    return goesOn(look)
+  }
+
+/**
+ * v13.5 W2-W4: the folder on display (and the parent of an item whose menu offers reveal) is read into the drive's
+ * cache once, so that Explorer finds it listed. Made at module level; reads only while the drive is connected and not
+ * held, and not while quitting.
+ */
+const warm = new WarmScheduler({
+  refresh: async (dir) => {
+    try {
+      return refreshOutcome(await daemon.rc('vfs/refresh', refreshParams(`${settings.vaultRemote}:`, dir)))
+    } catch {
+      return 'failed'
+    }
+  },
+  allowed: () => booted && !quitting && xdrive?.state.mounted === true && safety?.held.has('drive') !== true,
+  log: appLog
+})
+
+/** The app's own vfs/forget of a vault folder (every call site of index.ts): the warm marks under it go too (W2). */
+async function forgetFolder(dir: string): Promise<void> {
+  warm.forgot(dir)
+  await vault.forget(daemon.rc, settings.vaultRemote, dir)
+}
 
 /** Whether the drive (X:\) is there. When that can not even be asked, it is taken as there: its cache is left alone. */
 function driveExists(mountPoint: string): boolean {
@@ -977,6 +1041,11 @@ function vaultChanged(c: VaultChange): void {
 /** How many pictures a folder's tile shows (v13 A5). */
 const FOLDER_PREVIEW_MAX = 4
 
+/** v13.5 P3: how much of a picture is read for its size, and how many answers are kept (oldest go first). */
+const PICTURE_HEAD_BYTES = 256 * 1024
+const PICTURE_SIZES_KEPT = 2000
+const pictureSizes = new Map<string, { width: number; height: number } | null>()
+
 // --- Favourites (v13 A6): favorites.json of this profile. Nothing here changes the vault. ---
 // A file that is there but does not read as this build's favourites is never taken for an empty one and never saved
 // over (review S1, jsonStore.ts): changes are refused with FAV_BLOCKED until it reads again.
@@ -1157,7 +1226,7 @@ async function commitDelete(d: PendingDelete): Promise<void> {
     }
   }
   vaultChanged({ kind: 'remove', path: d.path, isDir: d.isDir })
-  await vault.forget(daemon.rc, settings.vaultRemote, parentOf(d.path))
+  await forgetFolder(parentOf(d.path))
 }
 
 function remoteName(which: 'source' | 'vault'): string {
@@ -1378,7 +1447,7 @@ function registerUploadIpc(): void {
       throw new Error(mkdirFailed(String(e?.message ?? e)))
     }
     // X: shows the new folder at once.
-    if (!r.existed) await vault.forget(daemon.rc, settings.vaultRemote, a.parent).catch(() => undefined)
+    if (!r.existed) await forgetFolder(a.parent).catch(() => undefined)
     return r
   })
   handle('upload:size', (a) => {
@@ -1531,6 +1600,9 @@ function registerIpc(): void {
     } catch (e: any) {
       appLog(`색인 폴더 맞추기 실패: ${String(e?.message ?? e)}`)
     }
+    // v13.5 W2: the vault screen lists the folder on display (its only use of this channel for the vault): once the user
+    // has stayed, the drive reads it too (a read of another folder meanwhile replaces it).
+    if (a.dirsOnly !== true) warm.shown(a.path)
     try {
       if (a.dirsOnly !== true) recent.seen(list)
       return recent.apply(a.path, list, a.dirsOnly === true)
@@ -1636,6 +1708,7 @@ function registerIpc(): void {
     await lookAtDriveNow()
     thumbs?.dropAll()
     thumbWorkers?.closeAll()
+    warm.reset()
     await vault.unmount(daemon.rc, settings.mountPoint)
     driveWanted = false
     // The watcher learns now, not at its next look, that the drive is gone, and shows what was left behind.
@@ -1702,7 +1775,7 @@ function registerIpc(): void {
     }
     appLog(`보관함 새 폴더: ${r.path}`)
     vaultChanged({ kind: 'add', entry: { name, path: r.path, isDir: true, size: 0, modTime: new Date().toISOString() } })
-    await vault.forget(daemon.rc, settings.vaultRemote, a.parent).catch(() => undefined)
+    await forgetFolder(a.parent).catch(() => undefined)
     return r
   })
   handle('vault:rename', async (a) => {
@@ -2043,21 +2116,22 @@ function registerIpc(): void {
     }
     return queued
   })
-  handle('vault:open', async (a) => {
+  handle('vault:open', async (a, _sender, note) => {
     if (!isVaultPath(a?.path) || a.path === '') throw new Error(BAD_VAULT_PATH)
-    const mounted = await vault.isMounted(daemon.rc, settings.mountPoint).catch(() => false)
+    // v13.5 R1/R2: connected or not from what main holds (no rc call), and the look at the drive for at most 250 ms.
+    const mounted = driveConnectedNow()
     // By the name the drive shows for it (v13 A1), and only when that place holds something.
-    const target = await openTargetChecked({ path: a.path, mounted, mountPoint: settings.mountPoint }, onDrive)
+    const target = await openTargetChecked({ path: a.path, mounted, mountPoint: settings.mountPoint }, quickOnDrive(note))
     if ('refused' in target) throw new Error(target.refused)
     const why = await shell.openPath(target.xPath)
     if (why) throw new Error(openFailed(why))
   })
   // Show in Explorer (v13 A2): an item is selected in its folder on the drive; the top of the vault, or a folder asked
   // to be opened itself, is opened. The refusals are those of opening (not connected, a name not followed, not found).
-  handle('vault:reveal', async (a) => {
+  handle('vault:reveal', async (a, _sender, note) => {
     if (!isVaultPath(a?.path)) throw new Error(BAD_VAULT_PATH)
-    const mounted = await vault.isMounted(daemon.rc, settings.mountPoint).catch(() => false)
-    const target = await revealTarget({ path: a.path, openFolder: a.open === true, mounted, mountPoint: settings.mountPoint }, onDrive)
+    const mounted = driveConnectedNow()
+    const target = await revealTarget({ path: a.path, openFolder: a.open === true, mounted, mountPoint: settings.mountPoint }, quickOnDrive(note))
     if ('refused' in target) throw new Error(target.refused)
     if ('select' in target) {
       shell.showItemInFolder(target.select)
@@ -2067,7 +2141,7 @@ function registerIpc(): void {
     if (why) throw new Error(openFailed(why))
   })
   // Where a batch put its files: an upload's vault folder on the drive, a download's folder on this PC.
-  handle('transfer:openTarget', async (a) => {
+  handle('transfer:openTarget', async (a, _sender, note) => {
     const b = transferQueue.state.batches.find((x) => x.id === a?.id)
     if (!b) throw new Error(DOWNLOAD_GONE)
     if (b.direction === 'down') {
@@ -2078,8 +2152,9 @@ function registerIpc(): void {
     }
     const folder = b.target.replace(/^\/+|\/+$/g, '')
     if (!isVaultPath(folder)) throw new Error(BAD_VAULT_PATH)
-    const mounted = await vault.isMounted(daemon.rc, settings.mountPoint).catch(() => false)
-    const target = await revealTarget({ path: folder, openFolder: true, mounted, mountPoint: settings.mountPoint }, onDrive)
+    // v13.5 R1/R2, as vault:reveal.
+    const mounted = driveConnectedNow()
+    const target = await revealTarget({ path: folder, openFolder: true, mounted, mountPoint: settings.mountPoint }, quickOnDrive(note))
     if ('refused' in target) throw new Error(target.refused)
     const why = await shell.openPath('open' in target ? target.open : target.select)
     if (why) throw new Error(openFailed(why))
@@ -2133,6 +2208,28 @@ function registerIpc(): void {
   handle('favorites:renameFolder', (a) => setFavorites(renameFolder(favorites(), String(a?.id ?? ''), String(a?.name ?? ''))))
   handle('favorites:removeFolders', (a) => setFavorites(removeFolders(favorites(), stringsOf(a?.ids))))
   handle('favorites:info', (a) => indexService.info(stringsOf(a?.paths).slice(0, FAV_MAX_ITEMS)))
+  // v13.5 P2: the properties window's numbers, from the name index only.
+  handle('vault:properties', (a) =>
+    indexService.properties(
+      stringsOf(a?.paths)
+        .filter((p) => isVaultPath(p))
+        .slice(0, FAV_MAX_ITEMS)
+    )
+  )
+  // v13.5 P3: a picture's pixel size from its first 256 KB (one ranged read, under the thumbnail rate), kept for the run.
+  handle('vault:pictureSize', async (a) => {
+    if (!thumbItemOk(a) || a.path === '' || fileKind(lastPiece(a.path)) !== 'image') return null
+    const key = `${a.path}|${a.size}|${a.modTime}`
+    if (pictureSizes.has(key)) return pictureSizes.get(key) ?? null
+    const head = (await thumbs?.readHead({ path: a.path, size: a.size, modTime: a.modTime }, PICTURE_HEAD_BYTES)) ?? null
+    // Not read (no token in time, refused, rclone away): asked again next time. Read but not told (a header beyond the
+    // first 256 KB, not a picture): remembered as unknown.
+    if (head === null) return null
+    const size = imageSize(head)
+    pictureSizes.set(key, size)
+    if (pictureSizes.size > PICTURE_SIZES_KEPT) pictureSizes.delete(pictureSizes.keys().next().value as string)
+    return size
+  })
   handle('vault:wantThumbnails', (a) => {
     if (!thumbs || !isVaultPath(a?.folder) || !Array.isArray(a.items)) return []
     const items: ThumbItem[] = []
@@ -2170,6 +2267,8 @@ function registerIpc(): void {
   handle('vault:menu', (a) => {
     const items = a?.items
     if (!menuChoicesOk(items) || !win) return Promise.resolve(null)
+    // v13.5 W3: a menu for one item outside the folder view that offers reveal: its folder is read into the drive now.
+    if (typeof a?.revealOf === 'string' && a.revealOf !== '' && isVaultPath(a.revealOf)) warm.intent(parentOf(a.revealOf))
     return new Promise<string | null>((resolve) => {
       let settled = false
       // Only the first answer counts: on some platforms a click arrives after the close callback.
@@ -2380,6 +2479,7 @@ function registerSafetyIpc(): void {
     thumbs?.dropAll()
     thumbWorkers?.closeAll()
     rcloneGeneration++
+    warm.reset()
     // The drive goes away with rclone: let go of it cleanly first (nothing is being written to it: the rule above).
     await atMost(daemon.rc('mount/unmountall'), SHUTDOWN_STEP_MS)
     await daemon.restart()
@@ -3220,6 +3320,7 @@ function applyTransferLimits(retry = true): void {
 const SHUTDOWN_STEP_MS = 5000
 
 async function shutdown(): Promise<void> {
+  warm.reset()
   thumbs?.dropAll()
   thumbWorkers?.closeAll()
   thumbDecoder?.closeAll()
@@ -3350,6 +3451,8 @@ async function boot(): Promise<void> {
     onExit: () => {
       // v13.4 S6: a move under way now keeps its journal (it is offered again once it has ended).
       rcloneGeneration++
+      // v13.5 W2: a new rclone has a new, empty drive cache.
+      warm.reset()
       if (!quitting) {
         appLog('rclone 이 끝나 다시 시작합니다')
         void daemon.keepStarting(() => quitting).then((up) => {
@@ -3385,7 +3488,11 @@ async function boot(): Promise<void> {
   })
   xdrive.on('update', (s) => {
     send('xdrive:update', s)
-    if (!s.mounted) thumbs?.dropAll()
+    if (!s.mounted) {
+      thumbs?.dropAll()
+      // v13.5 W2: the drive is gone, and with it everything it had listed.
+      warm.reset()
+    }
     try {
       // A file X: just uploaded is shown in the listing at once, once per upload (spec 4).
       for (const f of s.recent) {
@@ -3468,7 +3575,7 @@ async function boot(): Promise<void> {
       // First, and whatever fails below: it is no longer a deleted item (review N8).
       deletedLog.remove(r.id)
       // The folder it is in again is forgotten in the VFS; the list and the name index are told.
-      void vault.forget(daemon.rc, settings.vaultRemote, parentOf(r.path)).catch(() => undefined)
+      void forgetFolder(parentOf(r.path)).catch(() => undefined)
       vaultChanged({ kind: 'add', entry: { name: r.name, path: r.path, isDir: r.isDir, size: 0, modTime: '' } })
       // A restored folder brings what was inside it: read a little later (spec 7).
       indexService.refreshSubtree(r.path, r.isDir)
@@ -3529,6 +3636,9 @@ async function boot(): Promise<void> {
   })
   // The window drops what it kept of these folders (the pictures on a folder's tile).
   vaultChangeListeners.push((c) => send('vault:changed', { folders: changedFolders(c) }))
+  // v13.5 W2/W4: what the app changed (moves and renames forget the drive's folders inside move.ts) is read again at
+  // its next visit.
+  vaultChangeListeners.push((c) => warm.changed(changedFolders(c)))
 
   queue = new MigrationQueue({
     rc: () => daemon.rc,
@@ -3627,7 +3737,7 @@ async function boot(): Promise<void> {
       // X: shows what was uploaded through the app now, not when its directory cache runs out (spec 5.4). A failed
       // upload batch has usually uploaded part of its files.
       if ((b.status === 'done' || b.status === 'failed') && b.direction === 'up') {
-        void vault.forget(daemon.rc, settings.vaultRemote, b.target).catch(() => undefined)
+        void forgetFolder(b.target).catch(() => undefined)
       }
       // A finished upload shows its top items in the listing at once, whatever Drive's listing says (spec 4).
       if (b.status === 'done' && b.direction === 'up') {

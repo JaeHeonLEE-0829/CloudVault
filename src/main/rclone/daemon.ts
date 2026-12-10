@@ -164,6 +164,13 @@ export class RcloneDaemon {
           // Keep logged-in backends alive while idle: a MEGA account with 2FA can
           // not log in again without a fresh one-time code.
           RCLONE_FS_CACHE_EXPIRE_DURATION: '720h',
+          // v13.5 W1: the drive letter's directory cache lasts 6 h (default 5 min), and Drive's changes are polled every
+          // minute (through crypt too), so a folder the drive has listed stays listed: Explorer opens it at once.
+          // The mount is made through rc with flat options and no vfsOpt (vault/mount.ts); such a mount takes these
+          // from the environment — checked on a scratch rcd + Q: mount (rclone 1.76): options/get and the mount's
+          // vfs/stats both showed the env value, and a file made behind the mount appeared only after it.
+          RCLONE_DIR_CACHE_TIME: '6h',
+          RCLONE_POLL_INTERVAL: '1m',
           // rclone processes the daemon starts itself (core/command) do not inherit --config; without this they
           // would read rclone's default config, which may be the user's real one, while the daemon runs on another.
           ...(this.opts.configPath ? { RCLONE_CONFIG: this.opts.configPath } : {}),
