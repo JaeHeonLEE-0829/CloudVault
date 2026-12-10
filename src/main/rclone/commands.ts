@@ -3,8 +3,9 @@
 // and the only bulk transfer verb is sync/copy (sync/move exists only inside buildVaultMoveDir, never sync/sync).
 // Moves exist only as buildStageMove (from the app's own local staging folder) and buildVaultMoveFile / buildVaultMoveDir
 // (one file or one folder of the vault to another path of it, never the top, both sides named by the one vaultTopFs string,
-// no filter: rclone moves inside Google; the caller vault/move.ts first checks that the name is free and that operations/fsinfo
-// lists Move / DirMove, so rclone does not copy and delete instead).
+// no filter: rclone moves inside Google; the caller vault/move.ts checks that operations/fsinfo lists Move / DirMove, so
+// rclone does not copy and delete instead, and that a folder's new name is free; a file move carries IgnoreExisting, so
+// rclone itself never replaces a file there).
 // Deletes exist only as buildVaultDeleteFile / buildVaultPurge: one path inside the vault remote, never its root; and
 // buildVaultRmdir: one EMPTY folder (rclone's rmdir refuses any other), the source of a merge once all of it has moved.
 // Restores from the Drive trash exist only as buildTrashRestoreFile / buildTrashRestoreDir: into the vault folder of the wrapped Drive remote,
@@ -419,14 +420,19 @@ function vaultMoveGuard(o: VaultMove): { top: string; from: string; to: string }
 
 /**
  * Moves ONE file of the vault to another path of the vault, by rclone inside Google (no download). Both sides are the same
- * string, so no filter and no other fs can be passed in. The caller (vault/move.ts) has checked first that the destination
- * has no such name and that the remote supports Move (operations/fsinfo), so rclone does not copy and delete instead.
+ * string, so no filter and no other fs can be passed in. The caller (vault/move.ts) has checked that the remote supports
+ * Move (operations/fsinfo), so rclone does not copy and delete instead.
+ * v13.6 M1: always `IgnoreExisting`: by default operations/movefile REPLACES a file at the new path (the old one is
+ * deleted); with it rclone leaves both files where they are and returns without an error. The call's own stats `group`
+ * (required, one per call) is how the caller tells the two apart: its `renames` is 1 after a move, 0 after a skip.
  */
-export function buildVaultMoveFile(o: VaultMove): RcCommand {
+export function buildVaultMoveFile(o: VaultMove & { group: string }): RcCommand {
   const g = vaultMoveGuard(o)
-  const params: Record<string, unknown> = { srcFs: g.top, srcRemote: g.from, dstFs: g.top, dstRemote: g.to }
-  if (o.group) params._group = o.group
-  return { path: 'operations/movefile', params }
+  if (typeof o.group !== 'string' || o.group === '') throw new ProtectedRemoteError('a file move needs a stats group of its own')
+  return {
+    path: 'operations/movefile',
+    params: { srcFs: g.top, srcRemote: g.from, dstFs: g.top, dstRemote: g.to, _config: { IgnoreExisting: true }, _group: o.group }
+  }
 }
 
 /**

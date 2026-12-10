@@ -375,15 +375,18 @@ describe('vault moves', () => {
     expect(vaultTopFs('gcrypt', { ...fresh, vaultFolder: 'backup/vault' })).toBe('gcrypt,remote="gdrive,description=cv-1:backup/vault":')
   })
 
-  it('buildVaultMoveFile: one top for both sides, plain and fresh', () => {
-    expect(buildVaultMoveFile({ ...base, from: 'a/x.txt', to: 'b/x.txt' })).toEqual({
+  it('buildVaultMoveFile: one top for both sides, plain and fresh; never onto a name that is there (IgnoreExisting) and in a group of its own (v13.6 M1)', () => {
+    expect(buildVaultMoveFile({ ...base, from: 'a/x.txt', to: 'b/x.txt', group: 'g0' })).toEqual({
       path: 'operations/movefile',
-      params: { srcFs: 'gcrypt:', srcRemote: 'a/x.txt', dstFs: 'gcrypt:', dstRemote: 'b/x.txt' }
+      params: { srcFs: 'gcrypt:', srcRemote: 'a/x.txt', dstFs: 'gcrypt:', dstRemote: 'b/x.txt', _config: { IgnoreExisting: true }, _group: 'g0' }
     })
     expect(buildVaultMoveFile({ ...base, fresh, from: 'a', to: 'b', group: 'g1' })).toEqual({
       path: 'operations/movefile',
-      params: { srcFs: freshTop, srcRemote: 'a', dstFs: freshTop, dstRemote: 'b', _group: 'g1' }
+      params: { srcFs: freshTop, srcRemote: 'a', dstFs: freshTop, dstRemote: 'b', _config: { IgnoreExisting: true }, _group: 'g1' }
     })
+    // Without a group of its own the call's stats could not tell a move from a skip.
+    expect(() => buildVaultMoveFile({ ...base, from: 'a', to: 'b', group: '' })).toThrow(ProtectedRemoteError)
+    expect(() => buildVaultMoveFile({ ...base, from: 'a', to: 'b' } as never)).toThrow(ProtectedRemoteError)
   })
 
   it('buildVaultRmdir (v13.1): a plain operations/rmdir of one folder under the one top, never the top, never a protected remote', () => {
@@ -407,7 +410,7 @@ describe('vault moves', () => {
 
   it("refuses the root, '..', '\\', from === to, a move into itself ('a' -> 'a/b') or onto its own parent path ('a/b' -> 'a'), a protected vault remote", () => {
     for (const build of [buildVaultMoveFile, buildVaultMoveDir]) {
-      const bad = (o: object) => () => build({ ...base, from: 'a', to: 'b', ...o })
+      const bad = (o: object) => () => build({ ...base, from: 'a', to: 'b', group: 'g', ...o })
       expect(bad({ from: '' })).toThrow(ProtectedRemoteError)
       expect(bad({ to: '' })).toThrow(ProtectedRemoteError)
       expect(bad({ to: '../b' })).toThrow(ProtectedRemoteError)
@@ -435,7 +438,7 @@ describe('vault moves', () => {
   })
 
   it('allows a case-only rename (abc -> ABC)', () => {
-    expect(buildVaultMoveFile({ ...base, from: 'abc', to: 'ABC' }).params).toMatchObject({ srcRemote: 'abc', dstRemote: 'ABC' })
+    expect(buildVaultMoveFile({ ...base, from: 'abc', to: 'ABC', group: 'g' }).params).toMatchObject({ srcRemote: 'abc', dstRemote: 'ABC' })
     expect(buildVaultMoveDir({ ...base, from: 'x/abc', to: 'x/ABC' }).params).toMatchObject({ srcFs: 'gcrypt:x/abc', dstFs: 'gcrypt:x/ABC' })
   })
 })

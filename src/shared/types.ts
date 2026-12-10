@@ -413,8 +413,39 @@ export type MoveDone = {
 /**
  * 'vault:move''s answer. `moved` counts the picked items that went all the way (a merged folder only once all of it went);
  * `failed.name` is the picked item's name, or the path below it where a merge stopped. `done`: only after a move with a choice.
+ * `stopped` (v13.6 M3): [멈추기] ended it before everything went (`failed` absent; what went is counted as after a failure).
  */
-export type MoveReport = MoveResult & { done?: MoveDone }
+export type MoveReport = MoveResult & { done?: MoveDone; stopped?: true }
+
+/**
+ * v13.6 T1: a move or merge inside the vault as a job of the transfer tab (main: vault/moveJobs.ts). In memory only:
+ * the running one and the newest 30 finished, never in transfers.json nor in TransferState.
+ */
+export type VaultJob = {
+  id: string
+  /** What was asked: a plain move, or a move with a choice. */
+  kind: 'move' | 'keepBoth' | 'merge'
+  /** The first picked item's name, and how many were picked. */
+  name: string
+  count: number
+  /** The vault folder moved into ('' is the top). */
+  target: string
+  status: 'running' | 'stopping' | 'done' | 'failed' | 'stopped'
+  /** Picked items that went all the way, and every item that went (a merge's children included). */
+  done: number
+  moved: number
+  /** Items a second over the last seconds (absent until two items went); once finished, over the whole job. */
+  rate?: number
+  startedAt: number
+  endedAt?: number
+  /** A cut-off move that was taken up again (v13.4). */
+  resumed?: true
+  /** 'failed': where it stopped and why (already without ids). */
+  failedName?: string
+  error?: string
+  /** Merged folders left in place because they were not empty. */
+  kept?: number
+}
 
 /**
  * A delete from the vault that was asked for and is not sent before `commitAt` (epoch ms); it can be taken back until then.
@@ -654,6 +685,18 @@ export type Api = {
   'vault:move': [{ items: VaultItem[]; target: string; choice?: MoveChoice }, MoveReport]
   /** v13.1 B1: which items clash with a name in `target`, asked before a move. Advisory: 'vault:move' checks again. */
   'vault:moveClashes': [{ items: VaultItem[]; target: string }, MoveClash[]]
+  /**
+   * v13.6 T1: the moves and merges of the vault as jobs of the transfer tab: running ones first (oldest first), then the
+   * newest 30 finished (newest first). In memory only. The event 'vault:jobs' sends the same list on every change.
+   */
+  'vault:jobs': [void, VaultJob[]]
+  /**
+   * [멈추기] of a running job: nothing new starts, what is under way ends, then it is 'stopped' (until then 'stopping').
+   * An unknown or finished id changes nothing. Resolves to the list.
+   */
+  'vault:jobStop': [{ id: string }, VaultJob[]]
+  /** Drops the finished jobs (the screen's [끝난 항목 지우기] calls it beside transfer:clearFinished). Resolves to the list. */
+  'vault:jobsClear': [void, VaultJob[]]
   /** The folders directly in a vault folder, for one move window (`dialog`) with its own fresh fs string. */
   'vault:listFolders': [{ dialog: string; path: string }, DirEntry[]]
   /** Whether deleting these goes to the Drive trash; throws why they can not all be deleted. */
@@ -844,6 +887,11 @@ export type Events = {
    * went, one picked item too: `moved` counts them, a merge's children included.
    */
   'vault:moveProgress': { done: number; total: number; moved?: number }
+  /**
+   * v13.6 T1: the vault's move jobs changed (as 'vault:jobs' answers). To the main and the transfer window; at most four
+   * times a second while one runs, at once when one begins, is asked to stop or ends, and when the list is cleared.
+   */
+  'vault:jobs': VaultJob[]
   /** The UI preferences changed. To the main and the transfer window. */
   'ui:changed': UiPrefs
   /** A download was recorded or a record dropped: read downloads:for again. Only to the main window. */

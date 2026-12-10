@@ -140,3 +140,12 @@ export const THUMB_RATE_BY_LEVEL: Record<PerfLevel, ThumbRate> = {
   max: { atOnce: 48, perSecond: 14, burst: 80 }
 }
 export const thumbRate = (level: PerfLevel): ThumbRate => THUMB_RATE_BY_LEVEL[level] ?? THUMB_RATE_BY_LEVEL.normal
+
+/**
+ * v13.6 M2: how many files of one folder a move or a merge inside the vault sends at once (vault/move.ts `pool`). Each
+ * file is three Drive calls in a row (two lookups and the move), so several at once mostly fill the waits; the Drive
+ * pacer of the daemon still spaces the calls, and rclone backs off by itself when Google slows writes. Not measured on
+ * the drive: the log line `보관함 옮김 … (N초, 초당 x.x개)` tells the real rate after install. Folders always go one at a time.
+ */
+export const MOVE_POOL_BY_LEVEL: Record<PerfLevel, number> = { normal: 4, fast: 6, max: 8 }
+export const movePool = (level: PerfLevel): number => MOVE_POOL_BY_LEVEL[level] ?? MOVE_POOL_BY_LEVEL.normal

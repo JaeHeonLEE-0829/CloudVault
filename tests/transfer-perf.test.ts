@@ -148,3 +148,14 @@ describe('how fast thumbnails read from Drive (v13.2 T1)', () => {
     for (const r of Object.values(THUMB_RATE_BY_LEVEL)) expect(r.perSecond).toBeLessThanOrEqual(15)
   })
 })
+
+describe('how many files of a folder a move sends at once (v13.6 M2)', () => {
+  it('보통 4, 빠르게 6, 최대 8; an unknown level is 보통', async () => {
+    const { movePool, MOVE_POOL_BY_LEVEL } = await import('../src/main/transfer/perf')
+    expect(MOVE_POOL_BY_LEVEL).toEqual({ normal: 4, fast: 6, max: 8 })
+    expect(movePool('normal')).toBe(4)
+    expect(movePool('fast')).toBe(6)
+    expect(movePool('max')).toBe(8)
+    expect(movePool('other' as never)).toBe(4)
+  })
+})

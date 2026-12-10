@@ -79,6 +79,7 @@ import {
   type Favorites
 } from '../shared/favorites'
 import { moveClashes, moveFailed, moveVaultItems, renameFailed, renameVaultItem, type MoveChange, type MoveDeps } from './vault/move'
+import { MoveJobs, moveTimeText } from './vault/moveJobs'
 import { limiter } from './vault/limiter'
 import { RecentChanges, type VaultChange } from './vault/recentChanges'
 import { IndexService } from './search/indexService'
@@ -91,7 +92,7 @@ import { cryptcheckChecker } from './transfer/scan'
 import { stopLeftoverChecks } from './transfer/leftoverChecks'
 import { applyBwLimit, effectiveLimits } from './transfer/bwlimit'
 import { ComparedStore } from './transfer/compared'
-import { comparePairsPerSecond, cryptcheckFlags, daemonPacerEnv, dateOnlyDecision, newBurstBudget, thumbRate } from './transfer/perf'
+import { comparePairsPerSecond, cryptcheckFlags, daemonPacerEnv, dateOnlyDecision, movePool, newBurstBudget, thumbRate } from './transfer/perf'
 import { pickedSourceDir, pickerStartFolder, uploadDialogStart } from './upload/place'
 import { stat } from 'node:fs/promises'
 import { downloadChoice, INSIDE_MOUNT, insideMount } from './transfer/downloadTarget'
@@ -566,6 +567,8 @@ const QUIET_CHANNELS: readonly string[] = [
   'vault:previewStored',
   'vault:dropPreview',
   'vault:unmountCheck',
+  // v13.6: read by both windows whenever the transfer list is shown.
+  'vault:jobs',
   'vault:folderPreviews',
   'downloads:for',
   'favorites:info',
@@ -979,6 +982,9 @@ const changeContext = (): ChangeContext => ({ ...deleteContext(), pendingDeletes
 
 /** Review S1 (v13.1): a vault:move or vault:rename is running; another, or a delete, is refused with MOVE_TEXT.running. */
 let vaultChanging = false
+
+/** v13.6 T1: every move and merge of the vault as a job of the transfer tab (memory only); each change goes to both windows. */
+const moveJobs = new MoveJobs({ tell: (jobs) => send('vault:jobs', jobs) })
 
 /**
  * The one top-of-vault string a rename, a move or a new folder names both sides by (spec 2.1): one rclone has not seen
@@ -1819,56 +1825,78 @@ function registerIpc(): void {
    * (move.ts), and the old journal goes once this run has ended and was told.
    */
   const moveNow = async (a: Api['vault:move'][0], items: VaultItem[], sender: WebContents, resume = false): Promise<MoveReport> => {
-    const deps = await moveDeps().catch((e) => {
-      throw new Error(moveFailed(String(e?.message ?? e)))
-    })
     // v13.1: keep both / merge for a name the target has; anything else (or nothing) refuses such a name, as before.
     const choice: MoveChoice | undefined = a?.choice === 'keepBoth' || a?.choice === 'merge' ? a.choice : undefined
-    // v13.4 S6: a move of more than one step leaves a journal until it has ended (and was told); a new one takes the place
-    // of a cut-off one that was still offered.
     const paths = items.map((i) => i.path)
-    if (!resume && safety?.move && needsJournal(paths.length, choice)) {
-      appLog('끊긴 옮기기 기록을 새 옮기기가 대신함')
-      safety.moveSettled()
-    }
-    const journal = needsJournal(paths.length, choice) ? safety?.journal.begin({ paths, target: a.target, choice }) : undefined
-    const generation = rcloneGeneration
-    // The count after each item goes only to the window whose move dialog is waiting.
-    const onProgress = (done: number, total: number, moved?: number): void => {
-      journal?.step(done, moved ?? done)
-      if (!sender.isDestroyed()) sender.send('vault:moveProgress', { done, total, moved } satisfies Events['vault:moveProgress'])
-    }
-    // Each item that went, by its real new path (inside a merge: each that went at its own level), and each merged folder
-    // removed; told after the move, a failure part way included.
-    const changes: MoveChange[] = []
-    let r: MoveReport
+    // v13.6 T1: every move is a job of the transfer tab from here to its end, a refusal before anything went included.
+    const job = moveJobs.begin({ choice, name: lastPiece(paths[0]), count: paths.length, target: a.target, resumed: resume })
+    let r: MoveReport | undefined
+    let thrown: unknown
     try {
-      r = await moveVaultItems({
-        ...deps,
-        paths,
-        target: a.target,
-        ctx: changeContext(),
-        liveCtx: changeContext,
-        choice,
-        onProgress,
-        onChange: (c) => changes.push(c),
-        ...(resume ? { resume: true } : {})
+      const deps = await moveDeps().catch((e) => {
+        throw new Error(moveFailed(String(e?.message ?? e)))
       })
-    } finally {
-      for (const c of changes) vaultChanged(c)
-      // rclone went away during the move: its journal stays and is offered again ([이어서 하기]).
-      const keep = rcloneGeneration !== generation
-      journal?.end({ keep })
-      if (keep && journal) safety?.moveCut()
-      else if (resume && !keep) {
-        if (!journal) safety?.journal.remove()
-        safety?.moveSettled()
+      // v13.4 S6: a move of more than one step leaves a journal until it has ended (and was told); a new one takes the place
+      // of a cut-off one that was still offered.
+      if (!resume && safety?.move && needsJournal(paths.length, choice)) {
+        appLog('끊긴 옮기기 기록을 새 옮기기가 대신함')
+        safety.moveSettled()
       }
+      const journal = needsJournal(paths.length, choice) ? safety?.journal.begin({ paths, target: a.target, choice }) : undefined
+      const generation = rcloneGeneration
+      // The count after each item goes only to the window whose move dialog is waiting. The journal keeps `settled`
+      // (v13.6): items now go in name order and several at once, so only the run of asked paths from the first that all
+      // went may be left out by a resume.
+      const onProgress = (done: number, total: number, moved?: number, settled?: number): void => {
+        journal?.step(settled ?? done, moved ?? done)
+        moveJobs.progress(job, done, moved ?? done)
+        if (!sender.isDestroyed()) sender.send('vault:moveProgress', { done, total, moved } satisfies Events['vault:moveProgress'])
+      }
+      // Each item that went, by its real new path (inside a merge: each that went at its own level), and each merged folder
+      // removed; told after the move, a failure part way included.
+      const changes: MoveChange[] = []
+      const started = Date.now()
+      try {
+        r = await moveVaultItems({
+          ...deps,
+          // v13.6 M2: files of one folder at once by the performance level (보통 4, 빠르게 6, 최대 8).
+          pool: movePool(uiPrefs().perf),
+          paths,
+          target: a.target,
+          ctx: changeContext(),
+          liveCtx: changeContext,
+          choice,
+          onProgress,
+          onChange: (c) => changes.push(c),
+          // v13.6 M3: [멈추기] of the transfer tab, asked before each item starts.
+          stop: () => moveJobs.stopAsked(job),
+          ...(resume ? { resume: true } : {})
+        })
+      } finally {
+        for (const c of changes) vaultChanged(c)
+        // rclone went away during the move: its journal stays and is offered again ([이어서 하기]). A stopped move is an
+        // ended one: its journal goes and it is not offered again.
+        const keep = rcloneGeneration !== generation
+        journal?.end({ keep })
+        if (keep && journal) safety?.moveCut()
+        else if (resume && !keep) {
+          if (!journal) safety?.journal.remove()
+          safety?.moveSettled()
+        }
+      }
+      const d = r.done
+      const how = d === undefined ? '' : ` (${d.choice === 'merge' ? '합치기' : '둘 다 두기'}: ${d.items}개 옮김, 번호 붙임 ${d.renamed}개, 합친 폴더 ${d.merged}개${d.kept.length > 0 ? `, 남은 폴더 ${d.kept.length}개` : ''})`
+      const cut = r.moved < r.total || r.stopped === true ? `, ${r.total - r.moved}개에서 멈춤${r.stopped === true ? ' (사용자)' : ''}` : ''
+      // M4: the time and the rate over every item that went (a merge's children included).
+      const rate = moveTimeText(d?.items ?? r.moved, Date.now() - started)
+      appLog(`보관함 옮김${resume ? ' (이어서)' : ''}: ${r.moved}개 → ${a.target === '' ? '(맨 위)' : a.target}${cut}${how} ${rate}`)
+      return r
+    } catch (e) {
+      thrown = e
+      throw e
+    } finally {
+      moveJobs.end(job, r !== undefined ? { report: r } : { error: thrown })
     }
-    const d = r.done
-    const how = d === undefined ? '' : ` (${d.choice === 'merge' ? '합치기' : '둘 다 두기'}: ${d.items}개 옮김, 번호 붙임 ${d.renamed}개, 합친 폴더 ${d.merged}개${d.kept.length > 0 ? `, 남은 폴더 ${d.kept.length}개` : ''})`
-    appLog(`보관함 옮김${resume ? ' (이어서)' : ''}: ${r.moved}개 → ${a.target === '' ? '(맨 위)' : a.target}${r.moved < r.total ? `, ${r.total - r.moved}개에서 멈춤` : ''}${how}`)
-    return r
   }
   // v13.4 S6: [이어서 하기] / [그대로 두기] of a move that was cut off.
   handle('safety:resumeMove', async (_a, sender) => {
@@ -1906,6 +1934,16 @@ function registerIpc(): void {
     appLog('끊긴 옮기기를 그대로 두기로 함 (기록 지움)')
     safety.moveSettled()
     return safety.state()
+  })
+  // v13.6 T1: the moves as jobs of the transfer tab. transfer:clearFinished leaves them alone; the screen calls both.
+  handle('vault:jobs', () => moveJobs.list())
+  handle('vault:jobStop', (a) => {
+    if (typeof a?.id === 'string' && moveJobs.requestStop(a.id)) appLog('보관함 옮기기 멈추기 요청 (사용자)')
+    return moveJobs.list()
+  })
+  handle('vault:jobsClear', () => {
+    moveJobs.clearFinished()
+    return moveJobs.list()
   })
   handle('vault:moveClashes', async (a) => {
     if (quitting) throw new Error(QUITTING)

@@ -22,7 +22,9 @@ export const MOVE_TEXT = {
   mergeGone: '합칠 폴더를 찾지 못했습니다. 목록을 새로 고쳐 주세요.',
   // Review S1: one move or rename of the vault at a time; a delete waits for it too.
   running: '옮기기나 이름 바꾸기가 진행 중입니다. 끝난 뒤에 다시 해 주세요.',
-  noNumber: (why: string): string => `이름 뒤에 번호를 붙일 수 없습니다. ${why}`
+  noNumber: (why: string): string => `이름 뒤에 번호를 붙일 수 없습니다. ${why}`,
+  // v13.6 M1: a plain move found the new name taken at the moment of the move (rclone left both files as they were).
+  takenMeanwhile: '옮기는 사이에 같은 이름이 생겼습니다'
 }
 
 const lastName = (path: string): string => path.slice(path.lastIndexOf('/') + 1)

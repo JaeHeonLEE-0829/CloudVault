@@ -124,7 +124,8 @@ async function cutThenResume(o: { paths: string[]; target: string; choice?: 'kee
     ctx,
     choice: o.choice,
     relistMs: 50,
-    onProgress: (done, _total, moved) => run.step(done, moved ?? done)
+    // As index.ts: the journal keeps `settled` (v13.6), the asked paths from the first that all went.
+    onProgress: (done, _total, moved, settled) => run.step(settled ?? done, moved ?? done)
   })
   // The app ended here: no end(), the journal stays.
   const j = journal.read()!
@@ -139,9 +140,11 @@ describe('resuming a cut-off move', () => {
     for (const f of ['a.txt', 'b.txt', 'c.txt', 'd.txt']) await v.inVault(`r1/src/${f}`, f)
     await v.inVault('r1/dst/k.txt', 'k')
     const r = await cutThenResume({ paths: ['a.txt', 'b.txt', 'c.txt', 'd.txt'].map((f) => `r1/src/${f}`), target: 'r1/dst', rc: cutAt(3, 'before') })
-    expect(r.first).toMatchObject({ moved: 2, total: 4 })
-    expect(r.journal).toMatchObject({ done: 2 })
-    expect(r.second).toEqual({ moved: 2, total: 2 })
+    // v13.6 M2: all four go at once; c.txt is cut, d.txt (under way beside it) went.
+    expect(r.first).toMatchObject({ moved: 3, total: 4, failed: { name: 'c.txt' } })
+    // The journal keeps a, b: d.txt went, but after c.txt that did not; the resume asks for both and leaves d.txt out.
+    expect(r.journal).toMatchObject({ done: 2, moved: 3 })
+    expect(r.second).toEqual({ moved: 1, total: 1 })
     expect(r.third).toEqual({ moved: 0, total: 0 })
     expect(await names('r1/src')).toEqual([])
     expect(await names('r1/dst')).toEqual(['a.txt', 'b.txt', 'c.txt', 'd.txt', 'k.txt'])
@@ -152,8 +155,9 @@ describe('resuming a cut-off move', () => {
     await v.inVault('r2/dst/k.txt', 'k')
     const r = await cutThenResume({ paths: ['a.txt', 'b.txt', 'c.txt'].map((f) => `r2/src/${f}`), target: 'r2/dst', rc: cutAt(2, 'after') })
     expect(r.journal).toMatchObject({ done: 1 })
-    // b.txt went in the cut run though the journal did not hear it: only c.txt moves now.
-    expect(r.second).toEqual({ moved: 1, total: 1 })
+    // b.txt went in the cut run though the journal did not hear it, and c.txt went beside it (v13.6 M2: at once):
+    // nothing is left to move.
+    expect(r.second).toEqual({ moved: 0, total: 0 })
     expect(r.third).toEqual({ moved: 0, total: 0 })
     expect(await names('r2/dst')).toEqual(['a.txt', 'b.txt', 'c.txt', 'k.txt'])
   }, 60_000)
@@ -172,9 +176,12 @@ describe('resuming a cut-off move', () => {
     await v.inVault('r4/src/other.txt', 'o')
     await v.inVault('r4/dst/S/x.txt', 'x')
     const r = await cutThenResume({ paths: ['r4/src/S', 'r4/src/other.txt'], target: 'r4/dst', choice: 'merge', rc: cutAt(3, 'before') })
-    expect(r.first).toMatchObject({ moved: 0, total: 2 })
-    expect(r.journal).toMatchObject({ done: 0, moved: 2 })
-    expect(r.second).toMatchObject({ moved: 2, total: 2 })
+    // v13.6 M2: other.txt (a file) goes first; then S's four files at once: b.txt is cut, a, c and d went.
+    expect(r.first).toMatchObject({ moved: 1, total: 2, failed: { name: 'S/b.txt' } })
+    // S, asked first, did not go all the way: the journal keeps nothing as done, and counts the four that went.
+    expect(r.journal).toMatchObject({ done: 0, moved: 4 })
+    // The resume leaves other.txt out (gone) and merges what is left of S.
+    expect(r.second).toMatchObject({ moved: 1, total: 1 })
     expect(r.third).toEqual({ moved: 0, total: 0 })
     expect(await names('r4/src')).toEqual([])
     expect(await names('r4/dst')).toEqual(['S', 'other.txt'])
