@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   CARD_TITLE,
+  FOLDER_GONE_NOTE,
   JOB_MARK_LABEL,
   MOVE_SEEN_IN_TRANSFERS,
   clearPlan,
@@ -193,5 +194,11 @@ describe('v13.6 screen fixes 2: stopping from the dialog and the status line', (
   it('a stopped move with a choice says its count once', () => {
     expect(stoppedChoiceLine('‘a’ 폴더에 합침: 5개 옮김')).toBe('멈췄습니다. ‘a’ 폴더에 합침: 5개 옮김')
     expect(stoppedChoiceLine('‘a’ 폴더에 합침: 5개 옮김')).not.toContain('옮겼습니다')
+  })
+})
+
+describe('v13.8 sandbox fix: 앱에서 열기 on a folder that is gone', () => {
+  it('says once that the folder above is shown', () => {
+    expect(FOLDER_GONE_NOTE).toBe('그 폴더가 지금은 없습니다. 위 폴더를 보여 드립니다.')
   })
 })

@@ -10,7 +10,12 @@ import {
   clampPoint,
   contentHeight,
   edgeScrollSpeed,
+  layoutAllows,
+  endOfDrag,
+  layoutSignature,
   mayStartRect,
+  pickedNow,
+  restoreBase,
   movedFar,
   rectMode,
   touchedIndexes,
@@ -44,7 +49,12 @@ type Drag = {
   pointer: Point
   began: boolean
   key: string | null
+  /** The order and layout the key was worked out for: when either changes, the selection is worked out again. */
+  seen: { order: readonly string[]; layout: string } | null
 }
+
+/** About how long Windows waits for the second click of a double-click. */
+const DOUBLE_CLICK_MS = 500
 
 export function useRectSelect(body: RefObject<HTMLElement | null>, rectEl: RefObject<HTMLElement | null>, getEnv: () => RectEnv) {
   /** True while a rectangle is being dragged: the hover preview stays shut. */
@@ -80,20 +90,23 @@ export function useRectSelect(body: RefObject<HTMLElement | null>, rectEl: RefOb
         if (rectEl.current) rectEl.current.hidden = false
         env.current().onBegin()
       }
+      // The items and the layout as they are NOW (the list can change under a drag: an upload lands, a resize, a sort).
+      const en = env.current()
+      const now = en.layout(d.scroller.clientWidth)
+      if (!d.scroller.isConnected || !layoutAllows(d.layout, now) || now === null) return finish(false)
+      d.layout = now
+      d.order = en.order
       const sr = d.scroller.getBoundingClientRect()
       const height = Math.max(d.scroller.scrollHeight, contentHeight(d.layout))
       const to = clampPoint({ x: d.pointer.x - sr.left, y: d.pointer.y - sr.top + d.scroller.scrollTop }, d.scroller.clientWidth, height)
       const box = boxOf(d.start, to)
       place(d, box)
-      const idx = touchedIndexes(d.layout, box)
-      const key = touchedKey(idx)
-      if (key === d.key) return
+      const key = touchedKey(touchedIndexes(d.layout, box))
+      const sig = layoutSignature(d.layout)
+      if (key === d.key && d.seen !== null && d.seen.order === d.order && d.seen.layout === sig) return
       d.key = key
-      const touched = idx.map((i) => d.order[i]).filter((p): p is string => p !== undefined)
-      const picked = applyRect(d.base.picked, touched, d.mode)
-      // A plain drag starts a new selection: its anchor is the first item it touched.
-      const anchor = d.mode === 'replace' ? (touched[0] ?? null) : d.base.anchor
-      env.current().setSelection({ picked, anchor })
+      d.seen = { order: d.order, layout: sig }
+      en.setSelection(pickedNow(d.layout, d.order, box, d.base, d.mode))
     }
 
     const loop = (): void => {
@@ -123,10 +136,10 @@ export function useRectSelect(body: RefObject<HTMLElement | null>, rectEl: RefOb
       if (e.key !== 'Escape') return
       e.preventDefault()
       e.stopPropagation()
-      finish(true)
+      finish(true, true)
     }
 
-    function finish(cancel: boolean): void {
+    function finish(cancel: boolean, buttonDown = false): void {
       const d = drag
       drag = null
       cancelAnimationFrame(frame)
@@ -139,14 +152,31 @@ export function useRectSelect(body: RefObject<HTMLElement | null>, rectEl: RefOb
       active.current = false
       if (!d || !d.began) return
       // Esc: the selection is as it was when the drag began.
-      if (cancel) env.current().setSelection(d.base)
-      // The click that follows a drag that ended over some other element must not clear what was just selected.
-      const swallow = (ev: Event): void => {
-        ev.stopPropagation()
-        ev.preventDefault()
+      if (cancel) env.current().setSelection(restoreBase(d.base, env.current().order))
+      const plan = endOfDrag({ began: d.began, cancel, buttonDown })
+      // Esc with the button still down: the click that ends it comes later, wherever the pointer is then.
+      if (plan === 'after-release') {
+        window.addEventListener('mouseup', swallowAfter, { capture: true, once: true })
+        return
       }
+      armSwallow()
+    }
+
+    // The click that follows a drag (it ends over some other element, or it was cancelled with Esc and the button is let go
+    // later) must not clear or change what was just selected; nor may a quick press on a row after it count as a
+    // double-click and open the item (the double-click within the double-click time is not passed on).
+    function swallow(ev: Event): void {
+      ev.stopPropagation()
+      ev.preventDefault()
+    }
+    function armSwallow(): void {
       window.addEventListener('click', swallow, { capture: true, once: true })
       setTimeout(() => window.removeEventListener('click', swallow, true), 0)
+      window.addEventListener('dblclick', swallow, true)
+      setTimeout(() => window.removeEventListener('dblclick', swallow, true), DOUBLE_CLICK_MS)
+    }
+    function swallowAfter(): void {
+      armSwallow()
     }
 
     const onMouseDown = (e: ReactMouseEvent<HTMLElement>): void => {
@@ -180,7 +210,8 @@ export function useRectSelect(body: RefObject<HTMLElement | null>, rectEl: RefOb
         pressed: { x: e.clientX, y: e.clientY },
         pointer: { x: e.clientX, y: e.clientY },
         began: false,
-        key: null
+        key: null,
+        seen: null
       }
       window.addEventListener('mousemove', onMove, true)
       window.addEventListener('mouseup', onUp, true)

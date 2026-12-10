@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type MutableRefObject, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react'
 import type {
   DirEntry,
   MenuChoice,
@@ -19,6 +19,7 @@ import { call, pathForFile, subscribe } from '../api'
 import { formatBytes, formatCount, formatDateTime } from '../format'
 import { errorMessage, useAction } from '../useAction'
 import { ExtractDialog } from './ExtractDialog'
+import { FOLDER_GONE_NOTE } from './jobView'
 import { MOVE_SEEN_IN_TRANSFERS, jobStopText, runningJob, stoppedChoiceLine, stoppedMoveLine } from './jobView'
 import {
   Button,
@@ -310,15 +311,26 @@ export default function VaultScreen({
   // Whether the bin can be used (null while it is being asked).
   const [trashStatus, setTrashStatus] = useState<TrashStatus | null>(null)
   // The side menu asked for the folders, the favourites or the bin: the bin, if open, gives way to the other two.
+  // v13.8: a folder asked for before the vault status arrived waits here until the screen can show it (one value; a later
+  // ask of any kind replaces or drops it, so it never overrides where the user went themself).
+  const pendingFolder = useRef<string | null>(null)
+  // The folder the last ask went to, until the user goes elsewhere: if it turns out to be gone the screen says so once.
+  const askedFolderRef = useRef<string | null>(null)
+  const goneNoteRef = useRef(false)
   useEffect(() => {
     if (view.n === 0) return
+    pendingFolder.current = view.want === 'files' && view.folder !== undefined && status?.hasVault !== true ? view.folder : null
     if (view.want === 'bin') {
       setTrashOpen(true)
       return
     }
     setHistory((h) => {
       // v13.8: asked for one folder (a transfer row's 앱에서 열기): the folders view, at that folder.
-      if (view.want === 'files' && view.folder !== undefined) return visit(h, { kind: 'folder', path: view.folder })
+      if (view.want === 'files' && view.folder !== undefined) {
+        askedFolderRef.current = view.folder
+        return pendingFolder.current !== null ? h : visit(h, { kind: 'folder', path: view.folder })
+      }
+      askedFolderRef.current = null
       if (view.want === 'favorites') return h.here.kind === 'favorites' ? h : visitFavorites(h, null)
       return h.here.kind === 'favorites' ? visit(h, { kind: 'folder', path: h.here.from }) : h
     })
@@ -334,6 +346,13 @@ export default function VaultScreen({
       setTrashOpen(false)
       setTrashStatus(null)
       return
+    }
+    // The folder asked for before the vault was known (앱에서 열기 in the first moments).
+    if (pendingFolder.current !== null) {
+      const want = pendingFolder.current
+      pendingFolder.current = null
+      askedFolderRef.current = want
+      setHistory((h) => visit(h, { kind: 'folder', path: want }))
     }
     let open = true
     call('trash:status').then(
@@ -378,6 +397,8 @@ export default function VaultScreen({
           transfers={transfers}
           xdrive={xdrive}
           favorites={favorites}
+          askedFolderRef={askedFolderRef}
+          goneNoteRef={goneNoteRef}
         />
         {trashOpen && (
           <RecycleBinScreen active={active} onClose={() => setTrashOpen(false)} />
@@ -459,6 +480,9 @@ const UNDO_RESULT_MS = 2000
 type Confirming = { entry: DirEntry; info?: DeleteInfo }
 
 type BrowserProps = {
+  /** v13.8: the folder 앱에서 열기 asked for, and whether the next folder change says it was gone (owned by the vault screen). */
+  askedFolderRef: MutableRefObject<string | null>
+  goneNoteRef: MutableRefObject<boolean>
   /** True while the bin takes its place. */
   hidden: boolean
   /** The folder on display, owned by the vault screen so that the bin can send the browser to a folder. */
@@ -529,7 +553,9 @@ function Browser({
   winfspInstalled,
   transfers,
   xdrive,
-  favorites
+  favorites,
+  askedFolderRef,
+  goneNoteRef
 }: BrowserProps) {
   const [listing, setListing] = useState<Listing>({ status: 'loading' })
   // Counts the reads somebody asked for (another folder, [새로 고침], after a change): the pictures on folder tiles are asked again.
@@ -644,6 +670,8 @@ function Browser({
       if (mine !== request.current) return
       // A folder that is gone (not the top): go to the nearest one above it instead of showing an error.
       if (target !== '' && isGoneError(errorMessage(e)) && shown.current.path === target) {
+        // 앱에서 열기 asked for it: say once that the parent is shown instead (the path effect below shows it).
+        if (askedFolderRef.current === target) goneNoteRef.current = true
         navRef.current.gone(target)
         return
       }
@@ -666,7 +694,9 @@ function Browser({
     setRenaming(null)
     setMoving(null)
     setOpenError(null)
-    setMoveNote(null)
+    setMoveNote(goneNoteRef.current ? FOLDER_GONE_NOTE : null)
+    goneNoteRef.current = false
+    if (askedFolderRef.current !== null && askedFolderRef.current !== path) askedFolderRef.current = null
     // What a drop left on the status line goes too (a move still running keeps its line).
     setDragMove((d) => (settled(d) ? null : d))
     setDropAt(null)

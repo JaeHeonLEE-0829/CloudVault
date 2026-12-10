@@ -2503,9 +2503,6 @@ input[type='checkbox'] {
 }
 
 .browser-name {
-  /* The icon and the text only (the drag handle of a row, v13.8), not the whole column. */
-  justify-self: start;
-  max-width: 100%;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -2516,6 +2513,13 @@ input[type='checkbox'] {
   color: inherit;
   font-size: var(--list-font, 14px);
   text-align: left;
+}
+
+/* The icon and the text only (the drag handle of a vault list row, v13.8), not the whole column. The trash screen's folder
+   button (button.browser-name) keeps its own width. */
+.browser-row > span.browser-name {
+  justify-self: start;
+  max-width: 100%;
 }
 
 .browser-name > span:last-child {

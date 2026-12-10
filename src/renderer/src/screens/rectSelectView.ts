@@ -134,3 +134,59 @@ export function mayStartRect(p: { button: number; onItem: boolean; onControl: bo
   return p.button === 0 && p.hasItems && !p.onItem && !p.onControl && !p.onScrollbar
 }
 
+
+/** What the layout of the items was like, as a short text: equal when the same items stand in the same places. */
+export function layoutSignature(l: RectLayout): string {
+  return l.kind === 'list'
+    ? `list:${l.rowHeight}:${l.count}`
+    : `grid:${l.columns}:${l.tileWidth}:${l.tileHeight}:${l.padX}:${l.padY}:${l.count}`
+}
+
+/**
+ * Whether the drag can go on with the layout as it is now: the items must still be there, in the same kind of view (a
+ * switch between the list and the tiles ends the drag, keeping what is selected). A different count, column number or
+ * order is not a reason to end: the selection is worked out again from the present layout.
+ */
+export function layoutAllows(start: RectLayout, now: RectLayout | null): boolean {
+  return now !== null && now.count > 0 && now.kind === start.kind
+}
+
+/**
+ * The selection the rectangle gives NOW: the items it touches in the present layout, by their paths in the present
+ * order, combined with the selection at the start (paths too). Worked out from the current items on every update, so
+ * an item that came in above the rectangle, or went away, or a new column count, never moves the selection to other
+ * items than the ones drawn under it.
+ */
+export function pickedNow(
+  layout: RectLayout,
+  order: readonly string[],
+  box: Box,
+  base: { picked: ReadonlySet<string>; anchor: string | null },
+  mode: RectMode
+): { picked: Set<string>; anchor: string | null } {
+  const touched = touchedIndexes(layout, box)
+    .map((i) => order[i])
+    .filter((p): p is string => p !== undefined)
+  // A plain drag starts a new selection: its anchor is the first item it touched.
+  return { picked: applyRect(base.picked, touched, mode), anchor: mode === 'replace' ? (touched[0] ?? null) : base.anchor }
+}
+
+/** The selection at the start, back again (Esc): only the items still listed, as the list may have changed meanwhile. */
+export function restoreBase(
+  base: { picked: ReadonlySet<string>; anchor: string | null },
+  order: readonly string[]
+): { picked: Set<string>; anchor: string | null } {
+  const listed = new Set(order)
+  return { picked: new Set([...base.picked].filter((p) => listed.has(p))), anchor: base.anchor !== null && listed.has(base.anchor) ? base.anchor : null }
+}
+
+/**
+ * What happens to the click that ends a drag. A drag that began and ended by letting go: it is swallowed at once ('now').
+ * One cancelled with Esc while the button is still down: the click comes after the button is let go, wherever the
+ * pointer is then, so it is swallowed after the release ('after-release'). A press that never became a drag: nothing,
+ * it is an ordinary click.
+ */
+export function endOfDrag(p: { began: boolean; cancel: boolean; buttonDown: boolean }): 'none' | 'now' | 'after-release' {
+  if (!p.began) return 'none'
+  return p.cancel && p.buttonDown ? 'after-release' : 'now'
+}

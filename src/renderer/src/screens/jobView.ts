@@ -169,3 +169,6 @@ export function jobStopText(status: VaultJob['status']): string {
 export function stoppedChoiceLine(said: string): string {
   return `멈췄습니다. ${said}`
 }
+
+/** 앱에서 열기 found its folder gone: the parent is shown instead, and the screen says so once. */
+export const FOLDER_GONE_NOTE = '그 폴더가 지금은 없습니다. 위 폴더를 보여 드립니다.'

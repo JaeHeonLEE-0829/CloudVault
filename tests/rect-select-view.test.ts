@@ -8,6 +8,11 @@ import {
   clampPoint,
   contentHeight,
   edgeScrollSpeed,
+  endOfDrag,
+  layoutAllows,
+  layoutSignature,
+  pickedNow,
+  restoreBase,
   mayStartRect,
   movedFar,
   rectMode,
@@ -174,5 +179,85 @@ describe('v13.8 C: scrolling at the edges', () => {
     // A small area: the zones never overlap.
     expect(edgeScrollSpeed(30, 0, 60)).toBe(0)
     expect(edgeScrollSpeed(50, 0, 60)).toBeGreaterThan(0)
+  })
+})
+
+describe('v13.8 review M1: the selection is worked out from the items as they are now', () => {
+  const names = (n: number, from = 0): string[] => Array.from({ length: n }, (_, i) => `f${from + i}`)
+  const none = { picked: new Set<string>(), anchor: null }
+  // Rows 1 and 2 of a list of 30 px rows.
+  const box = { left: 0, top: 35, right: 10, bottom: 85 }
+
+  it('a plain drag selects the items under the rectangle by their paths', () => {
+    const r = pickedNow(list(5), names(5), box, none, 'replace')
+    expect([...r.picked]).toEqual(['f1', 'f2'])
+    expect(r.anchor).toBe('f1')
+  })
+
+  it('an item that came in above the rectangle: the rectangle keeps its place, so it now covers other paths, and only those', () => {
+    const before = ['a', 'b', 'c', 'd', 'e']
+    const after = ['NEW', 'a', 'b', 'c', 'd', 'e']
+    expect([...pickedNow(list(5), before, box, none, 'replace').picked]).toEqual(['b', 'c'])
+    // Same box, one item more above: what is under the rectangle is a and b; c is no longer selected.
+    expect([...pickedNow(list(6), after, box, none, 'replace').picked]).toEqual(['a', 'b'])
+  })
+
+  it('an item that went away: nothing is selected by its old index, the paths come from the present order', () => {
+    const after = ['a', 'c', 'd', 'e']
+    expect([...pickedNow(list(4), after, box, none, 'replace').picked]).toEqual(['c', 'd'])
+    // A list that shrank under the rectangle: the rows that are gone are not selected.
+    expect([...pickedNow(list(2), ['a', 'b'], box, none, 'replace').picked]).toEqual(['b'])
+  })
+
+  it('a resize that changes the column count: the tiles under the rectangle are found in the new grid', () => {
+    const order = names(24)
+    const b = tileBox(96)
+    const rectOver = { left: 0, top: 0, right: GRID_PAD_X + b.width * 2 - 10, bottom: GRID_PAD_Y + b.height - 10 }
+    expect([...pickedNow(grid(24, 4), order, rectOver, none, 'replace').picked]).toEqual(['f0', 'f1'])
+    // Two columns only: the first row still holds f0 and f1, the second f2 and f3 (the rectangle does not reach it).
+    expect([...pickedNow(grid(24, 2), order, rectOver, none, 'replace').picked]).toEqual(['f0', 'f1'])
+    const lower = { left: 0, top: GRID_PAD_Y + b.height + 10, right: b.width, bottom: GRID_PAD_Y + b.height + 20 }
+    expect([...pickedNow(grid(24, 4), order, lower, none, 'replace').picked]).toEqual(['f4'])
+    expect([...pickedNow(grid(24, 2), order, lower, none, 'replace').picked]).toEqual(['f2'])
+    expect(layoutSignature(grid(24, 4))).not.toBe(layoutSignature(grid(24, 2)))
+    expect(layoutSignature(list(5))).not.toBe(layoutSignature(list(6)))
+    expect(layoutSignature(list(5))).toBe(layoutSignature(list(5)))
+  })
+
+  it('Ctrl and Shift keep the selection at the start as paths, also when the list changed', () => {
+    const base = { picked: new Set(['a', 'x']), anchor: 'a' }
+    const after = ['NEW', 'a', 'b', 'c']
+    expect([...pickedNow(list(4), after, box, base, 'add').picked].sort()).toEqual(['a', 'b', 'x'])
+    expect([...pickedNow(list(4), after, box, base, 'toggle').picked].sort()).toEqual(['b', 'x'])
+    expect(pickedNow(list(4), after, box, base, 'add').anchor).toBe('a')
+  })
+
+  it('Esc gives back the start selection, only with the items still listed', () => {
+    const base = { picked: new Set(['a', 'gone', 'c']), anchor: 'gone' }
+    const r = restoreBase(base, ['a', 'b', 'c'])
+    expect([...r.picked]).toEqual(['a', 'c'])
+    expect(r.anchor).toBeNull()
+    expect(restoreBase({ picked: new Set(['a']), anchor: 'a' }, ['a']).anchor).toBe('a')
+  })
+
+  it('the drag goes on when the count or the columns change, and ends (keeping the selection) when the kind of view changes or the items are gone', () => {
+    expect(layoutAllows(list(5), list(9))).toBe(true)
+    expect(layoutAllows(grid(24, 4), grid(24, 3))).toBe(true)
+    expect(layoutAllows(grid(24, 4), list(24))).toBe(false)
+    expect(layoutAllows(list(5), grid(5, 4))).toBe(false)
+    expect(layoutAllows(list(5), null)).toBe(false)
+    expect(layoutAllows(list(5), list(0))).toBe(false)
+  })
+})
+
+describe('v13.8 sandbox fix: the click that ends a cancelled drag', () => {
+  it('a drag cancelled with Esc while the button is down swallows the click that comes after the release', () => {
+    expect(endOfDrag({ began: true, cancel: true, buttonDown: true })).toBe('after-release')
+  })
+  it('a drag ended by letting go (or by losing the window) swallows its click at once; a press that never began is a plain click', () => {
+    expect(endOfDrag({ began: true, cancel: false, buttonDown: false })).toBe('now')
+    expect(endOfDrag({ began: true, cancel: true, buttonDown: false })).toBe('now')
+    expect(endOfDrag({ began: false, cancel: true, buttonDown: true })).toBe('none')
+    expect(endOfDrag({ began: false, cancel: false, buttonDown: false })).toBe('none')
   })
 })
