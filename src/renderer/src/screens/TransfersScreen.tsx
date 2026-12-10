@@ -3,6 +3,7 @@ import type {
   ConflictPolicy,
   TransferBatch,
   TransferState,
+  VaultJob,
   XDriveFile,
   XDriveState
 } from '../../../shared/types'
@@ -30,6 +31,23 @@ import {
 } from '../ui'
 import type { IconName } from '../icons'
 import { FileRows, TransferBlock } from './TransferBlock'
+import {
+  CARD_TITLE,
+  JOB_MARK,
+  JOB_MARK_LABEL,
+  JOB_STOP_LABEL,
+  clearPlan,
+  itemCount,
+  jobBar,
+  jobNotes,
+  jobPieces,
+  jobStopAriaLabel,
+  jobStopButton,
+  jobTitle,
+  jobTone,
+  jobWhere,
+  jobsSplit
+} from './jobView'
 import {
   ACTION_LABEL,
   RETRY_HINT,
@@ -89,13 +107,15 @@ type Props = {
   live: Live<TransferState>
   /** What X: is doing; owned by the window, like `live`. */
   xdrive: Live<XDriveState>
+  /** The vault's moves and merges (v13.6); owned by the window, like `live`. */
+  jobs: Live<VaultJob[]>
   /** True while this screen is the one on display. Its dialogs exist only then (see Modal). */
   active: boolean
   /** Drawn alone in the transfer window: it has no [전송 창으로 보기]. */
   standalone?: boolean
 }
 
-export default function TransfersScreen({ live, xdrive, active, standalone }: Props) {
+export default function TransfersScreen({ live, xdrive, jobs: jobsLive, active, standalone }: Props) {
   const { state, set } = live
   const retryLoad = useAction(live.reload)
   const [choosing, setChoosing] = useState<string | null>(null)
@@ -103,7 +123,14 @@ export default function TransfersScreen({ live, xdrive, active, standalone }: Pr
 
   const pause = useAction(async () => set(await call('transfer:pause')))
   const resume = useAction(async () => set(await call('transfer:resume')))
-  const clear = useAction(async () => set(await call('transfer:clearFinished')))
+  const jobs = jobsLive.state ?? []
+  const { active: activeJobs, finished: finishedJobList } = jobsSplit(jobs)
+  // [끝난 항목 지우기] clears the queue's finished batches and the finished jobs; each only when it has some.
+  const clearing = clearPlan(state ? queueButtons(state).clear : false, jobs)
+  const clear = useAction(async () => {
+    if (clearing.queue) set(await call('transfer:clearFinished'))
+    if (clearing.jobs) jobsLive.set(await call('vault:jobsClear'))
+  })
   const retryOffline = useAction(async () => set(await call('transfer:retryOffline')))
   const openWindow = useAction(() => call('window:openTransfers'))
   const listRef = useRef<HTMLUListElement>(null)
@@ -171,7 +198,7 @@ export default function TransfersScreen({ live, xdrive, active, standalone }: Pr
           계속
         </Button>
       )}
-      <Button busy={clear.busy} disabled={!buttons.clear} onClick={() => void clear.run()}>
+      <Button busy={clear.busy} disabled={!clearing.enabled} onClick={() => void clear.run()}>
         끝난 항목 지우기
       </Button>
     </div>
@@ -213,9 +240,9 @@ export default function TransfersScreen({ live, xdrive, active, standalone }: Pr
       <section className="card">
         <div className="card-head">
           <div className="row">
-            <h2>앱으로 올리기·내려받기</h2>
-            {state && state.batches.length > 0 && (
-              <span className="muted">{formatCount(state.batches.length)}개 항목</span>
+            <h2>{CARD_TITLE}</h2>
+            {state && itemCount(state.batches.length, jobs.length) > 0 && (
+              <span className="muted">{formatCount(itemCount(state.batches.length, jobs.length))}개 항목</span>
             )}
           </div>
           {queueActions}
@@ -249,13 +276,16 @@ export default function TransfersScreen({ live, xdrive, active, standalone }: Pr
               </Notice>
             ))}
 
-            {state.batches.length === 0 ? (
+            {state.batches.length === 0 && jobs.length === 0 ? (
               // The list of a state file that could not be read is unknown, not empty: the notice at the top says so.
               !state.unreadable && (
                 <Empty>전송한 것이 없습니다. ‘보관함’ 화면에 파일을 끌어다 놓거나 [내려받기]를 눌러 보세요.</Empty>
               )
             ) : (
               <ul className="tr-list" ref={listRef} tabIndex={-1}>
+                {activeJobs.map((j) => (
+                  <JobRow key={j.id} job={j} onApplied={jobsLive.set} />
+                ))}
                 {state.batches.map((b) => (
                   <BatchRow
                     key={b.id}
@@ -264,6 +294,9 @@ export default function TransfersScreen({ live, xdrive, active, standalone }: Pr
                     onApplied={set}
                     onChoose={() => setChoosing(b.id)}
                   />
+                ))}
+                {finishedJobList.map((j) => (
+                  <JobRow key={j.id} job={j} onApplied={jobsLive.set} />
                 ))}
               </ul>
             )}
@@ -551,6 +584,43 @@ function useNow(active: boolean): number {
     return () => clearInterval(timer)
   }, [active])
   return active ? now : Date.now()
+}
+
+/** A move or merge inside the vault (v13.6 T2): the same block as a batch, with [멈추기] while it goes. */
+function JobRow({ job, onApplied }: { job: VaultJob; onApplied: (list: VaultJob[]) => void }) {
+  const stop = useAction(async () => onApplied(await call('vault:jobStop', { id: job.id })))
+  const stopButton = jobStopButton(job)
+  // The time so far ticks each second while the job goes.
+  const now = useNow(job.status === 'running' || job.status === 'stopping')
+  const tone = jobTone(job)
+  const bar = jobBar(job)
+  const notes = jobNotes(job)
+  return (
+    <TransferBlock
+      rowProps={{ 'data-job': job.id }}
+      mark={JOB_MARK}
+      markClass="is-move"
+      markLabel={JOB_MARK_LABEL}
+      name={jobTitle(job)}
+      where={jobWhere(job)}
+      actions={
+        stopButton && (
+          <Button small busy={job.status === 'stopping' || stop.busy} disabled={stopButton.disabled} aria-label={jobStopAriaLabel(job)} onClick={() => void stop.run()}>
+            {JOB_STOP_LABEL}
+          </Button>
+        )
+      }
+      bar={bar && { ...bar, tone, label: `${jobTitle(job)} 진행률` }}
+      pieces={jobPieces(job, now)}
+    >
+      {notes.map((n) => (
+        <p key={n} className="tr-detail">
+          {n}
+        </p>
+      ))}
+      <ErrorText>{stop.error}</ErrorText>
+    </TransferBlock>
+  )
 }
 
 function BatchRow({

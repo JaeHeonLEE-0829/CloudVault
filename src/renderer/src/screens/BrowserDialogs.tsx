@@ -8,6 +8,7 @@ import { useFolderTree } from '../folderTree'
 import { useAction } from '../useAction'
 import { Button, ErrorText, FolderIcon, Modal } from '../ui'
 import { MOVE_TITLE, moveLine, movingText, NEW_FOLDER_NAME, RENAME_TITLE, stemRange } from './browserView'
+import { MOVE_SEEN_IN_TRANSFERS } from './jobView'
 import { CLASH_CANCEL, CLASH_TITLE, KEEP_BOTH, MERGE, canMerge, choiceProgressLine, clashLines } from './moveChoiceView'
 import { deleteDialog, manyDeleteDialog, type DeleteInfo } from './vaultView'
 
@@ -173,6 +174,8 @@ export function MoveDialog(p: { items: DirEntry[]; onMoved: (r: MoveReport, targ
         {movedSoFar !== null ? choiceProgressLine(movedSoFar) : movingText(done, p.items.length)}
       </span>
     ) : null
+  // v13.6: the move shows in the transfer tab too.
+  const seenNote = move.busy ? <p className="muted small">{MOVE_SEEN_IN_TRANSFERS}</p> : null
   return (
     <Modal
       title={clash ? CLASH_TITLE : MOVE_TITLE}
@@ -204,6 +207,7 @@ export function MoveDialog(p: { items: DirEntry[]; onMoved: (r: MoveReport, targ
           </div>
         </>
       )}
+      {seenNote}
     </Modal>
   )
 }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { MigrationState, SetupStatus, TransferState, XDriveState } from '../../shared/types'
+import type { MigrationState, SetupStatus, TransferState, VaultJob, XDriveState } from '../../shared/types'
 import type { SafetyState } from '../../shared/safety'
 import { call, subscribe } from './api'
 import { errorMessage, useAction } from './useAction'
@@ -55,6 +55,7 @@ const getSubscription = () => call('sub:get')
 const getBackup = () => call('backup:get')
 const getTransfers = (): Promise<TransferState> => call('transfer:get')
 const getXDrive = (): Promise<XDriveState> => call('xdrive:get')
+const getJobs = (): Promise<VaultJob[]> => call('vault:jobs')
 const getSafety = (): Promise<SafetyState> => call('safety:state')
 
 export default function App() {
@@ -80,6 +81,8 @@ export default function App() {
   const backup = useLive('backup:update', getBackup)
   // Kept here, not in the transfers screen: the menu note needs it before that screen is first opened.
   const transfers = useLive('transfer:update', getTransfers)
+  // The vault's moves and merges (v13.6), shown in the transfer list: kept here for the menu note, like `transfers`.
+  const jobs = useLive('vault:jobs', getJobs)
   // What X: is doing. Kept here too: the vault screen needs it beside the transfers screen.
   const xdrive = useLive('xdrive:update', getXDrive)
   // The safety nets' state (v13.4): the start check, safe mode, disk, a cut-off move, notices.
@@ -158,7 +161,7 @@ export default function App() {
       const done = steps.filter(Boolean).length
       return done === steps.length ? { text: '완료', tone: 'ok' } : { text: `${done}/${steps.length}`, tone: 'warn' }
     }
-    if (id === 'transfers') return transfersNote(transfers.state)
+    if (id === 'transfers') return transfersNote(transfers.state, jobs.state ?? [])
     return null
   }
 
@@ -366,7 +369,7 @@ export default function App() {
         )}
         {visited.has('transfers') && (
           <div className="pane" hidden={screen !== 'transfers'}>
-            <TransfersScreen live={transfers} xdrive={xdrive} active={screen === 'transfers'} />
+            <TransfersScreen live={transfers} xdrive={xdrive} jobs={jobs} active={screen === 'transfers'} />
           </div>
         )}
         {visited.has('settings') && (

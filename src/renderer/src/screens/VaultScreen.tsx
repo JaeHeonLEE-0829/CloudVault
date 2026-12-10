@@ -18,6 +18,7 @@ import { FAV_LOCAL_NOTE, registeredPaths, type Favorites } from '../../../shared
 import { call, pathForFile, subscribe } from '../api'
 import { formatBytes, formatCount, formatDateTime } from '../format'
 import { errorMessage, useAction } from '../useAction'
+import { MOVE_SEEN_IN_TRANSFERS, stoppedMoveLine } from './jobView'
 import {
   Button,
   Empty,
@@ -46,6 +47,7 @@ import {
   previewShown,
   rowHeightFor,
   scrollToShow,
+  folderLabel,
   selectionSummary,
   thumbCss,
   thumbKey
@@ -417,8 +419,6 @@ type UploadNote = { phase: 'busy' | 'queued' | 'error'; count: number; dest: str
 
 /** `preparing` while several items are checked for deletion (no single path). */
 const MANY_DELETE = '\0many'
-
-const folderLabel = (path: string): string => (path === '' ? '보관함 맨 위' : path)
 
 // A drag over the window: files out of Explorer (an upload), or rows of the list itself (a move).
 const hasFiles = (e: DragEvent): boolean => isFileDrag(Array.from(e.dataTransfer.types))
@@ -1897,12 +1897,13 @@ function Browser({
     const said = choiceLine(r, target)
     if (said !== null) {
       // A move that used a choice has no [되돌리기]: the line says what was done (and where it stopped).
-      if (r.failed) setMoveNote(said)
-      setDragMove(r.failed ? null : { phase: 'noted', text: said })
+      if (r.failed || r.stopped) setMoveNote(r.stopped ? `${stoppedMoveLine(r)} ${said}` : said)
+      setDragMove(r.failed || r.stopped ? null : { phase: 'noted', text: said })
     } else {
       // [되돌리기] is for what did move; what did not is told as after a move from the dialog.
       const moved = movedItems(items, r).map((i) => ({ path: i.path, isDir: i.isDir }))
-      if (r.failed) setMoveNote(partialMoveLine({ moved: r.moved, total: r.total, failed: r.failed }))
+      if (r.stopped) setMoveNote(stoppedMoveLine(r))
+      else if (r.failed) setMoveNote(partialMoveLine({ moved: r.moved, total: r.total, failed: r.failed }))
       setDragMove(moved.length > 0 ? { phase: 'done', text: movedLine(moved.length, target), moved, target } : null)
     }
     setSelection(NO_SELECTION)
@@ -2176,7 +2177,11 @@ function Browser({
   // A drop of dragged rows takes the line while it runs and for ten seconds after: what went where, with [되돌리기].
   if (dragMove !== null) {
     // A move with a choice counts every file and folder that went (v13.1); else the picked items.
-    if (dragMove.phase === 'busy') statusText = dragMove.moved !== undefined ? choiceProgressLine(dragMove.moved) : movingLine(dragMove.done, dragMove.total)
+    if (dragMove.phase === 'busy') {
+      statusText = dragMove.moved !== undefined ? choiceProgressLine(dragMove.moved) : movingLine(dragMove.done, dragMove.total)
+      // v13.6: the move shows in the transfer tab too.
+      statusText += ` · ${MOVE_SEEN_IN_TRANSFERS}`
+    }
     else if (dragMove.phase === 'undoing') statusText = UNDOING
     else statusText = dragMove.text
   }
@@ -2579,9 +2584,11 @@ function Browser({
               // v13.1: after a move with a choice the status line says what was done (a stop: the note under the list).
               const said = choiceLine(r, target)
               if (said !== null) {
-                if (r.failed) setMoveNote(said)
+                if (r.stopped) setMoveNote(`${stoppedMoveLine(r)} ${said}`)
+                else if (r.failed) setMoveNote(said)
                 else setDragMove({ phase: 'noted', text: said })
-              } else if (r.failed) setMoveNote(partialMoveLine({ moved: r.moved, total: r.total, failed: r.failed }))
+              } else if (r.stopped) setMoveNote(stoppedMoveLine(r))
+              else if (r.failed) setMoveNote(partialMoveLine({ moved: r.moved, total: r.total, failed: r.failed }))
             })
           }}
         />

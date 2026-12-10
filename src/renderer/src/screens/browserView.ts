@@ -5,6 +5,9 @@ import { showsOnX, thumbKind, THUMB_LARGE_CSS, THUMB_SMALL_CSS } from '../../../
 import { directKind } from '../../../main/vault/thumbRules'
 import { formatBytes, formatCount } from '../format'
 
+/** A vault folder path as the screens write it: '' is the top of the vault. */
+export const folderLabel = (path: string): string => (path === '' ? '보관함 맨 위' : path)
+
 export const RENAME_TITLE = '이름 바꾸기'
 export const MOVE_TITLE = '옮길 곳 고르기'
 export const NEW_FOLDER_NAME = '새 폴더'

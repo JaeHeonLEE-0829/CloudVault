@@ -2853,6 +2853,10 @@ button.browser-name:hover > span:last-child {
   color: var(--ok);
 }
 
+.tr-mark.is-move {
+  color: var(--accent-text);
+}
+
 .xd-mark {
   color: var(--tone);
 }
