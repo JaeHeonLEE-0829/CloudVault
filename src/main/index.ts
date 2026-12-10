@@ -16,8 +16,22 @@ import {
 } from 'electron'
 import appIcon from '../../build/icon.ico?asset'
 import { createHash, randomUUID } from 'node:crypto'
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, statSync, statfsSync, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
+import { SafetyService } from './safety/service'
+import { appendBounded, crashEntry, errorLine, isWindowGone, type CrashKind } from './safety/crashLog'
+import { guardWindow, type WindowKind } from './safety/windowGuard'
+import { DiskGuard, driveOf, noRoomText } from './safety/diskGuard'
+import { refusalFor, type ActiveWork } from './safety/busyRule'
+import { needsJournal, remainingPaths } from './safety/moveJournal'
+import { HEALTHY_MS, restartArgs } from './safety/runMarker'
+import { RCLONE_CONF, confRemotes, scanStateFiles } from './safety/stateFiles'
+import { healChoices } from './safety/selfHeal'
+import type { CheckFacts } from './safety/startCheck'
+import { diagnosticsText, RCLONE_LOG_LINES } from './safety/diagnostics'
+import { vocabFrom } from './safety/mask'
+import type { CheckReport, DiskLevel, DiskState, HeldWork, SafetyAction } from '../shared/safety'
 import { RcloneDaemon } from './rclone/daemon'
 import { atMost, sleep } from './rclone/client'
 import { freshVaultFs, freshVaultTopFs, joinFs, vaultTopFs, type FreshVault } from './rclone/commands'
@@ -232,6 +246,21 @@ let lastNotifiedDay = ''
 const megacmd = new MegaCmd()
 let fastProblem: string | undefined
 
+/** v13.4: the safety nets (src/main/safety), made first thing in boot(). */
+let safety: SafetyService | undefined
+/** The main window exists: from here on an unexpected error no longer ends the start (S2). */
+let windowUp = false
+/** The start-up failure dialog is open or was shown: it shows once. */
+let startupDialogShown = false
+/** Counted up each time rclone went away: a move that saw it change keeps its journal (S6). */
+let rcloneGeneration = 0
+/** The free-space guard (S5), made in boot(). */
+let diskGuard: DiskGuard | undefined
+/** rclone's cache folder, as rclone said at start (S3 writable check, S5 drives). */
+let rcloneCacheDir: string | null = null
+/** The IPC channels handle() registered: the diagnostics keep these words as they are. */
+const channelNames: string[] = []
+
 const GB = 1024 ** 3
 const DEFAULT_CAP_GB = 20
 const stageRoot = (): string => path.join(settings.stagingDir ?? '', 'cloudvault-stage')
@@ -400,7 +429,18 @@ function saveSettings(): void {
   const disk = loadSettings()
   settings.transfers = disk.transfers
   settings.smallTransfers = disk.smallTransfers
-  writeFileSync(settingsPath(), JSON.stringify(settings, null, 2))
+  // v13.4: written beside and swapped in (flushed first), as the other state files are: a power cut in the middle of a
+  // save leaves the old settings or the new ones, never an empty file (which would start the app from the defaults).
+  const file = settingsPath()
+  const tmp = `${file}.tmp`
+  const fd = openSync(tmp, 'w')
+  try {
+    writeFileSync(fd, JSON.stringify(settings, null, 2))
+    fsyncSync(fd)
+  } finally {
+    closeSync(fd)
+  }
+  renameSync(tmp, file)
 }
 
 /** The UI preferences as stored, completed with defaults. */
@@ -482,7 +522,8 @@ function send<K extends keyof Events>(event: K, payload: Events[K]): void {
     event === 'vault:thumbBackground' ||
     event === 'vault:changed' ||
     event === 'downloads:changed' ||
-    event === 'favorites:changed'
+    event === 'favorites:changed' ||
+    event === 'safety:changed'
       ? [win]
       : event === 'upload:changed'
         ? [pickers.get((payload as Events['upload:changed']).id)?.win]
@@ -516,7 +557,11 @@ const QUIET_CHANNELS: readonly string[] = [
   'downloads:for',
   'favorites:info',
   'trash:status',
-  'bin:running'
+  'bin:running',
+  // v13.4: read by the window whenever the troubleshooting screen or a banner looks.
+  'safety:state',
+  'safety:canRun',
+  'safety:backups'
 ]
 
 /** The body of a drag-and-drop or picked upload: refused while quitting or for bad paths (the queue turns the drive top down). */
@@ -556,6 +601,7 @@ function thumbItemOk(it: unknown): it is ThumbItem {
 function handle<K extends keyof Api>(channel: K, fn: (arg: Api[K][0], sender: WebContents) => Promise<Api[K][1]> | Api[K][1]): void {
   // Polled or trivial reads would drown the log.
   const quiet = /:(get|status|mountState|usage)$/.test(channel) || QUIET_CHANNELS.includes(channel)
+  channelNames.push(channel)
   ipcMain.handle(channel, async (e, arg): Promise<Result<Api[K][1]>> => {
     const started = Date.now()
     if (!quiet) appLog(`${channel} 시작`)
@@ -763,6 +809,31 @@ function work(): Work {
   }
 }
 
+/**
+ * v13.4 S4: what is moving now, for the rule of the troubleshooting buttons (safety/busyRule.ts). Waiting, asking and
+ * held batches and a migration that waits for its quota are not cut by a restart: they are not counted.
+ */
+function activeWork(): ActiveWork {
+  return {
+    sending: transferQueue.state.batches.filter((b) => b.status === 'running' || b.status === 'scanning').length,
+    xdrivePending: xdrive.pending(),
+    xdriveCopying: xdrive.state.mounted ? copyingNow() : 0,
+    migrating: queue.state.phase === 'running',
+    verifying: verifier.state.running,
+    backingUp: backup.state.running,
+    binRun: bin.running() !== null,
+    deletes: pendingDeletes.list().length,
+    moving: vaultChanging
+  }
+}
+
+/** Why `action` may not run now (the sentence for the screen), or null. */
+function refusalNow(action: SafetyAction): string | null {
+  if (quitting) return QUITTING
+  if (!booted) return PREPARING
+  return refusalFor(action, activeWork(), driveLetter(settings.mountPoint))
+}
+
 /** Activity that opens the transfer window by itself: X: copying, waiting or uploading, or an unfinished batch. */
 const transferActive = (): boolean => xdrive.active() || unfinishedBatches() > 0
 
@@ -772,6 +843,8 @@ const transferActive = (): boolean => xdrive.active() || unfinishedBatches() > 0
  */
 function thumbsHeld(): boolean {
   try {
+    // v13.4: also while safe mode holds them back (S2) and while the disk is low (S5).
+    if (safety?.held.has('thumbs') || (diskGuard && diskGuard.now.level !== 'ok')) return true
     return unfinishedBatches() > 0 || xdrive.active() || bin.running() !== null
   } catch {
     return false
@@ -994,6 +1067,7 @@ function buildTrayMenu(): void {
           })()
         }
       },
+      { label: '문제 해결', click: () => openTroubleshoot() },
       { type: 'separator' },
       { label: '종료', click: () => void quitAsked() }
     ])
@@ -1640,16 +1714,30 @@ function registerIpc(): void {
       vaultChanging = false
     }
   })
-  const moveNow = async (a: Api['vault:move'][0], items: VaultItem[], sender: WebContents): Promise<MoveReport> => {
+  /**
+   * `resume` (v13.4 S6): the remaining items of a move that was cut off; what is no longer in its folder is left out
+   * (move.ts), and the old journal goes once this run has ended and was told.
+   */
+  const moveNow = async (a: Api['vault:move'][0], items: VaultItem[], sender: WebContents, resume = false): Promise<MoveReport> => {
     const deps = await moveDeps().catch((e) => {
       throw new Error(moveFailed(String(e?.message ?? e)))
     })
-    // The count after each item goes only to the window whose move dialog is waiting.
-    const onProgress = (done: number, total: number, moved?: number): void => {
-      if (!sender.isDestroyed()) sender.send('vault:moveProgress', { done, total, moved } satisfies Events['vault:moveProgress'])
-    }
     // v13.1: keep both / merge for a name the target has; anything else (or nothing) refuses such a name, as before.
     const choice: MoveChoice | undefined = a?.choice === 'keepBoth' || a?.choice === 'merge' ? a.choice : undefined
+    // v13.4 S6: a move of more than one step leaves a journal until it has ended (and was told); a new one takes the place
+    // of a cut-off one that was still offered.
+    const paths = items.map((i) => i.path)
+    if (!resume && safety?.move && needsJournal(paths.length, choice)) {
+      appLog('끊긴 옮기기 기록을 새 옮기기가 대신함')
+      safety.moveSettled()
+    }
+    const journal = needsJournal(paths.length, choice) ? safety?.journal.begin({ paths, target: a.target, choice }) : undefined
+    const generation = rcloneGeneration
+    // The count after each item goes only to the window whose move dialog is waiting.
+    const onProgress = (done: number, total: number, moved?: number): void => {
+      journal?.step(done, moved ?? done)
+      if (!sender.isDestroyed()) sender.send('vault:moveProgress', { done, total, moved } satisfies Events['vault:moveProgress'])
+    }
     // Each item that went, by its real new path (inside a merge: each that went at its own level), and each merged folder
     // removed; told after the move, a failure part way included.
     const changes: MoveChange[] = []
@@ -1657,22 +1745,68 @@ function registerIpc(): void {
     try {
       r = await moveVaultItems({
         ...deps,
-        paths: items.map((i) => i.path),
+        paths,
         target: a.target,
         ctx: changeContext(),
         liveCtx: changeContext,
         choice,
         onProgress,
-        onChange: (c) => changes.push(c)
+        onChange: (c) => changes.push(c),
+        ...(resume ? { resume: true } : {})
       })
     } finally {
       for (const c of changes) vaultChanged(c)
+      // rclone went away during the move: its journal stays and is offered again ([이어서 하기]).
+      const keep = rcloneGeneration !== generation
+      journal?.end({ keep })
+      if (keep && journal) safety?.moveCut()
+      else if (resume && !keep) {
+        if (!journal) safety?.journal.remove()
+        safety?.moveSettled()
+      }
     }
     const d = r.done
     const how = d === undefined ? '' : ` (${d.choice === 'merge' ? '합치기' : '둘 다 두기'}: ${d.items}개 옮김, 번호 붙임 ${d.renamed}개, 합친 폴더 ${d.merged}개${d.kept.length > 0 ? `, 남은 폴더 ${d.kept.length}개` : ''})`
-    appLog(`보관함 옮김: ${r.moved}개 → ${a.target === '' ? '(맨 위)' : a.target}${r.moved < r.total ? `, ${r.total - r.moved}개에서 멈춤` : ''}${how}`)
+    appLog(`보관함 옮김${resume ? ' (이어서)' : ''}: ${r.moved}개 → ${a.target === '' ? '(맨 위)' : a.target}${r.moved < r.total ? `, ${r.total - r.moved}개에서 멈춤` : ''}${how}`)
     return r
   }
+  // v13.4 S6: [이어서 하기] / [그대로 두기] of a move that was cut off.
+  handle('safety:resumeMove', async (_a, sender) => {
+    if (quitting) throw new Error(QUITTING)
+    if (!safety) throw new Error(PREPARING)
+    const j = safety.journal.read()
+    if (!j) {
+      safety.moveSettled()
+      throw new Error('이어서 할 옮기기가 없습니다.')
+    }
+    const why = refusalFor('resume-move', activeWork(), driveLetter(settings.mountPoint))
+    if (why) throw new Error(why)
+    if (!isVaultPath(j.target)) throw new Error(BAD_VAULT_PATH)
+    const left = remainingPaths(j)
+    if (left.length === 0) {
+      safety.journal.remove()
+      safety.moveSettled()
+      return { moved: 0, total: 0 }
+    }
+    // The same checks as a move from the window: vault paths, all in one folder.
+    const items = vaultItemsOf(left.map((p) => ({ path: p, isDir: false })))
+    if (vaultChanging) throw new Error(MOVE_TEXT.running)
+    vaultChanging = true
+    try {
+      appLog(`끊긴 옮기기 이어서 하기: ${j.paths.length}개 중 남은 ${left.length}개`)
+      return await moveNow({ items, target: j.target, ...(j.choice ? { choice: j.choice } : {}) }, items, sender, true)
+    } finally {
+      vaultChanging = false
+    }
+  })
+  handle('safety:dismissMove', () => {
+    if (!safety) throw new Error(PREPARING)
+    if (vaultChanging) throw new Error(MOVE_TEXT.running)
+    safety.journal.remove()
+    appLog('끊긴 옮기기를 그대로 두기로 함 (기록 지움)')
+    safety.moveSettled()
+    return safety.state()
+  })
   handle('vault:moveClashes', async (a) => {
     if (quitting) throw new Error(QUITTING)
     const items = vaultItemsOf(a?.items)
@@ -2146,6 +2280,383 @@ function registerIpc(): void {
   })
 }
 
+// ---- v13.4: the troubleshooting screen's channels (src/main/safety; the screen itself is the renderer's) ----
+
+const SAFETY_DOWN = '안전장치를 쓸 수 없습니다. 앱을 다시 시작해 주세요.'
+const SAFETY_ACTIONS: readonly SafetyAction[] = ['reconnect-drive', 'restart-rclone', 'restore', 'restart-app', 'resume-move']
+
+function needSafety(): SafetyService {
+  if (!safety) throw new Error(SAFETY_DOWN)
+  return safety
+}
+
+/** Throws the sentence of the busy rule when `action` would cut something short now. */
+function refuseWhileBusy(action: SafetyAction): void {
+  const why = refusalNow(action)
+  if (why) throw new Error(why)
+}
+
+function registerSafetyIpc(): void {
+  handle('safety:state', () =>
+    safety
+      ? safety.state()
+      : {
+          safeMode: { on: false },
+          held: [],
+          startScreen: null,
+          check: null,
+          disk: { level: 'ok', drive: null, freeBytes: null },
+          move: null,
+          notices: [],
+          backups: { count: 0, newestAt: null, newestGoodAt: null, rcloneConfCopies: 0 },
+          unexpected: null
+        }
+  )
+  handle('safety:check', (a) => runCheck(a?.drive === true))
+  handle('safety:canRun', (a) => {
+    const action = a?.action
+    if (!SAFETY_ACTIONS.includes(action)) throw new Error(SAFETY_DOWN)
+    const reason = refusalNow(action)
+    return reason ? { ok: false, reason } : { ok: true }
+  })
+  handle('safety:reconnectDrive', async () => {
+    refuseWhileBusy('reconnect-drive')
+    if (await vault.isMounted(daemon.rc, settings.mountPoint)) {
+      // As vault:unmount does: the watcher's count is taken first, and nothing of the thumbnails reads through it.
+      await lookAtDriveNow()
+      thumbs?.dropAll()
+      thumbWorkers?.closeAll()
+      await vault.unmount(daemon.rc, settings.mountPoint)
+      await lookAtDriveNow()
+    }
+    appLog('드라이브 다시 연결 (사용자 요청)')
+    await connectDrive()
+    safety?.release('drive')
+    return mountState()
+  })
+  handle('safety:restartRclone', async () => {
+    refuseWhileBusy('restart-rclone')
+    appLog('rclone 다시 시작 (사용자 요청)')
+    thumbs?.dropAll()
+    thumbWorkers?.closeAll()
+    rcloneGeneration++
+    // The drive goes away with rclone: let go of it cleanly first (nothing is being written to it: the rule above).
+    await atMost(daemon.rc('mount/unmountall'), SHUTDOWN_STEP_MS)
+    await daemon.restart()
+    rcloneCameBack()
+  })
+  handle('safety:rebuildIndex', () => {
+    // In safe mode the saved index was not even loaded: this is the user's hand.
+    if (safety?.held.has('index')) {
+      safety.release('index')
+      void indexService.start().catch((e: any) => appLog(`색인 시작 실패: ${String(e?.message ?? e)}`))
+    }
+    return indexService.rebuild()
+  })
+  handle('safety:backupNow', () => needSafety().backupNow())
+  handle('safety:backups', () => needSafety().backupViews())
+  handle('safety:restore', (a) => {
+    const s = needSafety()
+    refuseWhileBusy('restore')
+    s.askRestore(a?.id, a?.files, a?.rcloneConf === true)
+    restartApp(restartArgs('plain'))
+  })
+  handle('safety:heal', (a) => {
+    const s = needSafety()
+    refuseWhileBusy('restore')
+    s.askHeal(a?.file)
+    restartApp(restartArgs('plain'))
+  })
+  handle('safety:restart', (a) => {
+    refuseWhileBusy('restart-app')
+    restartApp(restartArgs(a?.mode === 'safe' ? 'safe' : 'normal'))
+  })
+  handle('safety:startHeld', async (a) => {
+    const s = needSafety()
+    const what = a?.what
+    if (what === 'transfers') {
+      transferQueue.releaseHeld()
+      if (queue.shouldAutoResume && !migrationBusy()) queue.start()
+    } else if (what === 'drive') {
+      await connectDrive()
+    } else if (what === 'index') {
+      void indexService.start().catch((e: any) => appLog(`색인 시작 실패: ${String(e?.message ?? e)}`))
+    } else if (what !== 'thumbs') {
+      throw new Error(SAFETY_DOWN)
+    }
+    appLog(`안전 모드에서 직접 시작: ${what}`)
+    s.release(what)
+    if (what === 'thumbs') thumbsHoldChanged()
+    return s.state()
+  })
+  handle('safety:dismissNotice', (a) => {
+    const s = needSafety()
+    s.dismissNotice(a?.id)
+    return s.state()
+  })
+  handle('safety:startScreenSeen', () => {
+    const s = needSafety()
+    s.setStartScreen(null)
+    return s.state()
+  })
+  handle('safety:diagnostics', (a) => buildDiagnostics(a?.rcloneLog === true))
+  handle('safety:saveDiagnostics', async (a) => {
+    const text = await buildDiagnostics(a?.rcloneLog === true)
+    const opts: Electron.SaveDialogOptions = {
+      title: '진단 파일 저장',
+      defaultPath: path.join(app.getPath('documents'), `CloudVault-진단-${stamp()}.txt`),
+      filters: [{ name: '텍스트', extensions: ['txt'] }]
+    }
+    const r = win && !win.isDestroyed() ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts)
+    if (r.canceled || !r.filePath) return { saved: false }
+    // A BOM so that Notepad reads it as UTF-8, as the recovery kit is saved.
+    writeFileSync(r.filePath, '﻿' + text, 'utf8')
+    appLog('진단 파일 저장함')
+    return { saved: true, path: r.filePath }
+  })
+}
+
+/** Whether a file can be written in `dir` (or, when it is not there yet, in the nearest folder above it that is). */
+function canWrite(dir: string): boolean {
+  let d = dir
+  for (let i = 0; i < 20 && !existsSync(d); i++) {
+    const up = path.dirname(d)
+    if (up === d) break
+    d = up
+  }
+  const probe = path.join(d, `.cloudvault-write-${process.pid}-${Date.now()}`)
+  try {
+    writeFileSync(probe, 'x', { flag: 'wx' })
+    rmSync(probe, { force: true })
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** One cheap question to Google Drive (its quota), 15 s at most; only on demand. */
+async function driveReach(): Promise<'yes' | 'no' | 'login' | 'error'> {
+  const r = await Promise.race([reachOf(() => vault.usage(daemon.rc, settings.driveRemote)), sleep(15_000).then(() => 'no' as const)])
+  if (r === 'yes' || r === 'no') return r
+  return blockerOf('up', r.other) === 'login' ? 'login' : 'error'
+}
+
+/** The start's own check has been gathered: later ones look at the files afresh. */
+let checkedOnce = false
+
+/** The facts of the start check (S3): local and cheap; Google Drive only with `withDrive`. */
+async function gatherFacts(withDrive: boolean): Promise<CheckFacts> {
+  const s = needSafety()
+  // A connect under way (the one at start) shows the letter before rclone lists the mount: looked at once it has ended.
+  if (connecting) await Promise.race([connecting.catch(() => undefined), sleep(30_000)])
+  const version = await Promise.race([
+    daemon.rc<{ version?: unknown }>('core/version').then(
+      (v) => (typeof v?.version === 'string' ? v.version : null),
+      () => null
+    ),
+    sleep(5000).then(() => null)
+  ])
+  let confText: string | null = null
+  try {
+    confText = s.confPath ? readFileSync(s.confPath, 'utf8') : null
+  } catch {
+    confText = null
+  }
+  const copy = s.backups.newestGood(RCLONE_CONF)
+  // The first check (at start) shows what the start found (a healed file as the broken one it was); later a fresh look.
+  const fresh = checkedOnce
+  checkedOnce = true
+  const files = fresh ? scanStateFiles(userData()) : s.findings.files
+  const heal = fresh
+    ? healChoices(files, (name) => {
+        const g = s.backups.newestGood(name)
+        return g ? { id: g.id, at: g.at } : null
+      })
+    : s.findings.heal
+  const mounted = await vault.isMounted(daemon.rc, settings.mountPoint).catch(() => false)
+  return {
+    rclone: { version },
+    conf: { known: s.confPath !== null, present: confText !== null, remotes: confText ? confRemotes(confText) : [] },
+    confCopyHasVault: copy ? confRemotes(copy.bytes.toString('utf8')).includes(settings.vaultRemote) : false,
+    wants: { vault: settings.vaultRemote, drive: settings.driveRemote },
+    files,
+    heal,
+    healed: s.findings.healed,
+    winfsp: setup.winfspInstalled(),
+    drive: { letter: driveLetter(settings.mountPoint), mounted, exists: mounted || driveExists(settings.mountPoint) },
+    writable: { profile: canWrite(userData()), cache: rcloneCacheDir ? canWrite(rcloneCacheDir) : null },
+    disk: diskGuard?.now ?? { level: 'ok', drive: null, freeBytes: null },
+    lastRun: s.findings.lastRun,
+    safeMode: s.safeMode,
+    held: [...s.held],
+    heldTransfers: transferQueue.heldCount,
+    move: s.state().move,
+    interrupted: xdrive.state.interrupted.length,
+    transfersCut: s.findings.transfersCut,
+    binCut: s.findings.binCut,
+    updateLeftover: !!process.env.LOCALAPPDATA && existsSync(path.join(process.env.LOCALAPPDATA, 'cloudvault-updater', 'pending')),
+    recoveryKitSaved: settings.recoveryKitSaved,
+    backups: s.backups.info(),
+    ...(withDrive ? { reach: await driveReach() } : {})
+  }
+}
+
+/** Runs the start check and keeps its report in the safety state (the window hears 'safety:changed'). */
+async function runCheck(withDrive: boolean): Promise<CheckReport> {
+  const s = needSafety()
+  const report = s.setCheck(await gatherFacts(withDrive), withDrive)
+  if (report.worst === 'problem') appLog(`시작 점검: 문제 ${report.lines.filter((l) => l.verdict === 'problem').length}개`)
+  return report
+}
+
+/** The last `bytes` of a file as text (a log's tail; the first, cut line dropped). '' when it is not there. */
+function readTail(file: string, bytes: number): string {
+  try {
+    const size = statSync(file).size
+    const fd = openSync(file, 'r')
+    try {
+      const len = Math.min(size, bytes)
+      const buf = Buffer.alloc(len)
+      readSync(fd, buf, 0, len, size - len)
+      const text = buf.toString('utf8')
+      return size > len ? text.slice(text.indexOf('\n') + 1) : text
+    } finally {
+      closeSync(fd)
+    }
+  } catch {
+    return ''
+  }
+}
+
+/** The Hangul words of the app's own bundle (the words a log line of the app may hold), read once. */
+let appVocab: Set<string> | undefined
+function appWords(): Set<string> {
+  if (!appVocab) {
+    try {
+      appVocab = vocabFrom(readFileSync(__filename, 'utf8'))
+    } catch {
+      // Without it every Hangul word is masked: less to read, nothing leaks.
+      appVocab = new Set()
+    }
+  }
+  return appVocab
+}
+
+/**
+ * Names the stores hold (path pieces of favourites, download records, batches, deleted items, the cut-off move, the
+ * drive's cut-off copies) and this PC's user and host names: masked wherever they appear in the logs.
+ */
+function knownNames(): string[] {
+  const out = new Set<string>()
+  const pieces = (p: unknown): void => {
+    if (typeof p !== 'string') return
+    for (const piece of p.split(/[\\/]+/)) if (piece.length >= 3) out.add(piece)
+  }
+  try {
+    for (const i of favorites().items) pieces(i.path)
+    for (const f of favorites().folders) pieces(f.name)
+  } catch {
+    /* not readable: nothing from it */
+  }
+  try {
+    for (const r of downloads()) {
+      pieces(r.path)
+      pieces(r.local)
+    }
+  } catch {
+    /* nothing from it */
+  }
+  try {
+    for (const b of transferQueue.state.batches) {
+      pieces(b.name)
+      pieces(b.target)
+      for (const src of b.sources) pieces(src)
+      for (const n of b.failedNames) pieces(n)
+    }
+    for (const d of deletedLog.recent().items) pieces(d.path)
+    for (const c of xdrive.state.interrupted) pieces(c.path)
+    const j = safety?.journal.read()
+    if (j) {
+      for (const p of j.paths) pieces(p)
+      pieces(j.target)
+    }
+  } catch {
+    /* nothing from it */
+  }
+  for (const v of [os.userInfo().username, os.hostname(), settings.vaultFolder]) if (v && v.length >= 3) out.add(v)
+  return [...out].slice(0, 20_000)
+}
+
+/** The diagnostics text (S4): versions, the check, settings and counts without names, the masked tails of the logs. */
+async function buildDiagnostics(withRcloneLog: boolean): Promise<string> {
+  const s = safety
+  const logs = path.join(userData(), 'logs')
+  const rcloneVersion = await Promise.race([
+    daemon.rc<{ version?: unknown }>('core/version').then(
+      (v) => String(v?.version ?? '?'),
+      () => '(응답 없음)'
+    ),
+    sleep(5000).then(() => '(응답 없음)')
+  ])
+  let confNames: string[] = []
+  try {
+    confNames = s?.confPath ? confRemotes(readFileSync(s.confPath, 'utf8')) : []
+  } catch {
+    confNames = []
+  }
+  const t = transferQueue.state
+  const byStatus = (list: { status: string }[]): string => {
+    const n = new Map<string, number>()
+    for (const x of list) n.set(x.status, (n.get(x.status) ?? 0) + 1)
+    return [...n].map(([k, v]) => `${k} ${v}`).join(', ') || '없음'
+  }
+  const thumbsNow = await thumbStore?.stats().catch(() => null)
+  const idx = indexService.status()
+  const fav = favorites()
+  const counts: [string, string][] = [
+    ['즐겨찾기', `폴더 ${fav.folders.length}개, 항목 ${fav.items.length}개${favStore().blockedBy() ? ' (파일을 읽지 못함)' : ''}`],
+    ['받은 곳 기록', `${downloads().length}개`],
+    ['전송 목록', `${t.batches.length}개 (${byStatus(t.batches)})${t.paused ? ', 일시정지' : ''}${t.held?.length ? `, 안전 모드로 멈춘 것 ${t.held.length}개` : ''}${t.unreadable ? ', 파일을 읽지 못함' : ''}`],
+    ['지운 항목 기록', `${deletedLog.recent().items.length}개`],
+    ['드라이브', `${xdrive.state.mounted ? '연결됨' : '연결 안 됨'}, 올라갈 것 ${xdrive.pending()}개, 끊긴 복사 ${xdrive.state.interrupted.length}개`],
+    ['MEGA 옮기기', `${queue.state.phase}, 항목 ${queue.state.items.length}개 (${byStatus(queue.state.items)})`],
+    ['검증 결과', `${verifier.state.results.length}개`],
+    ['검색 색인', idx.state === 'ready' || idx.state === 'building' ? `${idx.state} ${idx.count}개` : idx.state],
+    ['썸네일', thumbsNow ? `${thumbsNow.count}개, ${Math.round(thumbsNow.bytes / 1024 ** 2)}MB` : '알 수 없음'],
+    ['백업', s ? `${s.backups.info().count}개, rclone 설정 사본 ${s.backups.info().rcloneConfCopies}개` : '알 수 없음'],
+    ['끊긴 옮기기', s?.move ? `${s.move.paths.length}개 중 ${s.move.done}개 완료` : '없음'],
+    ['예상하지 못한 오류', `${s?.state().unexpected?.count ?? 0}번`],
+    ['디스크', diskGuard ? `${diskGuard.now.level} (${diskGuard.now.drive ?? '?'})` : '알 수 없음']
+  ]
+  return diagnosticsText({
+    at: Date.now(),
+    versions: [
+      ['앱', `${app.getVersion()} (빌드 ${buildId()})`],
+      ['Electron', process.versions.electron ?? '?'],
+      ['Chromium', process.versions.chrome ?? '?'],
+      ['Node', process.versions.node],
+      ['Windows', os.release()],
+      ['rclone', rcloneVersion],
+      ['WinFsp', setup.winfspInstalled() ? '설치됨' : '없음']
+    ],
+    safeMode: s?.safeMode ?? { on: false },
+    runs: s?.marker.runs ?? [],
+    check: s?.state().check ?? null,
+    settings,
+    files: scanStateFiles(userData()),
+    counts,
+    appLog: readTail(path.join(logs, 'app.log'), 256 * 1024),
+    crashLog: readTail(crashLogPath(), 256 * 1024),
+    ...(withRcloneLog ? { rcloneLog: readTail(logPath(), RCLONE_LOG_LINES * 1024) } : {}),
+    mask: {
+      vocab: appWords(),
+      remotes: [...new Set([settings.sourceRemote, settings.driveRemote, settings.vaultRemote, ...confNames])],
+      keep: channelNames,
+      names: knownNames()
+    }
+  })
+}
+
 /** The same for every window. */
 function webPreferences(): Electron.WebPreferences {
   return {
@@ -2203,8 +2714,47 @@ function createWindow(show: boolean): void {
   delayShutdownWhileBusy(win)
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   zoomWindow(win)
-  if (process.env.ELECTRON_RENDERER_URL) void win.loadURL(process.env.ELECTRON_RENDERER_URL)
-  else void win.loadFile(path.join(__dirname, '../renderer/index.html'))
+  const w = win
+  const loadMain = (): void => {
+    // A load cut off by the next one (a reload while loading) rejects: that is no failure of the app (v13.4).
+    if (process.env.ELECTRON_RENDERER_URL) void w.loadURL(process.env.ELECTRON_RENDERER_URL).catch(() => undefined)
+    else void w.loadFile(path.join(__dirname, '../renderer/index.html')).catch(() => undefined)
+  }
+  // v13.4 S2: a page that dies or hangs is loaded again (bounded), then a plain page with [다시 시도] / [문제 해결].
+  guard(w, 'main', loadMain)
+  // The end of the Windows session ends this run cleanly (nothing else is done then: the state is always saved).
+  w.on('session-end', () => safety?.marker.ended())
+  loadMain()
+  windowUp = true
+}
+
+/** crash.log beside app.log. */
+const crashLogPath = (): string => path.join(userData(), 'logs', 'crash.log')
+
+/** v13.4 S2: the reload rules of one of the app's windows (safety/windowGuard.ts). Never throws. */
+function guard(w: BrowserWindow, kind: WindowKind, load: () => void): void {
+  try {
+    guardWindow(w, {
+      kind,
+      load,
+      quitting: () => quitting,
+      log: appLog,
+      gone: (reason) => appendBounded(crashLogPath(), crashEntry('renderer', new Error(`${kind} window page gone: ${reason}`), new Date())),
+      troubleshoot: () => {
+        openTroubleshoot()
+        // The window that showed the plain page tries its own page again (the main window opens on the screen).
+        load()
+      }
+    })
+  } catch (e: any) {
+    appLog(`창 지키기 설정 실패: ${String(e?.message ?? e)}`)
+  }
+}
+
+/** Shows the main window on the troubleshooting part of the settings (it reads safety:state's startScreen). */
+function openTroubleshoot(): void {
+  safety?.setStartScreen('troubleshoot')
+  showScreen('settings')
 }
 
 /** How long moves and resizes of the transfer and picker windows are gathered before their place is saved. */
@@ -2254,9 +2804,10 @@ function loadPage(w: BrowserWindow, query: Record<string, string>): void {
   if (process.env.ELECTRON_RENDERER_URL) {
     const url = new URL(process.env.ELECTRON_RENDERER_URL)
     for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v)
-    void w.loadURL(url.toString())
+    void w.loadURL(url.toString()).catch(() => undefined)
   } else {
-    void w.loadFile(path.join(__dirname, '../renderer/index.html'), { query })
+    // v13.4: a load cut off by the next one (a reload while loading) rejects; nothing to do about it.
+    void w.loadFile(path.join(__dirname, '../renderer/index.html'), { query }).catch(() => undefined)
   }
 }
 
@@ -2318,6 +2869,7 @@ function openTransferWindow(o?: { inactive?: boolean }): void {
   delayShutdownWhileBusy(w)
   w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   zoomWindow(w)
+  guard(w, 'transfers', () => loadPage(w, { window: 'transfers' }))
   loadPage(w, { window: 'transfers' })
   if (o?.inactive) w.showInactive()
   else w.show()
@@ -2408,6 +2960,7 @@ function openPickerWindow(id: string): void {
   })
   w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   zoomWindow(w)
+  guard(w, 'picker', () => loadPage(w, { window: 'picker', id }))
   loadPage(w, { window: 'picker', id })
   w.show()
   w.focus()
@@ -2648,15 +3201,72 @@ async function shutdown(): Promise<void> {
   // A hung rclone answers neither this nor core/quit: each waits 5 s at most, and daemon.stop() kills what is left.
   await atMost(daemon?.rc?.('mount/unmountall'), SHUTDOWN_STEP_MS)
   await daemon?.stop().catch(() => undefined)
+  diskGuard?.stop()
+  // v13.4 S2: a clean quit (the start marker of this run is cleared; a restart the user asked for is one too).
+  safety?.marker.ended()
+  if (relaunchArgs !== null) app.relaunch({ args: [...devAppArgs(), ...relaunchArgs] })
   app.exit(0)
+}
+
+/** v13.4: set when the user asked for a restart (safe / normal mode, a restore): shutdown() starts the app again. */
+let relaunchArgs: string[] | null = null
+
+/** In a development run Electron is started with the app's folder as its argument: a restart needs it again. */
+const devAppArgs = (): string[] => (app.isPackaged || !process.argv[1] || process.argv[1].startsWith('--') ? [] : [process.argv[1]])
+
+/** Quits as the tray's 종료 does (without its question: the caller checked that nothing is cut) and starts again. */
+function restartApp(args: string[]): void {
+  relaunchArgs = args
+  appLog(`앱 다시 시작 (${args.length ? args.join(' ') : '보통'})`)
+  void shutdown()
+}
+
+/** rclone is up again after it went away: the speed limit is applied again, the drive connected again if it was wanted. */
+function rcloneCameBack(): void {
+  applyTransferLimits()
+  // X: went away with rclone: connected again (through the look for interrupted copies) if it was wanted.
+  if (driveWanted) void connectDrive().catch((e: unknown) => connectFailed('X: 다시 연결 실패', e))
+}
+
+/**
+ * Which build runs (v13.4 S1: the first start of another one makes a backup set): a hash of the app's own bundles. The
+ * version alone stays 0.1.0 across builds.
+ */
+function buildId(): string {
+  const h = createHash('sha256')
+  for (const f of [__filename, path.join(__dirname, '../preload/index.js'), path.join(__dirname, '../renderer/index.html')]) {
+    try {
+      h.update(readFileSync(f))
+    } catch {
+      h.update(f)
+    }
+  }
+  return h.digest('hex').slice(0, 12)
 }
 
 async function boot(): Promise<void> {
   // Only processes older than this start are leftovers of a crash (a check of this run may already be live).
   const bootStartedAt = Date.now()
+  mkdirSync(path.dirname(logPath()), { recursive: true })
+  // v13.4: before anything reads the profile — the start marker and the safe-mode decision, a restore asked for in the
+  // last run, the look at the state files and the self-heal of the harmless ones (safety/service.ts early()).
+  try {
+    safety = new SafetyService({
+      profile: userData(),
+      argv: process.argv,
+      appVersion: app.getVersion(),
+      build: buildId(),
+      log: appLog,
+      emit: (s) => send('safety:changed', s),
+      toast: (title, body) => toast(() => ({ title, body }), 'settings')
+    })
+    safety.early()
+  } catch (e: any) {
+    // The safety nets must never keep the app from starting.
+    appLog(`안전장치 시작 실패: ${errorLine(e)}`)
+  }
   settings = loadSettings()
   nativeTheme.themeSource = uiPrefs().theme
-  mkdirSync(path.dirname(logPath()), { recursive: true })
   // Before rclone is started (that can take a minute): a start from Explorer shows its picker window at once, at
   // '준비 중…' (spec 4).
   registerUploadIpc()
@@ -2673,17 +3283,27 @@ async function boot(): Promise<void> {
     // The end of the stderr of an rclone that ended before it answered (it never reached its own log).
     log: appLog,
     onExit: () => {
+      // v13.4 S6: a move under way now keeps its journal (it is offered again once it has ended).
+      rcloneGeneration++
       if (!quitting) {
+        appLog('rclone 이 끝나 다시 시작합니다')
         void daemon.keepStarting(() => quitting).then((up) => {
           if (!up) return
-          applyTransferLimits()
-          // X: went away with rclone: connected again (through the look for interrupted copies) if it was wanted.
-          if (driveWanted) void connectDrive().catch((e: unknown) => connectFailed('X: 다시 연결 실패', e))
+          rcloneCameBack()
         })
       }
     }
   })
   await daemon.start()
+  // v13.4 S1: where rclone keeps its config (a backup set holds it), then the start's set when one is due — before any
+  // store below reads its file.
+  try {
+    const paths = await Promise.race([daemon.rc<{ config?: unknown; cache?: unknown }>('config/paths'), sleep(5000).then(() => null)])
+    if (typeof paths?.cache === 'string') rcloneCacheDir = paths.cache
+    safety?.afterRclone(typeof paths?.config === 'string' ? paths.config : null)
+  } catch (e: any) {
+    appLog(`시작 백업 실패: ${errorLine(e)}`)
+  }
 
   xdrive = new XDriveWatcher({
     rc: () => daemon.rc,
@@ -2787,7 +3407,18 @@ async function boot(): Promise<void> {
     onDeleted: (r) => deletedLog.remove(r.id),
     appLog
   })
+  // v13.4 S6: a run of the bin is written down while it goes, so that the next start can say that one was cut off.
+  let binKind: 'restore' | 'delete' | 'empty' | null = null
   bin.on('update', (e: Events['bin:running']) => {
+    try {
+      const kind = e.running?.kind ?? null
+      if (kind !== binKind) {
+        binKind = kind
+        safety?.binRunning(kind)
+      }
+    } catch {
+      /* only a hint for the next start */
+    }
     try {
       send('bin:running', e)
       thumbsHoldChanged()
@@ -2903,6 +3534,8 @@ async function boot(): Promise<void> {
     compared: verdicts,
     checkRate: (pairs) => comparePairsPerSecond(uiPrefs().perf, pairs, bursts),
     pacePath: path.join(userData(), 'pace.json'),
+    // v13.4 S5: a download whose files can not fit on the drive it goes to fails before it starts, with the reason.
+    roomFor: (b, bytes) => noRoomText({ bytes, free: diskGuard ? diskGuard.freeOf(b.target) : freeOn(b.target) ?? null, drive: driveOf(b.target) }),
     // Each batch names its vault folders by strings of its own (spec 2.1).
     folderFs,
     log: appLog,
@@ -2925,7 +3558,7 @@ async function boot(): Promise<void> {
       // X: shows what was uploaded through the app now, not when its directory cache runs out (spec 5.4). A failed
       // upload batch has usually uploaded part of its files.
       if ((b.status === 'done' || b.status === 'failed') && b.direction === 'up') {
-        void vault.forget(daemon.rc, settings.vaultRemote, b.target)
+        void vault.forget(daemon.rc, settings.vaultRemote, b.target).catch(() => undefined)
       }
       // A finished upload shows its top items in the listing at once, whatever Drive's listing says (spec 4).
       if (b.status === 'done' && b.direction === 'up') {
@@ -3005,6 +3638,7 @@ async function boot(): Promise<void> {
   })
 
   registerIpc()
+  registerSafetyIpc()
 
   tray = new Tray(nativeImage.createFromPath(appIcon))
   tray.setToolTip('CloudVault')
@@ -3032,25 +3666,36 @@ async function boot(): Promise<void> {
     void xdrive.poll()
   })
 
+  // v13.4 S5: the free space of the profile's, the thumbnails' and rclone's cache's drives, now and each minute.
+  diskGuard = new DiskGuard({
+    dirs: () => [userData(), path.join(userData(), 'thumbs'), ...(rcloneCacheDir ? [rcloneCacheDir] : [])],
+    onChange: diskChanged
+  })
+  diskGuard.look()
+
+  // v13.4 S2: safe mode holds back what would start by itself; the window shows (it opens on the troubleshooting screen).
+  const held = (what: HeldWork): boolean => safety?.held.has(what) === true
   // Started for a right-click request: only its picker window shows, as with --hidden (spec 4).
-  createWindow(!process.argv.includes('--hidden') && !launch)
+  createWindow((!process.argv.includes('--hidden') || safety?.safeMode.on === true) && !launch)
 
   // Check the subscription shortly after launch, then every 3 hours while running.
   setTimeout(() => void refreshSubscription(), 5000)
   setInterval(() => void refreshSubscription(), 3 * 60 * 60 * 1000)
 
-  if (queue.shouldAutoResume) queue.start()
+  if (queue.shouldAutoResume && !held('transfers')) queue.start()
   // A check a crash left running keeps reading the disk: end this profile's ones. Their files are not swept after
   // that: transferQueue.start() sweeps the folder and starts the lanes at once, and a later sweep could delete the
   // files of a check or a send that a resumed batch has just begun. A file a killed check still held goes at the next
   // start.
   void stopLeftoverChecks(transferTmp, { bootStartedAt, log: appLog })
   try {
-    transferQueue.start()
+    transferQueue.start({ holdWaiting: held('transfers') })
   } catch (e: any) {
     // The rest of the app works without it (a state file that can not be written, for example).
     appLog(`전송 큐 시작 실패: ${String(e?.message ?? e)}`)
   }
+  // Nothing was held back: safe mode does not list it.
+  if (held('transfers') && transferQueue.heldCount === 0 && !queue.shouldAutoResume) safety?.release('transfers')
   try {
     xdrive.start()
   } catch (e: any) {
@@ -3060,13 +3705,15 @@ async function boot(): Promise<void> {
   applyTransferLimits()
   // Files a previous run left waiting in the drive's cache are uploaded only while X: is connected (spec 5.1).
   if (xdrive.leftover() > 0 || settings.autoMount) {
-    void connectDrive().catch((e: unknown) => connectFailed('X: 자동 연결 실패', e))
-  }
+    if (!held('drive')) void connectDrive().catch((e: unknown) => connectFailed('X: 자동 연결 실패', e))
+  } else if (held('drive')) safety?.release('drive')
 
   // The name index: loaded, or built for the first time, in the background (nothing when there is no vault yet).
   try {
     const dump = await setup.dumpConfig(daemon.rc)
-    if (dump[settings.vaultRemote]) {
+    if (!dump[settings.vaultRemote]) {
+      if (held('index')) safety?.release('index')
+    } else if (!held('index')) {
       void indexService.start().catch((e: any) => appLog(`색인 시작 실패: ${String(e?.message ?? e)}`))
     }
   } catch (e: any) {
@@ -3081,7 +3728,31 @@ async function boot(): Promise<void> {
     pendingShow = false
     showWindow()
   }
+  // v13.4: the disk is looked at each minute; the start check runs once everything has started (no Drive call); after
+  // 60 s of healthy running this start no longer counts as an unclean one.
+  diskGuard.start()
+  void runCheck(false).catch((e: unknown) => appLog(`시작 점검 실패: ${errorLine(e)}`))
+  setTimeout(() => safety?.marker.healthy(), HEALTHY_MS).unref?.()
 }
+
+/** v13.4 S5: the disk's level changed: the thumbnail store and the background work follow, the window is told. */
+function diskChanged(s: DiskState, before: DiskLevel): void {
+  try {
+    thumbStore?.setGrowth(s.level === 'ok' ? 'free' : s.level === 'low' ? 'level' : 'none')
+    thumbsHoldChanged()
+    safety?.setDisk(s)
+    appLog(`디스크 빈 공간: ${s.level === 'ok' ? '충분' : s.level === 'low' ? '5GB 아래' : '2GB 아래'} (${s.drive ?? '?'})`)
+    // Once per run, when it first falls under 5 GB (the 2 GB banner stands while it lasts: the state says so).
+    if (before === 'ok' && s.level !== 'ok' && !lowDiskTold) {
+      lowDiskTold = true
+      safety?.notice('disk-low', `${s.drive ?? '디스크'} 의 빈 공간이 5GB 아래로 줄었습니다. 썸네일을 미리 만들지 않고 더 저장하지 않습니다. 공간이 생기면 저절로 다시 합니다.`)
+      toast(() => ({ title: 'CloudVault', body: `${s.drive ?? '디스크'} 의 빈 공간이 부족합니다.` }), 'settings')
+    }
+  } catch {
+    /* the next look tells again */
+  }
+}
+let lowDiskTold = false
 
 // A start from Explorer hands its request to the instance that runs: additionalData first, its arguments otherwise.
 if (!app.requestSingleInstanceLock(launch ? { uploadList: launch.uploadList } : undefined)) {
@@ -3104,10 +3775,88 @@ if (!app.requestSingleInstanceLock(launch ? { uploadList: launch.uploadList } : 
   app.on('window-all-closed', () => {
     /* stay alive in the tray */
   })
+  // v13.4 S2: what the main process did not expect is written down and the app keeps running; during the start (before
+  // the main window is there) it ends the start in a plain dialog instead. A GPU or utility process that dies is logged.
+  process.on('uncaughtException', (e) => unexpected('uncaughtException', e))
+  process.on('unhandledRejection', (e) => unexpected('unhandledRejection', e))
+  app.on('child-process-gone', (_e, d) => {
+    if (d.reason !== 'clean-exit') unexpectedLogged('child', new Error(`${d.type} process gone: ${d.reason}`))
+  })
   app.whenReady().then(() =>
     boot().catch((e) => {
-      dialog.showErrorBox('CloudVault 시작 실패', String(e?.message ?? e) + (requestsLost() ? NOT_UPLOADED : ''))
-      app.exit(1)
+      unexpectedLogged('startup', e)
+      if (!windowUp) {
+        void startupFailed(String(e?.message ?? e))
+        return
+      }
+      // The window is up (and the queues may be running): the app is not ended; the user is told.
+      safety?.unexpected()
     })
   )
+}
+
+/** Writes an error the app did not expect to app.log (one line) and crash.log (with its stack). Never throws. */
+function unexpectedLogged(kind: CrashKind, e: unknown): void {
+  try {
+    appLog(`예상하지 못한 오류 (${kind}): ${errorLine(e)}`)
+    appendBounded(crashLogPath(), crashEntry(kind, e, new Date()))
+  } catch {
+    /* logging must never break the app */
+  }
+}
+
+/**
+ * An uncaught exception or unhandled rejection. Never quits a running app (a transfer, an upload of the drive or a run
+ * of the bin may be under way): it is logged and the user is told once. Only an exception during the start, before the
+ * main window is there, ends the start (startupFailed). Errors that only say a window went away are logged only.
+ */
+function unexpected(kind: CrashKind, e: unknown): void {
+  unexpectedLogged(kind, e)
+  try {
+    if (isWindowGone(e)) return
+    if (kind === 'uncaughtException' && !windowUp && !booted) {
+      void startupFailed(errorLine(e))
+      return
+    }
+    safety?.unexpected()
+  } catch {
+    /* nothing more to do */
+  }
+}
+
+/**
+ * The start failed before the main window was there: a plain dialog with [안전 모드로 시작] / [닫기] ([닫기] only when
+ * this start already was in safe mode: no loop). rclone, if it was started, is stopped first. Shown once.
+ */
+async function startupFailed(message: string): Promise<void> {
+  if (startupDialogShown) return
+  startupDialogShown = true
+  const inSafeMode = safety?.safeMode.on === true
+  let safe = false
+  try {
+    const r = await dialog.showMessageBox({
+      type: 'error',
+      title: 'CloudVault 시작 실패',
+      message: 'CloudVault 를 시작하지 못했습니다.',
+      detail:
+        message +
+        (requestsLost() ? NOT_UPLOADED : '') +
+        (inSafeMode ? '\n안전 모드로도 시작하지 못했습니다.' : '\n안전 모드는 드라이브 자동 연결·전송 이어 하기·썸네일 미리 만들기·색인 새로 고침 없이 시작합니다.'),
+      buttons: inSafeMode ? ['닫기'] : ['안전 모드로 시작', '닫기'],
+      defaultId: 0,
+      cancelId: inSafeMode ? 0 : 1,
+      noLink: true
+    })
+    safe = !inSafeMode && r.response === 0
+  } catch {
+    /* no dialog: closed */
+  }
+  quitting = true
+  try {
+    await atMost(daemon?.stop(), 8000)
+  } catch {
+    /* there was no rclone yet */
+  }
+  if (safe) app.relaunch({ args: [...devAppArgs(), ...restartArgs('dialog')] })
+  app.exit(1)
 }

@@ -56,7 +56,8 @@ const SETTINGS_SHOWN: Record<string, Shown> = {
   extraProtected: 'count'
 }
 
-const looksLikePath = (s: string): boolean => /[\\/]|^[A-Za-z]:/.test(s)
+/** A bare drive letter ('X:') is no path. */
+const looksLikePath = (s: string): boolean => /[\\/]|^[A-Za-z]:./.test(s)
 
 /** A value shown as it is only when it is a number, a flag, or a short word without a path in it. */
 function plainValue(v: unknown): string {

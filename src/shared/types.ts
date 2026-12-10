@@ -762,6 +762,8 @@ export type Api = {
   /** [그대로 두기]: the journal of the cut-off move is removed (a line stays in app.log). */
   'safety:dismissMove': [void, SafetyState]
   'safety:dismissNotice': [{ id: string }, SafetyState]
+  /** The window has gone to the troubleshooting screen that `startScreen` asked for: it is cleared. */
+  'safety:startScreenSeen': [void, SafetyState]
   /** The diagnostics text as it would be saved (no secrets, no paths, no names; rclone.log only with `rcloneLog`). */
   'safety:diagnostics': [{ rcloneLog?: boolean }, string]
   /** 진단 파일 저장: the same text through the system's save dialog. Never sent anywhere. */

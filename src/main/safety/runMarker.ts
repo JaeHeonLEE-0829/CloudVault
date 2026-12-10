@@ -94,6 +94,11 @@ export class RunMarker {
     return this.entry ? this.data.runs.slice(0, -1) : this.data.runs
   }
 
+  /** Every run kept, this one included (newest last). */
+  get runs(): readonly RunEntry[] {
+    return this.data.runs
+  }
+
   get lastBuild(): string | null {
     return this.data.build ?? null
   }

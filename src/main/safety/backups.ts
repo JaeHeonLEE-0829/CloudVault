@@ -349,7 +349,8 @@ export class BackupStore {
       if (!n.endsWith('.partial')) continue
       try {
         const p = path.join(this.root, n)
-        if (this.now() - statSync(p).mtimeMs > 60_000) rmSync(p, { recursive: true, force: true })
+        // The file clock, not `now`: a set being written by this process right now is younger than a minute.
+        if (Date.now() - statSync(p).mtimeMs > 60_000) rmSync(p, { recursive: true, force: true })
       } catch {
         /* the next prune */
       }

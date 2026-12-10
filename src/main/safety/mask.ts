@@ -55,7 +55,7 @@ export function vocabFrom(text: string): Set<string> {
 /** 2. The app's own lines that name vault items (index.ts appLog, changeRules texts). */
 const TEMPLATES: [RegExp, string][] = [
   [/(보관함 삭제: ).+( \((?:폴더|파일)\))$/, `$1${NAME}$2`],
-  [/(보관함 삭제: ).+$/, `$1${NAME}`],
+  [/(보관함 삭제: )(?!<이름> \((?:폴더|파일)\)$).+$/, `$1${NAME}`],
   [/(보관함 새 폴더: ).+$/, `$1${NAME}`],
   [/(보관함 이름 바꿈: ).+( → ).+$/, `$1${NAME}$2${NAME}`],
   [/(보관함 옮김: \d+개 → ).+?(, \d+개에서 멈춤.*| \((?:합치기|둘 다 두기): .*)?$/, `$1${NAME}$2`],
@@ -132,8 +132,8 @@ function maskWords(line: string): string {
     const inner = rest.slice(0, rest.length - trail.length)
     if (inner === '') return token
     if (/[\\/]/.test(inner)) {
-      // Kept: fractions and dates (3/5), Node's and Electron's own modules, the app's own files.
-      if (/^\d+([/\\]\d+)+$/.test(inner) || /^(node:|electron\/|<앱>)/.test(inner)) return token
+      // Kept: a slash alone ('3 / 5'), fractions and dates (3/5), Node's and Electron's own modules, the app's own files.
+      if (/^[\\/]+$/.test(inner) || /^\d+([/\\]\d+)+$/.test(inner) || /^(node:|electron\/|<앱>)/.test(inner)) return token
       return `${lead}${PATH}${trail}`
     }
     if (/^.+\.[A-Za-z][A-Za-z0-9]{0,7}$/.test(inner) && !/^\d+(\.\d+)*$/.test(inner)) return `${lead}${NAME}${trail}`
