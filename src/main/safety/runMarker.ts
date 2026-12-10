@@ -66,16 +66,45 @@ export function lastRunEnd(runs: readonly RunEntry[]): 'clean' | 'unclean' | 'fi
   return last === undefined ? 'first' : last.clean ? 'clean' : 'unclean'
 }
 
-/**
- * The arguments of a restart the user asked for: none of the original ones (a right-click request was taken already,
- * and `--hidden` would hide the window the user is waiting for), only the safety one of `mode` ('plain': none — the
- * history decides, as at any start).
- */
+/** The safety argument of a restart's `mode` ('plain': none — the history decides, as at any start). */
 export function restartArgs(mode: 'safe' | 'normal' | 'dialog' | 'plain'): string[] {
   if (mode === 'safe') return [SAFE_ARG]
   if (mode === 'dialog') return [SAFE_DIALOG_ARG]
   if (mode === 'normal') return [NORMAL_ARG]
   return []
+}
+
+/** Switches this app owns at start: never carried into a restart (a restart the user asked for shows the window). */
+const OWN_SWITCHES = [SAFE_ARG, SAFE_DIALOG_ARG, NORMAL_ARG, '--hidden']
+/** The right-click request's switch (shellContract UPLOAD_LIST_SWITCH): a one-time request, taken already. */
+const UPLOAD_LIST = '--upload-list'
+
+/**
+ * The arguments `app.relaunch` gets for a restart the user asked for (sandbox review FAIL 1): the ones this process was
+ * started with — Chromium's and Electron's own (`--user-data-dir=…` and the like) are kept, else the new instance would
+ * open another profile — without the ones this app owns (`--safe`, `--safe-dialog`, `--normal`, `--hidden`, the
+ * right-click `--upload-list <file>`), then the new ones. `argv` is process.argv: `[exe, …]` packaged,
+ * `[electron, <app folder>, …]` in a development run (the app folder stays first).
+ */
+export function relaunchArgv(argv: readonly string[], packaged: boolean, extra: readonly string[]): string[] {
+  const rest = argv.slice(1)
+  const head: string[] = []
+  // A development run: Electron's first argument is the app (a folder or a file), not a switch.
+  if (!packaged && rest.length > 0 && !rest[0].startsWith('-')) head.push(rest.shift()!)
+  const kept: string[] = []
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i]
+    const lower = a.toLowerCase()
+    if (OWN_SWITCHES.includes(lower)) continue
+    if (lower === UPLOAD_LIST) {
+      // Its value follows unless it is another switch.
+      if (rest[i + 1] !== undefined && !rest[i + 1].startsWith('--')) i++
+      continue
+    }
+    if (lower.startsWith(`${UPLOAD_LIST}=`)) continue
+    kept.push(a)
+  }
+  return [...head, ...kept, ...extra]
 }
 
 /** run.json in `<profile>\safety`: begin() at start, healthy() after 60 s, ended() at a clean quit. Never throws. */

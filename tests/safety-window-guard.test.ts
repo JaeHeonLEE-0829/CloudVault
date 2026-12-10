@@ -2,6 +2,12 @@
 // nothing more happens by itself; a hung page is ended after 20 s unless it answers; the plain page's two buttons.
 import { describe, expect, it } from 'vitest'
 import {
+  BEAT_GAP_MS,
+  BEAT_HANG_MS,
+  BEAT_MS,
+  beatAnswered,
+  beatTick,
+  newBeat,
   HANG_MS,
   RELOAD_LIMIT,
   RELOAD_WINDOW_MS,
@@ -59,11 +65,13 @@ function fakeWindow() {
   const loads: string[] = []
   let crashed = 0
   let destroyed = false
+  const state = { loading: false }
   const w: GuardedWindow = {
     isDestroyed: () => destroyed,
     on: (e: string, fn: () => void) => void (handlers[e] ??= []).push(fn),
     webContents: {
       isDestroyed: () => destroyed,
+      isLoading: () => state.loading,
       on: (e: string, fn: (...a: any[]) => void) => void (wcHandlers[e] ??= []).push(fn),
       forcefullyCrashRenderer: () => {
         crashed++
@@ -84,6 +92,7 @@ function fakeWindow() {
   return {
     w,
     loads,
+    state,
     crashed: () => crashed,
     destroy: () => void (destroyed = true),
     emit: (e: string) => (handlers[e] ?? []).forEach((f) => f()),
@@ -109,7 +118,7 @@ function fakeWindow() {
   }
 }
 
-function guarded(o: { quitting?: () => boolean } = {}) {
+function guarded(o: { quitting?: () => boolean; ping?: () => Promise<unknown> } = {}) {
   const f = fakeWindow()
   const log: string[] = []
   let pageLoads = 0
@@ -120,10 +129,129 @@ function guarded(o: { quitting?: () => boolean } = {}) {
     quitting: o.quitting ?? (() => false),
     log: (l) => void log.push(l),
     troubleshoot: () => void troubles++,
+    ...(o.ping ? { ping: o.ping } : {}),
     ...f.clock
   })
   return { f, st, log, pageLoads: () => pageLoads, troubles: () => troubles }
 }
+
+/** A page the test can freeze: while frozen its pings never settle. */
+function page() {
+  let frozen = false
+  const waiting: (() => void)[] = []
+  return {
+    ping: (): Promise<unknown> =>
+      frozen ? new Promise<void>((resolve) => void waiting.push(resolve)) : Promise.resolve(0),
+    freeze: () => void (frozen = true),
+    thaw: () => {
+      frozen = false
+      for (const r of waiting.splice(0)) r()
+    }
+  }
+}
+const flush = (): Promise<void> => new Promise((r) => setTimeout(r, 0))
+
+describe('the heartbeat rule', () => {
+  const idle = { loading: false, paused: false }
+  it('pings every tick, and calls a page hung after 30 s without any answer', () => {
+    let st = newBeat()
+    const actions: string[] = []
+    for (const t of [10, 20, 30, 40, 50].map((s) => s * 1000)) {
+      const r = beatTick(st, t, idle)
+      st = r.st
+      actions.push(r.action)
+    }
+    expect(actions).toEqual(['ping', 'ping', 'ping', 'hung', 'ping'])
+  })
+  it('an answer starts the count again', () => {
+    let st = beatTick(newBeat(), 10_000, idle).st
+    st = beatTick(st, 20_000, idle).st
+    st = beatAnswered(st)
+    st = beatTick(st, 30_000, idle).st
+    expect(beatTick(st, 40_000, idle).action).toBe('ping')
+    expect(beatTick(beatTick(st, 40_000, idle).st, 60_000, idle).action).toBe('hung')
+  })
+  it('a long gap between ticks (the PC slept, main stalled) counts nothing that went unanswered before it', () => {
+    let st = beatTick(newBeat(), 10_000, idle).st
+    st = beatTick(st, 20_000, idle).st
+    // Asleep for an hour: no answer, and still no hang right after waking.
+    const woke = beatTick(st, 20_000 + BEAT_GAP_MS + 3_600_000, idle)
+    expect(woke.action).toBe('ping')
+    expect(woke.st.waitingSince).toBe(20_000 + BEAT_GAP_MS + 3_600_000)
+  })
+  it('a loading page or a paused guard (the plain page, quitting) is not counted', () => {
+    let st = beatTick(newBeat(), 10_000, idle).st
+    st = beatTick(st, 20_000, idle).st
+    const loading = beatTick(st, 45_000, { loading: true, paused: false })
+    expect(loading).toEqual({ st: { lastTick: 45_000, waitingSince: null }, action: 'none' })
+    expect(beatTick(st, 45_000, { loading: false, paused: true }).action).toBe('none')
+    expect([BEAT_MS, BEAT_HANG_MS]).toEqual([10_000, 30_000])
+  })
+})
+
+describe('guardWindow with the heartbeat', () => {
+  it('a frozen page (no unresponsive event at all) is ended after ~30 s and loaded again', async () => {
+    const p = page()
+    const g = guarded({ ping: p.ping })
+    for (let i = 0; i < 3; i++) {
+      g.f.advance(BEAT_MS)
+      await flush()
+    }
+    expect(g.f.crashed()).toBe(0)
+    p.freeze()
+    for (let i = 0; i < 4; i++) {
+      g.f.advance(BEAT_MS)
+      await flush()
+    }
+    expect(g.f.crashed()).toBe(1)
+    g.f.advance(1000)
+    expect(g.pageLoads()).toBe(1)
+    expect(g.log.some((l) => l.includes('답하지 않아'))).toBe(true)
+  })
+
+  it('a page that answers, one that is loading, and a window on the plain page are never reloaded by it', async () => {
+    const p = page()
+    const g = guarded({ ping: p.ping })
+    for (let i = 0; i < 10; i++) {
+      g.f.advance(BEAT_MS)
+      await flush()
+    }
+    expect(g.f.crashed()).toBe(0)
+    // A long load (a slow first paint) with pings that would not be answered.
+    p.freeze()
+    g.f.state.loading = true
+    for (let i = 0; i < 10; i++) {
+      g.f.advance(BEAT_MS)
+      await flush()
+    }
+    expect(g.f.crashed()).toBe(0)
+    g.f.state.loading = false
+    p.thaw()
+    for (let i = 0; i < 10; i++) {
+      g.f.advance(BEAT_MS)
+      await flush()
+    }
+    expect(g.f.crashed()).toBe(0)
+  })
+
+  it('a page frozen for good: three reloads, then the plain page, and the heartbeat stops counting', async () => {
+    const p = page()
+    p.freeze()
+    const g = guarded({ ping: p.ping })
+    for (let i = 0; i < 40; i++) {
+      g.f.advance(BEAT_MS)
+      await flush()
+    }
+    expect(g.pageLoads()).toBe(3)
+    expect(g.st.fallback).toBe(true)
+    const crashes = g.f.crashed()
+    for (let i = 0; i < 20; i++) {
+      g.f.advance(BEAT_MS)
+      await flush()
+    }
+    expect(g.f.crashed()).toBe(crashes)
+  })
+})
 
 describe('guardWindow', () => {
   it('a page that dies is loaded again three times, then the plain page shows, then nothing more', () => {

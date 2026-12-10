@@ -15,7 +15,8 @@
 //     the path goes whatever words it holds;
 //  8. any other word holding / or \ (a vault path), any word with a file extension;
 //  9. letters that are no word of the app: a Hangul word is kept only when the app's own text has it (`vocab`, taken from
-//     the app's bundle), any other non-ASCII word is masked.
+//     the app's bundle), any other non-ASCII word is masked;
+// 10. the words around a masked name or path that are not the app's own join it (a name with spaces goes whole).
 // ASCII words are kept (rclone's and Node's error text is English); an ASCII name in free text that none of the rules
 // above catches is the remaining risk, which is why the app's name-bearing lines are matched by template (2) and the
 // stores' names by value (1).
@@ -203,6 +204,75 @@ function maskLetters(line: string, vocab: ReadonlySet<string> | undefined): stri
   })
 }
 
+/**
+ * 10. A name with spaces (sandbox review FAIL 3: `ZZNAMEZZ 파일.txt` came out as `ZZNAMEZZ <이름>`). Within each
+ * `: `-separated part, a run of words around a masked name or path that are not the app's own words (nor its
+ * separators, nor another placeholder) becomes one placeholder: the words beside a masked piece are taken for the rest
+ * of the same name. Plain English words next to a name go with it — a little less to read, nothing of the name left.
+ */
+function mergeNames(line: string, vocab: ReadonlySet<string> | undefined): string {
+  return line
+    .split(': ')
+    .map((part) => mergePart(part, vocab))
+    .join(': ')
+}
+
+type Kind = 'name' | 'free' | 'stop'
+
+function kindOf(token: string, vocab: ReadonlySet<string> | undefined): Kind {
+  if (token.includes(NAME) || token.includes(PATH)) return 'name'
+  const core = token.replace(/^[([{"'‘“「]+|[)\]}"'’”」,.;:!?]+$/g, '')
+  if (core === '' || !/[\p{L}\p{N}]/u.test(core)) return 'stop'
+  if (PLACEHOLDER.test(core) || /\u0000\d+\u0000/.test(core)) return 'stop'
+  // A bare number may be part of a name ('Trip 2024'); one with a unit, a time or a word of the app is not.
+  if (/^\d+$/.test(core)) return 'free'
+  return appText(core, vocab) ? 'stop' : 'free'
+}
+
+function mergePart(part: string, vocab: ReadonlySet<string> | undefined): string {
+  if (!part.includes(NAME) && !part.includes(PATH)) return part
+  const pieces = part.split(/(\s+)/)
+  const kinds = pieces.map((p, i) => (i % 2 === 1 || p === '' ? null : kindOf(p, vocab)))
+  const out: string[] = []
+  let i = 0
+  while (i < pieces.length) {
+    const k = kinds[i]
+    if (k === 'name' || k === 'free') {
+      // The run of name and free words from here (spaces between them included).
+      let j = i
+      let hasName = false
+      let last = i
+      while (j < pieces.length) {
+        const kj = kinds[j]
+        if (j % 2 === 1 || pieces[j] === '') {
+          j++
+          continue
+        }
+        if (kj !== 'name' && kj !== 'free') break
+        if (kj === 'name') hasName = true
+        last = j
+        j++
+      }
+      if (hasName && last > i) {
+        const run = pieces.slice(i, last + 1).join('')
+        const lead = /^[([{"'‘“「]+/.exec(pieces[i])?.[0] ?? ''
+        const trail = /[)\]}"'’”」,.;:!?]+$/.exec(pieces[last])?.[0] ?? ''
+        // Brackets that open or close inside the run belong to the name: only what stands outside it is kept.
+        const placeholder = run.includes(PATH) ? PATH : NAME
+        out.push(`${lead.replace(/[([{]/g, '')}${placeholder}${trail.replace(/[)\]}]/g, '')}`)
+        i = last + 1
+        continue
+      }
+      out.push(...pieces.slice(i, last + 1))
+      i = last + 1
+      continue
+    }
+    out.push(pieces[i])
+    i++
+  }
+  return out.join('')
+}
+
 /** One line, masked as the head of this file says. */
 export function maskLine(line: string, o: MaskOptions = {}): string {
   // Words kept as they are (IPC channel names) are set aside first, so no rule touches them.
@@ -228,6 +298,7 @@ export function maskLine(line: string, o: MaskOptions = {}): string {
     out = maskRcloneLines(out, o.vocab)
     out = maskWords(out)
     out = maskLetters(out, o.vocab)
+    out = mergeNames(out, o.vocab)
   }
   return out.replace(/\u0000(\d+)\u0000/g, (_m, i: string) => kept[Number(i)] ?? '')
 }

@@ -64,16 +64,39 @@ describe('self-heal at start', () => {
     expect(toasts).toEqual([])
   })
 
-  it('a broken settings or transfers file is never put back by itself: kept aside, offered for the click', () => {
+  it('a broken transfer list is never put back by itself: kept aside, offered for the click', () => {
     const dir = profile()
     firstStart(dir, Date.now() - 60_000)
-    fs.writeFileSync(path.join(dir, 'settings.json'), '{"vaultRemote":')
+    fs.writeFileSync(path.join(dir, 'transfers.json'), '{"batches":')
     const { s } = service(dir)
     s.early()
-    expect(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8')).toBe('{"vaultRemote":')
-    expect(fs.existsSync(path.join(dir, 'settings.json.bad'))).toBe(true)
+    expect(fs.readFileSync(path.join(dir, 'transfers.json'), 'utf8')).toBe('{"batches":')
+    expect(fs.existsSync(path.join(dir, 'transfers.json.bad'))).toBe(true)
     expect(s.findings.healed).toEqual([])
-    expect(s.findings.heal).toMatchObject([{ name: 'settings.json', heal: 'ask', action: 'ask' }])
+    expect(s.findings.heal).toMatchObject([{ name: 'transfers.json', heal: 'ask', action: 'ask' }])
+  })
+
+  it('a broken settings.json comes back by itself from the newest set in which it read, before anything reads it (sandbox FAIL 2)', () => {
+    const dir = profile()
+    const good = fs.readFileSync(path.join(dir, 'settings.json'))
+    firstStart(dir, Date.now() - 60_000)
+    fs.writeFileSync(path.join(dir, 'settings.json'), '{"vaultRemote":"gcr')
+    const { s } = service(dir)
+    s.early()
+    expect(fs.readFileSync(path.join(dir, 'settings.json'))).toEqual(good)
+    expect(fs.readFileSync(path.join(dir, 'settings.json.bad'), 'utf8')).toBe('{"vaultRemote":"gcr')
+    expect(s.findings.healed.map((h) => h.name)).toEqual(['settings.json'])
+    expect(s.state().notices[0].text).toMatch(/^설정 파일이 손상되어 .+ 백업으로 되돌렸습니다\./)
+  })
+
+  it('a broken settings.json with no set that has it is left as it is (the defaults stay in memory: index.ts)', () => {
+    const dir = profile()
+    fs.writeFileSync(path.join(dir, 'settings.json'), '\0\0\0')
+    const { s } = service(dir)
+    s.early()
+    expect(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8')).toBe('\0\0\0')
+    expect(s.findings.heal).toMatchObject([{ name: 'settings.json', heal: 'auto', action: 'none' }])
+    expect(s.state().notices).toEqual([])
   })
 
   it('without a good copy nothing is put back, and the choice says so', () => {

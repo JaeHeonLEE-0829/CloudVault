@@ -11,6 +11,33 @@
 export const RELOAD_LIMIT = 3
 export const RELOAD_WINDOW_MS = 5 * 60 * 1000
 export const HANG_MS = 20 * 1000
+
+/**
+ * The heartbeat (sandbox review: Chromium's 'unresponsive' needs pending input and did not come for a frozen page in
+ * the tray). Every BEAT_MS main asks the page for a trivial answer; a page that has answered nothing for BEAT_HANG_MS is
+ * hung, and is ended and loaded again under the reload limit. Not counted: a page that is loading, a window showing the
+ * plain page, and anything across a gap between two ticks longer than BEAT_GAP_MS (the PC slept, or main itself stalled).
+ */
+export const BEAT_MS = 10 * 1000
+export const BEAT_HANG_MS = 30 * 1000
+export const BEAT_GAP_MS = 25 * 1000
+
+/** `waitingSince`: when the oldest ping that has had no answer since was sent (null: answered). */
+export type BeatState = { lastTick: number | null; waitingSince: number | null }
+export const newBeat = (): BeatState => ({ lastTick: null, waitingSince: null })
+
+/** One tick of the heartbeat: send a ping, declare the page hung, or nothing (loading, paused). */
+export function beatTick(st: BeatState, now: number, o: { loading: boolean; paused: boolean }): { st: BeatState; action: 'ping' | 'hung' | 'none' } {
+  // A long gap since the last tick: whatever went unanswered meanwhile says nothing about the page.
+  const gap = st.lastTick !== null && now - st.lastTick > BEAT_GAP_MS
+  const waiting = gap ? null : st.waitingSince
+  if (o.loading || o.paused) return { st: { lastTick: now, waitingSince: null }, action: 'none' }
+  if (waiting !== null && now - waiting >= BEAT_HANG_MS) return { st: { lastTick: now, waitingSince: null }, action: 'hung' }
+  return { st: { lastTick: now, waitingSince: waiting ?? now }, action: 'ping' }
+}
+
+/** The page answered a ping (any of them): it is alive. */
+export const beatAnswered = (st: BeatState): BeatState => ({ ...st, waitingSince: null })
 /** How long after a page died it is loaded again. */
 const RELOAD_DELAY_MS = 300
 export const SAFETY_SCHEME = 'cloudvault-safety'
@@ -61,6 +88,7 @@ export type GuardedWindow = {
   on(event: 'unresponsive' | 'responsive' | 'closed', fn: () => void): unknown
   webContents: {
     isDestroyed(): boolean
+    isLoading(): boolean
     on(event: 'render-process-gone', fn: (e: unknown, details: { reason: string; exitCode?: number }) => void): unknown
     on(event: 'will-navigate', fn: (e: { preventDefault(): void; url?: string }, url?: string) => void): unknown
     forcefullyCrashRenderer(): void
@@ -84,10 +112,16 @@ export type GuardDeps = {
   hangMs?: number
   setTimer?: (fn: () => void, ms: number) => unknown
   clearTimer?: (t: unknown) => void
+  /**
+   * The heartbeat's question to the page (index.ts: a trivial script run in it). It settles when the page's thread
+   * answers; a hung page never answers. A rejection counts as an answer (the page is there, or is changing). Without it
+   * there is no heartbeat.
+   */
+  ping?: () => Promise<unknown>
 }
 
 /** What the guard of one window holds; returned for the tests. */
-export type GuardState = { history: number[]; fallback: boolean; hang: unknown }
+export type GuardState = { history: number[]; fallback: boolean; hang: unknown; beat: BeatState }
 
 const KIND_TEXT: Record<WindowKind, string> = { main: '주 창', transfers: '전송 창', picker: '올릴 곳 고르기 창' }
 
@@ -95,7 +129,8 @@ export function guardWindow(w: GuardedWindow, d: GuardDeps): GuardState {
   const now = d.now ?? Date.now
   const setTimer = d.setTimer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms))
   const clearTimer = d.clearTimer ?? ((t: unknown) => clearTimeout(t as ReturnType<typeof setTimeout>))
-  const st: GuardState = { history: [], fallback: false, hang: null }
+  const st: GuardState = { history: [], fallback: false, hang: null, beat: newBeat() }
+  let closed = false
   const alive = (): boolean => !w.isDestroyed() && !w.webContents.isDestroyed() && !d.quitting()
   const log = (line: string): void => {
     try {
@@ -118,6 +153,7 @@ export function guardWindow(w: GuardedWindow, d: GuardDeps): GuardState {
 
   w.webContents.on('render-process-gone', (_e, details) => {
     stopHang()
+    st.beat = newBeat()
     const reason = String(details?.reason ?? 'unknown')
     // A page that ended by itself (the window closing) is nothing to mend.
     if (reason === 'clean-exit' || !alive()) return
@@ -164,7 +200,47 @@ export function guardWindow(w: GuardedWindow, d: GuardDeps): GuardState {
     }, d.hangMs ?? HANG_MS)
   })
   w.on('responsive', stopHang)
-  w.on('closed', stopHang)
+  w.on('closed', () => {
+    closed = true
+    stopHang()
+  })
+
+  // The heartbeat: one question every BEAT_MS (re-armed each time, so a stalled main thread makes one late tick, which
+  // beatTick reads as a gap).
+  if (d.ping) {
+    const ping = d.ping
+    const tick = (): void => {
+      if (closed || w.isDestroyed()) return
+      let loading = true
+      try {
+        loading = w.webContents.isDestroyed() || w.webContents.isLoading()
+      } catch {
+        loading = true
+      }
+      const r = beatTick(st.beat, now(), { loading, paused: st.fallback || d.quitting() })
+      st.beat = r.st
+      if (r.action === 'ping') {
+        try {
+          void ping().then(
+            () => void (st.beat = beatAnswered(st.beat)),
+            () => void (st.beat = beatAnswered(st.beat))
+          )
+        } catch {
+          st.beat = beatAnswered(st.beat)
+        }
+      } else if (r.action === 'hung' && alive()) {
+        log(`${KIND_TEXT[d.kind]} 화면이 ${Math.round(BEAT_HANG_MS / 1000)}초 넘게 답하지 않아 다시 불러옴`)
+        try {
+          // 'render-process-gone' follows, and the rule above loads it again (within the reload limit).
+          w.webContents.forcefullyCrashRenderer()
+        } catch {
+          /* the window is going away */
+        }
+      }
+      setTimer(tick, BEAT_MS)
+    }
+    setTimer(tick, BEAT_MS)
+  }
 
   w.webContents.on('will-navigate', (e, url) => {
     const action = fallbackAction(e?.url ?? url)

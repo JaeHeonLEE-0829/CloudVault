@@ -20,12 +20,13 @@ import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, 
 import os from 'node:os'
 import path from 'node:path'
 import { SafetyService } from './safety/service'
+import { maySave, readSettings, writeSettings } from './settingsFile'
 import { appendBounded, crashEntry, errorLine, isWindowGone, type CrashKind } from './safety/crashLog'
 import { guardWindow, type WindowKind } from './safety/windowGuard'
 import { DiskGuard, driveOf, noRoomText } from './safety/diskGuard'
 import { migrationMoving, pauseMigrationAtQuit, refusalFor, type ActiveWork } from './safety/busyRule'
 import { needsJournal, remainingPaths } from './safety/moveJournal'
-import { HEALTHY_MS, restartArgs } from './safety/runMarker'
+import { HEALTHY_MS, relaunchArgv, restartArgs } from './safety/runMarker'
 import { RCLONE_CONF, confRemotes, scanStateFiles } from './safety/stateFiles'
 import { healChoices } from './safety/selfHeal'
 import type { CheckFacts } from './safety/startCheck'
@@ -418,31 +419,38 @@ function appLog(line: string): void {
 }
 
 function loadSettings(): Settings {
-  try {
-    return { ...DEFAULT_SETTINGS, ...JSON.parse(readFileSync(settingsPath(), 'utf8')) }
-  } catch {
-    return { ...DEFAULT_SETTINGS }
-  }
+  return readSettings(settingsPath(), DEFAULT_SETTINGS).value
 }
 
-function saveSettings(): void {
+/**
+ * v13.4 (sandbox review FAIL 2): settings.json was there at start but did not read (and no backup put it back): the
+ * app runs on the defaults in memory and writes nothing over the file until the user changes a setting.
+ */
+let settingsHeld = false
+let settingsHeldTold = false
+
+/**
+ * `byUser`: the save of a setting the user changed. Every other save (window places, remembered folders, the quota read,
+ * …) is skipped while settingsHeld. Written beside, flushed and swapped in (settingsFile.ts).
+ */
+function saveSettings(o: { byUser?: boolean } = {}): void {
+  if (!maySave({ held: settingsHeld, byUser: o.byUser === true })) {
+    if (!settingsHeldTold) {
+      settingsHeldTold = true
+      appLog('설정 파일이 깨져 있어 기본 설정으로 동작 중: 설정을 바꿀 때까지 파일에 쓰지 않음')
+    }
+    return
+  }
   mkdirSync(userData(), { recursive: true })
   // These are tuned by hand in the file and read from it at every item; a save from the app must not undo them.
   const disk = loadSettings()
   settings.transfers = disk.transfers
   settings.smallTransfers = disk.smallTransfers
-  // v13.4: written beside and swapped in (flushed first), as the other state files are: a power cut in the middle of a
-  // save leaves the old settings or the new ones, never an empty file (which would start the app from the defaults).
-  const file = settingsPath()
-  const tmp = `${file}.tmp`
-  const fd = openSync(tmp, 'w')
-  try {
-    writeFileSync(fd, JSON.stringify(settings, null, 2))
-    fsyncSync(fd)
-  } finally {
-    closeSync(fd)
+  writeSettings(settingsPath(), settings)
+  if (settingsHeld) {
+    settingsHeld = false
+    appLog('설정을 바꿔 새 설정 파일을 저장함 (깨진 파일은 settings.json.bad 로 남아 있음)')
   }
-  renameSync(tmp, file)
 }
 
 /** The UI preferences as stored, completed with defaults. */
@@ -1485,7 +1493,7 @@ function registerIpc(): void {
     setDownloads([], { startAnew: true })
     // The saved kit holds the old passwords: it must be exported again.
     settings.recoveryKitSaved = false
-    saveSettings()
+    saveSettings({ byUser: true })
     // The names of the old vault are of no use for the new one.
     try {
       await indexService.forget()
@@ -1503,7 +1511,7 @@ function registerIpc(): void {
     if (r.canceled || !r.filePath) return { saved: false }
     writeFileSync(r.filePath, '﻿' + text, 'utf8')
     settings.recoveryKitSaved = true
-    saveSettings()
+    saveSettings({ byUser: true })
     return { saved: true, path: r.filePath }
   })
 
@@ -1581,7 +1589,7 @@ function registerIpc(): void {
       }
       settings.fastMode = a.enabled
     }
-    saveSettings()
+    saveSettings({ byUser: true })
     return fastSettings()
   })
   handle('fast:pickFolder', async () => {
@@ -1593,7 +1601,7 @@ function registerIpc(): void {
     })
     if (!r.canceled && r.filePaths[0]) {
       settings.stagingDir = r.filePaths[0]
-      saveSettings()
+      saveSettings({ byUser: true })
     }
     return fastSettings()
   })
@@ -1606,7 +1614,7 @@ function registerIpc(): void {
     })
     if (!r.canceled && r.filePaths[0]) {
       settings.stagingBigDir = r.filePaths[0]
-      saveSettings()
+      saveSettings({ byUser: true })
     }
     return fastSettings()
   })
@@ -1932,7 +1940,7 @@ function registerIpc(): void {
   handle('bin:running', () => ({ running: bin.running() }))
   handle('vault:setAutoMount', async (a) => {
     settings.autoMount = a.enabled
-    saveSettings()
+    saveSettings({ byUser: true })
     syncLoginItem()
     return mountState()
   })
@@ -1974,14 +1982,14 @@ function registerIpc(): void {
     settings.subscriptionEndsOn = a.endsOn ?? undefined
     settings.subscriptionSnoozedUntil = undefined
     settings.quotaShrunkFrom = undefined
-    saveSettings()
+    saveSettings({ byUser: true })
     syncLoginItem()
     lastNotifiedDay = ''
     return refreshSubscription()
   })
   handle('sub:snooze', () => {
     settings.subscriptionSnoozedUntil = nextMorning(new Date())
-    saveSettings()
+    saveSettings({ byUser: true })
     const st = subState()
     send('sub:update', st)
     return st
@@ -2189,7 +2197,7 @@ function registerIpc(): void {
   handle('ui:get', () => uiPrefs())
   handle('ui:set', (patch) => {
     settings.ui = mergeUiPrefs(uiPrefs(), patch)
-    saveSettings()
+    saveSettings({ byUser: true })
     applyUiPrefs()
     // A smaller limit prunes the thumbs folder at once (v13.2).
     void thumbStore?.setLimit(thumbStoreBytes(uiPrefs().thumbStoreGB))
@@ -2211,7 +2219,7 @@ function registerIpc(): void {
     // Not through mergeUiPrefs (as ui:set goes): that takes what a window sends and checks its shape; this value is
     // a folder the system's own dialog just returned, put beside prefs that uiPrefs() has already made whole.
     settings.ui = { ...cur, downloadDir: r.filePaths[0] }
-    saveSettings()
+    saveSettings({ byUser: true })
     const next = uiPrefs()
     send('ui:changed', next)
     return next
@@ -2251,7 +2259,7 @@ function registerIpc(): void {
     transferQueue.answerDates(a.id, a.choice)
     if (a.remember === true) {
       settings.ui = mergeUiPrefs(uiPrefs(), { dateOnly: a.choice })
-      saveSettings()
+      saveSettings({ byUser: true })
       send('ui:changed', uiPrefs())
     }
     return transferQueue.state
@@ -2293,7 +2301,7 @@ function registerIpc(): void {
   handle('window:autoShow', (a) => {
     if (typeof a?.enabled === 'boolean') {
       settings.showTransferWindow = a.enabled
-      saveSettings()
+      saveSettings({ byUser: true })
     }
     return { enabled: settings.showTransferWindow !== false }
   })
@@ -2778,6 +2786,8 @@ function guard(w: BrowserWindow, kind: WindowKind, load: () => void): void {
       quitting: () => quitting,
       log: appLog,
       gone: (reason) => appendBounded(crashLogPath(), crashEntry('renderer', new Error(`${kind} window page gone: ${reason}`), new Date())),
+      // The heartbeat (sandbox review): a trivial script run on the page's own thread; a frozen page never answers it.
+      ping: () => w.webContents.executeJavaScript('0'),
       troubleshoot: () => {
         openTroubleshoot()
         // The window that showed the plain page tries its own page again (the main window opens on the screen).
@@ -3256,15 +3266,13 @@ async function shutdown(): Promise<void> {
   diskGuard?.stop()
   // v13.4 S2: a clean quit (the start marker of this run is cleared; a restart the user asked for is one too).
   safety?.marker.ended()
-  if (relaunchArgs !== null) app.relaunch({ args: [...devAppArgs(), ...relaunchArgs] })
+  if (relaunchArgs !== null) app.relaunch({ args: relaunchArgv(process.argv, app.isPackaged, relaunchArgs) })
   app.exit(0)
 }
 
 /** v13.4: set when the user asked for a restart (safe / normal mode, a restore): shutdown() starts the app again. */
 let relaunchArgs: string[] | null = null
 
-/** In a development run Electron is started with the app's folder as its argument: a restart needs it again. */
-const devAppArgs = (): string[] => (app.isPackaged || !process.argv[1] || process.argv[1].startsWith('--') ? [] : [process.argv[1]])
 
 /** Quits as the tray's 종료 does (without its question: the caller checked that nothing is cut) and starts again. */
 function restartApp(args: string[]): void {
@@ -3317,7 +3325,12 @@ async function boot(): Promise<void> {
     // The safety nets must never keep the app from starting.
     appLog(`안전장치 시작 실패: ${errorLine(e)}`)
   }
-  settings = loadSettings()
+  // After early(): a broken settings.json has been put back from a backup there, when one had it. Still broken: the
+  // defaults in memory, and the file is not written over until the user changes a setting (sandbox review FAIL 2).
+  const read = readSettings(settingsPath(), DEFAULT_SETTINGS)
+  settings = read.value
+  settingsHeld = read.state === 'broken'
+  if (settingsHeld) appLog('설정 파일을 읽지 못해 기본 설정으로 시작 (파일은 그대로 둠)')
   nativeTheme.themeSource = uiPrefs().theme
   // Before rclone is started (that can take a minute): a start from Explorer shows its picker window at once, at
   // '준비 중…' (spec 4).
@@ -3924,6 +3937,6 @@ async function startupFailed(message: string): Promise<void> {
   } catch {
     /* there was no rclone yet */
   }
-  if (safe) app.relaunch({ args: [...devAppArgs(), ...restartArgs('dialog')] })
+  if (safe) app.relaunch({ args: relaunchArgv(process.argv, app.isPackaged, restartArgs('dialog')) })
   app.exit(1)
 }

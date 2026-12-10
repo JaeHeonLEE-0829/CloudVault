@@ -12,6 +12,7 @@ import {
   SAFE_WINDOW_MS,
   lastRunEnd,
   parseRunFile,
+  relaunchArgv,
   restartArgs,
   safeModeFor,
   uncleanStarts,
@@ -72,6 +73,26 @@ describe('restart arguments', () => {
     expect(restartArgs('normal')).toEqual([NORMAL_ARG])
     expect(restartArgs('dialog')).toEqual([SAFE_DIALOG_ARG])
     expect(restartArgs('plain')).toEqual([])
+  })
+})
+
+describe('relaunch arguments (sandbox review FAIL 1)', () => {
+  it('packaged: the original switches stay (another profile folder included); ours and the right-click request go', () => {
+    const argv = ['C:\\Program Files\\CloudVault\\CloudVault.exe', '--user-data-dir=C:\\sb\\profile', '--hidden', '--safe', '--upload-list', 'C:\\inbox\\a.txt', '--lang=ko']
+    expect(relaunchArgv(argv, true, [NORMAL_ARG])).toEqual(['--user-data-dir=C:\\sb\\profile', '--lang=ko', NORMAL_ARG])
+    expect(relaunchArgv(['CloudVault.exe', '--upload-list=C:\\x.txt', '--safe-dialog', '--normal'], true, [])).toEqual([])
+    expect(relaunchArgv(['CloudVault.exe'], true, [SAFE_ARG])).toEqual([SAFE_ARG])
+  })
+  it('a development run: Electron’s app folder stays first', () => {
+    expect(relaunchArgv(['C:\\node_modules\\electron\\dist\\electron.exe', '.', '--user-data-dir=D:\\p', '--hidden'], false, [SAFE_DIALOG_ARG])).toEqual([
+      '.',
+      '--user-data-dir=D:\\p',
+      SAFE_DIALOG_ARG
+    ])
+    expect(relaunchArgv(['electron.exe', 'D:\\CloudVault', '--upload-list', '--other'], false, [])).toEqual(['D:\\CloudVault', '--other'])
+  })
+  it('the switch names are matched without regard to case (Chromium lowercases them)', () => {
+    expect(relaunchArgv(['a.exe', '--HIDDEN', '--Safe', '--Upload-List', 'f'], true, [])).toEqual([])
   })
 })
 

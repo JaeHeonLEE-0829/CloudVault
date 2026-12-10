@@ -75,6 +75,16 @@ describe('the start check', () => {
     expect(worstOf(noCopy)).toBe('problem')
   })
 
+  it('a broken settings.json without a copy: the defaults in memory, the file untouched, what to do (sandbox FAIL 2)', () => {
+    const files = clean.files.map((f) => (f.name === 'settings.json' ? { ...f, state: 'bad' as const } : f))
+    const l = line(verdicts({ ...clean, files, heal: [{ name: 'settings.json', heal: 'auto', action: 'none', from: null }] }), 'file:settings.json')!
+    expect(l.verdict).toBe('problem')
+    expect(l.text).toContain('기본 설정으로 동작합니다. 파일은 바꾸지 않았습니다.')
+    expect(l.text).toContain('드라이브 문자')
+    const again = line(verdicts({ ...clean, files, heal: [{ name: 'settings.json', heal: 'auto', action: 'none', from: null, repeat: true }] }), 'file:settings.json')!
+    expect(again.verdict).toBe('warn')
+  })
+
   it('favourites put back by themselves: a 주의 that says so (no banner)', () => {
     const files = clean.files.map((f) => (f.name === 'favorites.json' ? { ...f, state: 'bad' as const } : f))
     const lines = verdicts({ ...clean, files, healed: [{ name: 'favorites.json', at: Date.UTC(2026, 11, 9, 3) }] })

@@ -140,7 +140,12 @@ export class SafetyService {
         if (bytes && putBack(this.deps.profile, h.name, bytes)) {
           this.findings.healed.push({ name: h.name, at: h.from.at })
           this.log(`깨진 기록 파일을 백업에서 되살림: ${h.name}`)
-          this.notice('healed', `${label} 파일이 깨져 있어 ${shortDate(h.from.at)} 백업에서 되살렸습니다. 깨진 파일은 옆에 남겨 두었습니다.`)
+          this.notice(
+            'healed',
+            h.name === 'settings.json'
+              ? `설정 파일이 손상되어 ${shortDate(h.from.at)} 백업으로 되돌렸습니다. 깨진 파일은 settings.json.bad 로 남겨 두었습니다.`
+              : `${label} 파일이 깨져 있어 ${shortDate(h.from.at)} 백업에서 되살렸습니다. 깨진 파일은 옆에 남겨 두었습니다.`
+          )
           continue
         }
       }

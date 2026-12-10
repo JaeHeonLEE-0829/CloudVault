@@ -173,6 +173,15 @@ export function verdicts(f: CheckFacts): CheckLine[] {
         text: `${label} 파일이 깨져 있어 ${started}. ${shortDate(choice.from.at)} 백업에서 되살릴 수 있습니다 (앱이 다시 시작됩니다).`,
         repair: { id: 'heal-file', file: s.name, label: '되살리기' }
       })
+    } else if (s.name === 'settings.json') {
+      // No copy (sandbox review FAIL 2): the defaults run in memory and the file is left as it is until a setting changes.
+      add({
+        id: `file:${s.name}`,
+        verdict: choice?.repeat ? 'warn' : 'problem',
+        text:
+          '설정 파일이 깨져 있고 되살릴 백업이 없어 기본 설정으로 동작합니다. 파일은 바꾸지 않았습니다. ' +
+          '설정 화면과 ‘연결 설정’ 에서 드라이브 문자와 보관함을 확인해 다시 정하면 그때 새로 저장됩니다.'
+      })
     } else {
       // Without a way back the banner is raised once: met again (the same bytes), it is a 주의 (review N2).
       add({

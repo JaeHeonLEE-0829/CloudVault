@@ -29,8 +29,9 @@ const arrayLength = (v: unknown): number => (Array.isArray(v) ? v.length : 0)
 
 /** The files, in the order the screen lists them. */
 export const STATE_FILES: readonly StateFile[] = [
-  // Settings: index.ts loadSettings (an object; anything else starts from the defaults).
-  { name: 'settings.json', label: '설정', heal: 'ask', valid: isObject, count: null },
+  // Settings: index.ts / settingsFile.ts (an object). Put back by itself at start (controller's decision after the sandbox
+  // run): the defaults would point the drive at X: and forget the remotes; without a copy the defaults stay in memory.
+  { name: 'settings.json', label: '설정', heal: 'auto', valid: isObject, count: null },
   // transfers.json: transfer/state.ts loadTransferState (an object with a batches list).
   { name: 'transfers.json', label: '전송 목록', heal: 'ask', valid: (r) => isObject(r) && Array.isArray(r.batches), count: (r) => arrayLength(r.batches) },
   // favorites.json / downloads.json: jsonStore.ts (version 1 and its lists).

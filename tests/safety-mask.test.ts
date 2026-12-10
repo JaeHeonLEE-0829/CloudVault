@@ -8,7 +8,7 @@ const vocab = vocabFrom(`
   보관함 삭제 새 폴더 파일 이름 바꿈 옮김 개 개에서 멈춤 합치기 둘 다 두기 개 옮김 번호 붙임 합친
   우클릭 올리기 확인 외 실패 같은 이름이 이미 있습니다 옮기지 않았습니다 옮길 수 없는 항목 그 폴더에
   전송 묶음 이 다시 시작되어 이어서 보냅니다 번째 임시 보관 폴더가 예상과 다름 앱이 보는 곳 끊긴 복사를 가려내지 못함
-  색인 만들기 읽지 다시 연결 가 설치되어 있지 않습니다 썸네일 시작 못했습니다 \\uc548\\ub155
+  색인 만들기 읽지 다시 연결 가 설치되어 있지 않습니다 썸네일 시작 못했습니다 열기 \\uc548\\ub155
 `)
 const o: MaskOptions = { vocab, remotes: ['gcrypt', 'gdrive', 'mega'], keep: ['vault:move', 'bin:list'], names: ['ProjectX', 'Vacation2024'] }
 const m = (line: string, extra: Partial<MaskOptions> = {}): string => maskLine(line, { ...o, ...extra })
@@ -64,16 +64,16 @@ describe('paths', () => {
     expect(out).toBe('X: 임시 보관 폴더가 예상과 다름 (rclone: <경로>')
   })
   it('long paths, forward slashes and UNC paths', () => {
-    expect(m('failed \\\\?\\C:\\Users\\pllop\\a b.txt')).toBe('failed <경로>')
-    expect(m('failed C:/Users/pllop/a.txt')).toBe('failed <경로>')
-    expect(m('open \\\\nas\\share\\홍길동\\a.txt failed')).toBe('open <경로>')
+    expect(m('failed \\\\?\\C:\\Users\\pllop\\a b.txt')).toBe('<경로>')
+    expect(m('failed C:/Users/pllop/a.txt')).toBe('<경로>')
+    expect(m('open \\\\nas\\share\\홍길동\\a.txt failed')).toBe('<경로>')
     // A drive letter alone is not a path.
     expect(m('X: 다시 연결 실패: WinFsp 가 설치되어 있지 않습니다.')).toBe('X: 다시 연결 실패: WinFsp 가 설치되어 있지 않습니다.')
   })
   it('rclone paths of the remotes, with connection strings too', () => {
     expect(m("couldn't list directory: gcrypt:사진/2024 여행: directory not found")).toBe("couldn't list directory: <경로>")
     expect(m('Failed to copy: gcrypt,remote="gdrive,description=cv-abc-def:vault":사진/a.jpg: object not found')).toBe('Failed to copy: <경로>')
-    expect(m('open gcrypt:사진/a.jpg now')).toBe('open gcrypt:<경로>')
+    expect(m('open gcrypt:사진/a.jpg now')).toBe('<경로>')
     expect(m('vault:move 시작')).toBe('vault:move 시작')
   })
 
@@ -86,7 +86,7 @@ describe('paths', () => {
     )
     expect(m('2026-12-10T05:00:00.000Z Old Taxes: object not found')).toBe('2026-12-10T05:00:00.000Z <경로>: object not found')
     expect(m('색인 만들기 실패: directory not found')).toBe('색인 만들기 실패: directory not found')
-    expect(m('couldn\'t move Wedding Album: permission denied')).toBe("couldn't move <경로>")
+    expect(m('couldn\'t move Wedding Album: permission denied')).toBe('<경로>')
     for (const name of ['Personal', 'Finance', 'Family', 'Trip', 'Medical', 'Records', 'Tax', 'Papers', 'Wedding']) {
       expect(
         maskText(
@@ -103,10 +103,10 @@ describe('paths', () => {
     }
   })
   it('vault paths and file names in free text', () => {
-    expect(m('색인 만들기 실패: 가족앨범/2024 여행/a.jpg 읽지 못함')).toBe('색인 만들기 실패: <경로> <경로> 읽지 못함')
-    expect(m('copy of report.pdf failed')).toBe('copy of <이름> failed')
-    expect(m("can't open 'My Secret.txt'")).toBe("can't open <경로>")
-    expect(m("it is 'My Secret.txt' here")).toBe("it is '<이름>' here")
+    expect(m('색인 만들기 실패: 가족앨범/2024 여행/a.jpg 읽지 못함')).toBe('색인 만들기 실패: <경로> 읽지 못함')
+    expect(m('copy of report.pdf failed')).toBe('<이름>')
+    expect(m("can't open 'My Secret.txt'")).toBe('<경로>')
+    expect(m("it is 'My Secret.txt' here")).toBe('<이름>')
     expect(m('썸네일 3 / 5, 3/5 done, v1.69.1')).toBe('썸네일 3 / 5, 3/5 done, v1.69.1')
   })
   it('a stack keeps the app’s own file and line, not the install folder', () => {
@@ -123,19 +123,51 @@ describe('paths', () => {
 describe('names', () => {
   it('a Hangul word that is no word of the app is a name; the app’s words stay', () => {
     expect(m('색인 만들기 실패: 가족앨범 읽지 못함')).toBe('색인 만들기 실패: <이름> 읽지 못함')
-    expect(m('색인 만들기 실패: 東京の写真 Привет')).toBe('색인 만들기 실패: <이름> <이름>')
+    expect(m('색인 만들기 실패: 東京の写真 Привет')).toBe('색인 만들기 실패: <이름>')
     expect(m('보관함 안녕')).toBe('보관함 안녕')
   })
   it('names the stores hold are masked wherever they appear', () => {
-    expect(m('upload ProjectX done, then Vacation2024.')).toBe('upload <이름> done, then <이름>.')
+    expect(m('upload ProjectX done, then Vacation2024.')).toBe('<이름>.')
   })
   it('without the app’s words every Hangul word goes (nothing leaks when the bundle can not be read)', () => {
-    expect(m('보관함 홍길동', { vocab: new Set() })).toBe('<이름> <이름>')
+    expect(m('보관함 홍길동', { vocab: new Set() })).toBe('<이름>')
   })
   it('masking twice changes nothing more', () => {
     for (const line of ['보관함 삭제: 사진/가족 (폴더)', 'pass = x', 'gcrypt:a/b', '    at f (C:\\x\\app.asar\\out\\main\\index.js:1:2)']) {
       expect(m(m(line))).toBe(m(line))
     }
+  })
+})
+
+describe('names with spaces (sandbox review FAIL 3)', () => {
+  it('the line the sandbox seeded: the whole name goes, not only its last word', () => {
+    expect(m('2026-12-10T05:00:00.000Z vault:rename 실패: ZZNAMEZZ 파일.txt (Y:\\ZZPATHZZ\\안쪽\\x)')).toBe('2026-12-10T05:00:00.000Z vault:rename 실패: <경로>')
+    expect(m('vault:rename 실패: ZZNAMEZZ 파일.txt')).toBe('vault:rename 실패: <이름>')
+  })
+  it('its neighbours: spaces, parentheses, Korean and ASCII mixed, quoted and unquoted', () => {
+    const cases: [string, string][] = [
+      ['열기 실패: Annual Report (final) v2.pdf', '열기 실패: <이름>'],
+      ['열기 실패: Annual Report (final) v2.pdf (폴더)', '열기 실패: <이름> (폴더)'],
+      ['열기 실패: 가족 Trip 2024 사진.jpg', '열기 실패: <이름>'],
+      ['열기 실패: ZZ 홍길동 notes', '열기 실패: <이름>'],
+      ['열기 실패: "ZZ Secret Plan.docx" 외 2개', '열기 실패: "<이름>" 외 2개'],
+      ['열기 실패: ‘ZZ Secret Plan’ 외 2개', '열기 실패: ‘<이름>’ 외 2개'],
+      ['열기 실패: My Docs/Plan A.txt 읽지 못함', '열기 실패: <경로> 읽지 못함'],
+      ['보관함 삭제: ZZ My Photos 2024 (폴더)', '보관함 삭제: <이름> (폴더)'],
+      ['보관함 이름 바꿈: Old Name.txt → New Name (1).txt', '보관함 이름 바꿈: <이름> → <이름>']
+    ]
+    for (const [line, want] of cases) expect(m(line)).toBe(want)
+    for (const [line] of cases) for (const w of ['ZZNAMEZZ', 'ZZ', 'Annual', 'Report', 'final', 'Trip', 'Secret', 'Plan', 'Docs', 'Photos', 'Old', 'New']) {
+      expect(m(line).split(/[^A-Za-z]+/)).not.toContain(w)
+    }
+  })
+  it('lines without a name are not touched by it', () => {
+    expect(m('2026-12-10T05:00:00.000Z vault:move 실패 (3ms): 옮기지 못했습니다: directory not found')).toBe(
+      '2026-12-10T05:00:00.000Z vault:move 실패 (3ms): 옮기지 못했습니다: directory not found'
+    )
+    expect(m('보관함 옮김: 3개 → My Docs, 1개에서 멈춤 (합치기: 2개 옮김, 번호 붙임 0개, 합친 폴더 1개)')).toBe(
+      '보관함 옮김: 3개 → <이름>, 1개에서 멈춤 (합치기: 2개 옮김, 번호 붙임 0개, 합친 폴더 1개)'
+    )
   })
 })
 
