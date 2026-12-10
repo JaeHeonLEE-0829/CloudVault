@@ -49,6 +49,7 @@ import {
   itemCountAll,
   newlyAskingJob,
   passwordAriaLabel,
+  saveNoteText,
   topJobRows,
   type JobRowRef
 } from './extractView'
@@ -678,6 +679,7 @@ function ExtractRow({
       bar={bar && { ...bar, tone: extractTone(job), label: `‘${job.name}’ 진행률` }}
       pieces={extractPieces(job, now)}
     >
+      {saveNoteText(job.saveNote) && <p className="tr-detail">{saveNoteText(job.saveNote)}</p>}
       <ErrorText>{stop.error}</ErrorText>
     </TransferBlock>
   )

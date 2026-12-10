@@ -1272,6 +1272,8 @@ describe('v13 B3: remembered verdicts and files that differ in the date only', (
     expect(r.conflicts).toEqual([])
     expect(r.newFiles).toEqual(['new.txt'])
     expect(r.dateOnlyAsk).toBeUndefined()
+    // v13.7 (review M2): they are named as taken for the same without a comparison.
+    expect(sorted(r.assumedSame ?? [])).toEqual(['f0.txt', 'f1.txt', 'f2.txt'])
     // A guess is no verdict: a later 'compare' still compares.
     expect(kept.size).toBe(0)
   }, 60000)
@@ -1303,6 +1305,8 @@ describe('v13 B3: remembered verdicts and files that differ in the date only', (
     expect(sorted(done.identical)).toEqual(['f0.txt', 'f1.txt', 'f2.txt'])
     expect(done.conflicts).toEqual(['f3.txt'])
     expect(done.dateOnlyAsk).toBeUndefined()
+    // Compared (or a kept verdict): none of them is a guess.
+    expect(done.assumedSame).toBeUndefined()
   }, 60000)
 
   it('nothing to compare: the setting is not asked at all', async () => {

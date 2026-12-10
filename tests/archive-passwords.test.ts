@@ -82,6 +82,19 @@ it('refuses empty, line breaks, the same password twice, a long label; removes b
   expect(store.remove('nope').items).toEqual([])
 })
 
+it('review S4: trySave never throws, cuts a long label, and says saved / alreadySaved / full / unavailable', () => {
+  let n = 0
+  const store = new PasswordStore({ file, safe: fakeSafe(), now: clock(), newId: () => `id${++n}` })
+  const long = '아주긴압축파일이름'.repeat(10)
+  expect(store.trySave(long, 'p1')).toBe('saved')
+  expect([...store.view().items[0].label].length).toBe(60)
+  expect(store.trySave('x', 'p1')).toBe('alreadySaved')
+  expect(store.trySave('x', 'a\nb')).toBe('unavailable')
+  for (let i = 2; i <= 50; i++) expect(store.trySave(`l${i}`, `p${i}`)).toBe('saved')
+  expect(store.trySave('x', 'p51')).toBe('full')
+  expect(new PasswordStore({ file: path.join(dir, 'off.json'), safe: fakeSafe({ available: false }) }).trySave('x', 'p')).toBe('unavailable')
+})
+
 it('when encryption is not available nothing is saved and nothing is tried', () => {
   const safe = fakeSafe({ available: false })
   const store = new PasswordStore({ file, safe })

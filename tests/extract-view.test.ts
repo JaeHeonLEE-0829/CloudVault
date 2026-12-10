@@ -23,7 +23,9 @@ import {
   newlyAskingJob,
   parseChoices,
   passwordAnswer,
+  passwordChecking,
   passwordOutcome,
+  saveNoteText,
   passwordReady,
   removeQuestion,
   savedLine,
@@ -108,13 +110,20 @@ describe('v13.7: the window 압축 풀기', () => {
   })
 
   it('remembers the three choices and nothing else; damaged storage is the default', () => {
-    const c = { afterwards: 'trash', wrap: 'none', codepage: 'ja' } as const
+    const c = { afterwards: 'keep', wrap: 'none', codepage: 'ja' } as const
     expect(parseChoices(serializeChoices(c))).toEqual(c)
-    expect(Object.keys(JSON.parse(serializeChoices(c))).sort()).toEqual(['afterwards', 'codepage', 'wrap'])
+    expect(Object.keys(JSON.parse(serializeChoices({ ...c, afterwards: 'trash' }))).sort()).toEqual(['codepage', 'wrap'])
     expect(parseChoices(null)).toEqual(DEFAULT_CHOICES)
     expect(parseChoices('{not json')).toEqual(DEFAULT_CHOICES)
-    expect(parseChoices('{"afterwards":"burn","wrap":"none"}')).toEqual({ afterwards: 'keep', wrap: 'none', codepage: 'auto' })
+    expect(parseChoices('{"wrap":"none"}')).toEqual({ afterwards: 'keep', wrap: 'none', codepage: 'auto' })
     expect(CHOICES_KEY).not.toMatch(/pass/i)
+  })
+
+  it('휴지통으로 보내기 is never a remembered default: a stored one (older content) is ignored, and not written back', () => {
+    const old = '{"afterwards":"trash","wrap":"none","codepage":"ko"}'
+    expect(parseChoices(old)).toEqual({ afterwards: 'keep', wrap: 'none', codepage: 'ko' })
+    expect(serializeChoices(parseChoices(old))).toBe('{"wrap":"none","codepage":"ko"}')
+    expect(serializeChoices({ afterwards: 'trash', wrap: 'archive', codepage: 'auto' })).not.toContain('afterwards')
   })
 
   it('the menu line says why a selection of archives can not be extracted', () => {
@@ -163,6 +172,7 @@ describe('v13.7: the rows of the extract jobs', () => {
     expect(extractTone({ status: 'stopping' })).toBe('info')
     expect(extractTone({ status: 'asking' })).toBe('warn')
     expect(extractTone({ status: 'done' })).toBe('ok')
+    expect(extractTone({ status: 'kept' })).toBe('warn')
     expect(extractTone({ status: 'failed' })).toBe('danger')
     expect(extractTone({ status: 'stopped' })).toBe('neutral')
   })
@@ -174,6 +184,20 @@ describe('v13.7: the rows of the extract jobs', () => {
     expect(extractStatusText(job({ status: 'done' }))).toBe('풀었습니다')
     expect(extractStatusText(job({ status: 'failed' }))).toBe('실패')
     expect(extractStatusText(job({ status: 'stopped' }))).toBe('멈췄습니다')
+  })
+
+  it('a job that went through but kept the archive says its reason, in the warn tone, and is an ended row', () => {
+    const summary = '풀었습니다 · 파일 3개 · 올라가지 않은 파일이 있어 압축 파일을 남겨 두었습니다'
+    const kept = job({ status: 'kept', phase: 'upload', summary, startedAt: 1000, endedAt: 4000 })
+    expect(extractStatusText(kept)).toBe(summary)
+    expect(extractStatusText(job({ status: 'kept' }))).toContain('남겨 두었습니다')
+    expect(extractActive(kept)).toBe(false)
+    expect(extractButtons(kept)).toEqual({ stop: null, password: false })
+    expect(extractBar(kept)).toBeNull()
+    expect(extractPieces(kept).map((p) => p.text)).toEqual([summary, '3초 걸림'])
+    expect(finishedJobRows([], [kept]).map((r) => r.job.id)).toEqual(['x1'])
+    expect(clearPlanAll(false, [], [kept])).toEqual({ enabled: true, queue: false, moves: false, extracts: true })
+    expect(navNote({ batches: [], paused: false, blocked: {}, limits: {} }, [], [kept])).toBeNull()
   })
 
   it('the bar follows the step\'s own progress, stripes where there is none, none when waiting, asking or ended', () => {
@@ -281,11 +305,31 @@ describe('v13.7: the password window', () => {
   })
 
   it('a wrong answer keeps the window and says so; the others close it', () => {
-    expect(passwordOutcome('wrong')).toEqual({ close: false, error: '암호가 맞지 않습니다.' })
+    expect(passwordOutcome({ ok: false, reason: 'wrong' })).toEqual({ close: false, error: '암호가 맞지 않습니다.' })
     expect(PASSWORD_WRONG).toBe('암호가 맞지 않습니다.')
-    for (const r of ['fits', 'skipped', 'gone'] as const) expect(passwordOutcome(r)).toEqual({ close: true, error: null })
+    expect(passwordOutcome({ ok: true })).toEqual({ close: true, error: null })
+    expect(passwordOutcome({ ok: true, skipped: true })).toEqual({ close: true, error: null })
+    expect(passwordOutcome({ ok: true, saveNote: 'full' })).toEqual({ close: true, error: null })
+    expect(passwordOutcome({ ok: false, reason: 'gone' })).toEqual({ close: true, error: null })
+    // A password of this job is being tried already: the window stays and says nothing.
+    expect(passwordOutcome({ ok: false, reason: 'busy' })).toEqual({ close: false, error: null })
     expect(passwordReady('')).toBe(false)
     expect(passwordReady(' ')).toBe(true)
+  })
+
+  it('the window shows 확인 중… while its own call is pending or main says the job checks', () => {
+    expect(passwordChecking(true, undefined)).toBe(true)
+    expect(passwordChecking(false, { wrong: false, canSave: true })).toBe(false)
+    expect(passwordChecking(false, { wrong: false, canSave: true, checking: true })).toBe(true)
+    expect(passwordChecking(false, { wrong: true, canSave: false })).toBe(false)
+  })
+
+  it('says what became of `이 암호 저장`, and nothing when it was not asked', () => {
+    expect(saveNoteText('saved')).toBe('암호를 저장했습니다')
+    expect(saveNoteText('alreadySaved')).toBe('이미 저장된 암호입니다')
+    expect(saveNoteText('full')).toContain('50개')
+    expect(saveNoteText('unavailable')).toContain('저장할 수 없어')
+    expect(saveNoteText(undefined)).toBeNull()
   })
 
   it('the password is in no text the screens build', () => {
@@ -294,7 +338,7 @@ describe('v13.7: the password window', () => {
       extractStatusText(job({ status: 'asking' })),
       PASSWORD_WRONG,
       JSON.stringify(parseChoices(serializeChoices(DEFAULT_CHOICES))),
-      passwordOutcome('wrong').error ?? ''
+      passwordOutcome({ ok: false, reason: 'wrong' }).error ?? ''
     ]
     for (const t of texts) expect(t).not.toContain(secret)
   })

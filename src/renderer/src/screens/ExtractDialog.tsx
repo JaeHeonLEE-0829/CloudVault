@@ -36,7 +36,11 @@ import { wrapNameOf } from '../../../shared/archiveNames'
 /** The last choices, from this window's own storage (never anything about passwords). */
 function remembered(): ExtractChoices {
   try {
-    return parseChoices(localStorage.getItem(CHOICES_KEY))
+    const raw = localStorage.getItem(CHOICES_KEY)
+    const c = parseChoices(raw)
+    // An older version also stored the afterwards choice: it is taken out (the window always opens on 남겨 두기).
+    if (raw !== null && raw !== serializeChoices(c)) localStorage.setItem(CHOICES_KEY, serializeChoices(c))
+    return c
   } catch {
     return parseChoices(null)
   }

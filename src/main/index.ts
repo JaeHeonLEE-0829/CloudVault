@@ -30,6 +30,8 @@ import { roomText } from './archive/archiveRules'
 import { SevenZip, sevenZipDir } from './archive/sevenZip'
 import { checkPassword, PASSWORDS_FILE, PasswordStore } from './archive/passwords'
 import { receiveVolumes } from './archive/receive'
+import { windowsProcs } from './archive/procs'
+import { pairKey } from './transfer/names'
 import { pickedArchives } from '../shared/archiveNames'
 import { migrationMoving, pauseMigrationAtQuit, refusalFor, type ActiveWork } from './safety/busyRule'
 import { needsJournal, remainingPaths } from './safety/moveJournal'
@@ -56,7 +58,7 @@ import { goesOn, lookNote, openFailed, openTargetChecked, quickLook, revealTarge
 import { WarmScheduler, refreshOutcome, refreshParams } from './vault/warm'
 import { imageSize } from './vault/thumbRules'
 import { fileKind } from '../shared/fileKinds'
-import { fromLocalPath } from './vault/rcloneNames'
+import { fromLocalName, fromLocalPath } from './vault/rcloneNames'
 import { changedFolders } from './vault/folderChanges'
 import {
   DOWNLOAD_GONE,
@@ -151,6 +153,7 @@ import type {
   Events,
   ExtractCheck,
   ExtractJob,
+  ExtractPasswordResult,
   FastSettings,
   MenuChoice,
   MountState,
@@ -1219,8 +1222,21 @@ function makeExtractJobs(): void {
       },
       batch: (id) => transferQueue.state.batches.find((b) => b.id === id),
       cancel: (id) => transferQueue.cancel(id),
-      unreadable: () => transferQueue.unreadable
+      unreadable: () => transferQueue.unreadable,
+      // Review S2: what unfinished uploads put directly into that folder (each top item, under its kept-both name).
+      uploadsInto: (folder) =>
+        transferQueue.state.batches
+          .filter((b) => b.direction === 'up' && UNFINISHED.includes(b.status) && pairKey(b.target) === pairKey(folder))
+          .flatMap((b) =>
+            b.sources.map((s) => {
+              const base = path.win32.basename(s)
+              return fromLocalName(b.keepBothNames?.[base] ?? base)
+            })
+          )
     },
+    // Review note 10: a 7-Zip a crash left running is ended at the next start (only exactly ours).
+    procs: windowsProcs,
+    toolExe: path.join(dir, '7z.exe'),
     disk: { free: freeBytesOf, drive: driveOf, margin: CRITICAL_BYTES },
     // Electron's own fs takes a file named *.asar for a folder: what came out of an archive is walked and removed with
     // its untouched copy (stagefs.ts).
@@ -1292,14 +1308,14 @@ function registerArchiveIpc(): void {
     return extractJobs?.list() ?? []
   })
   // The password is never logged, kept or sent back: handle() writes the channel and the time only.
-  handle('archive:password', async (a) => {
+  handle('archive:password', async (a): Promise<ExtractPasswordResult> => {
     const jobs = extractJobs
-    if (!jobs || typeof a?.id !== 'string') return { result: 'gone' as const }
-    if ('skip' in a && a.skip === true) return { result: await jobs.answer({ id: a.id, skip: true }) }
+    if (!jobs || typeof a?.id !== 'string') return { ok: false, reason: 'gone' }
+    if ('skip' in a && a.skip === true) return jobs.answer({ id: a.id, skip: true })
     const given = a as { id: string; password?: unknown; save?: unknown; label?: unknown }
     const password = checkPassword(given.password)
     const label = typeof given.label === 'string' ? given.label : ''
-    return { result: await jobs.answer({ id: a.id, password, save: given.save === true, label }) }
+    return jobs.answer({ id: a.id, password, save: given.save === true, label })
   })
   const passwordsView = (): ArchivePasswords => archivePasswords?.view() ?? { canSave: false, items: [] }
   handle('archive:passwords', passwordsView)

@@ -9,6 +9,8 @@ import type {
   ExtractCodepage,
   ExtractJob,
   ExtractPasswordAnswer,
+  ExtractPasswordResult,
+  ExtractSaveNote,
   ExtractRequest,
   ExtractWrap,
   TransferBatch,
@@ -61,7 +63,10 @@ export function wrapChoices(archives: number): readonly { value: ExtractWrap; la
   return archives === 1 ? WRAP_CHOICES : WRAP_CHOICES.filter((c) => c.value !== 'typed')
 }
 
-/** The choices the window remembers (never anything about passwords). */
+/**
+ * The choices the window keeps for next time: the wrap mode and the code page. `afterwards` is never remembered (review
+ * S3): the window always opens on 남겨 두기, so 휴지통으로 보내기 is a choice made each time. Never anything about passwords.
+ */
 export type ExtractChoices = { afterwards: ExtractAfterwards; wrap: ExtractWrap; codepage: ExtractCodepage }
 
 export const DEFAULT_CHOICES: ExtractChoices = { afterwards: 'keep', wrap: 'archive', codepage: 'auto' }
@@ -72,14 +77,14 @@ export const CHOICES_KEY = 'cloudvault.extract.choices'
 const oneOf = <T extends string>(list: readonly { value: T }[], v: unknown, fallback: T): T =>
   list.some((c) => c.value === v) ? (v as T) : fallback
 
-/** The remembered choices from the stored text; anything unknown or damaged is the default. */
+/** The remembered choices from the stored text (a stored `afterwards` of an older version is ignored); anything unknown or damaged is the default. */
 export function parseChoices(raw: string | null | undefined): ExtractChoices {
   if (!raw) return { ...DEFAULT_CHOICES }
   try {
     const o = JSON.parse(raw) as Record<string, unknown> | null
     if (o === null || typeof o !== 'object') return { ...DEFAULT_CHOICES }
     return {
-      afterwards: oneOf(AFTERWARDS_CHOICES, o.afterwards, DEFAULT_CHOICES.afterwards),
+      afterwards: DEFAULT_CHOICES.afterwards,
       wrap: oneOf(WRAP_CHOICES, o.wrap, DEFAULT_CHOICES.wrap),
       codepage: oneOf(CODEPAGE_CHOICES, o.codepage, DEFAULT_CHOICES.codepage)
     }
@@ -88,9 +93,9 @@ export function parseChoices(raw: string | null | undefined): ExtractChoices {
   }
 }
 
-/** What is stored: the three choices and nothing else. */
+/** What is stored: the wrap mode and the code page, nothing else. */
 export function serializeChoices(c: ExtractChoices): string {
-  return JSON.stringify({ afterwards: c.afterwards, wrap: c.wrap, codepage: c.codepage })
+  return JSON.stringify({ wrap: c.wrap, codepage: c.codepage })
 }
 
 /** `이 폴더에 풉니다: 사진/2024` ('보관함 맨 위' for the top). */
@@ -201,6 +206,8 @@ export function extractStatusText(j: Pick<ExtractJob, 'status' | 'phase' | 'summ
       return PHASE_TEXT[j.phase]
     case 'done':
       return j.summary || '풀었습니다'
+    case 'kept':
+      return j.summary || '풀었습니다 · 압축 파일은 남겨 두었습니다'
     case 'failed':
       return j.summary || '실패'
     case 'stopped':
@@ -214,6 +221,7 @@ const TONE: Record<ExtractJob['status'], Tone> = {
   asking: 'warn',
   stopping: 'info',
   done: 'ok',
+  kept: 'warn',
   failed: 'danger',
   stopped: 'neutral'
 }
@@ -303,6 +311,22 @@ export function extractWhere(j: Pick<ExtractJob, 'folder'>): string {
   return folderLabel(j.folder)
 }
 
+/** What the row says of `이 암호 저장` after the password was tried (never blocks anything). */
+export function saveNoteText(note: ExtractSaveNote | undefined): string | null {
+  switch (note) {
+    case 'saved':
+      return '암호를 저장했습니다'
+    case 'alreadySaved':
+      return '이미 저장된 암호입니다'
+    case 'full':
+      return '저장할 수 있는 수 (50개) 를 넘어 저장하지 못했습니다'
+    case 'unavailable':
+      return '이 PC에서는 암호를 저장할 수 없어 저장하지 않았습니다'
+    default:
+      return null
+  }
+}
+
 /** The extract jobs that asked for a password now and did not at the last look, for bringing their row into view. */
 export function newlyAskingJob(before: ReadonlySet<string>, jobs: readonly Pick<ExtractJob, 'id' | 'status'>[]): { show: string | null; asking: ReadonlySet<string> } {
   const asking = new Set(jobs.filter((j) => j.status === 'asking').map((j) => j.id))
@@ -386,6 +410,7 @@ export const PASSWORD_FIELD = '암호'
 export const PASSWORD_SHOW = '암호 보기'
 export const PASSWORD_SAVE = '이 암호 저장'
 export const PASSWORD_LABEL = '이름 (선택)'
+export const PASSWORD_LABEL_MAX = 60
 export const PASSWORD_OK = '확인'
 export const PASSWORD_SKIP = '이 압축은 건너뛰기'
 export const PASSWORD_TRYING = '확인 중…'
@@ -394,7 +419,7 @@ export const PASSWORD_SAVE_NOTE = '저장한 암호는 이 PC 의 Windows 계정
 
 /** `‘a.zip’ 은(는) 암호로 잠겨 있습니다.` */
 export function passwordLead(name: string): string {
-  return `‘${name}’ 은(는) 암호로 잠겨 있습니다. 암호를 넣어 주세요.`
+  return `‘${name}’ 파일은 암호로 잠겨 있습니다. 암호를 넣어 주세요.`
 }
 
 /** The argument of `archive:password` for [확인]; the label only when the password is to be saved. */
@@ -413,9 +438,21 @@ export function skipAnswer(id: string): ExtractPasswordAnswer {
   return { id, skip: true }
 }
 
-/** What the window does with the answer of `archive:password`: close, or say it was wrong and ask again. */
-export function passwordOutcome(result: 'fits' | 'wrong' | 'skipped' | 'gone'): { close: boolean; error: string | null } {
-  return result === 'wrong' ? { close: false, error: PASSWORD_WRONG } : { close: true, error: null }
+/**
+ * What the window does with the answer of `archive:password` (it comes after the password was tried): close on success, a
+ * skip or when the job no longer asks; on a wrong one stay open, say so, and keep the save tick and the label; on 'busy'
+ * (a password of this job is being tried already) stay open and say nothing.
+ */
+export function passwordOutcome(res: ExtractPasswordResult): { close: boolean; error: string | null } {
+  if (res.ok) return { close: true, error: null }
+  if (res.reason === 'wrong') return { close: false, error: PASSWORD_WRONG }
+  if (res.reason === 'busy') return { close: false, error: null }
+  return { close: true, error: null }
+}
+
+/** The password window is trying a password: its own call is pending, or main says so (`ask.checking`). */
+export function passwordChecking(pending: boolean, ask: ExtractJob['ask']): boolean {
+  return pending || ask?.checking === true
 }
 
 /** [확인] needs a password. */

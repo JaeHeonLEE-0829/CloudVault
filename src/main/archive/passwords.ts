@@ -6,7 +6,7 @@
 import { randomUUID } from 'node:crypto'
 import { JsonStore } from '../jsonStore'
 import { BAD_PASSWORD_TEXT } from './sevenZip'
-import type { ArchivePassword, ArchivePasswords } from '../../shared/types'
+import type { ArchivePassword, ArchivePasswords, ExtractSaveNote } from '../../shared/types'
 
 /** What the store needs of Electron's safeStorage (tests give a fake). */
 export type SafeStorageLike = {
@@ -114,6 +114,29 @@ export class PasswordStore {
     }
     this.store.save([...list, { id: this.newId(), label: name, secret, addedAt: this.now() }])
     return this.view()
+  }
+
+  /**
+   * `이 암호 저장` of the password window (review S4): never throws, says what became of it. The label is cut to 60
+   * characters rather than refused (an archive's long name is the default label).
+   */
+  trySave(label: string, password: string): ExtractSaveNote {
+    if (!this.canSave() || this.store.blockedBy() !== null) return 'unavailable'
+    let value: string
+    try {
+      value = checkPassword(password)
+    } catch {
+      return 'unavailable'
+    }
+    if (this.decrypted().some((d) => d.password === value)) return 'alreadySaved'
+    if (this.store.get().length >= PASSWORDS_MAX) return 'full'
+    try {
+      this.add([...label.trim().replace(/[\r\n\t]+/g, ' ')].slice(0, LABEL_MAX).join(''), value)
+      return 'saved'
+    } catch (e) {
+      const why = (e as Error)?.message
+      return why === PASSWORD_TEXT.same ? 'alreadySaved' : why === PASSWORD_TEXT.full ? 'full' : 'unavailable'
+    }
   }
 
   remove(id: unknown): ArchivePasswords {

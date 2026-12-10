@@ -87,18 +87,18 @@ export default function SafetyBanner({ safety, onScreen, openScreen, transfers, 
     )
   }
 
-  if (result) {
-    return (
-      <div className={cx('banner banner-compact', `tone-${result.tone}`)} role="status">
-        <span className="banner-compact-text">{result.text}</span>
-        <Button small onClick={() => setResult(null)}>
-          닫기
-        </Button>
-      </div>
-    )
-  }
+  // What a resumed move did stays as its own dismissible line; a banner that is pending now (a newly reported cut-off
+  // move, a notice) is shown above it and is never hidden by it.
+  const resultLine = result ? (
+    <div className={cx('banner banner-compact', `tone-${result.tone}`)} role="status">
+      <span className="banner-compact-text">{result.text}</span>
+      <Button small onClick={() => setResult(null)}>
+        닫기
+      </Button>
+    </div>
+  ) : null
 
-  if (!banner) return null
+  if (!banner) return resultLine
 
   const button = (a: BannerAction) => {
     const busy = doer.running === a.id
@@ -135,17 +135,13 @@ export default function SafetyBanner({ safety, onScreen, openScreen, transfers, 
     )
   }
 
-  if (banner.quiet) {
-    return (
-      <div className={cx('banner banner-compact', `tone-${banner.tone}`)} role="status">
-        <span className="banner-compact-text">{banner.body[0]}</span>
-        <span className="banner-ask">{banner.actions.map(button)}</span>
-        <ErrorText>{doer.error}</ErrorText>
-      </div>
-    )
-  }
-
-  return (
+  const bannerEl = banner.quiet ? (
+    <div className={cx('banner banner-compact', `tone-${banner.tone}`)} role="status">
+      <span className="banner-compact-text">{banner.body[0]}</span>
+      <span className="banner-ask">{banner.actions.map(button)}</span>
+      <ErrorText>{doer.error}</ErrorText>
+    </div>
+  ) : (
     <div className={cx('banner', `tone-${banner.tone}`)} role={banner.tone === 'danger' ? 'alert' : 'status'}>
       <div className="banner-text">
         {banner.title && <strong className="banner-title">{banner.title}</strong>}
@@ -157,5 +153,12 @@ export default function SafetyBanner({ safety, onScreen, openScreen, transfers, 
       {banner.actions.length > 0 && <div className="banner-ask">{banner.actions.map(button)}</div>}
       <ErrorText>{doer.error}</ErrorText>
     </div>
+  )
+
+  return (
+    <>
+      {bannerEl}
+      {resultLine}
+    </>
   )
 }

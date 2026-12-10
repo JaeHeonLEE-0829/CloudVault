@@ -1,6 +1,6 @@
 // v13.7: the 7-Zip wrapper against the shipped 7z.exe, with archives made in an OS temp folder by the test.
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -170,11 +170,51 @@ describe('the tool check', () => {
     expect(readme).toContain(SEVEN_ZIP_SHA256['7z.dll'])
   })
 
-  it('passes for the shipped files and keeps its verdict per size and time', async () => {
+  it('passes for the shipped files', async () => {
     const z = zip7()
     expect(z.verdict).toBe('unchecked')
     await z.verify()
     expect(z.verdict).toBe('ok')
+  })
+
+  it('review note 6: hashes before every run (a same-size change with the old time is still caught), a plugin folder or another program refuses, 7-Zip runs in its own folder', async () => {
+    const dir = path.join(root, 'tool-check')
+    mkdirSync(dir)
+    copyFileSync(path.join(TOOL_DIR, '7z.exe'), path.join(dir, '7z.exe'))
+    copyFileSync(path.join(TOOL_DIR, '7z.dll'), path.join(dir, '7z.dll'))
+    writeFileSync(path.join(dir, 'License.txt'), 'lgpl')
+    const cwds: (string | undefined)[] = []
+    const z = new SevenZip({
+      dir,
+      spawn: (cmd, args, o) => {
+        cwds.push(o.cwd)
+        return spawn(cmd, args as string[], { ...o, stdio: 'pipe' }) as ChildProcessWithoutNullStreams
+      }
+    })
+    expect((await z.list(path.join(root, 'plain.zip')).result).kind).toBe('ok')
+    expect(cwds).toEqual([dir])
+    // Changed in place, the old modification time put back: no cache answers for it.
+    const exe = path.join(dir, '7z.exe')
+    const before = statSync(exe)
+    const bytes = readFileSync(exe)
+    bytes[100] ^= 0x01
+    writeFileSync(exe, bytes)
+    utimesSync(exe, before.atime, before.mtime)
+    await expect(z.list(path.join(root, 'plain.zip')).result).rejects.toThrow(TOOL_CHANGED)
+    copyFileSync(path.join(TOOL_DIR, '7z.exe'), exe)
+    await z.verify()
+    for (const extra of ['Codecs', 'formats']) {
+      mkdirSync(path.join(dir, extra))
+      await expect(z.verify()).rejects.toThrow(TOOL_CHANGED)
+      rmSync(path.join(dir, extra), { recursive: true })
+    }
+    for (const extra of ['zstd.dll', 'helper.EXE']) {
+      writeFileSync(path.join(dir, extra), 'x')
+      await expect(z.verify()).rejects.toThrow(TOOL_CHANGED)
+      rmSync(path.join(dir, extra))
+    }
+    await z.verify()
+    expect(cwds).toHaveLength(1)
   })
 
   it('refuses a tampered 7z.exe (one byte changed) and a missing 7z.dll, and starts nothing', async () => {

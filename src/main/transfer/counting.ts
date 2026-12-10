@@ -206,6 +206,9 @@ export function plan(batch: TransferBatch, scan: ScanResult): void {
   batch.plannedFiles = scan.totalFiles + scan.missing.length
   batch.plannedBytes = bytes
   batch.skipped = scan.identical.length
+  // v13.7 (review M2): of those, the ones taken as identical without a comparison.
+  if (scan.assumedSame?.length) batch.assumedSame = scan.assumedSame.length
+  else delete batch.assumedSame
 }
 
 /** The numbers a run starts from, and the names it already knows to have failed. */

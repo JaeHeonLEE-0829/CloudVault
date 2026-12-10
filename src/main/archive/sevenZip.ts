@@ -1,7 +1,9 @@
 // v13.7: the 7-Zip command line tool shipped with the app (build/7zip → resources\7zip): list, test and extract an
 // archive. Rules (design "The tool", anti-goals):
-// - Before every run both binaries are compared with the SHA-256 recorded here (the verdict is kept per file size and
-//   modification time); a mismatch or a missing file refuses the run. The app never starts another 7z.exe.
+// - Before every run both binaries are hashed and compared with the SHA-256 recorded here (review note 6: no cache, it
+//   is 2.4 MB), and the tool's folder may hold no other program or library and no `Codecs` / `Formats` folder (7-Zip
+//   would load plugins from there); anything else refuses the run. 7-Zip runs with that folder as its working folder.
+//   The app never starts another 7z.exe.
 // - A password goes to 7-Zip ONLY on its standard input (`password\n`, then the input is closed). Without one the input
 //   is closed at once, so 7-Zip never waits: it answers 255 ("Break signaled") when it needed one. A password never
 //   goes into the arguments, the environment, a log line or an error text. `-sccUTF-8` makes 7-Zip read that line (and
@@ -9,7 +11,7 @@
 // - Exit codes: 0 ok, 1 warnings, 2 fatal, 7 command line, 8 memory, 255 stopped. stop() ends the process tree.
 import { spawn as nodeSpawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { readFile, stat } from 'node:fs/promises'
+import { readdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { lastPercent, parseSlt, saysWrongPassword, sevenZipReason, type ArchiveEntry } from './archiveRules'
@@ -57,6 +59,18 @@ export type ExtractOutcome =
 
 type SpawnLike = (cmd: string, args: readonly string[], o: { cwd?: string; windowsHide: boolean }) => ChildProcessWithoutNullStreams
 
+/**
+ * What every run may be given: the zip code page, the folders and temp names its reason hides or puts back, and
+ * `onSpawn`, told the process id once 7-Zip has started (the job writes it down: an app that crashes leaves 7-Zip
+ * running, and the next start ends it).
+ */
+export type RunOptions = {
+  codepage?: number | null
+  hide?: readonly string[]
+  rename?: [string, string][]
+  onSpawn?: (pid: number) => void
+}
+
 export type SevenZipOptions = {
   /** The folder holding 7z.exe and 7z.dll. */
   dir: string
@@ -72,11 +86,17 @@ export type SevenZipOptions = {
 /** How much of stderr is kept (its end): enough for every ERROR line of a failed run. */
 const STDERR_KEEP = 64 * 1024
 
+/** A program of Windows' own folder by its full path (never looked up in the working folder or PATH). */
+export function systemTool(name: string, env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(env.SystemRoot || env.windir || 'C:\\Windows', 'System32', name)
+}
+
 /** Ends `pid` and its children: taskkill /T /F; resolves when taskkill has ended (or could not start). */
 export function killTreeWindows(pid: number): Promise<void> {
   return new Promise((resolve) => {
     try {
-      const k = nodeSpawn('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+      if (!Number.isInteger(pid) || pid <= 0) return resolve()
+      const k = nodeSpawn(systemTool('taskkill.exe'), ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
       k.on('error', () => resolve())
       k.on('close', () => resolve())
     } catch {
@@ -90,8 +110,6 @@ export class SevenZip {
   private readonly hashes: Readonly<Record<string, string>>
   private readonly spawnFn: SpawnLike
   private readonly killTree: (pid: number) => Promise<void>
-  /** The verdict of each binary, by the size and modification time it was judged at. */
-  private readonly judged = new Map<string, { key: string; ok: boolean }>()
   private last: ToolVerdict = 'unchecked'
 
   constructor(private readonly o: SevenZipOptions) {
@@ -107,36 +125,36 @@ export class SevenZip {
   }
 
   /**
-   * Both binaries against the recorded SHA-256. A file whose size and modification time are those of its last check
-   * keeps that verdict; any other is hashed again. Throws TOOL_MISSING or TOOL_CHANGED.
+   * Run before every start of 7-Zip: both binaries hashed and compared with the recorded SHA-256, and the folder
+   * checked: no `Codecs` / `Formats` folder (7-Zip loads plugins from there) and no program or library but the two.
+   * Throws TOOL_MISSING or TOOL_CHANGED.
    */
   async verify(): Promise<void> {
+    let names: { name: string; dir: boolean }[]
+    try {
+      names = (await readdir(this.dir, { withFileTypes: true })).map((e) => ({ name: e.name, dir: e.isDirectory() }))
+    } catch {
+      this.last = 'missing'
+      throw new Error(TOOL_MISSING)
+    }
+    const known = Object.keys(this.hashes).map((n) => n.toLowerCase())
+    for (const e of names) {
+      const lower = e.name.toLowerCase()
+      const foreign = e.dir ? lower === 'codecs' || lower === 'formats' : /\.(dll|exe)$/.test(lower) && !known.includes(lower)
+      if (foreign) {
+        this.last = 'changed'
+        throw new Error(TOOL_CHANGED)
+      }
+    }
     for (const [name, want] of Object.entries(this.hashes)) {
-      const file = path.join(this.dir, name)
-      let key: string
+      let sum: string
       try {
-        const st = await stat(file)
-        if (!st.isFile()) throw new Error('not a file')
-        key = `${st.size}:${st.mtimeMs}`
+        sum = createHash('sha256').update(await readFile(path.join(this.dir, name))).digest('hex')
       } catch {
         this.last = 'missing'
         throw new Error(TOOL_MISSING)
       }
-      const known = this.judged.get(name)
-      let ok: boolean
-      if (known && known.key === key) ok = known.ok
-      else {
-        let sum: string
-        try {
-          sum = createHash('sha256').update(await readFile(file)).digest('hex')
-        } catch {
-          this.last = 'missing'
-          throw new Error(TOOL_MISSING)
-        }
-        ok = sum.toLowerCase() === want.toLowerCase()
-        this.judged.set(name, { key, ok })
-      }
-      if (!ok) {
+      if (sum.toLowerCase() !== want.toLowerCase()) {
         this.last = 'changed'
         throw new Error(TOOL_CHANGED)
       }
@@ -148,9 +166,9 @@ export class SevenZip {
    * `7z l -slt -ba -sccUTF-8 [-mcp=N] -- <archive>`. 'password': the names are encrypted and no password was given;
    * 'wrong': the given one does not open it.
    */
-  list(archive: string, o: { password?: string; codepage?: number | null; hide?: readonly string[]; rename?: [string, string][] } = {}): Handle<ListOutcome> {
+  list(archive: string, o: RunOptions & { password?: string } = {}): Handle<ListOutcome> {
     const args = ['l', '-slt', '-ba', '-sccUTF-8', ...cp(o.codepage), '--', archive]
-    return this.map(this.run(args, { password: o.password, cwd: path.dirname(archive), keepStdout: true }), (r) => {
+    return this.map(this.run(args, { password: o.password, keepStdout: true, onSpawn: o.onSpawn }), (r) => {
       if (r.stopped) return { kind: 'stopped' }
       if (r.code === 0) return { kind: 'ok', entries: parseSlt(r.stdout) }
       if (o.password === undefined && (r.code === 255 || /Enter password/i.test(r.stdout))) return { kind: 'password' }
@@ -164,12 +182,12 @@ export class SevenZip {
    * file), or the whole archive without `entry`. A run that tested nothing ("No files to process") is tried once more on
    * the whole archive, so that a missed entry never passes for a fitting password.
    */
-  test(archive: string, o: { password: string; entry?: string | null; codepage?: number | null; hide?: readonly string[]; rename?: [string, string][] }): Handle<TestOutcome> {
+  test(archive: string, o: RunOptions & { password: string; entry?: string | null }): Handle<TestOutcome> {
     let current: Handle<RunOutcome> | null = null
     let stopped = false
     const once = (entry: string | null | undefined): Handle<RunOutcome> => {
       const args = ['t', '-bso1', '-bsp0', '-sccUTF-8', ...cp(o.codepage), ...(entry ? [`-i!${entry}`] : []), '--', archive]
-      return this.run(args, { password: o.password, cwd: path.dirname(archive), keepStdout: true })
+      return this.run(args, { password: o.password, keepStdout: true, onSpawn: o.onSpawn })
     }
     const judge = (r: RunOutcome): TestOutcome | 'nothing' => {
       if (r.stopped) return { kind: 'stopped' }
@@ -202,11 +220,7 @@ export class SevenZip {
    * `7z x -y -bsp1 -bso0 -sccUTF-8 [-mcp=N] -o<out> -- <archive>`; `onPercent` hears each new percent. Exit 0 = ok, 1 =
    * ok with warnings; a wrong password is told as such; anything else fails with 7-Zip's reason.
    */
-  extract(
-    archive: string,
-    out: string,
-    o: { password?: string; codepage?: number | null; onPercent?: (n: number) => void; hide?: readonly string[]; rename?: [string, string][] } = {}
-  ): Handle<ExtractOutcome> {
+  extract(archive: string, out: string, o: RunOptions & { password?: string; onPercent?: (n: number) => void } = {}): Handle<ExtractOutcome> {
     const args = ['x', '-y', '-bsp1', '-bso0', '-sccUTF-8', ...cp(o.codepage), `-o${out}`, '--', archive]
     let shown = -1
     const onStdout = (chunk: string): void => {
@@ -220,7 +234,7 @@ export class SevenZip {
         }
       }
     }
-    return this.map(this.run(args, { password: o.password, cwd: path.dirname(archive), onStdout }), (r) => {
+    return this.map(this.run(args, { password: o.password, onStdout, onSpawn: o.onSpawn }), (r) => {
       if (r.stopped) return { kind: 'stopped' }
       if (r.code === 0) return { kind: 'ok', warnings: false }
       if (r.code === 1) return { kind: 'ok', warnings: true }
@@ -243,7 +257,10 @@ export class SevenZip {
    * `keepStdout`: the whole output is kept (a listing); else only what `onStdout` hears. Rejects only before 7-Zip starts:
    * with TOOL_MISSING / TOOL_CHANGED (the check) or BAD_PASSWORD_TEXT; a failure to start is a run with code -1.
    */
-  private run(args: string[], o: { password?: string; cwd?: string; keepStdout?: boolean; onStdout?: (chunk: string) => void }): Handle<RunOutcome> {
+  private run(
+    args: string[],
+    o: { password?: string; keepStdout?: boolean; onStdout?: (chunk: string) => void; onSpawn?: (pid: number) => void }
+  ): Handle<RunOutcome> {
     let child: ChildProcessWithoutNullStreams | null = null
     let stopAsked = false
     let ended: Promise<void> = Promise.resolve()
@@ -254,12 +271,20 @@ export class SevenZip {
       return await new Promise<RunOutcome>((resolve) => {
         let c: ChildProcessWithoutNullStreams
         try {
-          c = this.spawnFn(path.join(this.dir, '7z.exe'), args, { cwd: o.cwd, windowsHide: true })
+          // The tool's own folder as the working folder (review note 6): it holds the two checked files only.
+          c = this.spawnFn(path.join(this.dir, '7z.exe'), args, { cwd: this.dir, windowsHide: true })
         } catch (e) {
           resolve({ code: -1, stdout: '', stderr: `ERROR: ${String((e as Error)?.message ?? e)}`, stopped: false })
           return
         }
         child = c
+        if (typeof c.pid === 'number') {
+          try {
+            o.onSpawn?.(c.pid)
+          } catch {
+            /* a listener's failure is not the run's */
+          }
+        }
         let closed!: () => void
         ended = new Promise<void>((r) => (closed = r))
         const out: Buffer[] = []

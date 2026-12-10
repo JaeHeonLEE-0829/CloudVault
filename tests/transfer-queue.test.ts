@@ -4196,6 +4196,9 @@ describe('v13 B: the performance level, files that differ in the date only, kept
     again.answerDates(b.id, 'same')
     const end = await settled(again, b.id)
     expect([end.status, end.doneFiles, end.skipped, end.failed, end.dateOnly]).toEqual(['done', 1, 3, 0, undefined])
+    // v13.7 (review M2): the batch says which of its skipped files were taken for the same without a comparison.
+    expect(end.assumedSame).toBe(3)
+    expect(JSON.parse(fs.readFileSync(path.join(tmp, 'q-v13-same.json'), 'utf8')).batches[0].assumedSame).toBe(3)
     expect(await vaultEntries('up-v13-same')).toEqual(['f0.txt', 'f1.txt', 'f2.txt', 'new.txt'])
     // The file whose content differed was neither overwritten nor deleted, on either side.
     expect(await vaultText('up-v13-same/f1.txt')).toBe('CONTENT 1')
@@ -4226,6 +4229,8 @@ describe('v13 B: the performance level, files that differ in the date only, kept
     q.answer(b.id, 'skip')
     const end = await settled(q, b.id)
     expect([end.status, end.skipped]).toEqual(['done', 3])
+    // Compared, and one skipped on the answer: nothing was taken for the same without a comparison (v13.7).
+    expect([end.assumedSame, end.policy, end.conflicts]).toEqual([undefined, 'skip', ['f1.txt']])
     expect(await vaultText('up-v13-cmp/f1.txt')).toBe('CONTENT 1')
 
     // The same files again: nothing is left to compare, so nothing is asked about dates and the check does not run.

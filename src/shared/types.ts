@@ -283,6 +283,13 @@ export type TransferBatch = {
   dateOnly?: { count: number; seconds: number }
   dateOnlyAnswer?: 'compare' | 'same'
   /**
+   * v13.7 (review M2): of `skipped`, the files taken as identical WITHOUT a comparison because they differ from their
+   * counterpart in the date only and the answer or the setting said 'same'. Fixed at the first pre-check, as `skipped`
+   * is; absent when there are none. (Files with the same size and time, or found the same by comparing content, are not
+   * counted here.)
+   */
+  assumedSame?: number
+  /**
    * Never saved: the user pressed [취소] on this batch while it was being checked or sent, and its job has not stopped
    * yet. The batch ends as 'cancelled' once it has.
    */
@@ -494,10 +501,17 @@ export type ExtractCheck = {
 /** The steps of a job: 받는 중 · 확인 중 · 암호 · 푸는 중 · 정리 · 올리는 중 (the end is the status). */
 export type ExtractPhase = 'receive' | 'check' | 'password' | 'extract' | 'tidy' | 'upload'
 /**
- * waiting: queued behind another job · running · asking: waits for the password window · stopping: [멈추기] was
- * pressed and it has not ended yet · done · failed · stopped ([멈추기], or the password was skipped).
+ * waiting: queued behind another job (or, after its password fitted, for its turn again) · running · asking: waits for
+ * the password window (`ask.checking` while a given password is tried) · stopping: [멈추기] was pressed and it has not
+ * ended yet · done: everything of the archive is confirmed in the vault (and the archive went to the trash when that
+ * was chosen) · kept (after review M1/M2): what was extracted went up, but not every file of the archive is confirmed
+ * in the vault, or the trash step could not be made — the archive was left where it is, `summary` says why · failed ·
+ * stopped ([멈추기], or the password was skipped).
  */
-export type ExtractStatus = 'waiting' | 'running' | 'asking' | 'stopping' | 'done' | 'failed' | 'stopped'
+export type ExtractStatus = 'waiting' | 'running' | 'asking' | 'stopping' | 'done' | 'kept' | 'failed' | 'stopped'
+
+/** What became of `이 암호 저장` (review S4): saved, the same password was saved already, fifty are saved, or saving is off. */
+export type ExtractSaveNote = 'saved' | 'alreadySaved' | 'full' | 'unavailable'
 
 /**
  * v13.7: one archive being extracted, as a job of the transfer tab (main: archive/extractJobs.ts). Kept in
@@ -529,8 +543,12 @@ export type ExtractJob = {
   /**
    * Only while 'asking': the password window is wanted. `wrong`: the last password given did not fit (the window says
    * `암호가 맞지 않습니다.`). `canSave`: `이 암호 저장` can be offered (false: saving is off on this PC, the window says so).
+   * `checking` (review S1): a password given in the window is being tried now; the window stays open (`확인 중…`)
+   * until its `archive:password` call returns.
    */
-  ask?: { wrong: boolean; canSave: boolean }
+  ask?: { wrong: boolean; canSave: boolean; checking?: true }
+  /** What became of `이 암호 저장` for this job's password (review S4); absent when it was not asked for. */
+  saveNote?: ExtractSaveNote
   /** From 'upload' on: the ids of the job's transfer batches (TransferState.batches), first one first. */
   batches?: string[]
   /**
@@ -554,6 +572,13 @@ export type ExtractJob = {
 
 /** The answer of the password window: a password to try (and maybe save), or [이 압축은 건너뛰기]. */
 export type ExtractPasswordAnswer = { id: string; password: string; save?: boolean; label?: string } | { id: string; skip: true }
+
+/**
+ * What `archive:password` resolves to, once the password was tried (review S1). ok: it fitted (the job goes on;
+ * `saveNote` when `save` was asked), or the skip was taken (`skipped`). Not ok: 'wrong' (the job still asks, with
+ * `ask.wrong`), 'busy' (another password of this job is being tried right now), 'gone' (the job no longer asks).
+ */
+export type ExtractPasswordResult = { ok: true; skipped?: true; saveNote?: ExtractSaveNote } | { ok: false; reason: 'wrong' | 'busy' | 'gone' }
 
 /** A saved archive password as the screens see it: never its value. */
 export type ArchivePassword = { id: string; label: string; addedAt: number; usedAt?: number }
@@ -822,11 +847,10 @@ export type Api = {
   /** Drops the ended jobs from the list (the screen's [끝난 항목 지우기] calls it beside the others). */
   'archive:jobsClear': [void, ExtractJob[]]
   /**
-   * The password window's answer. Resolves once it was tried: 'fits' (the job goes on), 'wrong' (it still asks, with
-   * `ask.wrong`), 'skipped' (the job ended as stopped), 'gone' (the job no longer asks). The password is never kept
-   * beyond the job, except encrypted with `save`.
+   * The password window's answer. Resolves once it was tried (ExtractPasswordResult); meanwhile the job stays 'asking'
+   * with `ask.checking`. The password is never kept beyond the job, except encrypted with `save`.
    */
-  'archive:password': [ExtractPasswordAnswer, { result: 'fits' | 'wrong' | 'skipped' | 'gone' }]
+  'archive:password': [ExtractPasswordAnswer, ExtractPasswordResult]
   /** The saved passwords: labels and dates only. The event 'archive:passwords' sends the same after a change. */
   'archive:passwords': [void, ArchivePasswords]
   /** 설정 › 압축 파일 암호 › [암호 추가]. Throws the sentence when saving is off or the value is empty. */

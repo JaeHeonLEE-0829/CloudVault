@@ -1,6 +1,18 @@
 // v13.7: the pure rules of extraction (archiveRules.ts).
 import { describe, expect, it } from 'vitest'
 import {
+  batchVerdict,
+  collisionPairs,
+  collisionText,
+  diskLowText,
+  HIDDEN,
+  KEPT,
+  keptSummary,
+  notLanded,
+  windowsPiece,
+  writtenPieces,
+  type ArchiveEntry,
+  type LandedFile,
   codepageOf,
   doneSummary,
   lastPercent,
@@ -82,11 +94,21 @@ describe('sevenZipReason', () => {
   it('renames only a whole name', () => {
     expect(sevenZipReason('ERROR: Data Error : data.7z', { code: 2, hide: [], rename: [['a.7z', 'b.7z']] })).toBe('압축을 풀지 못했습니다: Data Error : data.7z')
   })
-  it('takes the line after System ERROR, never shows the password, and has texts for 7 and 8', () => {
+  it('takes the line after System ERROR, and has texts for 7 and 8', () => {
     expect(sevenZipReason('\r\nSystem ERROR:\r\nNot enough space\r\n', { code: 2, hide: [] })).toBe('압축을 풀지 못했습니다: Not enough space')
-    expect(sevenZipReason('ERROR: oops 비번123 here', { code: 2, hide: [], password: '비번123' })).not.toContain('비번123')
     expect(sevenZipReason('', { code: 2, hide: [] })).toBe('압축을 풀지 못했습니다 (7-Zip 2).')
     expect(sevenZipReason('x', { code: 8, hide: [] })).toBe('메모리가 부족해 풀지 못했습니다.')
+  })
+  it('review note 5: a word holding the password goes whole as one fixed token; a short password is not searched for', () => {
+    const long = sevenZipReason('ERROR: Data Error : dir\\x비번1234y.txt next', { code: 2, hide: [], password: '비번1234' })
+    expect(long).toBe(`압축을 풀지 못했습니다: Data Error : ${HIDDEN} next`)
+    // The same token whatever the length of the password or of the word.
+    expect(sevenZipReason('ERROR: a abcdefghij b', { code: 2, hide: [], password: 'cdef' })).toBe(`압축을 풀지 못했습니다: a ${HIDDEN} b`)
+    // A password with a space: the whole run around it.
+    expect(sevenZipReason('ERROR: x 비밀 번호 y', { code: 2, hide: [], password: '비밀 번호' })).toBe(`압축을 풀지 못했습니다: x ${HIDDEN} y`)
+    // Under four characters nothing is masked: `a` or `Data` in the text would otherwise give it away.
+    expect(sevenZipReason('ERROR: Data Error : a.txt', { code: 2, hide: [], password: 'a' })).toBe('압축을 풀지 못했습니다: Data Error : a.txt')
+    expect(sevenZipReason('ERROR: x <가림> y', { code: 2, hide: [], password: '<가림>' })).toBe(`압축을 풀지 못했습니다: x ${HIDDEN} y`)
   })
 })
 
@@ -129,21 +151,32 @@ describe('uploadOutcome', () => {
   const of = (list: TransferBatch[]) => (id: string) => list.find((x) => x.id === id)
   it('goes on while any batch is under way', () => {
     for (const status of ['waiting', 'scanning', 'asking', 'running'] as const) {
-      expect(uploadOutcome(['1', '2'], of([b('1'), b('2', { status })]), new Set()).kind).toBe('going')
+      expect(uploadOutcome(['1', '2'], of([b('1'), b('2', { status })]), {}).kind).toBe('going')
     }
   })
-  it('is done only when every batch is done without failures or skips on the answer', () => {
-    expect(uploadOutcome(['1', '2'], of([b('1'), b('2', { skipped: 3 })]), new Set())).toEqual({ kind: 'done' })
-    expect(uploadOutcome(['1'], of([b('1', { policy: 'skip', conflicts: [] })]), new Set())).toEqual({ kind: 'done' })
-    expect(uploadOutcome(['1'], of([b('1', { policy: 'keepBoth', conflicts: ['a'] })]), new Set())).toEqual({ kind: 'done' })
-    expect(uploadOutcome(['1'], of([]), new Set(['1']))).toEqual({ kind: 'done' })
+  it('done: every file sent or skipped as identical; a batch seen done and gone since counts by its verdict', () => {
+    expect(uploadOutcome(['1', '2'], of([b('1'), b('2', { plannedFiles: 4, doneFiles: 1, skipped: 3 })]), {})).toEqual({ kind: 'done', planned: 5, short: null })
+    expect(uploadOutcome(['1'], of([b('1', { policy: 'skip', conflicts: [] })]), {})).toEqual({ kind: 'done', planned: 1, short: null })
+    expect(uploadOutcome(['1'], of([b('1', { policy: 'keepBoth', conflicts: ['a'] })]), {})).toEqual({ kind: 'done', planned: 1, short: null })
+    expect(uploadOutcome(['1'], of([]), { 1: { status: 'done', planned: 7, short: null } })).toEqual({ kind: 'done', planned: 7, short: null })
   })
-  it('names why the archive stays', () => {
-    expect(uploadOutcome(['1'], of([b('1', { status: 'failed', failed: 2 })]), new Set())).toEqual({ kind: 'failed', why: 'failed' })
-    expect(uploadOutcome(['1'], of([b('1', { failed: 1 })]), new Set())).toEqual({ kind: 'failed', why: 'failed' })
-    expect(uploadOutcome(['1'], of([b('1', { status: 'cancelled' })]), new Set())).toEqual({ kind: 'failed', why: 'cancelled' })
-    expect(uploadOutcome(['1'], of([b('1', { policy: 'skip', conflicts: ['a.txt'] })]), new Set())).toEqual({ kind: 'failed', why: 'skipped' })
-    expect(uploadOutcome(['1'], of([]), new Set())).toEqual({ kind: 'failed', why: 'gone' })
+  it('review M2: what fell short of arriving, in the order skipped on the answer, assumed the same, not sent', () => {
+    const skip = b('1', { plannedFiles: 3, doneFiles: 2, skipped: 1, policy: 'skip', conflicts: ['a.txt'] })
+    const assumed = b('2', { plannedFiles: 3, doneFiles: 0, skipped: 3, assumedSame: 2 })
+    const unsent = b('3', { plannedFiles: 3, doneFiles: 1, skipped: 1 })
+    expect(batchVerdict(skip)).toEqual({ status: 'done', planned: 3, short: 'skipped' })
+    expect(batchVerdict(assumed)).toEqual({ status: 'done', planned: 3, short: 'assumed' })
+    expect(batchVerdict(unsent)).toEqual({ status: 'done', planned: 3, short: 'unsent' })
+    expect(uploadOutcome(['2', '3', '1'], of([skip, assumed, unsent]), {})).toEqual({ kind: 'done', planned: 9, short: 'skipped' })
+    expect(uploadOutcome(['3', '2'], of([assumed, unsent]), {})).toEqual({ kind: 'done', planned: 6, short: 'assumed' })
+    expect(batchVerdict(b('4', { status: 'running' }))).toBeNull()
+  })
+  it('names why it failed; no batch at all is never done', () => {
+    expect(uploadOutcome(['1'], of([b('1', { status: 'failed', failed: 2 })]), {})).toEqual({ kind: 'failed', why: 'failed' })
+    expect(uploadOutcome(['1'], of([b('1', { failed: 1 })]), {})).toEqual({ kind: 'failed', why: 'failed' })
+    expect(uploadOutcome(['1'], of([b('1', { status: 'cancelled' })]), {})).toEqual({ kind: 'failed', why: 'cancelled' })
+    expect(uploadOutcome(['1'], of([]), {})).toEqual({ kind: 'failed', why: 'gone' })
+    expect(uploadOutcome([], of([]), {})).toEqual({ kind: 'failed', why: 'gone' })
   })
   it('needsTemp: under way or failed', () => {
     expect(needsTemp(b('1', { status: 'failed' }))).toBe(true)
@@ -154,9 +187,68 @@ describe('uploadOutcome', () => {
   })
 })
 
-it('doneSummary', () => {
-  expect(doneSummary({ files: 12, trashed: true, warnings: false })).toBe('풀었습니다 · 파일 12개 · 압축 파일은 휴지통으로')
-  expect(doneSummary({ files: 3, trashed: false, kept: '그사이 바뀌어', warnings: true })).toBe('풀었습니다 · 파일 3개 · 압축 파일은 그대로 두었습니다 (그사이 바뀌어) · 경고가 있었습니다')
-  expect(doneSummary({ files: 1, trashed: false, warnings: false })).toBe('풀었습니다 · 파일 1개')
+it('doneSummary, keptSummary, diskLowText', () => {
+  expect(doneSummary({ files: 12, trashed: true })).toBe('풀었습니다 · 파일 12개 · 압축 파일은 휴지통으로')
+  expect(doneSummary({ files: 1, trashed: false })).toBe('풀었습니다 · 파일 1개')
+  expect(keptSummary({ files: 3, why: KEPT.incomplete })).toBe('풀었습니다 · 파일 3개 · 압축 안의 일부를 풀지 못해 압축 파일을 남겨 두었습니다')
   expect(SUMMARY.interrupted).toBe('앱이 꺼져 중단되었습니다. 다시 시도해 주세요.')
+  expect(diskLowText({ drive: 'C:', margin: 2 * 1024 ** 3, free: 1024 ** 3 })).toBe('C: 드라이브의 빈 공간이 2.0GB 아래로 줄어 푸는 것을 멈췄습니다 (남은 공간 1.0GB).')
+})
+
+describe('review M1: what 7-Zip writes on Windows, collisions, and what landed', () => {
+  it('windowsPiece follows 7-Zip 26.06 as measured', () => {
+    const cases: [string, string][] = [
+      ['con.txt', '_con.txt'],
+      ['CON', '_CON'],
+      ['aux.tar.gz', '_aux.tar.gz'],
+      ['com0.txt', '_com0.txt'],
+      ['lpt9', '_lpt9'],
+      ['LPT10.txt', 'LPT10.txt'],
+      ['a:b.txt', 'a_b.txt'],
+      ['a<b', 'a_b'],
+      ['a"b', 'a_b'],
+      ['a|b', 'a_b'],
+      ['a?b', 'a_b'],
+      ['a*b', 'a_b'],
+      ['ctl\u0001x', 'ctl_x'],
+      ['tab\tx', 'tab_x'],
+      ['trail.', 'trail_'],
+      ['trail3. ', 'trail3__'],
+      ['dots...', 'dots___'],
+      ['fw？.txt', 'fw？.txt'],
+      ['ok.txt', 'ok.txt']
+    ]
+    for (const [from, to] of cases) expect(windowsPiece(from)).toBe(to)
+    expect(writtenPieces('sub.\\x.txt')).toEqual(['sub_', 'x.txt'])
+  })
+
+  const f = (p: string, size = 1): ArchiveEntry => ({ path: p, isDir: false, size, encrypted: false })
+  const d = (p: string): ArchiveEntry => ({ path: p, isDir: true, size: 0, encrypted: false })
+  it('collisionPairs: letter case, a path listed twice, names 7-Zip makes one, a file where a folder goes; folders merge', () => {
+    expect(collisionPairs([f('x\\a.h'), f('x\\A.h'), f('x\\b.h')])).toBe(1)
+    expect(collisionPairs([f('dup.txt'), f('dup.txt'), f('dup.txt')])).toBe(2)
+    expect(collisionPairs([f('a:b'), f('a_b'), f('a?b')])).toBe(2)
+    expect(collisionPairs([f('docs'), f('Docs\\x.txt')])).toBe(1)
+    expect(collisionPairs([d('A'), d('a'), f('A\\x.txt'), f('a\\y.txt')])).toBe(0)
+    // NTFS keeps NFC and NFD apart.
+    expect(collisionPairs([f('한글.txt'.normalize('NFC')), f('한글.txt'.normalize('NFD'))])).toBe(0)
+    expect(collisionText(2)).toBe('이 PC 에서는 이름이 겹치는 파일이 압축 안에 있어 풀지 않았습니다 (2쌍).')
+  })
+
+  it('notLanded: each listed file under its written path with its size, matched by the exact name the folder lists', () => {
+    const landed: LandedFile[] = [
+      { pieces: ['top', 'a.txt'], size: 5 },
+      { pieces: ['top', '_con.txt'], size: 2 },
+      { pieces: ['TOP2', 'x.txt'], size: 1 }
+    ]
+    expect(notLanded([d('top'), f('top\\a.txt', 5), f('top\\con.txt', 2)], landed)).toBe(0)
+    // Another letter case of the file itself did not land (NTFS would answer a stat for it).
+    expect(notLanded([f('top\\A.txt', 5)], landed)).toBe(1)
+    // A wrong size, a file missing, one landed file for two listed ones.
+    expect(notLanded([f('top\\a.txt', 6)], landed)).toBe(1)
+    expect(notLanded([f('top\\gone.txt', 1)], landed)).toBe(1)
+    expect(notLanded([f('top\\a.txt', 5), f('top\\a.txt', 5)], landed)).toBe(1)
+    // Folders that differ in letter case only are one folder on Windows.
+    expect(notLanded([f('top2\\x.txt', 1)], landed)).toBe(0)
+  })
 })

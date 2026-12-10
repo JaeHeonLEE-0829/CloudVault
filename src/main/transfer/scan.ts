@@ -32,6 +32,11 @@ export type ScanResult = {
   newFiles: string[]
   identical: string[]
   conflicts: string[]
+  /**
+   * v13.7 (review M2): the part of `identical` taken as identical without a comparison (the date-only rule said 'same').
+   * Absent when there is none.
+   */
+  assumedSame?: string[]
   /** Files seen on the receiving side, named as they are there. */
   existing: string[]
   /** Folders seen on the receiving side, named as they are there ('keepBoth' takes no new name a folder has). */
@@ -470,8 +475,12 @@ export async function scanBatch(
     const compare = fresh[i]
     if (!compare.length) continue
     if (assumeSame) {
-      // Skipped as files that are already there. No verdict is kept: nothing was compared.
-      for (const p of compare) result.identical.push(p.rel)
+      // Skipped as files that are already there. No verdict is kept: nothing was compared. v13.7: and they are named as
+      // such (an archive job keeps its archive for them).
+      for (const p of compare) {
+        result.identical.push(p.rel)
+        ;(result.assumedSame ??= []).push(p.rel)
+      }
       continue
     }
     const g = scanned[i].group
