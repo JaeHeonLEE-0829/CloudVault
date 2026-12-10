@@ -620,3 +620,42 @@ export function openTargetLabel(b: Pick<TransferBatch, 'direction' | 'status'>):
   if (b.status !== 'running' && b.status !== 'done' && b.status !== 'failed') return null
   return b.direction === 'up' ? OPEN_UPLOADED : OPEN_RECEIVED
 }
+
+// ---------------------------------------------------------------------------
+// v13.8 B: two ways to open where an upload went
+// ---------------------------------------------------------------------------
+
+export const OPEN_IN_APP = '앱에서 열기'
+export const OPEN_IN_EXPLORER = '탐색기에서 열기'
+
+/** `앱에서 열기 (보관함 화면)`. */
+export const OPEN_IN_APP_LABEL = `${OPEN_IN_APP} (보관함 화면)`
+
+/** `탐색기에서 열기 (X: 드라이브)`; without the letter (not known yet) the plain words. */
+export function openInExplorerLabel(letter: string | null): string {
+  return letter === null ? OPEN_IN_EXPLORER : `${OPEN_IN_EXPLORER} (${letter} 드라이브)`
+}
+
+export type OpenButton = { key: 'app' | 'explorer' | 'received'; label: string }
+
+/** The two buttons that open a vault folder: in the app's vault screen, and in Explorer through the drive. */
+export function folderOpenButtons(letter: string | null): OpenButton[] {
+  return [
+    { key: 'app', label: OPEN_IN_APP_LABEL },
+    { key: 'explorer', label: openInExplorerLabel(letter) }
+  ]
+}
+
+/**
+ * The folder buttons of a batch that is running or has ended: an upload has the pair (in the app, in Explorer), a
+ * download the folder on this PC it went to (unchanged). None while there is nothing there to look at yet.
+ */
+export function openButtons(b: Pick<TransferBatch, 'direction' | 'status'>, letter: string | null): OpenButton[] {
+  if (openTargetLabel(b) === null) return []
+  return b.direction === 'up' ? folderOpenButtons(letter) : [{ key: 'received', label: OPEN_RECEIVED }]
+}
+
+/** A move job's target folder can be opened once the job is over; an extract job's folder once its files went up. */
+export function jobOpensFolder(kind: 'move' | 'extract', status: string): boolean {
+  return kind === 'move' ? status === 'done' || status === 'stopped' || status === 'failed' : status === 'done' || status === 'kept'
+}

@@ -92,7 +92,9 @@ import {
   laneNotices,
   limitText,
   newlyAsking,
-  openTargetLabel,
+  openButtons,
+  folderOpenButtons,
+  jobOpensFolder,
   parseLimit,
   percentText,
   queueButtons,
@@ -147,6 +149,7 @@ export default function TransfersScreen({ live, xdrive, jobs: jobsLive, extract:
   const resume = useAction(async () => set(await call('transfer:resume')))
   const jobs = jobsLive.state ?? []
   const extractJobs = extractLive.state ?? []
+  const driveLetterNow = useDriveLetter(active)
   const topRows = topJobRows(jobs, extractJobs)
   const endRows = finishedJobRows(jobs, extractJobs)
   // The password window of an extract job that asks (closes by itself once the job no longer asks).
@@ -171,9 +174,9 @@ export default function TransfersScreen({ live, xdrive, jobs: jobsLive, extract:
 
   const jobRow = (row: JobRowRef): ReactNode =>
     row.kind === 'move' ? (
-      <JobRow key={row.job.id} job={row.job} onApplied={jobsLive.set} />
+      <JobRow key={row.job.id} job={row.job} letter={driveLetterNow} onApplied={jobsLive.set} />
     ) : (
-      <ExtractRow key={row.job.id} job={row.job} batches={state?.batches ?? []} onApplied={extractLive.set} onPassword={() => setPasswordFor(row.job.id)} />
+      <ExtractRow key={row.job.id} job={row.job} letter={driveLetterNow} batches={state?.batches ?? []} onApplied={extractLive.set} onPassword={() => setPasswordFor(row.job.id)} />
     )
 
   // An extract job that starts to ask for a password is brought into view the same way.
@@ -335,6 +338,7 @@ export default function TransfersScreen({ live, xdrive, jobs: jobsLive, extract:
                     batch={b}
                     isFront={front.has(b.id)}
                     paused={state.paused}
+                    letter={driveLetterNow}
                     onApplied={set}
                     onChoose={() => setChoosing(b.id)}
                   />
@@ -636,19 +640,45 @@ function useNow(active: boolean): number {
   return active ? now : Date.now()
 }
 
+/**
+ * v13.8 B: the pair of buttons that open a vault folder (in the app's vault screen, in Explorer through the drive) and
+ * their error lines, for the rows of ended jobs. `on`: whether the row shows them now.
+ */
+function useFolderOpen(path: string, letter: string | null, on: boolean): { buttons: ReactNode; errors: ReactNode } {
+  const app = useAction(() => call('vault:showFolder', { path }))
+  const explorer = useAction(() => call('vault:reveal', { path, open: true }))
+  if (!on) return { buttons: null, errors: null }
+  const buttons = folderOpenButtons(letter).map((o) => {
+    const run = o.key === 'app' ? app : explorer
+    return <IconButton key={o.key} quiet small icon={o.key === 'app' ? 'origin' : 'reveal'} label={o.label} busy={run.busy} onClick={() => void run.run()} />
+  })
+  return {
+    buttons,
+    errors: (
+      <>
+        <ErrorText>{app.error}</ErrorText>
+        <ErrorText>{explorer.error}</ErrorText>
+      </>
+    )
+  }
+}
+
 /** An archive being extracted (v13.7): the same block as a batch; its upload is an ordinary batch row below. */
 function ExtractRow({
   job,
   batches,
+  letter,
   onApplied,
   onPassword
 }: {
   job: ExtractJob
+  letter: string | null
   batches: TransferState['batches']
   onApplied: (list: ExtractJob[]) => void
   onPassword: () => void
 }) {
   const stop = useAction(async () => onApplied(await call('archive:jobStop', { id: job.id })))
+  const open = useFolderOpen(job.folder, letter, jobOpensFolder('extract', job.status))
   const buttons = extractButtons(job)
   const going = job.status === 'running' || job.status === 'stopping'
   const now = useNow(going)
@@ -664,6 +694,7 @@ function ExtractRow({
       where={extractWhere(job)}
       actions={
         <>
+          {open.buttons}
           {buttons.password && (
             <Button small variant="primary" aria-label={passwordAriaLabel(job)} onClick={onPassword}>
               {PASSWORD_BUTTON}
@@ -681,13 +712,15 @@ function ExtractRow({
     >
       {saveNoteText(job.saveNote) && <p className="tr-detail">{saveNoteText(job.saveNote)}</p>}
       <ErrorText>{stop.error}</ErrorText>
+      {open.errors}
     </TransferBlock>
   )
 }
 
 /** A move or merge inside the vault (v13.6 T2): the same block as a batch, with [멈추기] while it goes. */
-function JobRow({ job, onApplied }: { job: VaultJob; onApplied: (list: VaultJob[]) => void }) {
+function JobRow({ job, letter, onApplied }: { job: VaultJob; letter: string | null; onApplied: (list: VaultJob[]) => void }) {
   const stop = useAction(async () => onApplied(await call('vault:jobStop', { id: job.id })))
+  const open = useFolderOpen(job.target, letter, jobOpensFolder('move', job.status))
   const stopButton = jobStopButton(job)
   // The time so far ticks each second while the job goes.
   const now = useNow(job.status === 'running' || job.status === 'stopping')
@@ -703,11 +736,14 @@ function JobRow({ job, onApplied }: { job: VaultJob; onApplied: (list: VaultJob[
       name={jobTitle(job)}
       where={jobWhere(job)}
       actions={
-        stopButton && (
-          <Button small busy={job.status === 'stopping' || stop.busy} disabled={stopButton.disabled} aria-label={jobStopAriaLabel(job)} onClick={() => void stop.run()}>
-            {JOB_STOP_LABEL}
-          </Button>
-        )
+        <>
+          {open.buttons}
+          {stopButton && (
+            <Button small busy={job.status === 'stopping' || stop.busy} disabled={stopButton.disabled} aria-label={jobStopAriaLabel(job)} onClick={() => void stop.run()}>
+              {JOB_STOP_LABEL}
+            </Button>
+          )}
+        </>
       }
       bar={bar && { ...bar, tone, label: `${jobTitle(job)} 진행률` }}
       pieces={jobPieces(job, now)}
@@ -718,6 +754,7 @@ function JobRow({ job, onApplied }: { job: VaultJob; onApplied: (list: VaultJob[
         </p>
       ))}
       <ErrorText>{stop.error}</ErrorText>
+      {open.errors}
     </TransferBlock>
   )
 }
@@ -726,6 +763,7 @@ function BatchRow({
   batch,
   isFront,
   paused,
+  letter,
   onApplied,
   onChoose
 }: {
@@ -734,6 +772,8 @@ function BatchRow({
   isFront: boolean
   /** The queue is paused (TransferState.paused). */
   paused: boolean
+  /** The drive letter as the user knows it (for the tooltip of 탐색기에서 열기); null until known. */
+  letter: string | null
   onApplied: (s: TransferState) => void
   onChoose: () => void
 }) {
@@ -744,7 +784,8 @@ function BatchRow({
   const run = { moveToFront, cancel, retry }
   // Where the batch put its files: the vault folder on the drive (an upload), the folder on this PC (a download).
   const openTarget = useAction(() => call('transfer:openTarget', { id }))
-  const openLabel = openTargetLabel(batch)
+  const open = openButtons(batch, letter)
+  const showInApp = useAction(() => call('vault:showFolder', { path: batch.target }))
   const running = batch.status === 'running'
   const failed = batch.status === 'failed'
   const failedNames = failed ? failedNamesText(batch) : null
@@ -761,16 +802,17 @@ function BatchRow({
 
   const actions = (
     <>
-      {openLabel !== null && (
+      {open.map((o) => (
         <IconButton
+          key={o.key}
           quiet
           small
-          icon={batch.direction === 'up' ? 'origin' : 'received'}
-          label={openLabel}
-          busy={openTarget.busy}
-          onClick={() => void openTarget.run()}
+          icon={o.key === 'app' ? 'origin' : o.key === 'explorer' ? 'reveal' : 'received'}
+          label={o.label}
+          busy={o.key === 'app' ? showInApp.busy : openTarget.busy}
+          onClick={() => void (o.key === 'app' ? showInApp : openTarget).run()}
         />
-      )}
+      ))}
       {batchActions(batch).map((action) =>
         action === 'choose' ? (
           <Button key={action} small variant="primary" data-choose aria-label={actionAriaLabel(batch, action)} onClick={onChoose}>
@@ -837,6 +879,7 @@ function BatchRow({
       <ErrorText>{cancel.error}</ErrorText>
       <ErrorText>{retry.error}</ErrorText>
       <ErrorText>{openTarget.error}</ErrorText>
+      <ErrorText>{showInApp.error}</ErrorText>
       {openTarget.busy && (
         <p className="muted small" role="status">
           {OPENING_EXPLORER}

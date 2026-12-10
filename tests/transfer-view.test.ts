@@ -919,3 +919,27 @@ describe('v13.6 screen fixes 2: a paused queue and the hidden table', () => {
     expect(keys(undefined).at(-1)).toBe('약 30초')
   })
 })
+
+describe('v13.8 B: two ways to open where an upload went', () => {
+  it('an upload that runs or has ended has the pair, in the app and in Explorer, with the drive named', async () => {
+    const { openButtons, folderOpenButtons, openInExplorerLabel, jobOpensFolder } = await import('../src/renderer/src/screens/transferView')
+    for (const status of ['running', 'done', 'failed'] as const) {
+      expect(openButtons({ direction: 'up', status }, 'X:')).toEqual([
+        { key: 'app', label: '앱에서 열기 (보관함 화면)' },
+        { key: 'explorer', label: '탐색기에서 열기 (X: 드라이브)' }
+      ])
+    }
+    expect(folderOpenButtons('Y:')[1]?.label).toBe('탐색기에서 열기 (Y: 드라이브)')
+    expect(openInExplorerLabel(null)).toBe('탐색기에서 열기')
+    for (const status of ['waiting', 'scanning', 'asking', 'cancelled'] as const) expect(openButtons({ direction: 'up', status }, 'X:')).toEqual([])
+    // A download is unchanged: one button for the folder on this PC.
+    expect(openButtons({ direction: 'down', status: 'done' }, 'X:')).toEqual([{ key: 'received', label: '받은 폴더 열기' }])
+    expect(openButtons({ direction: 'down', status: 'waiting' }, 'X:')).toEqual([])
+    // Ended jobs: a move's target, an extract job's folder once its files went up.
+    expect(jobOpensFolder('move', 'running')).toBe(false)
+    expect(jobOpensFolder('move', 'stopping')).toBe(false)
+    for (const s of ['done', 'stopped', 'failed']) expect(jobOpensFolder('move', s)).toBe(true)
+    for (const s of ['done', 'kept']) expect(jobOpensFolder('extract', s)).toBe(true)
+    for (const s of ['waiting', 'running', 'asking', 'stopping', 'failed', 'stopped']) expect(jobOpensFolder('extract', s)).toBe(false)
+  })
+})

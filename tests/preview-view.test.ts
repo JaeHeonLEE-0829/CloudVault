@@ -34,10 +34,14 @@ describe('folderWheel', () => {
     expect(folderWheel(3, 4, -100)).toBe('prev')
     expect(folderWheel(1, 4, -1)).toBe('prev')
   })
-  it('closes at one more step down from the last, and does nothing on up at the first', () => {
-    expect(folderWheel(3, 4, 100)).toBe('close')
-    expect(folderWheel(0, 1, 100)).toBe('close')
-    expect(folderWheel(0, 4, -100)).toBe('stay')
+  it('goes round: down at the last and up at the first are steps too, so the wheel never closes the preview', () => {
+    expect(folderWheel(3, 4, 100)).toBe('next')
+    expect(folderWheel(0, 4, -100)).toBe('prev')
+  })
+  it('one picture only: nothing moves', () => {
+    expect(folderWheel(0, 1, 100)).toBe('stay')
+    expect(folderWheel(0, 1, -100)).toBe('stay')
+    expect(folderWheel(0, 0, 100)).toBe('stay')
   })
   it('leaves a wheel without movement to the page', () => {
     expect(folderWheel(1, 4, 0)).toBe('pass')

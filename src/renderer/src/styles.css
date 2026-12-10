@@ -2503,6 +2503,9 @@ input[type='checkbox'] {
 }
 
 .browser-name {
+  /* The icon and the text only (the drag handle of a row, v13.8), not the whole column. */
+  justify-self: start;
+  max-width: 100%;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -3920,4 +3923,26 @@ body:has(> #root > .pw) {
 .saved-password-text {
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+/* v13.8 C: the rectangle dragged to select items. It never takes the pointer, is drawn above the items, and no text is
+   selected while it is dragged. */
+.rect-select {
+  position: absolute;
+  z-index: 5;
+  box-sizing: border-box;
+  border: 1px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-radius: 2px;
+  pointer-events: none;
+}
+
+.rect-select[hidden] {
+  display: none;
+}
+
+.browser-body.is-rect-selecting,
+.browser-body.is-rect-selecting * {
+  user-select: none;
+  cursor: default;
 }

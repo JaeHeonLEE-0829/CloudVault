@@ -143,14 +143,15 @@ export class HoverPreview {
   }
 
   /**
-   * A wheel step over a folder's preview: the next (or previous) picture that has one, at once. 'none' when there is
-   * none that way (the screen closes the preview at the end); 'busy' before the first picture shows.
+   * A wheel step over a folder's preview: the next (or previous) picture that has one, at once, going round (after the
+   * last the first, before the first the last; v13.8). 'none' when no other picture has one (the screen leaves the shown
+   * one as it is); 'busy' before the first picture shows.
    */
   async step(dir: 1 | -1): Promise<'shown' | 'none' | 'busy'> {
     const v = this.cur
     if (v === null || v.index === null) return 'busy'
     const step = ++v.step
-    return (await this.showFrom(v, v.index + dir, dir, step)) ? 'shown' : this.cur === v && v.step === step ? 'none' : 'busy'
+    return (await this.showFrom(v, v.index + dir, dir, step, true)) ? 'shown' : this.cur === v && v.step === step ? 'none' : 'busy'
   }
 
   private live(v: Visit, step: number): boolean {
@@ -191,8 +192,13 @@ export class HoverPreview {
   }
 
   /** Shows the first picture from `from` on (in the direction `dir`) that has one. False when none has. */
-  private async showFrom(v: Visit, from: number, dir: 1 | -1, step: number): Promise<boolean> {
-    for (let i = from; i >= 0 && i < v.items.length; i += dir) {
+  private async showFrom(v: Visit, from: number, dir: 1 | -1, step: number, round = false): Promise<boolean> {
+    const n = v.items.length
+    // Going round: every other picture once, from `from` on; else from `from` to the end.
+    const total = round ? n - 1 : n
+    for (let k = 0; k < total; k++) {
+      const i = round ? (((from + k * dir) % n) + n) % n : from + k * dir
+      if (i < 0 || i >= n) break
       if (!this.live(v, step)) return false
       // The sharp one already came: shown as it is.
       const sharp = v.answered.get(i)

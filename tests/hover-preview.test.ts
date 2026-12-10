@@ -224,10 +224,44 @@ describe("a folder's pictures", () => {
     r.sharp[0].resolve('sharp:d/1')
     await r.flush()
     expect(r.shown[r.shown.length - 1]).toMatchObject({ url: 'sharp:d/1', index: 0, replace: true })
-    // Past the last: none (the screen closes the preview).
+    // Down past the last: round to the first; up at the first: round to the last (both ways mirror).
     for (let i = 0; i < 3; i++) await r.hp.step(1)
-    expect(await r.hp.step(1)).toBe('none')
+    expect(r.shown[r.shown.length - 1]).toMatchObject({ index: 3 })
+    expect(await r.hp.step(1)).toBe('shown')
+    expect(r.shown[r.shown.length - 1]).toMatchObject({ index: 0 })
+    expect(await r.hp.step(-1)).toBe('shown')
+    expect(r.shown[r.shown.length - 1]).toMatchObject({ index: 3 })
     r.sharp[3].resolve(null)
+  })
+
+  it('going round skips a picture that has none, and stays on the shown one when no other has a picture', async () => {
+    const none = new Set(['d/2', 'd/3'])
+    const r = rig({ stored: (i) => (none.has(i.path) ? { url: null, sharp: false } : { url: `stored:${i.path}`, sharp: false }) })
+    r.hp.enter(['d/1', 'd/2', 'd/3', 'd/4'].map(item))
+    await vi.advanceTimersByTimeAsync(HOVER_MS)
+    r.sharp[1].resolve(null)
+    r.sharp[2].resolve(null)
+    await r.flush()
+    expect(r.shown[r.shown.length - 1]).toMatchObject({ index: 0 })
+    // 1 -> (2, 3 have none) -> 4 -> round -> 1
+    expect(await r.hp.step(1)).toBe('shown')
+    expect(r.shown[r.shown.length - 1]).toMatchObject({ index: 3 })
+    expect(await r.hp.step(1)).toBe('shown')
+    expect(r.shown[r.shown.length - 1]).toMatchObject({ index: 0 })
+    expect(await r.hp.step(-1)).toBe('shown')
+    expect(r.shown[r.shown.length - 1]).toMatchObject({ index: 3 })
+  })
+
+  it('no other picture has one: the step finds none and the shown one stays', async () => {
+    const r = rig({ stored: (i) => (i.path === 'd/1' ? { url: 'stored:d/1', sharp: false } : { url: null, sharp: false }) })
+    r.hp.enter(['d/1', 'd/2'].map(item))
+    await vi.advanceTimersByTimeAsync(HOVER_MS)
+    r.sharp[1].resolve(null)
+    await r.flush()
+    const before = r.shown.length
+    expect(await r.hp.step(1)).toBe('none')
+    expect(await r.hp.step(-1)).toBe('none')
+    expect(r.shown.length).toBe(before)
   })
 
   it('skips a picture that has none, stored or sharp', async () => {

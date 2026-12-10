@@ -93,7 +93,8 @@ import {
 import type { VaultView } from '../nav'
 import { setUiPrefs, useUiPrefs } from '../uiPrefs'
 import { BrowserGrid, GridTile } from './BrowserGrid'
-import { GRID_PAD_Y, tileBox } from './gridLayout'
+import { GRID_PAD_X, GRID_PAD_Y, TILE_GAP, tileBox } from './gridLayout'
+import { useRectSelect } from './useRectSelect'
 import { ICON_SIZE_PX, LIST_FONT_PX, previewBucket, previewCssOf, type ViewMode } from '../../../shared/uiPrefs'
 import {
   BarSep,
@@ -242,7 +243,7 @@ type Props = {
    * What the side menu asks this screen to show: the folders ('files') or the favourites; `n` counts the asks (0: none
    * yet), so that the same one asked again is done again.
    */
-  view: { want: VaultView; n: number }
+  view: { want: VaultView; n: number; folder?: string }
   /** Told whenever what the screen shows changes, so that the side menu marks the right entry. */
   onView: (view: VaultView) => void
 }
@@ -316,6 +317,8 @@ export default function VaultScreen({
       return
     }
     setHistory((h) => {
+      // v13.8: asked for one folder (a transfer row's 앱에서 열기): the folders view, at that folder.
+      if (view.want === 'files' && view.folder !== undefined) return visit(h, { kind: 'folder', path: view.folder })
       if (view.want === 'favorites') return h.here.kind === 'favorites' ? h : visitFavorites(h, null)
       return h.here.kind === 'favorites' ? visit(h, { kind: 'folder', path: h.here.from }) : h
     })
@@ -1083,16 +1086,14 @@ function Browser({
       const step = folderWheel(shown.index, shown.count, e.deltaY)
       if (step === 'pass') return
       e.preventDefault()
-      if (step === 'close') return hidePreview()
       if (step === 'stay') return
       // A fast wheel or a trackpad sends many events for one turn: one step each 120 ms.
       const now = Date.now()
       if (now - pic.at < 120) return
       pic.at = now
       const dir = step === 'next' ? 1 : -1
-      void hoverer.step(dir).then((r) => {
-        if (r === 'none' && dir > 0 && alive.current && folderPic.current === pic) hidePreview()
-      })
+      // Never closes: with no other picture to show the one shown stays.
+      void hoverer.step(dir)
     }
     window.addEventListener('wheel', onWheel, { passive: false, capture: true })
     return () => window.removeEventListener('wheel', onWheel, { capture: true })
@@ -1610,6 +1611,29 @@ function Browser({
   const onColumns = useCallback((n: number) => {
     columnsRef.current = n
   }, [])
+  // v13.8 C: a rectangle dragged from empty space selects what it touches (the layout numbers, not the drawn rows, tell what).
+  const rectEl = useRef<HTMLDivElement>(null)
+  const rect = useRectSelect(listBox, rectEl, () => ({
+    layout: (width) => {
+      if (listed.length === 0) return null
+      if (!iconView) return { kind: 'list', rowHeight, count: listed.length, width }
+      const box = tileBox(ICON_SIZE_PX[ui.iconSize])
+      return {
+        kind: 'grid',
+        columns: columnsRef.current,
+        tileWidth: box.width,
+        tileHeight: box.height,
+        padX: GRID_PAD_X,
+        padY: GRID_PAD_Y,
+        inset: TILE_GAP / 2,
+        count: listed.length
+      }
+    },
+    order,
+    selection,
+    setSelection,
+    onBegin: hidePreview
+  }))
   const current = useRef<CurrentItem | null>(null)
   const setCurrent = (path: string): void => {
     current.current = { path, index: order.indexOf(path) }
@@ -2055,8 +2079,10 @@ function Browser({
     onContextMenu: (e: MouseEvent) => onRowContext(e, entry),
     // A file is remembered under the mouse even before its thumbnail; a folder previews its first pictures (icon view only).
     onMouseEnter: (e: MouseEvent) =>
-      entry.isDir ? startFolderHover(entry, e.clientX, e.clientY) : startHover(entry, e.clientX, e.clientY, thumb !== null),
+      rect.active.current ? undefined : entry.isDir ? startFolderHover(entry, e.clientX, e.clientY) : startHover(entry, e.clientX, e.clientY, thumb !== null),
     onMouseMove: (e: MouseEvent) => {
+      // While a rectangle is dragged no preview opens (v13.8 C).
+      if (rect.active.current) return
       hover.current.x = e.clientX
       hover.current.y = e.clientY
       // v13.3 review M1: the rest begins again with every movement (nothing is read while the pointer moves).
@@ -2106,6 +2132,8 @@ function Browser({
     // A vault item that is there: it can be shown in Explorer and downloaded (not a folder of the favourites, not a missing one).
     const usable = row === null || (row.fav === 'item' && !row.missing)
     const got = usable ? receivedFolder(marks, entry.path) : null
+    const { draggable, onDragStart, onDragEnd, ...rowHandlers } = entryHandlers(entry, thumb)
+    const dragHandle = { draggable, onDragStart, onDragEnd }
     return (
       <div
         className={cx(
@@ -2119,9 +2147,17 @@ function Browser({
         )}
         role="option"
         aria-selected={isPicked}
-        {...entryHandlers(entry, thumb)}
+        {...rowHandlers}
       >
-        <span className={cx('browser-name', entry.isDir && 'is-dir')} title={entry.name}>
+        {/* v13.8 C: as in Explorer's details view only the icon and the name are the handle for dragging the item; a press
+            on the rest of the row starts a selection rectangle (or, without a drag, picks the row as a click does). */}
+        <span
+          className={cx('browser-name', entry.isDir && 'is-dir')}
+          title={entry.name}
+          draggable={dragHandle.draggable}
+          onDragStart={dragHandle.onDragStart}
+          onDragEnd={dragHandle.onDragEnd}
+        >
           <span className="browser-icon">
             {thumb !== null ? <ThumbArt className="browser-thumb" src={thumb} name={entry.name} /> : <EntryIcon entry={entry} />}
           </span>
@@ -2378,11 +2414,13 @@ function Browser({
             aria-label="보관함 목록"
             aria-multiselectable="true"
             onKeyDown={onListKey}
+            onMouseDown={rect.onMouseDown}
             onClick={onBodyClick}
             onContextMenu={onBodyContext}
             onScrollCapture={hidePreview}
             onDragOverCapture={onListDragOver}
           >
+            <div ref={rectEl} className="rect-select" hidden aria-hidden="true" />
             {/* A new query shows nothing of the old one: until its answer comes, this line (the status line says the same). */}
             {finding && <Loading>{SEARCHING}</Loading>}
             {searching && found !== null && hits.length === 0 && <Empty>{NOTHING_FOUND}</Empty>}

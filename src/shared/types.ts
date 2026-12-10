@@ -937,6 +937,11 @@ export type Api = {
   'ui:pickDownloadDir': [void, UiPrefs | null]
   /** Shows a vault item selected in Explorer through X: (`open`, or path '': opens the folder itself). Throws the refusal text. */
   'vault:reveal': [{ path: string; open?: boolean }, void]
+  /**
+   * v13.8: brings the main window forward on the vault screen at this vault folder ('' = the top). From the transfer
+   * window too. Throws the refusal text for a path that is not a vault path. No drive call: the screen lists the folder.
+   */
+  'vault:showFolder': [{ path: string }, void]
   /** Opens where a batch put its files: an upload's vault folder on X:, a download's PC folder. */
   'transfer:openTarget': [{ id: string }, void]
   /** Where the items of a vault folder (or the given items) were last downloaded to. */
@@ -1027,8 +1032,11 @@ export type Events = {
   'bin:running': { running: BinRunning | null }
   /** The name index changed its state or its count. To the main and the transfer window. */
   'search:update': IndexStatus
-  /** Main asks the main window to show a screen (tray menu, a clicked notification). Never sent to the transfer window. */
-  'app:navigate': { screen: 'setup' | 'migration' | 'verify' | 'vault' | 'transfers' | 'mega' | 'settings' }
+  /**
+   * Main asks the main window to show a screen (tray menu, a clicked notification). Never sent to the transfer window.
+   * `folder` (v13.8, only with 'vault'): the vault folder to show ('' = the top).
+   */
+  'app:navigate': { screen: 'setup' | 'migration' | 'verify' | 'vault' | 'transfers' | 'mega' | 'settings'; folder?: string }
   /** The request's state changed (rclone is ready, a sign-in ran out): read upload:get again. Only to its picker window. */
   'upload:changed': { id: string }
   /** A small thumbnail made for the folder on display. Only to the main window. */

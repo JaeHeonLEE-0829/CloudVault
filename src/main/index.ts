@@ -2535,6 +2535,12 @@ function registerIpc(): void {
     const why = await shell.openPath(target.open)
     if (why) throw new Error(openFailed(why))
   })
+  // v13.8 B: the main window forward on a vault folder (a batch's target, a job's folder). The path is checked as
+  // vault:reveal checks it; nothing is asked of the drive: the vault screen lists the folder as it always does.
+  handle('vault:showFolder', (a) => {
+    if (!isVaultPath(a?.path)) throw new Error(BAD_VAULT_PATH)
+    showVaultFolder(a.path.replace(/^\/+|\/+$/g, ''))
+  })
   // Where a batch put its files: an upload's vault folder on the drive, a download's folder on this PC.
   handle('transfer:openTarget', async (a, _sender, note) => {
     const b = transferQueue.state.batches.find((x) => x.id === a?.id)
@@ -3479,6 +3485,8 @@ function flashTransferWindow(on: boolean): void {
 function showWindow(): void {
   if (!win || win.isDestroyed()) createWindow(true)
   else {
+    // A minimised window is brought back, not only shown (v13.8).
+    if (win.isMinimized()) win.restore()
     win.show()
     win.focus()
   }
@@ -3596,6 +3604,12 @@ type ScreenId = Events['app:navigate']['screen']
 function showScreen(screen: ScreenId): void {
   showWindow()
   send('app:navigate', { screen })
+}
+
+/** v13.8: the main window on the vault screen at `folder` (a vault path; checked by the caller). */
+function showVaultFolder(folder: string): void {
+  showWindow()
+  send('app:navigate', { screen: 'vault', folder })
 }
 
 /** The notifications on show (the last 20): held so that a click a while later still reaches its handler. */

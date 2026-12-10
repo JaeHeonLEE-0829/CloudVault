@@ -166,14 +166,15 @@ export function previewShown(css: number, view: { width: number; height: number 
 }
 
 /**
- * What a wheel step does while a folder's preview shows picture `index` of `count` (v13.1 A2): down = next, and at the
- * last one it closes the preview; up = previous, and at the first one nothing happens (the list does not scroll in either
- * case). No movement (deltaY 0) is left to the page.
+ * What a wheel step does while a folder's preview shows picture `index` of `count` (v13.1 A2, v13.8 A): down = next, up =
+ * previous, and the pictures go round (the one after the last is the first, the one before the first is the last), so the
+ * wheel never closes the preview and the list does not scroll in either case. One picture only: nothing moves ('stay').
+ * No movement (deltaY 0) is left to the page.
  */
-export function folderWheel(index: number, count: number, deltaY: number): 'pass' | 'next' | 'prev' | 'stay' | 'close' {
+export function folderWheel(index: number, count: number, deltaY: number): 'pass' | 'next' | 'prev' | 'stay' {
   if (deltaY === 0 || !Number.isFinite(deltaY)) return 'pass'
-  if (deltaY > 0) return index + 1 < count ? 'next' : 'close'
-  return index > 0 ? 'prev' : 'stay'
+  if (count <= 1) return 'stay'
+  return deltaY > 0 ? 'next' : 'prev'
 }
 
 /** The `1 / 4` mark of a folder preview that has more than one picture; null for a single one. */
