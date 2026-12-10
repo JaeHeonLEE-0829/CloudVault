@@ -1,14 +1,15 @@
 // The vault screen's dialogs for making a folder, renaming, moving and deleting several items. Each keeps its error
 // inside itself and does not close while its call is running.
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import type { DirEntry, MoveChoice, MoveClash, MoveReport, PendingDelete, VaultItem } from '../../../shared/types'
+import type { DirEntry, MoveChoice, MoveClash, MoveReport, PendingDelete, VaultItem, VaultJob } from '../../../shared/types'
 import { call, subscribe } from '../api'
 import { FolderTreeView } from '../FolderTreeView'
 import { useFolderTree } from '../folderTree'
 import { useAction } from '../useAction'
 import { Button, ErrorText, FolderIcon, Modal } from '../ui'
 import { MOVE_TITLE, moveLine, movingText, NEW_FOLDER_NAME, RENAME_TITLE, stemRange } from './browserView'
-import { MOVE_SEEN_IN_TRANSFERS } from './jobView'
+import { MOVE_SEEN_IN_TRANSFERS, jobStopText, runningJob } from './jobView'
+import { useLive } from '../useLive'
 import { CLASH_CANCEL, CLASH_TITLE, KEEP_BOTH, MERGE, canMerge, choiceProgressLine, clashLines } from './moveChoiceView'
 import { deleteDialog, manyDeleteDialog, type DeleteInfo } from './vaultView'
 
@@ -128,6 +129,8 @@ export function RenameDialog(p: { entry: DirEntry; onRenamed: (path: string) => 
   )
 }
 
+const getJobs = (): Promise<VaultJob[]> => call('vault:jobs')
+
 export function MoveDialog(p: { items: DirEntry[]; onMoved: (r: MoveReport, target: string) => void; onClose: () => void }) {
   // One listing window per opening: it has its own fresh fs string in the main process.
   const [dialog] = useState(() => crypto.randomUUID())
@@ -174,8 +177,19 @@ export function MoveDialog(p: { items: DirEntry[]; onMoved: (r: MoveReport, targ
         {movedSoFar !== null ? choiceProgressLine(movedSoFar) : movingText(done, p.items.length)}
       </span>
     ) : null
-  // v13.6: the move shows in the transfer tab too.
-  const seenNote = move.busy ? <p className="muted small">{MOVE_SEEN_IN_TRANSFERS}</p> : null
+  // v13.6: the move shows in the transfer tab too, and can be stopped from here. Both only once its job exists (not
+  // during the check for names the target already has).
+  const jobs = useLive('vault:jobs', getJobs)
+  const job = move.busy ? runningJob(jobs.state) : null
+  const stop = useAction(async () => {
+    if (job) jobs.set(await call('vault:jobStop', { id: job.id }))
+  })
+  const seenNote = job ? <p className="muted small">{MOVE_SEEN_IN_TRANSFERS}</p> : null
+  const stopButton = job ? (
+    <Button small busy={stop.busy} disabled={job.status === 'stopping'} onClick={() => void stop.run()}>
+      {jobStopText(job.status)}
+    </Button>
+  ) : null
   return (
     <Modal
       title={clash ? CLASH_TITLE : MOVE_TITLE}
@@ -189,6 +203,7 @@ export function MoveDialog(p: { items: DirEntry[]; onMoved: (r: MoveReport, targ
       {clash ? (
         <ClashChoice clashes={clash.clashes} target={clash.target} busy={move.busy} error={move.error} onChoose={(c) => void move.run(c)} onCancel={() => setClash(null)}>
           {progress}
+          {stopButton}
         </ClashChoice>
       ) : (
         <>
@@ -204,9 +219,11 @@ export function MoveDialog(p: { items: DirEntry[]; onMoved: (r: MoveReport, targ
               취소
             </Button>
             {progress}
+            {stopButton}
           </div>
         </>
       )}
+      <ErrorText>{stop.error}</ErrorText>
       {seenNote}
     </Modal>
   )

@@ -66,6 +66,7 @@ import {
   dateOnlyTexts,
   destination,
   failedNamesText,
+  heldByPause,
   fileTable,
   foldLabel,
   frontIds,
@@ -291,6 +292,7 @@ export default function TransfersScreen({ live, xdrive, jobs: jobsLive, active, 
                     key={b.id}
                     batch={b}
                     isFront={front.has(b.id)}
+                    paused={state.paused}
                     onApplied={set}
                     onChoose={() => setChoosing(b.id)}
                   />
@@ -626,12 +628,15 @@ function JobRow({ job, onApplied }: { job: VaultJob; onApplied: (list: VaultJob[
 function BatchRow({
   batch,
   isFront,
+  paused,
   onApplied,
   onChoose
 }: {
   batch: TransferBatch
   /** Runs next in its lane already: [맨 앞으로] has nothing to do. */
   isFront: boolean
+  /** The queue is paused (TransferState.paused). */
+  paused: boolean
   onApplied: (s: TransferState) => void
   onChoose: () => void
 }) {
@@ -648,7 +653,7 @@ function BatchRow({
   const failedNames = failed ? failedNamesText(batch) : null
   // v13.6 U2: the files on their way as a table, shown while the batch runs and sends something (absent between two of
   // its jobs: then no table). The chevron at the end of line 3 hides it; '모두 보기' lets it show every file listed.
-  const files = running ? currentCount(batch) : 0
+  const files = running && !heldByPause(batch, paused) ? currentCount(batch) : 0
   const [hidden, setHidden] = useState(() => tableHidden.has(id))
   const [all, setAll] = useState(() => tableAll.has(id))
   const table = files > 0 && !hidden ? fileTable(batch, all) : null
@@ -705,10 +710,10 @@ function BatchRow({
       actions={actions}
       bar={
         blockBar(batch)
-          ? { value: batchPercent(batch), tone: barTone(batch), label: `‘${batch.name}’ 진행률`, percent: percentText(batch) }
+          ? { value: batchPercent(batch), tone: barTone(batch, paused), label: `‘${batch.name}’ 진행률`, percent: percentText(batch) }
           : null
       }
-      pieces={batchPieces(batch, { left, checkLeft, now })}
+      pieces={batchPieces(batch, { left, checkLeft, now, paused, hiddenFiles: hidden ? files : 0 })}
       trailing={
         files > 0 && (
           <button

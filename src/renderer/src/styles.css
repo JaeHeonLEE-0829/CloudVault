@@ -611,9 +611,20 @@ input {
 
 .card-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px 12px;
+}
+
+/* A narrow window: the heading keeps its words whole and the buttons go to a second line instead of over the content. */
+.card-head h2 {
+  word-break: keep-all;
+  overflow-wrap: normal;
+}
+
+.card-head > .row-tight {
+  flex-wrap: wrap;
 }
 
 .cols {
@@ -2909,6 +2920,13 @@ button.browser-name:hover > span:last-child {
 .tr-barline .tr-bar {
   flex: 1 1 0;
   min-width: 0;
+  display: flex;
+  align-items: center;
+  height: 14px;
+}
+
+.tr-barline .tr-bar .bar {
+  flex: 1;
 }
 
 .tr-bar .bar {
@@ -2918,7 +2936,9 @@ button.browser-name:hover > span:last-child {
 .tr-percent {
   flex: none;
   min-width: 36px;
+  height: 14px;
   font-size: 12px;
+  line-height: 14px;
   text-align: right;
 }
 

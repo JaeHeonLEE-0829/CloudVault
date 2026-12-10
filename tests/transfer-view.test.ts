@@ -11,6 +11,8 @@ import {
   blockBar,
   bytesPieceText,
   fileRowTitle,
+  heldByPause,
+  PAUSED_TEXT,
   fileTable,
   filesPieceText,
   percentText,
@@ -880,5 +882,40 @@ describe('v13.6 U2: the table of the files on their way', () => {
     expect(fileRowTitle(f!)).toBe(`a.mp4 · 12% · 1.00 KB / 2.00 KB · ${formatSpeed(1024)}`)
     const [g] = currentFileLines({ current: [{ name: 'b', percent: 0 }] })
     expect(fileRowTitle(g!)).toBe('b · 0%')
+  })
+})
+
+describe('v13.6 screen fixes 2: a paused queue and the hidden table', () => {
+  const run = (over: Partial<TransferBatch> = {}): TransferBatch =>
+    batch({ status: 'running', scannedAt: 5, plannedFiles: 10, doneFiles: 2, plannedBytes: 100, doneBytes: 20, speed: 5, eta: 30, stage: { kind: 'send', since: 1 }, ...over })
+
+  it('every unfinished batch is held by the pause, but not one that asks, is being cancelled or has ended', () => {
+    for (const status of ['waiting', 'scanning', 'running'] as const) expect(heldByPause({ status }, true)).toBe(true)
+    for (const status of ['asking', 'done', 'failed', 'cancelled'] as const) expect(heldByPause({ status }, true)).toBe(false)
+    expect(heldByPause({ status: 'running', stopping: true }, true)).toBe(false)
+    expect(heldByPause({ status: 'running' }, false)).toBe(false)
+    expect(heldByPause({ status: 'running' }, undefined)).toBe(false)
+  })
+
+  it('a running batch of a paused queue says 일시정지됨 in the neutral tone, with no speed or time left', () => {
+    const p = batchPieces(run(), { paused: true, left: 30 })
+    expect(p[0]).toEqual({ key: 'status', text: PAUSED_TEXT, tone: 'neutral' })
+    expect(p.map((x) => x.key)).toEqual(['status', 'files', 'bytes'])
+    expect(batchPieces(run(), { left: 30 })[0]?.text).toBe('암호화하며 올리는 중')
+    expect(batchPieces(batch({ status: 'waiting' }), { paused: true })[0]?.text).toBe('일시정지됨')
+    expect(batchPieces(of('x', 'asking'), { paused: true })[0]?.text).not.toBe('일시정지됨')
+  })
+
+  it('its bar is neutral while paused', () => {
+    expect(barTone({ status: 'running' }, true)).toBe('neutral')
+    expect(barTone({ status: 'running' }, false)).toBe('info')
+    expect(barTone({ status: 'done' }, true)).toBe('ok')
+  })
+
+  it('with the table hidden the line counts the files on their way', () => {
+    const keys = (n?: number): string[] => batchPieces(run(), { left: 30, hiddenFiles: n }).map((x) => x.text)
+    expect(keys(5).at(-1)).toBe('지금 5개 전송 중')
+    expect(keys(0).at(-1)).toBe('약 30초')
+    expect(keys(undefined).at(-1)).toBe('약 30초')
   })
 })

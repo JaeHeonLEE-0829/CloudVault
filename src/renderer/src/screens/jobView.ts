@@ -154,3 +154,18 @@ export const CARD_TITLE = '앱으로 올리기·내려받기·옮기기'
 export function stoppedMoveLine(r: Pick<MoveReport, 'moved' | 'done'>): string {
   return `멈췄습니다. ${formatCount(r.done ? r.done.items : r.moved)}개를 옮겼습니다.`
 }
+
+/** The move that is going now (one runs at a time): the first job that is running or being stopped. */
+export function runningJob<T extends Pick<VaultJob, 'status'>>(jobs: readonly T[] | null | undefined): T | null {
+  return (jobs ?? []).find(jobActive) ?? null
+}
+
+/** The label of the stop button of a move dialog or status line: '멈추기', and '멈추는 중…' once the stop was asked for. */
+export function jobStopText(status: VaultJob['status']): string {
+  return status === 'stopping' ? '멈추는 중…' : JOB_STOP_LABEL
+}
+
+/** A stopped move with a choice: the line of what was done already counts the items, so the count is said once. */
+export function stoppedChoiceLine(said: string): string {
+  return `멈췄습니다. ${said}`
+}

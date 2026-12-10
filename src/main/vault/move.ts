@@ -69,7 +69,8 @@ const messageOf = (e: unknown): string => String((e as { message?: unknown } | n
 export class NameTaken extends Error {
   constructor(
     readonly isDir: boolean,
-    note?: string
+    /** Set when the source could not be looked at: the name being taken is then only rclone's first answer, not confirmed. */
+    readonly note?: string
   ) {
     super(note ? `${MOVE_TEXT.takenMeanwhile} (${note})` : MOVE_TEXT.takenMeanwhile)
     this.name = 'NameTaken'
@@ -308,7 +309,8 @@ export async function renameVaultItem(o: MoveDeps & { path: string; isDir: boole
     await moveOne(o, o.path, newPath, item.isDir)
   } catch (e) {
     // v13.6 M1: the name appeared after the listing; rclone left both as they were: the same refusal as from the listing.
-    if (e instanceof NameTaken) throw new Error(sameNameText(name))
+    // Review pass 2: when the source could not be looked at, that is what is said, not a name that may not be taken.
+    if (e instanceof NameTaken) throw new Error(e.note ? renameFailed(e.note) : sameNameText(name))
     throw new Error(renameFailed(messageOf(e)))
   } finally {
     // Once it was sent, the folder's remembered listing is dropped whether the rename went through or broke off part

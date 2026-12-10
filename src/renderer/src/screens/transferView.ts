@@ -304,8 +304,21 @@ export function blockBar(b: TransferBatch): boolean {
   return showsBar(b) && b.status !== 'scanning'
 }
 
-/** The tone of the batch's bar. */
-export function barTone(b: Pick<TransferBatch, 'status'>): Tone {
+/**
+ * The queue is paused and this batch has not finished: its row says so at once (TransferState.paused is set by [일시정지]
+ * the moment it is pressed, while the batch itself goes back to 'waiting' only when its job has stopped, queue.ts pause()).
+ * A batch that asks for the user's answer keeps its own words, and so does one being cancelled.
+ */
+export function heldByPause(b: Pick<TransferBatch, 'status' | 'stopping'>, paused: boolean | undefined): boolean {
+  return paused === true && !b.stopping && (b.status === 'waiting' || b.status === 'scanning' || b.status === 'running')
+}
+
+/** What the status piece says of a batch held by the pause. */
+export const PAUSED_TEXT = '일시정지됨'
+
+/** The tone of the batch's bar (not an animated one while the queue is paused: it is neutral then). */
+export function barTone(b: Pick<TransferBatch, 'status' | 'stopping'>, paused?: boolean): Tone {
+  if (heldByPause(b, paused)) return 'neutral'
   return b.status === 'failed' ? 'danger' : b.status === 'done' ? 'ok' : b.status === 'running' ? 'info' : 'neutral'
 }
 
@@ -337,19 +350,24 @@ export function bytesPieceText(b: TransferBatch): string | null {
  */
 export function batchPieces(
   b: TransferBatch,
-  opts: { left?: number | null; checkLeft?: number | null; now?: number } = {}
+  opts: { left?: number | null; checkLeft?: number | null; now?: number; paused?: boolean; hiddenFiles?: number } = {}
 ): LinePiece[] {
+  const held = heldByPause(b, opts.paused)
   const out: LinePiece[] = [
-    { key: 'status', text: statusText(b, opts.checkLeft === undefined ? b.checking?.eta : opts.checkLeft, opts.now), tone: statusTone(b) }
+    held
+      ? { key: 'status', text: PAUSED_TEXT, tone: 'neutral' }
+      : { key: 'status', text: statusText(b, opts.checkLeft === undefined ? b.checking?.eta : opts.checkLeft, opts.now), tone: statusTone(b) }
   ]
   if (blockBar(b)) {
     out.push({ key: 'files', text: filesPieceText(b) })
     const bytes = bytesPieceText(b)
     if (bytes !== null) out.push({ key: 'bytes', text: bytes })
   }
-  if (b.status === 'running') {
+  if (b.status === 'running' && !held) {
     if (b.speed > 0) out.push({ key: 'speed', text: formatSpeed(b.speed) })
     out.push({ key: 'left', text: formatTimeLeft(opts.left === undefined ? b.eta : opts.left) })
+    // The table of the files is hidden: the line says how many are on their way.
+    if (opts.hiddenFiles !== undefined && opts.hiddenFiles > 0) out.push({ key: 'detail', text: `지금 ${formatCount(opts.hiddenFiles)}개 전송 중` })
   }
   return out
 }

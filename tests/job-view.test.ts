@@ -15,9 +15,12 @@ import {
   jobStopAriaLabel,
   jobStopButton,
   jobTitle,
+  jobStopText,
   jobTone,
   jobWhere,
   jobsSplit,
+  runningJob,
+  stoppedChoiceLine,
   stoppedMoveLine
 } from '../src/renderer/src/screens/jobView'
 import { navNote } from '../src/renderer/src/screens/transferView'
@@ -170,5 +173,25 @@ describe('v13.6 T2: the menu note with jobs', () => {
     expect(navNote(null, [])).toBeNull()
     expect(navNote(state({ paused: true }), [{ status: 'running' }])?.text).toBe('일시정지')
     expect(navNote(state({ blocked: { up: 'needs-login' } }), [{ status: 'running' }])?.text).toBe('로그인 필요')
+  })
+})
+
+describe('v13.6 screen fixes 2: stopping from the dialog and the status line', () => {
+  it('finds the move that goes now: running or being stopped, never a finished one', () => {
+    expect(runningJob([job({ id: 'a', status: 'done' }), job({ id: 'b' })])?.id).toBe('b')
+    expect(runningJob([job({ id: 'c', status: 'stopping' })])?.id).toBe('c')
+    expect(runningJob([job({ status: 'done' }), job({ status: 'failed' })])).toBeNull()
+    expect(runningJob(null)).toBeNull()
+    expect(runningJob([])).toBeNull()
+  })
+
+  it('the stop button reads 멈추기, then 멈추는 중… once asked', () => {
+    expect(jobStopText('running')).toBe('멈추기')
+    expect(jobStopText('stopping')).toBe('멈추는 중…')
+  })
+
+  it('a stopped move with a choice says its count once', () => {
+    expect(stoppedChoiceLine('‘a’ 폴더에 합침: 5개 옮김')).toBe('멈췄습니다. ‘a’ 폴더에 합침: 5개 옮김')
+    expect(stoppedChoiceLine('‘a’ 폴더에 합침: 5개 옮김')).not.toContain('옮겼습니다')
   })
 })

@@ -18,7 +18,7 @@ import { FAV_LOCAL_NOTE, registeredPaths, type Favorites } from '../../../shared
 import { call, pathForFile, subscribe } from '../api'
 import { formatBytes, formatCount, formatDateTime } from '../format'
 import { errorMessage, useAction } from '../useAction'
-import { MOVE_SEEN_IN_TRANSFERS, stoppedMoveLine } from './jobView'
+import { MOVE_SEEN_IN_TRANSFERS, jobStopText, runningJob, stoppedChoiceLine, stoppedMoveLine } from './jobView'
 import {
   Button,
   Empty,
@@ -431,7 +431,7 @@ const ownDrag = (e: DragEvent): boolean => isAppDrag(Array.from(e.dataTransfer.t
  * merge, v13.1) did, from a drop or the move dialog; it has no [되돌리기].
  */
 type DragMove =
-  | { phase: 'busy'; done: number; total: number; moved?: number }
+  | { phase: 'busy'; done: number; total: number; moved?: number; sent?: true }
   | { phase: 'done'; text: string; moved: VaultItem[]; target: string }
   | { phase: 'undoing' }
   | { phase: 'undone'; text: string }
@@ -1881,6 +1881,8 @@ function Browser({
           return
         }
       }
+      // From here the move is a job (it shows in the transfer tab and can be stopped).
+      setDragMove((d) => (d?.phase === 'busy' ? { ...d, sent: true } : d))
       r = await call('vault:move', { items: picked, target, choice })
     } catch (e) {
       // Refused (a rule of [옮기기]) or failed before anything moved: the reason, as the move dialog would show it.
@@ -1897,7 +1899,7 @@ function Browser({
     const said = choiceLine(r, target)
     if (said !== null) {
       // A move that used a choice has no [되돌리기]: the line says what was done (and where it stopped).
-      if (r.failed || r.stopped) setMoveNote(r.stopped ? `${stoppedMoveLine(r)} ${said}` : said)
+      if (r.failed || r.stopped) setMoveNote(r.stopped ? stoppedChoiceLine(said) : said)
       setDragMove(r.failed || r.stopped ? null : { phase: 'noted', text: said })
     } else {
       // [되돌리기] is for what did move; what did not is told as after a move from the dialog.
@@ -1908,6 +1910,23 @@ function Browser({
     }
     setSelection(NO_SELECTION)
     void load(shown.current.path, true)
+  }
+
+  // v13.6: [멈추기] of a drop that is moving: the job is looked up when it is pressed (the screen keeps no list of jobs).
+  const [stopAsked, setStopAsked] = useState(false)
+  useEffect(() => {
+    if (dragMove === null || dragMove.phase !== 'busy') setStopAsked(false)
+  }, [dragMove])
+  const stopDragMove = async (): Promise<void> => {
+    setStopAsked(true)
+    try {
+      const job = runningJob(await call('vault:jobs'))
+      if (job) await call('vault:jobStop', { id: job.id })
+      else setStopAsked(false)
+    } catch (e) {
+      setStopAsked(false)
+      setMoveNote(errorMessage(e))
+    }
   }
 
   // [되돌리기]: once, and through the same call, so the rules of a move hold on the way back too.
@@ -2180,7 +2199,7 @@ function Browser({
     if (dragMove.phase === 'busy') {
       statusText = dragMove.moved !== undefined ? choiceProgressLine(dragMove.moved) : movingLine(dragMove.done, dragMove.total)
       // v13.6: the move shows in the transfer tab too.
-      statusText += ` · ${MOVE_SEEN_IN_TRANSFERS}`
+      if (dragMove.sent) statusText += ` · ${MOVE_SEEN_IN_TRANSFERS}`
     }
     else if (dragMove.phase === 'undoing') statusText = UNDOING
     else statusText = dragMove.text
@@ -2517,6 +2536,10 @@ function Browser({
                 <Button small onClick={() => void undoDragMove()}>
                   {UNDO_BUTTON}
                 </Button>
+              ) : dragMove?.phase === 'busy' && dragMove.sent ? (
+                <Button small disabled={stopAsked} onClick={() => void stopDragMove()}>
+                  {jobStopText(stopAsked ? 'stopping' : 'running')}
+                </Button>
               ) : undefined
             }
             hint={fav ? FAV_LOCAL_NOTE : UPLOAD_HINT_SHORT}
@@ -2584,7 +2607,7 @@ function Browser({
               // v13.1: after a move with a choice the status line says what was done (a stop: the note under the list).
               const said = choiceLine(r, target)
               if (said !== null) {
-                if (r.stopped) setMoveNote(`${stoppedMoveLine(r)} ${said}`)
+                if (r.stopped) setMoveNote(stoppedChoiceLine(said))
                 else if (r.failed) setMoveNote(said)
                 else setDragMove({ phase: 'noted', text: said })
               } else if (r.stopped) setMoveNote(stoppedMoveLine(r))
