@@ -3,6 +3,7 @@
 // one picture, copying a path, showing in Explorer).
 import { useEffect, useRef, useState } from 'react'
 import type { Favorites } from '../../../shared/favorites'
+import { useSearchStatus } from '../searchStatus'
 import { call } from '../api'
 import { KindIcon } from '../icons'
 import { useAction } from '../useAction'
@@ -76,15 +77,24 @@ export default function PropertiesDialog({ subject, favorites, letter, mounted, 
 
   // The numbers come from the name index in main (no Drive call); the picture's size from one short read. The window
   // is already on screen and complete without either.
+  // Asked again when the index changes (built, or grown: a folder just uploaded is read into it some seconds later),
+  // so that "색인을 만드는 중…" and the counts of a new folder do not stay as they were when the window opened.
+  const index = useSearchStatus().state
+  const indexStamp = index === null ? '' : `${index.state}:${index.state === 'ready' ? `${index.builtAt}:${index.count}` : ''}`
+  const asks = useRef(0)
   useEffect(() => {
     const paths = mainAsk(subject, favorites)
-    if (paths !== null) {
-      setMain({ state: 'loading' })
-      call('vault:properties', { paths }).then(
-        (view) => alive.current && setMain({ state: 'done', view }),
-        () => alive.current && setMain({ state: 'error' })
-      )
-    }
+    if (paths === null) return
+    const mine = ++asks.current
+    // The numbers already shown stay until the new ones come.
+    setMain((m) => (m.state === 'done' ? m : { state: 'loading' }))
+    call('vault:properties', { paths }).then(
+      (view) => alive.current && mine === asks.current && setMain({ state: 'done', view }),
+      () => alive.current && mine === asks.current && setMain((m) => (m.state === 'done' ? m : { state: 'error' }))
+    )
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [indexStamp])
+  useEffect(() => {
     const pic = pictureAsk(subject)
     if (pic !== null) {
       call('vault:pictureSize', pic).then(

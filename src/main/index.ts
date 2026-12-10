@@ -2213,7 +2213,8 @@ function registerIpc(): void {
     indexService.properties(
       stringsOf(a?.paths)
         .filter((p) => isVaultPath(p))
-        .slice(0, FAV_MAX_ITEMS)
+        // As many as the window asks about (PROPS_ASK_MAX in propertiesView.ts): a whole large folder picked at once.
+        .slice(0, 50000)
     )
   )
   // v13.5 P3: a picture's pixel size from its first 256 KB (one ranged read, under the thumbnail rate), kept for the run.

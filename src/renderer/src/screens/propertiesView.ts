@@ -128,7 +128,9 @@ export function makeSubject(o: {
 // ---------------------------------------------------------------------------
 
 /** How many paths main takes in one question (it drops the rest). */
-export const PROPS_ASK_MAX = 5000
+// As many as main takes (PROPERTIES_MAX_PATHS in main/index.ts): more than the largest folder of the vault holds, so
+// that a "select all" there is counted whole (review S2: 5,000 counted only the first 5,000 and did not say so).
+export const PROPS_ASK_MAX = 50000
 
 /** Every registered vault path inside a favourites folder, in it and in the folders below it. */
 export function favSubtreeItems(f: Favorites, id: string | null): { path: string; isDir: boolean }[] {
