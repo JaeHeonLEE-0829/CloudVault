@@ -60,13 +60,19 @@ export const RCLONE_CONF_LABEL = 'rclone 설정 (보관함 열쇠·로그인)'
 
 export const stateFile = (name: string): StateFile | undefined => STATE_FILES.find((f) => f.name === name)
 
-/** What a file's bytes are: 'ok' when they parse and this build reads them, else 'bad'. An empty file is 'bad'. */
-export function judgeBytes(file: StateFile, bytes: Buffer): 'ok' | 'bad' {
+/**
+ * What a file's bytes are: 'ok' when they parse and this build reads them; 'bad' when they do not parse at all (empty,
+ * zero-filled, cut off — what a power cut leaves); 'other' when they parse but are not of this build's shape (another
+ * build or version wrote it: it is left alone, as jsonStore.ts leaves it, and never healed over).
+ */
+export function judgeBytes(file: StateFile, bytes: Buffer): 'ok' | 'bad' | 'other' {
+  let raw: unknown
   try {
-    return file.valid(JSON.parse(bytes.toString('utf8'))) ? 'ok' : 'bad'
+    raw = JSON.parse(bytes.toString('utf8'))
   } catch {
     return 'bad'
   }
+  return file.valid(raw) ? 'ok' : 'other'
 }
 
 /** How many things the bytes hold (null when not counted or not readable). */
@@ -98,9 +104,10 @@ export function judgeConf(bytes: Buffer): 'ok' | 'bad' {
 
 /**
  * One file as found: 'missing' (not there — nothing was ever kept, which is not a fault), 'unreadable' (there, but it
- * does not open: another program holds it), 'bad' (it opens but does not read as this build's file), or 'ok'.
+ * does not open: another program holds it), 'bad' (it opens but does not parse), 'other' (it parses but is not this
+ * build's shape: left alone), or 'ok'.
  */
-export type FileScan = { name: string; state: 'ok' | 'missing' | 'unreadable' | 'bad'; bytes: number }
+export type FileScan = { name: string; state: 'ok' | 'missing' | 'unreadable' | 'bad' | 'other'; bytes: number }
 
 /** Every state file of the profile `dir`, as found now. Reads each once; never throws. */
 export function scanStateFiles(dir: string): FileScan[] {

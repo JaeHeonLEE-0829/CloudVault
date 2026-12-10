@@ -1,7 +1,9 @@
 // The safety nets of v13.4 in one place: what index.ts calls at start, what the troubleshooting screen reads
 // (safety:state) and the notices. Everything touching rclone, the queues or the windows comes in through the deps.
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import path from 'node:path'
-import type { BackupSetView, CheckReport, DiskState, HeldWork, SafeMode, SafetyNotice, SafetyState } from '../../shared/safety'
+import { WORK_FILES, type BackupSetView, type CheckReport, type DiskState, type HeldWork, type SafeMode, type SafetyNotice, type SafetyState } from '../../shared/safety'
 import { applyRestore, backupDue, BackupStore, parsePending, PENDING_RESTORE, REASON_TEXT, type PendingRestore } from './backups'
 import { readJson, removeFile, writeJsonAtomic } from './files'
 import { MoveJournalFile, noticeOf, type MoveJournal } from './moveJournal'
@@ -11,6 +13,21 @@ import { RCLONE_CONF, scanStateFiles, stateFile, type FileScan } from './stateFi
 import { shortDate, verdicts, worstOf, type CheckFacts } from './startCheck'
 
 export const BIN_RUN_FILE = 'bin-run.json'
+/** The broken contents met at the last start (file name → sha256), so that one is dealt with once (review S2). */
+export const HEAL_SEEN_FILE = 'heal-seen.json'
+/** The keys of the restores applied (review S6). */
+export const APPLIED_FILE = 'restores-applied.json'
+/** A restore asked for longer ago than this is not applied. */
+export const PENDING_MAX_AGE_MS = 24 * 60 * 60 * 1000
+
+/** The sha256 of a file's bytes, null when it can not be read. */
+function hashOf(file: string): string | null {
+  try {
+    return createHash('sha256').update(readFileSync(file)).digest('hex')
+  } catch {
+    return null
+  }
+}
 
 export type SafetyDeps = {
   /** userData. */
@@ -70,7 +87,12 @@ export class SafetyService {
       app: deps.appVersion,
       build: deps.build,
       now: this.now,
-      log: deps.log
+      log: deps.log,
+      // The source of a restore asked for is never pruned before it was applied (review M1).
+      pinned: () => {
+        const p = parsePending(readJson(path.join(this.dir, PENDING_RESTORE)))
+        return p ? [p.set] : []
+      }
     })
     this.journal = new MoveJournalFile(this.dir, { now: this.now, log: deps.log })
     this.safeMode = safeModeFor({ runs: this.marker.previous, now: this.now(), argv: deps.argv })
@@ -97,13 +119,23 @@ export class SafetyService {
     if (this.safeMode.on) this.log(`안전 모드로 시작 (${this.safeMode.reason})`)
     this.applyPending()
     const files = scanStateFiles(this.deps.profile)
+    // Review S2: each broken content is dealt with once — the same bytes at a later start get no new attempt and no new
+    // notice (a heal that can not succeed does not repeat at every start).
+    const seenFile = path.join(this.dir, HEAL_SEEN_FILE)
+    const seenBefore = (readJson(seenFile) ?? {}) as Record<string, unknown>
+    const seenNow: Record<string, string> = {}
     const heal = healChoices(files, (name) => {
       const g = this.backups.newestGood(name)
       return g ? { id: g.id, at: g.at } : null
+    }).map((h): HealChoice => {
+      const sum = hashOf(path.join(this.deps.profile, h.name))
+      if (sum === null) return h
+      seenNow[h.name] = sum
+      return seenBefore[h.name] === sum ? { ...h, repeat: true } : h
     })
     for (const h of heal) {
       const label = stateFile(h.name)?.label ?? h.name
-      if (h.action === 'auto' && h.from) {
+      if (h.action === 'auto' && h.from && !h.repeat) {
         const bytes = this.backups.read(h.from.id, h.name)
         if (bytes && putBack(this.deps.profile, h.name, bytes)) {
           this.findings.healed.push({ name: h.name, at: h.from.at })
@@ -112,9 +144,14 @@ export class SafetyService {
           continue
         }
       }
-      // Kept aside now, before the store that reads it leniently saves over it.
+      // Kept aside now, before the store that reads it leniently saves over it (the same bytes are kept once).
       keepBroken(this.deps.profile, h.name)
-      this.log(`깨진 기록 파일: ${h.name} (${h.action === 'none' ? '되살릴 백업 없음' : '되살리기를 기다림'})`)
+      if (!h.repeat) this.log(`깨진 기록 파일: ${h.name} (${h.action === 'none' ? '되살릴 백업 없음' : h.action === 'auto' ? '되살리지 못함' : '되살리기를 기다림'})`)
+    }
+    try {
+      writeJsonAtomic(seenFile, seenNow)
+    } catch {
+      /* then the next start tries once more */
     }
     // As found (a healed file shows as the broken one it was; its check line says it was put back).
     this.findings.files = files
@@ -134,12 +171,40 @@ export class SafetyService {
     if (this.safeMode.on) this.startScreen = 'troubleshoot'
   }
 
-  /** A restore asked for in the last run: applied once (the request goes first, so a failure never repeats). */
+  /**
+   * A restore asked for in the last run: applied once. Its key is written down as applied before it is applied (review
+   * S6): a request whose file could not be removed is never applied a second time. A request more than a day old is not
+   * applied (the user asked for it in another situation). A restore that put back the transfer list or the migration
+   * holds that work for this run (review M2), as safe mode does.
+   */
   private applyPending(): void {
     const file = path.join(this.dir, PENDING_RESTORE)
     const pending = parsePending(readJson(file))
+    if (!pending) {
+      removeFile(file)
+      return
+    }
+    const key = `${pending.set}|${pending.at}`
+    const appliedFile = path.join(this.dir, APPLIED_FILE)
+    const appliedRaw = readJson(appliedFile)
+    const applied = Array.isArray(appliedRaw) ? appliedRaw.filter((k): k is string => typeof k === 'string') : []
+    if (applied.includes(key)) {
+      removeFile(file)
+      return
+    }
+    try {
+      writeJsonAtomic(appliedFile, [...applied, key].slice(-20))
+    } catch {
+      // Not written down: not applied either (it would be applied again at every start). The request stays for the next.
+      this.log('백업에서 되돌리기 미룸 (기록을 남기지 못함)')
+      return
+    }
     removeFile(file)
-    if (!pending) return
+    if (this.now() - pending.at > PENDING_MAX_AGE_MS || pending.at - this.now() > PENDING_MAX_AGE_MS) {
+      this.log('백업에서 되돌리기 안 함 (요청이 하루보다 오래됨)')
+      this.notice('restore-failed', '되돌리기 요청이 오래되어 아무것도 바꾸지 않았습니다. 필요하면 다시 골라 주세요.')
+      return
+    }
     const r = applyRestore(this.backups, pending, { profile: this.deps.profile, confNow: this.confPath })
     const when = r.at !== null ? shortDate(r.at) : ''
     if (r.refused) {
@@ -147,10 +212,25 @@ export class SafetyService {
       this.notice('restore-failed', r.refused === 'no-set' ? '되돌릴 백업을 찾지 못해 아무것도 바꾸지 않았습니다.' : '지금 파일을 먼저 백업하지 못해 아무것도 바꾸지 않았습니다.')
       return
     }
-    this.log(`백업에서 되돌림: 파일 ${r.put.length}개${r.failed.length ? `, 실패 ${r.failed.length}개` : ''}`)
-    if (r.failed.length) this.notice('restore-failed', `${when} 백업에서 ${r.put.length}개를 되돌렸고 ${r.failed.length}개는 되돌리지 못했습니다. 바꾸기 전 파일은 백업으로 남겨 두었습니다.`)
-    else this.notice('restored', `${when} 백업에서 ${r.put.length}개 파일을 되돌렸습니다. 바꾸기 전 파일은 백업으로 남겨 두었습니다.`)
+    this.log(
+      `백업에서 되돌림: 파일 ${r.put.length}개${r.failed.length ? `, 실패 ${r.failed.length}개` : ''}${r.notSaved.length ? `, 그대로 둠 ${r.notSaved.length}개` : ''}`
+    )
+    const work = r.put.filter((n) => WORK_FILES.includes(n))
+    if (work.length) {
+      this.held.add('transfers')
+      this.restoredWork = true
+      this.log('되돌린 전송·옮기기 기록: 이번에는 저절로 이어 하지 않음')
+    }
+    const held = work.length ? ' 되돌린 전송 목록은 저절로 시작하지 않습니다. 문제 해결에서 [전송 이어 하기] 를 눌러야 시작합니다.' : ''
+    const parts = [`${when} 백업에서 ${r.put.length}개 파일을 되돌렸습니다.`]
+    if (r.notSaved.length) parts.push(`${r.notSaved.length}개는 지금 파일을 먼저 저장하지 못해 그대로 두었습니다.`)
+    if (r.failed.length) parts.push(`${r.failed.length}개는 되돌리지 못했습니다.`)
+    parts.push('바꾸기 전 파일은 백업으로 남겨 두었습니다.')
+    this.notice(r.failed.length || r.notSaved.length ? 'restore-failed' : 'restored', parts.join(' ') + held)
   }
+
+  /** A restore at this start put back the transfer list or the migration: their work waits for the user (M2). */
+  restoredWork = false
 
   /**
    * Right after rclone answered (before the stores load): where its config is, then the start's backup set when one is

@@ -735,6 +735,11 @@ export type Api = {
   'safety:check': [{ drive?: boolean }, CheckReport]
   /** Whether an action would cut something short now; `reason` is the sentence the screen shows instead. */
   'safety:canRun': [{ action: SafetyAction }, { ok: boolean; reason?: string }]
+  /**
+   * Every action at once, from what main holds in memory (cheap: no look into the drive's cache). For the screen's
+   * disabled buttons; the handlers check again, afresh, when a button is pressed.
+   */
+  'safety:canRunAll': [void, Record<SafetyAction, { ok: boolean; reason?: string }>]
   /** 드라이브 다시 연결: disconnects the drive letter when connected, then connects it. Refused while it would cut work. */
   'safety:reconnectDrive': [void, MountState]
   /** rclone 다시 시작: stops and starts rclone (the drive letter comes back when it was connected). Refused while busy. */

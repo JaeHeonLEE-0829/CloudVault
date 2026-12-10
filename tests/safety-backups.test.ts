@@ -1,5 +1,6 @@
 // v13.4 S1: backup sets of the state files and rclone.conf — which sets stay, when one is made, what a restore replaces
 // and saves first, copy-then-verify. Temporary profiles only; nothing here reads the real profile or rclone.conf.
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -90,10 +91,17 @@ describe('what a restore replaces', () => {
       { name: RCLONE_CONF, bytes: 1, sha256: 'd', parsed: true, origin: 'x' }
     ]
   }
-  it('everything that reads, never a broken copy, and never rclone.conf unless asked by itself', () => {
+  it('everything that reads but the work files, never a broken copy, and never rclone.conf unless asked by itself', () => {
     const p = restorePlan(manifest, {})
     expect(p.put).toEqual(['settings.json', 'favorites.json'])
-    expect(p.skipped).toEqual([{ name: 'transfers.json', why: 'bad' }])
+    expect(p.skipped).toEqual([])
+    // Asked for by name, a broken copy is said.
+    expect(restorePlan(manifest, { files: ['transfers.json'] }).skipped).toEqual([{ name: 'transfers.json', why: 'bad' }])
+  })
+  it('the work files and the drive record only when named (review M2)', () => {
+    const all = { files: ['settings.json', 'transfers.json', 'migration.json', 'xdrive.json'].map((name) => ({ name, bytes: 1, sha256: 'x', parsed: true })) }
+    expect(restorePlan(all, {}).put).toEqual(['settings.json'])
+    expect(restorePlan(all, { files: ['transfers.json', 'migration.json'] }).put).toEqual(['transfers.json', 'migration.json'])
   })
   it('rclone.conf only with its own tick', () => {
     expect(restorePlan(manifest, { rcloneConf: true }).put).toContain(RCLONE_CONF)
@@ -142,6 +150,7 @@ describe('set names and the pending restore', () => {
 })
 
 const CONF = '[gdrive]\ntype = drive\ntoken = {"access_token":"ya29.SECRET"}\n\n[gcrypt]\ntype = crypt\npassword = OBSCURED\n'
+const FAV_NOW = JSON.stringify({ version: 1, folders: [], items: [{ path: 'now', isDir: false, folderId: null, at: 9 }] })
 
 /** A profile with some state files and an rclone.conf beside it. */
 function profile(): { dir: string; conf: string } {
@@ -186,6 +195,22 @@ describe('BackupStore', () => {
     fs.writeFileSync(path.join(store.root, made.id, 'settings.json'), '{"tampered":true}')
     expect(store.read(made.id, 'settings.json')).toBeNull()
     expect(store.newestGood('settings.json')).toBeNull()
+  })
+
+  it('newestGood judges a copy by this build’s rule, whatever the set’s manifest says (review S2)', () => {
+    const p = profile()
+    const store = new BackupStore({ profile: p.dir, rcloneConf: () => null, app: '0', build: 'b' })
+    const made = store.make('daily')!
+    // A later build wrote favourites of another version and called the copy readable.
+    const v2 = JSON.stringify({ version: 2, folders: [], items: [] })
+    fs.writeFileSync(path.join(store.root, made.id, 'favorites.json'), v2)
+    const m = store.manifestOf(made.id)!
+    const f = m.files.find((x) => x.name === 'favorites.json')!
+    f.sha256 = createHash('sha256').update(v2).digest('hex')
+    f.bytes = v2.length
+    fs.writeFileSync(path.join(store.root, made.id, 'manifest.json'), JSON.stringify(m))
+    expect(store.read(made.id, 'favorites.json')!.toString()).toBe(v2)
+    expect(store.newestGood('favorites.json')).toBeNull()
   })
 
   it('newestGood skips sets in which the file did not read', () => {
@@ -252,7 +277,7 @@ describe('applyRestore (at the next start)', () => {
     fs.writeFileSync(p.conf, '[gdrive]\ntype = drive\n')
     const r = applyRestore(store, { version: 1, set: old.id, rcloneConf: false, at: t }, { profile: p.dir, confNow: p.conf })
     expect(r.refused).toBeUndefined()
-    expect(r.put.sort()).toEqual(['favorites.json', 'settings.json', 'transfers.json'])
+    expect(r.put.sort()).toEqual(['favorites.json', 'settings.json'])
     expect(JSON.parse(fs.readFileSync(path.join(p.dir, 'settings.json'), 'utf8')).newer).toBeUndefined()
     // rclone.conf was not asked for: it stays as it is now.
     expect(fs.readFileSync(p.conf, 'utf8')).toBe('[gdrive]\ntype = drive\n')
@@ -271,6 +296,73 @@ describe('applyRestore (at the next start)', () => {
     const r = applyRestore(store, { version: 1, set: old.id, files: [], rcloneConf: true, at: t }, { profile: p.dir, confNow: p.conf })
     expect(r.put).toEqual([RCLONE_CONF])
     expect(fs.readFileSync(p.conf, 'utf8')).toBe(CONF)
+  })
+
+  it('restoring the oldest of 14 sets: the set made first does not push it out before it is read (review M1)', () => {
+    const p = profile()
+    let t = 1_000_000
+    const store = new BackupStore({ profile: p.dir, rcloneConf: () => null, app: '0', build: 'b', now: () => t })
+    const oldest = store.make('daily')!
+    for (let i = 1; i < KEEP_NEWEST; i++) {
+      t += 120_000
+      fs.writeFileSync(path.join(p.dir, 'favorites.json'), JSON.stringify({ version: 1, folders: [], items: [{ path: `n${i}`, isDir: false, folderId: null, at: i }] }))
+      store.make('daily')
+    }
+    expect(store.list()).toHaveLength(KEEP_NEWEST)
+    t += 120_000
+    const r = applyRestore(store, { version: 1, set: oldest.id, files: ['favorites.json', 'settings.json'], rcloneConf: false, at: t }, { profile: p.dir, confNow: null })
+    expect(r.refused).toBeUndefined()
+    expect(r.failed).toEqual([])
+    expect(r.put.sort()).toEqual(['favorites.json', 'settings.json'])
+    expect(JSON.parse(fs.readFileSync(path.join(p.dir, 'favorites.json'), 'utf8')).items[0].path).toBe('a')
+    // Pinned while the restore ran: still there.
+    expect(store.manifestOf(oldest.id)).not.toBeNull()
+  })
+
+  it('a set named by deps.pinned (a restore asked for) is never pruned', () => {
+    const p = profile()
+    let t = 1_000_000
+    let pinned: string[] = []
+    const store = new BackupStore({ profile: p.dir, rcloneConf: () => null, app: '0', build: 'b', now: () => t, pinned: () => pinned })
+    const oldest = store.make('daily')!
+    pinned = [oldest.id]
+    for (let i = 0; i < KEEP_NEWEST + 2; i++) {
+      t += 120_000
+      store.make('manual')
+    }
+    expect(store.manifestOf(oldest.id)).not.toBeNull()
+    pinned = []
+    t += 120_000
+    store.make('manual')
+    expect(store.manifestOf(oldest.id)).toBeNull()
+  })
+
+  it('a file the set made first could not hold (too big, or held) is left as it is and reported; the rest goes (review S1)', () => {
+    const p = profile()
+    let t = 1_000_000
+    const store = new BackupStore({ profile: p.dir, rcloneConf: () => null, app: '0', build: 'b', now: () => t })
+    const old = store.make('daily')!
+    t += 60_000
+    // The transfer list now is bigger than a set takes.
+    const big = JSON.stringify({ batches: [{ id: 'x', pad: 'y'.repeat(21 * 1024 * 1024) }], paused: false, blocked: {}, limits: {} })
+    fs.writeFileSync(path.join(p.dir, 'transfers.json'), big)
+    fs.writeFileSync(path.join(p.dir, 'favorites.json'), FAV_NOW)
+    const r = applyRestore(store, { version: 1, set: old.id, files: ['transfers.json', 'favorites.json'], rcloneConf: false, at: t }, { profile: p.dir, confNow: null })
+    expect(r.notSaved).toEqual(['transfers.json'])
+    expect(r.put).toEqual(['favorites.json'])
+    expect(fs.statSync(path.join(p.dir, 'transfers.json')).size).toBe(Buffer.byteLength(big))
+    expect(store.manifestOf(r.before!)!.files.some((f) => f.name === 'transfers.json')).toBe(false)
+  })
+
+  it('a file that is not there now is put back (nothing to lose)', () => {
+    const p = profile()
+    let t = 1_000_000
+    const store = new BackupStore({ profile: p.dir, rcloneConf: () => null, app: '0', build: 'b', now: () => t })
+    const old = store.make('daily')!
+    t += 60_000
+    fs.rmSync(path.join(p.dir, 'favorites.json'))
+    const r = applyRestore(store, { version: 1, set: old.id, files: ['favorites.json'], rcloneConf: false, at: t }, { profile: p.dir, confNow: null })
+    expect(r.put).toEqual(['favorites.json'])
   })
 
   it('replaces nothing when the files as they are now can not be saved first, or the set is gone', () => {
@@ -299,7 +391,8 @@ describe('the state files and rclone.conf', () => {
     expect(of('settings.json')).toBe('ok')
     expect(of('migration.json')).toBe('missing')
     expect(of('pace.json')).toBe('bad')
-    expect(of('verify-reports.json')).toBe('bad')
+    // It parses, but not as this build's shape: another build's file, left alone (review S2).
+    expect(of('verify-reports.json')).toBe('other')
     expect(scan).toHaveLength(STATE_FILES.length)
   })
   it('rclone.conf: only the section names, and an empty or zeroed file does not read', () => {

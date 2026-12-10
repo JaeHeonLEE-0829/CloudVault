@@ -19,10 +19,12 @@ import {
   RESTORE_LEAD,
   RESTORE_NONE,
   RESTORE_TITLE,
+  RESTORE_WORK_NOTE,
   canRestore,
   confRow,
   defaultPick,
   fileChange,
+  hasWorkFile,
   pickAll,
   restoreArgs,
   setSummary,
@@ -67,7 +69,7 @@ export default function RestorePanel({ reason, onClose, version }: Props) {
   }, [version])
 
   const set = sets?.find((x) => x.id === chosen) ?? null
-  // Opening a set ticks what differs and can be read; rclone.conf starts unticked, always.
+  // Opening a set ticks what differs and can be read, but never the work files (review M2); rclone.conf starts unticked, always.
   useEffect(() => {
     setPicked(set ? defaultPick(set) : [])
     setConf(false)
@@ -148,6 +150,7 @@ export default function RestorePanel({ reason, onClose, version }: Props) {
               </li>
             ))}
           </ul>
+          {hasWorkFile(set) && <p className="field-hint">{RESTORE_WORK_NOTE}</p>}
           {!set.allParsed && <p className="muted small">{BAD_COPY_NOTE}</p>}
 
           {cRow && (

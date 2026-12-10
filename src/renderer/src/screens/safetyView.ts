@@ -17,6 +17,7 @@ import type {
   Verdict
 } from '../../../shared/safety'
 import type { MoveReport } from '../../../shared/types'
+import { UNTICKED_FILES, WORK_FILES } from '../../../shared/safety'
 import { choiceLine } from './moveChoiceView'
 
 export type SafetyTone = 'neutral' | 'info' | 'ok' | 'warn' | 'danger'
@@ -148,6 +149,14 @@ export function disabledReason(map: CanRunMap, guard: SafetyAction | null): stri
 }
 
 export const ACTIONS: readonly SafetyAction[] = ['reconnect-drive', 'restart-rclone', 'restore', 'restart-app', 'resume-move']
+
+/** Main is asked what it would refuse at most this often (review S5: progress can come several times a second). */
+export const CAN_RUN_MIN_MS = 2000
+
+/** How long to wait before asking main again after a change, given when it was last asked (never sooner than 300 ms). */
+export function canRunWait(lastAt: number, now: number): number {
+  return Math.max(300, CAN_RUN_MIN_MS - (now - lastAt))
+}
 
 /** The tools of the screen (the ones that are plain buttons of one row). */
 export const TOOL_RECONNECT = {
@@ -392,11 +401,22 @@ export function confRow(s: Pick<BackupSetView, 'files'>): BackupFileView | null 
   return s.files.find((f) => f.rcloneConf === true) ?? null
 }
 
-/** Ticked when a set is opened: every readable file that differs from now. */
+/**
+ * Ticked when a set is opened: every readable file that differs from now — but never the transfer list, the MEGA
+ * migration's record or the drive's record (UNTICKED_FILES): they hold work in progress (review M2).
+ */
 export function defaultPick(s: Pick<BackupSetView, 'files'>): string[] {
   return stateRows(s)
-    .filter((f) => f.parsed && f.change !== '같음')
+    .filter((f) => f.parsed && f.change !== '같음' && !UNTICKED_FILES.includes(f.name))
     .map((f) => f.name)
+}
+
+/** The one line under the file list when the set holds a work file (shown whether it is ticked or not). */
+export const RESTORE_WORK_NOTE =
+  '전송 목록이나 MEGA 옮기기 기록을 되돌리면 그때의 끝나지 않은 전송이 다시 생깁니다. 되돌린 뒤에는 저절로 시작하지 않고, 문제 해결에서 [전송 이어 하기] 를 누를 때 시작합니다.'
+
+export function hasWorkFile(s: Pick<BackupSetView, 'files'>): boolean {
+  return stateRows(s).some((f) => f.parsed && WORK_FILES.includes(f.name))
 }
 
 export function pickAll(s: Pick<BackupSetView, 'files'>): string[] {

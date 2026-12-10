@@ -8,7 +8,7 @@ const vocab = vocabFrom(`
   보관함 삭제 새 폴더 파일 이름 바꿈 옮김 개 개에서 멈춤 합치기 둘 다 두기 개 옮김 번호 붙임 합친
   우클릭 올리기 확인 외 실패 같은 이름이 이미 있습니다 옮기지 않았습니다 옮길 수 없는 항목 그 폴더에
   전송 묶음 이 다시 시작되어 이어서 보냅니다 번째 임시 보관 폴더가 예상과 다름 앱이 보는 곳 끊긴 복사를 가려내지 못함
-  색인 만들기 읽지 다시 연결 가 설치되어 있지 않습니다 썸네일 시작 \\uc548\\ub155
+  색인 만들기 읽지 다시 연결 가 설치되어 있지 않습니다 썸네일 시작 못했습니다 \\uc548\\ub155
 `)
 const o: MaskOptions = { vocab, remotes: ['gcrypt', 'gdrive', 'mega'], keep: ['vault:move', 'bin:list'], names: ['ProjectX', 'Vacation2024'] }
 const m = (line: string, extra: Partial<MaskOptions> = {}): string => maskLine(line, { ...o, ...extra })
@@ -71,14 +71,42 @@ describe('paths', () => {
     expect(m('X: 다시 연결 실패: WinFsp 가 설치되어 있지 않습니다.')).toBe('X: 다시 연결 실패: WinFsp 가 설치되어 있지 않습니다.')
   })
   it('rclone paths of the remotes, with connection strings too', () => {
-    expect(m("couldn't list directory: gcrypt:사진/2024 여행: directory not found")).toBe("couldn't list directory: gcrypt:<경로>")
-    expect(m('Failed to copy: gcrypt,remote="gdrive,description=cv-abc-def:vault":사진/a.jpg: object not found')).toBe('Failed to copy: gcrypt:<경로>')
+    expect(m("couldn't list directory: gcrypt:사진/2024 여행: directory not found")).toBe("couldn't list directory: <경로>")
+    expect(m('Failed to copy: gcrypt,remote="gdrive,description=cv-abc-def:vault":사진/a.jpg: object not found')).toBe('Failed to copy: <경로>')
+    expect(m('open gcrypt:사진/a.jpg now')).toBe('open gcrypt:<경로>')
     expect(m('vault:move 시작')).toBe('vault:move 시작')
+  })
+
+  it('rclone-style error lines: the whole path goes, ASCII words with spaces included (review S7)', () => {
+    expect(m('Failed to copy: Personal Finance/Bank Statements/March statement.pdf: failed to open source object: x')).toBe('Failed to copy: <경로>')
+    expect(m('2026/12/10 05:00:00 ERROR : Family Photos/Summer Trip 2024/beach day.jpg: Failed to copy: x')).toBe('2026/12/10 05:00:00 ERROR : <경로>')
+    expect(m('Medical Records: error reading source directory: directory not found')).toBe('<경로>: error reading source directory: directory not found')
+    expect(m('2026-12-10T05:00:00.000Z vault:move 실패 (3ms): 옮기지 못했습니다: Tax Papers 2023: directory not found')).toBe(
+      '2026-12-10T05:00:00.000Z vault:move 실패 (3ms): 옮기지 못했습니다: <경로>: directory not found'
+    )
+    expect(m('2026-12-10T05:00:00.000Z Old Taxes: object not found')).toBe('2026-12-10T05:00:00.000Z <경로>: object not found')
+    expect(m('색인 만들기 실패: directory not found')).toBe('색인 만들기 실패: directory not found')
+    expect(m('couldn\'t move Wedding Album: permission denied')).toBe("couldn't move <경로>")
+    for (const name of ['Personal', 'Finance', 'Family', 'Trip', 'Medical', 'Records', 'Tax', 'Papers', 'Wedding']) {
+      expect(
+        maskText(
+          [
+            'Failed to copy: Personal Finance/Bank Statements/March statement.pdf: x',
+            'ERROR : Family Photos/Summer Trip 2024/beach day.jpg: x',
+            'Medical Records: error reading source directory: directory not found',
+            'vault:move 실패 (3ms): 옮기지 못했습니다: Tax Papers 2023: directory not found',
+            "couldn't move Wedding Album: permission denied"
+          ].join('\n'),
+          o
+        )
+      ).not.toContain(name)
+    }
   })
   it('vault paths and file names in free text', () => {
     expect(m('색인 만들기 실패: 가족앨범/2024 여행/a.jpg 읽지 못함')).toBe('색인 만들기 실패: <경로> <경로> 읽지 못함')
     expect(m('copy of report.pdf failed')).toBe('copy of <이름> failed')
-    expect(m("can't open 'My Secret.txt'")).toBe("can't open '<이름>'")
+    expect(m("can't open 'My Secret.txt'")).toBe("can't open <경로>")
+    expect(m("it is 'My Secret.txt' here")).toBe("it is '<이름>' here")
     expect(m('썸네일 3 / 5, 3/5 done, v1.69.1')).toBe('썸네일 3 / 5, 3/5 done, v1.69.1')
   })
   it('a stack keeps the app’s own file and line, not the install folder', () => {

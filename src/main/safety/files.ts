@@ -17,6 +17,23 @@ export function writeJsonAtomic(file: string, value: unknown): void {
   renameSync(tmp, file)
 }
 
+/**
+ * Writes `bytes` beside `file`, flushes them and swaps them in (a live state file put back by a restore or a heal: a
+ * power cut right after must not leave it zero-filled). Throws when it could not be done; the old file then stays.
+ */
+export function writeFlushed(file: string, bytes: Buffer, tmpSuffix = '.safety-tmp'): void {
+  mkdirSync(path.dirname(file), { recursive: true })
+  const tmp = `${file}${tmpSuffix}`
+  const fd = openSync(tmp, 'w')
+  try {
+    writeFileSync(fd, bytes)
+    fsyncSync(fd)
+  } finally {
+    closeSync(fd)
+  }
+  renameSync(tmp, file)
+}
+
 /** The parsed content; undefined when the file is not there, does not open or does not parse. Never throws. */
 export function readJson(file: string): unknown {
   try {

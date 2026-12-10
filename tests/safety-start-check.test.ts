@@ -21,6 +21,7 @@ const clean: CheckFacts = {
   safeMode: { on: false },
   held: [],
   heldTransfers: 0,
+  heldMigration: false,
   move: null,
   interrupted: 0,
   transfersCut: 0,
@@ -128,9 +129,42 @@ describe('the start check', () => {
     const lines = verdicts({ ...clean, safeMode: { on: true, reason: 'crashes' }, held: ['transfers', 'drive', 'index', 'thumbs'], heldTransfers: 3, transfersCut: 1 })
     expect(lines[0]).toMatchObject({ id: 'safe-mode', verdict: 'warn', repair: { id: 'restart-normal' } })
     expect(lines[0].text).toContain('10분 안에 세 번')
-    expect(line(lines, 'held:transfers')).toMatchObject({ text: '안전 모드라 전송 3개를 이어 하지 않았습니다.', repair: { id: 'start-held', what: 'transfers' } })
+    expect(line(lines, 'held:transfers')).toMatchObject({ text: '안전 모드라 전송 3개를 저절로 이어 하지 않았습니다.', repair: { id: 'start-held', what: 'transfers' } })
     for (const what of ['drive', 'index', 'thumbs']) expect(line(lines, `held:${what}`)!.repair).toMatchObject({ id: 'start-held', what })
     expect(line(lines, 'transfers-cut')!.verdict).toBe('warn')
+  })
+
+  it('a restore that put back the transfer list or the migration: their work is held, with its button (review M2)', () => {
+    const lines = verdicts({ ...clean, held: ['transfers'], heldTransfers: 2, heldMigration: true })
+    expect(line(lines, 'safe-mode')).toBeUndefined()
+    expect(line(lines, 'held:transfers')).toMatchObject({
+      verdict: 'warn',
+      text: '백업에서 되돌린 기록이라 전송 2개와 MEGA 옮기기를 저절로 이어 하지 않았습니다.',
+      repair: { id: 'start-held', what: 'transfers' }
+    })
+    expect(line(verdicts({ ...clean, held: ['transfers'], heldTransfers: 0, heldMigration: false }), 'held:transfers')).toBeUndefined()
+  })
+
+  it('a file of another build’s shape is left alone, as a 주의 without a button (review S2)', () => {
+    const files = clean.files.map((f) => (f.name === 'favorites.json' ? { ...f, state: 'other' as const } : f))
+    const l = line(verdicts({ ...clean, files }), 'file:favorites.json')!
+    expect(l).toMatchObject({ verdict: 'warn' })
+    expect(l.repair).toBeUndefined()
+    expect(l.text).toContain('다른 판의 형식')
+  })
+
+  it('a broken file with no way back raises the banner once; met again it is a 주의 (review N2)', () => {
+    const files = clean.files.map((f) => (f.name === 'migration.json' ? { ...f, state: 'bad' as const } : f))
+    const first = verdicts({ ...clean, files, heal: [{ name: 'migration.json', heal: 'ask', action: 'none', from: null }] })
+    expect(line(first, 'file:migration.json')!.verdict).toBe('problem')
+    const again = verdicts({ ...clean, files, heal: [{ name: 'migration.json', heal: 'ask', action: 'none', from: null, repeat: true }] })
+    expect(line(again, 'file:migration.json')!.verdict).toBe('warn')
+  })
+
+  it('a fresh profile (no rclone.conf, no copy, no kit) is no problem; a drive rclone could not be asked about is not called taken (review N3)', () => {
+    const fresh = { ...clean, conf: { known: true, present: false, remotes: [] }, backups: { ...clean.backups, rcloneConfCopies: 0 }, recoveryKitSaved: false }
+    expect(line(verdicts(fresh), 'conf')).toMatchObject({ verdict: 'warn' })
+    expect(line(verdicts({ ...clean, drive: { letter: 'X:', mounted: null, exists: true } }), 'drive')).toMatchObject({ verdict: 'warn' })
   })
 
   it('the ways back: no backup yet, no copy of rclone.conf, no recovery kit', () => {

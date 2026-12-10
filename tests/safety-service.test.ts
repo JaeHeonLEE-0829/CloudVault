@@ -125,6 +125,101 @@ describe('a restore asked for in the last run', () => {
   })
 })
 
+describe('review fixes', () => {
+  it('M2: a restore that put back the transfer list holds the transfers for that start, and says so', () => {
+    const dir = profile()
+    firstStart(dir, Date.now() - 120_000)
+    fs.writeFileSync(path.join(dir, 'transfers.json'), JSON.stringify({ batches: [], paused: false, blocked: {}, limits: {} }))
+    const asking = service(dir)
+    asking.s.early()
+    const [set] = asking.s.backupViews()
+    asking.s.askRestore(set.id, ['transfers.json', 'favorites.json'], false)
+    asking.s.marker.ended()
+    const next = service(dir)
+    next.s.early()
+    expect(next.s.restoredWork).toBe(true)
+    expect(next.s.state().held).toEqual(['transfers'])
+    expect(next.s.state().safeMode).toEqual({ on: false })
+    expect(next.s.state().notices.at(-1)!.text).toContain('저절로 시작하지 않습니다')
+  })
+
+  it('M2: a restore of other files holds nothing', () => {
+    const dir = profile()
+    firstStart(dir, Date.now() - 120_000)
+    const asking = service(dir)
+    asking.s.early()
+    asking.s.askRestore(asking.s.backupViews()[0].id, ['favorites.json'], false)
+    const next = service(dir)
+    next.s.early()
+    expect(next.s.state().held).toEqual([])
+  })
+
+  it('S6: a restore is applied once, even when its request is still there at the next start', () => {
+    const dir = profile()
+    firstStart(dir, Date.now() - 120_000)
+    fs.writeFileSync(path.join(dir, 'favorites.json'), FAV(5))
+    const asking = service(dir)
+    asking.s.early()
+    asking.s.askRestore(asking.s.backupViews()[0].id, ['favorites.json'], false)
+    const request = fs.readFileSync(path.join(dir, 'safety', 'pending-restore.json'))
+    service(dir).s.early()
+    expect(fs.readFileSync(path.join(dir, 'favorites.json'), 'utf8')).toBe(FAV(2))
+    // The request could not be removed (held a moment by another program): it is there again at the next start.
+    fs.writeFileSync(path.join(dir, 'favorites.json'), FAV(7))
+    fs.writeFileSync(path.join(dir, 'safety', 'pending-restore.json'), request)
+    const third = service(dir)
+    third.s.early()
+    expect(fs.readFileSync(path.join(dir, 'favorites.json'), 'utf8')).toBe(FAV(7))
+    expect(fs.existsSync(path.join(dir, 'safety', 'pending-restore.json'))).toBe(false)
+  })
+
+  it('S6: a request more than a day old is not applied', () => {
+    const dir = profile()
+    const t0 = Date.now() - 3 * 24 * 3600_000
+    firstStart(dir, t0)
+    fs.writeFileSync(path.join(dir, 'favorites.json'), FAV(5))
+    const asking = service(dir, { now: () => t0 + 1000 })
+    asking.s.early()
+    asking.s.askRestore(asking.s.backupViews()[0].id, ['favorites.json'], false)
+    const later = service(dir)
+    later.s.early()
+    expect(fs.readFileSync(path.join(dir, 'favorites.json'), 'utf8')).toBe(FAV(5))
+    expect(later.s.state().notices.map((n) => n.kind)).toEqual(['restore-failed'])
+  })
+
+  it('S2: a favourites file of another version is left alone (not healed, no notice)', () => {
+    const dir = profile()
+    firstStart(dir, Date.now() - 60_000)
+    const v2 = JSON.stringify({ version: 2, folders: [], items: [1, 2, 3] })
+    fs.writeFileSync(path.join(dir, 'favorites.json'), v2)
+    const { s } = service(dir)
+    s.early()
+    expect(fs.readFileSync(path.join(dir, 'favorites.json'), 'utf8')).toBe(v2)
+    expect(fs.existsSync(path.join(dir, 'favorites.json.bad'))).toBe(false)
+    expect(s.findings.files.find((f) => f.name === 'favorites.json')!.state).toBe('other')
+    expect(s.state().notices).toEqual([])
+  })
+
+  it('S2: the same broken bytes met again are not tried again and not told again', () => {
+    const dir = profile()
+    fs.writeFileSync(path.join(dir, 'migration.json'), '{"items":')
+    const first = service(dir)
+    first.s.early()
+    expect(first.s.findings.heal).toMatchObject([{ name: 'migration.json', action: 'none' }])
+    expect(first.s.findings.heal[0].repeat).toBeUndefined()
+    first.s.marker.ended()
+    const second = service(dir)
+    second.s.early()
+    expect(second.s.findings.heal).toMatchObject([{ name: 'migration.json', action: 'none', repeat: true }])
+    expect(second.log.some((l) => l.includes('migration.json'))).toBe(false)
+    // Other bytes are new again.
+    fs.writeFileSync(path.join(dir, 'migration.json'), '{"items":[')
+    const third = service(dir)
+    third.s.early()
+    expect(third.s.findings.heal[0].repeat).toBeUndefined()
+  })
+})
+
 describe('the start', () => {
   it('a backup set is made at the first start of a build, not at the next start of the same build within a day', () => {
     const dir = profile()

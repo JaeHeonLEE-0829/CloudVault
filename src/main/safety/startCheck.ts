@@ -20,13 +20,16 @@ export type CheckFacts = {
   /** Put back by themselves at this start (from the set made at `at`). */
   healed: readonly { name: string; at: number }[]
   winfsp: boolean
-  drive: { letter: string; mounted: boolean; exists: boolean }
+  /** `mounted` null: rclone could not be asked (the letter is then not called taken). */
+  drive: { letter: string; mounted: boolean | null; exists: boolean }
   writable: { profile: boolean; cache: boolean | null }
   disk: DiskState
   lastRun: 'clean' | 'unclean' | 'first'
   safeMode: SafeMode
   held: readonly HeldWork[]
   heldTransfers: number
+  /** The MEGA migration would have resumed by itself and is held (safe mode, or a restore of its file). */
+  heldMigration: boolean
   move: MoveNotice | null
   interrupted: number
   /** Batches a restart cut off (running or being checked when the last run ended). */
@@ -78,14 +81,19 @@ export function verdicts(f: CheckFacts): CheckLine[] {
       text: `안전 모드로 시작했습니다 (${SAFE_REASON[f.safeMode.reason]}). 드라이브 자동 연결, 전송 이어 하기, 썸네일 미리 만들기, 색인 새로 고침을 하지 않았습니다.`,
       repair: { id: 'restart-normal', label: '보통으로 다시 시작' }
     })
-    if (f.held.includes('transfers') && f.heldTransfers > 0) {
-      add({
-        id: 'held:transfers',
-        verdict: 'warn',
-        text: `안전 모드라 전송 ${f.heldTransfers}개를 이어 하지 않았습니다.`,
-        repair: { id: 'start-held', what: 'transfers', label: '전송 이어 하기' }
-      })
-    }
+  }
+  // Held transfers: by safe mode, or because a restore put back the transfer list or the migration (review M2).
+  if (f.held.includes('transfers') && (f.heldTransfers > 0 || f.heldMigration)) {
+    const why = f.safeMode.on ? '안전 모드라' : '백업에서 되돌린 기록이라'
+    const what = [f.heldTransfers > 0 ? `전송 ${f.heldTransfers}개` : '', f.heldMigration ? 'MEGA 옮기기' : ''].filter(Boolean).join('와 ')
+    add({
+      id: 'held:transfers',
+      verdict: 'warn',
+      text: `${why} ${what}를 저절로 이어 하지 않았습니다.`,
+      repair: { id: 'start-held', what: 'transfers', label: '전송 이어 하기' }
+    })
+  }
+  if (f.safeMode.on) {
     if (f.held.includes('drive')) {
       add({ id: 'held:drive', verdict: 'warn', text: `안전 모드라 ${letter} 를 자동으로 연결하지 않았습니다.`, repair: { id: 'start-held', what: 'drive', label: '드라이브 연결' } })
     }
@@ -105,6 +113,9 @@ export function verdicts(f: CheckFacts): CheckLine[] {
   const hasDrive = f.conf.remotes.includes(f.wants.drive)
   if (!f.conf.known) {
     add({ id: 'conf', verdict: 'warn', text: 'rclone 설정 파일의 위치를 rclone 에게서 듣지 못했습니다.' })
+  } else if (!f.conf.present && f.backups.rcloneConfCopies === 0 && !f.recoveryKitSaved) {
+    // A fresh profile (review N3): no vault was ever made here, nothing is lost.
+    add({ id: 'conf', verdict: 'warn', text: 'rclone 설정 파일이 아직 없습니다. ‘연결 설정’ 에서 보관함을 만들면 생깁니다.' })
   } else if (!f.conf.present) {
     add({
       id: 'conf',
@@ -140,6 +151,12 @@ export function verdicts(f: CheckFacts): CheckLine[] {
       add({ id: `file:${s.name}`, verdict: 'warn', text: `${label} 파일을 다른 프로그램이 잡고 있어 읽지 못했습니다. 잠시 뒤 다시 읽습니다.` })
       continue
     }
+    if (s.state === 'other') {
+      // Another build's file (review S2): left as it is, never healed over.
+      fileTrouble = true
+      add({ id: `file:${s.name}`, verdict: 'warn', text: `${label} 파일은 다른 판의 형식이라 이 판은 읽지 않습니다. 파일은 그대로 두었습니다.` })
+      continue
+    }
     if (s.state !== 'bad') continue
     fileTrouble = true
     const healed = f.healed.find((h) => h.name === s.name)
@@ -157,9 +174,10 @@ export function verdicts(f: CheckFacts): CheckLine[] {
         repair: { id: 'heal-file', file: s.name, label: '되살리기' }
       })
     } else {
+      // Without a way back the banner is raised once: met again (the same bytes), it is a 주의 (review N2).
       add({
         id: `file:${s.name}`,
-        verdict: sf.heal === 'ask' ? 'problem' : 'warn',
+        verdict: sf.heal === 'ask' && !choice?.repeat ? 'problem' : 'warn',
         text: `${label} 파일이 깨져 있어 ${started}. 되살릴 백업이 없습니다. 깨진 파일은 옆에 남겨 두었습니다.`
       })
     }
@@ -173,6 +191,9 @@ export function verdicts(f: CheckFacts): CheckLine[] {
     add({ id: 'winfsp', verdict: 'ok', text: 'WinFsp 가 설치되어 있습니다.' })
   }
   if (f.drive.mounted) add({ id: 'drive', verdict: 'ok', text: `${letter} 가 연결되어 있습니다.` })
+  else if (f.drive.mounted === null)
+    // rclone did not answer: whether the letter is ours can not be told (review N3).
+    add({ id: 'drive', verdict: 'warn', text: `${letter} 의 상태를 rclone 에게 묻지 못했습니다.` })
   else if (f.drive.exists)
     // No button: an rclone left from a run that ended badly may still be writing through it (it is never stopped here).
     add({

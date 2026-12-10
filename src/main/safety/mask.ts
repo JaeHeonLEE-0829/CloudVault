@@ -10,7 +10,9 @@
 //  4. addresses (scheme://…, e-mail);
 //  5. quoted text ("…", '…', ‘…’, “…”, 「…」);
 //  6. the app's own install path (kept as <앱> so that a stack still shows the app's file and line);
-//  7. paths of this PC (C:\…, \\server\…) and rclone paths (`<remote>:…`) to the end of the line;
+//  7. paths of this PC (C:\…, \\server\…) and rclone paths (`<remote>:…`) to the end of the line; then rclone-style
+//     error lines (review S7): after `ERROR : ` or a failed operation the whole rest goes, and in `<path>: <message>`
+//     the path goes whatever words it holds;
 //  8. any other word holding / or \ (a vault path), any word with a file extension;
 //  9. letters that are no word of the app: a Hangul word is kept only when the app's own text has it (`vocab`, taken from
 //     the app's bundle), any other non-ASCII word is masked.
@@ -119,6 +121,52 @@ function maskRemotePaths(line: string, remotes: readonly string[]): string {
   return out
 }
 
+/** What follows `<path>: ` in rclone's (and the OS's) error text. */
+const RCLONE_MESSAGE =
+  /^(?:error reading (?:source|destination) directory|directory not found|object not found|is a directory|not a directory|file name too long|permission denied|access is denied|the system cannot find|no such file or directory|corrupted on transfer|not deleting|is not a regular file|failed to |couldn't |could not |can't |cannot |unable to |error )/i
+
+/** Whether a piece of a line is the app's own text: placeholders, kept words, numbers, a time, the app's Hangul words. */
+function appText(seg: string, vocab: ReadonlySet<string> | undefined): boolean {
+  const tokens = seg.trim().split(/\s+/).filter(Boolean)
+  if (tokens.length === 0) return true
+  return tokens.every((raw) => {
+    const t = raw.replace(/^[([{"'‘“「]+|[)\]}"'’”」,.;!?]+$/g, '')
+    if (t === '' || PLACEHOLDER.test(t) || /^\u0000\d+\u0000$/.test(t)) return true
+    if (/^\d+(ms|s|개|번째)?$/.test(t) || /^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/.test(t)) return true
+    const hangul = t.replace(/\d+/g, '')
+    return /^[가-힣]+$/.test(hangul) && vocab?.has(hangul) === true
+  })
+}
+
+/**
+ * 7b. rclone-style error lines (review S7): after a log level (`ERROR : `) or a failed operation (`Failed to copy: `)
+ * the whole rest of the line goes; and in `<path>: <rclone message>` the path goes, whatever words it has (an ASCII name
+ * without a slash or an extension would pass rule 8).
+ */
+function maskRcloneLines(line: string, vocab: ReadonlySet<string> | undefined): string {
+  const out = line
+    .replace(/(\b(?:ERROR|NOTICE|WARNING|DEBUG|INFO)\s*:\s+)\S.*$/, `$1${PATH}`)
+    .replace(
+      /(\b(?:failed to|couldn't|could not|can't|cannot|unable to) (?:copy|move|delete|purge|mkdir|rmdir|list(?: directory)?|open(?: source object)?|read|stat|update|rename|set modification time|find|create)\b)(:\s+|\s+)\S.*$/i,
+      `$1$2${PATH}`
+    )
+  const parts = out.split(': ')
+  for (let i = 1; i < parts.length; i++) {
+    if (!RCLONE_MESSAGE.test(parts[i])) continue
+    const seg = parts[i - 1]
+    if (RCLONE_MESSAGE.test(seg.trim()) || appText(seg, vocab)) continue
+    if (i - 1 === 0) {
+      // The head may start with the log's time: that stays.
+      const time = /^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s+/.exec(seg)?.[0] ?? ''
+      const rest = seg.slice(time.length)
+      parts[0] = appText(rest, vocab) ? seg : `${time}${PATH}`
+    } else {
+      parts[i - 1] = PATH
+    }
+  }
+  return parts.join(': ')
+}
+
 const LEAD = /^[([{"'‘“「]+/
 const TRAIL = /[)\]}"'’”」,.;:!?]+$/
 
@@ -177,6 +225,7 @@ export function maskLine(line: string, o: MaskOptions = {}): string {
   out = maskPcPaths(out)
   if (!o.keepNames) {
     out = maskRemotePaths(out, o.remotes ?? [])
+    out = maskRcloneLines(out, o.vocab)
     out = maskWords(out)
     out = maskLetters(out, o.vocab)
   }

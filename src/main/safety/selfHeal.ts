@@ -1,15 +1,21 @@
-// Self-heal of a state file found broken at start (v13.4 S1). Only a file that opens but does not read ('bad') heals:
-// one that another program holds ('unreadable') is not broken, and its store reads it again later. A file whose loss is
+// Self-heal of a state file found broken at start (v13.4 S1). Only a file that opens but does not parse ('bad': empty,
+// zero-filled, cut off) heals: one that another program holds ('unreadable') is not broken, and its store reads it again
+// later; one that parses but is of another shape ('other': another build wrote it) is left alone, as jsonStore.ts does. A file whose loss is
 // harmless to redo ('auto') is put back from the newest backup in which it read, with a notice; settings and the other
 // 'ask' files only after the user's click (safety:heal, which restarts the app). The broken bytes are always kept beside
 // the file (`.bad`, `.bad2`, … — keepBadCopy of jsonStore.ts), before anything else can save over them.
-import { readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { keepBadCopy } from '../jsonStore'
+import { writeFlushed } from './files'
 import type { FileScan, HealClass } from './stateFiles'
 import { stateFile } from './stateFiles'
 
-export type HealChoice = { name: string; heal: HealClass; action: 'auto' | 'ask' | 'none'; from: { id: string; at: number } | null }
+/**
+ * `repeat`: these very broken bytes were met at an earlier start already (review S2): no new attempt to put the file back
+ * by itself and no new notice; the start check still lists it (as 주의 when it has no button).
+ */
+export type HealChoice = { name: string; heal: HealClass; action: 'auto' | 'ask' | 'none'; from: { id: string; at: number } | null; repeat?: true }
 
 /**
  * What to do about each broken file: 'auto' (an 'auto' file with a good copy), 'ask' (an 'ask' file with a good copy:
@@ -44,11 +50,9 @@ export function keepBroken(profile: string, name: string): boolean {
  */
 export function putBack(profile: string, name: string, bytes: Buffer): boolean {
   if (!keepBroken(profile, name)) return false
-  const file = path.join(profile, name)
   try {
-    const tmp = `${file}.heal-tmp`
-    writeFileSync(tmp, bytes)
-    renameSync(tmp, file)
+    // Flushed: a power cut right after must not leave the file broken again (review N8).
+    writeFlushed(path.join(profile, name), bytes, '.heal-tmp')
     return true
   } catch {
     return false

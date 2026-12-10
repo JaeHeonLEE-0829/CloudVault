@@ -2,6 +2,26 @@
 // it says why instead. Waiting or asking batches are not cut by a restart (they wait again after it), nor are batches
 // that safe mode holds back: only work that is moving now counts.
 import type { SafetyAction } from '../../shared/safety'
+import type { MigrationPhase } from '../../shared/types'
+
+/**
+ * Review S4: whether the MEGA migration is copying now (what a restart would cut). One that safe mode or a restore held
+ * back is not looping, whatever its saved phase says; one waiting for MEGA's quota only sleeps (a restart keeps it waiting).
+ */
+export function migrationMoving(o: { phase: MigrationPhase; held: boolean }): boolean {
+  return !o.held && o.phase === 'running'
+}
+
+/**
+ * Review S4: whether quitting pauses the migration (its pause() saves 'paused' when it is not looping, and stops a loop).
+ * Our hold, or our own restart (safety buttons, a restore, a heal) while it is not copying, leave its saved state as it
+ * is — a held or quota-waiting migration resumes after the restart as after any start. The tray's 종료 still pauses it.
+ */
+export function pauseMigrationAtQuit(o: { phase: MigrationPhase; held: boolean; ourRestart: boolean }): boolean {
+  if (o.held) return false
+  if (o.ourRestart && o.phase !== 'running') return false
+  return true
+}
 
 export type ActiveWork = {
   /** Transfer batches being checked or sent now. */

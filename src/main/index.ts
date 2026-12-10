@@ -23,7 +23,7 @@ import { SafetyService } from './safety/service'
 import { appendBounded, crashEntry, errorLine, isWindowGone, type CrashKind } from './safety/crashLog'
 import { guardWindow, type WindowKind } from './safety/windowGuard'
 import { DiskGuard, driveOf, noRoomText } from './safety/diskGuard'
-import { refusalFor, type ActiveWork } from './safety/busyRule'
+import { migrationMoving, pauseMigrationAtQuit, refusalFor, type ActiveWork } from './safety/busyRule'
 import { needsJournal, remainingPaths } from './safety/moveJournal'
 import { HEALTHY_MS, restartArgs } from './safety/runMarker'
 import { RCLONE_CONF, confRemotes, scanStateFiles } from './safety/stateFiles'
@@ -252,6 +252,8 @@ let safety: SafetyService | undefined
 let windowUp = false
 /** The start-up failure dialog is open or was shown: it shows once. */
 let startupDialogShown = false
+/** The start was given up (the start-up dialog): boot() starts nothing more after its next wait (review S3). */
+let startAbandoned = false
 /** Counted up each time rclone went away: a move that saw it change keeps its journal (S6). */
 let rcloneGeneration = 0
 /** The free-space guard (S5), made in boot(). */
@@ -813,12 +815,14 @@ function work(): Work {
  * v13.4 S4: what is moving now, for the rule of the troubleshooting buttons (safety/busyRule.ts). Waiting, asking and
  * held batches and a migration that waits for its quota are not cut by a restart: they are not counted.
  */
-function activeWork(): ActiveWork {
+function activeWork(fresh: boolean): ActiveWork {
   return {
     sending: transferQueue.state.batches.filter((b) => b.status === 'running' || b.status === 'scanning').length,
     xdrivePending: xdrive.pending(),
-    xdriveCopying: xdrive.state.mounted ? copyingNow() : 0,
-    migrating: queue.state.phase === 'running',
+    // Review S5: the look into the drive's cache is slow with thousands of records; only a pressed button asks afresh,
+    // the screen's disabled buttons take the watcher's last look.
+    xdriveCopying: xdrive.state.mounted ? (fresh ? copyingNow() : xdrive.state.copying.length + xdrive.state.copyingMore) : 0,
+    migrating: migrationMoving({ phase: queue.state.phase, held: migrationHeld }),
     verifying: verifier.state.running,
     backingUp: backup.state.running,
     binRun: bin.running() !== null,
@@ -827,12 +831,18 @@ function activeWork(): ActiveWork {
   }
 }
 
-/** Why `action` may not run now (the sentence for the screen), or null. */
-function refusalNow(action: SafetyAction): string | null {
+/** Why `action` may not run now (the sentence for the screen), or null. `fresh`: a button was pressed (S5). */
+function refusalNow(action: SafetyAction, fresh = true): string | null {
   if (quitting) return QUITTING
   if (!booted) return PREPARING
-  return refusalFor(action, activeWork(), driveLetter(settings.mountPoint))
+  return refusalFor(action, activeWork(fresh), driveLetter(settings.mountPoint))
 }
+
+/**
+ * v13.4 review S4: the MEGA migration would have resumed by itself at this start and is held (safe mode, or a restore
+ * that put its file back). Ends when the user starts or pauses it; while it lasts, quitting leaves its saved phase alone.
+ */
+let migrationHeld = false
 
 /** Activity that opens the transfer window by itself: X: copying, waiting or uploading, or an unfinished batch. */
 const transferActive = (): boolean => xdrive.active() || unfinishedBatches() > 0
@@ -1530,12 +1540,21 @@ function registerIpc(): void {
       throw new Error('MEGA 와 암호화 보관함 연결을 먼저 완료하세요.')
     }
     if (!settings.recoveryKitSaved) throw new Error('복구 키트를 먼저 저장하세요.')
+    // v13.4: the user's hand ends a hold of safe mode or of a restore (review S4).
+    migrationHeld = false
     return queue.start()
   })
-  handle('migration:pause', () => queue.pause())
-  handle('migration:retryFailed', () => queue.retryFailed())
+  handle('migration:pause', () => {
+    migrationHeld = false
+    return queue.pause()
+  })
+  handle('migration:retryFailed', () => {
+    migrationHeld = false
+    return queue.retryFailed()
+  })
   handle('migration:recheck', async () => {
-    if (migrationBusy()) throw new Error('이전이 진행 중일 때는 다시 확인할 수 없습니다. 먼저 일시정지하세요.')
+    if (migrationBusy() && !migrationHeld) throw new Error('이전이 진행 중일 때는 다시 확인할 수 없습니다. 먼저 일시정지하세요.')
+    migrationHeld = false
     queue.recheck()
     // The daemon keeps its own picture of the MEGA account; drop it so the next run reads it fresh.
     await daemon.rc('fscache/clear')
@@ -1779,7 +1798,7 @@ function registerIpc(): void {
       safety.moveSettled()
       throw new Error('이어서 할 옮기기가 없습니다.')
     }
-    const why = refusalFor('resume-move', activeWork(), driveLetter(settings.mountPoint))
+    const why = refusalFor('resume-move', activeWork(true), driveLetter(settings.mountPoint))
     if (why) throw new Error(why)
     if (!isVaultPath(j.target)) throw new Error(BAD_VAULT_PATH)
     const left = remainingPaths(j)
@@ -2313,11 +2332,22 @@ function registerSafetyIpc(): void {
         }
   )
   handle('safety:check', (a) => runCheck(a?.drive === true))
+  // Review S5: what the screen shows is computed from memory (no look into the drive's cache), once for all buttons.
   handle('safety:canRun', (a) => {
     const action = a?.action
     if (!SAFETY_ACTIONS.includes(action)) throw new Error(SAFETY_DOWN)
-    const reason = refusalNow(action)
+    const reason = refusalNow(action, false)
     return reason ? { ok: false, reason } : { ok: true }
+  })
+  handle('safety:canRunAll', () => {
+    const early = quitting ? QUITTING : !booted ? PREPARING : null
+    const w = early === null ? activeWork(false) : null
+    const out = {} as Record<SafetyAction, { ok: boolean; reason?: string }>
+    for (const action of SAFETY_ACTIONS) {
+      const reason = early ?? refusalFor(action, w!, driveLetter(settings.mountPoint))
+      out[action] = reason ? { ok: false, reason } : { ok: true }
+    }
+    return out
   })
   handle('safety:reconnectDrive', async () => {
     refuseWhileBusy('reconnect-drive')
@@ -2336,6 +2366,8 @@ function registerSafetyIpc(): void {
   })
   handle('safety:restartRclone', async () => {
     refuseWhileBusy('restart-rclone')
+    // Review N9: rclone that went away is being brought back already; a second start beside it could leave one orphaned.
+    if (!daemon.running) throw new Error('rclone 을 다시 시작하는 중입니다. 잠시 뒤 다시 눌러 주세요.')
     appLog('rclone 다시 시작 (사용자 요청)')
     thumbs?.dropAll()
     thumbWorkers?.closeAll()
@@ -2376,7 +2408,11 @@ function registerSafetyIpc(): void {
     const what = a?.what
     if (what === 'transfers') {
       transferQueue.releaseHeld()
-      if (queue.shouldAutoResume && !migrationBusy()) queue.start()
+      // The migration that would have resumed by itself goes on now (it is not looping: its saved phase says running).
+      if (migrationHeld) {
+        migrationHeld = false
+        if (queue.shouldAutoResume) queue.start()
+      }
     } else if (what === 'drive') {
       await connectDrive()
     } else if (what === 'index') {
@@ -2384,7 +2420,7 @@ function registerSafetyIpc(): void {
     } else if (what !== 'thumbs') {
       throw new Error(SAFETY_DOWN)
     }
-    appLog(`안전 모드에서 직접 시작: ${what}`)
+    appLog(`멈춰 둔 일을 직접 시작: ${what}`)
     s.release(what)
     if (what === 'thumbs') thumbsHoldChanged()
     return s.state()
@@ -2473,7 +2509,8 @@ async function gatherFacts(withDrive: boolean): Promise<CheckFacts> {
         return g ? { id: g.id, at: g.at } : null
       })
     : s.findings.heal
-  const mounted = await vault.isMounted(daemon.rc, settings.mountPoint).catch(() => false)
+  // null when rclone could not be asked: the letter is then not called taken (review N3).
+  const mounted: boolean | null = await vault.isMounted(daemon.rc, settings.mountPoint).catch(() => null)
   return {
     rclone: { version },
     conf: { known: s.confPath !== null, present: confText !== null, remotes: confText ? confRemotes(confText) : [] },
@@ -2483,13 +2520,14 @@ async function gatherFacts(withDrive: boolean): Promise<CheckFacts> {
     heal,
     healed: s.findings.healed,
     winfsp: setup.winfspInstalled(),
-    drive: { letter: driveLetter(settings.mountPoint), mounted, exists: mounted || driveExists(settings.mountPoint) },
+    drive: { letter: driveLetter(settings.mountPoint), mounted, exists: mounted === true || driveExists(settings.mountPoint) },
     writable: { profile: canWrite(userData()), cache: rcloneCacheDir ? canWrite(rcloneCacheDir) : null },
     disk: diskGuard?.now ?? { level: 'ok', drive: null, freeBytes: null },
     lastRun: s.findings.lastRun,
     safeMode: s.safeMode,
     held: [...s.held],
     heldTransfers: transferQueue.heldCount,
+    heldMigration: migrationHeld,
     move: s.state().move,
     interrupted: xdrive.state.interrupted.length,
     transfersCut: s.findings.transfersCut,
@@ -2717,8 +2755,8 @@ function createWindow(show: boolean): void {
   const w = win
   const loadMain = (): void => {
     // A load cut off by the next one (a reload while loading) rejects: that is no failure of the app (v13.4).
-    if (process.env.ELECTRON_RENDERER_URL) void w.loadURL(process.env.ELECTRON_RENDERER_URL).catch(() => undefined)
-    else void w.loadFile(path.join(__dirname, '../renderer/index.html')).catch(() => undefined)
+    if (process.env.ELECTRON_RENDERER_URL) void w.loadURL(process.env.ELECTRON_RENDERER_URL).catch(loadFailed)
+    else void w.loadFile(path.join(__dirname, '../renderer/index.html')).catch(loadFailed)
   }
   // v13.4 S2: a page that dies or hangs is loaded again (bounded), then a plain page with [다시 시도] / [문제 해결].
   guard(w, 'main', loadMain)
@@ -2804,11 +2842,21 @@ function loadPage(w: BrowserWindow, query: Record<string, string>): void {
   if (process.env.ELECTRON_RENDERER_URL) {
     const url = new URL(process.env.ELECTRON_RENDERER_URL)
     for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v)
-    void w.loadURL(url.toString()).catch(() => undefined)
+    void w.loadURL(url.toString()).catch(loadFailed)
   } else {
     // v13.4: a load cut off by the next one (a reload while loading) rejects; nothing to do about it.
-    void w.loadFile(path.join(__dirname, '../renderer/index.html'), { query }).catch(() => undefined)
+    void w.loadFile(path.join(__dirname, '../renderer/index.html'), { query }).catch(loadFailed)
   }
+}
+
+/**
+ * A window's page did not load. One cut off by the next load (ERR_ABORTED: a reload while loading) is no failure;
+ * anything else (a missing page file) is written to app.log, so that a blank window has a reason (review N4).
+ */
+function loadFailed(e: unknown): void {
+  const code = (e as { code?: unknown } | null)?.code
+  if (code === 'ERR_ABORTED') return
+  appLog(`창 화면을 불러오지 못함: ${typeof code === 'string' ? code : errorLine(e)}`)
 }
 
 /**
@@ -3192,8 +3240,12 @@ async function shutdown(): Promise<void> {
   // A build of the name index is stopped (its list job too) and a changed index is saved: 3 s at most. After the deletes
   // above, so that a delete that ends meanwhile is in the saved index.
   await Promise.race([indexService?.stop(), sleep(3000)]).catch(() => undefined)
-  // Pausing the migration waits on rc calls, which have no time limit: 5 s at most, then the next step.
-  await atMost(queue?.pause(), SHUTDOWN_STEP_MS)
+  // Pausing the migration waits on rc calls, which have no time limit: 5 s at most, then the next step. v13.4 review S4:
+  // a migration our hold kept back, or one that only waits for its quota when we restart the app, keeps its saved
+  // phase (pausing a queue that is not looping saves 'paused', and it would not resume by itself any more).
+  if (queue && pauseMigrationAtQuit({ phase: queue.state.phase, held: migrationHeld, ourRestart: relaunchArgs !== null })) {
+    await atMost(queue.pause(), SHUTDOWN_STEP_MS)
+  }
   // An rc call has no time limit, and one the transfer queue waits on must not keep the app from closing.
   await Promise.race([transferQueue?.stop(), sleep(5000)]).catch(() => undefined)
   // Downloads queued in MEGA's client would otherwise keep filling the staging folder after we are gone.
@@ -3295,6 +3347,8 @@ async function boot(): Promise<void> {
     }
   })
   await daemon.start()
+  // v13.4 review S3: the start was given up meanwhile (the start-up dialog is open): nothing more starts.
+  if (startAbandoned) return
   // v13.4 S1: where rclone keeps its config (a backup set holds it), then the start's set when one is due — before any
   // store below reads its file.
   try {
@@ -3304,6 +3358,8 @@ async function boot(): Promise<void> {
   } catch (e: any) {
     appLog(`시작 백업 실패: ${errorLine(e)}`)
   }
+  // From here to the window, the queues and the drive nothing waits: this is the last place the start can be given up.
+  if (startAbandoned) return
 
   xdrive = new XDriveWatcher({
     rc: () => daemon.rc,
@@ -3682,7 +3738,11 @@ async function boot(): Promise<void> {
   setTimeout(() => void refreshSubscription(), 5000)
   setInterval(() => void refreshSubscription(), 3 * 60 * 60 * 1000)
 
-  if (queue.shouldAutoResume && !held('transfers')) queue.start()
+  if (queue.shouldAutoResume) {
+    if (!held('transfers')) queue.start()
+    // Held (safe mode, or a restore of its file): it waits for the user, and quitting leaves its phase alone (S4).
+    else migrationHeld = true
+  }
   // A check a crash left running keeps reading the disk: end this profile's ones. Their files are not swept after
   // that: transferQueue.start() sweeps the folder and starts the lanes at once, and a later sweep could delete the
   // files of a check or a send that a resumed batch has just begun. A file a killed check still held goes at the next
@@ -3711,6 +3771,7 @@ async function boot(): Promise<void> {
   // The name index: loaded, or built for the first time, in the background (nothing when there is no vault yet).
   try {
     const dump = await setup.dumpConfig(daemon.rc)
+    if (startAbandoned) return
     if (!dump[settings.vaultRemote]) {
       if (held('index')) safety?.release('index')
     } else if (!held('index')) {
@@ -3789,7 +3850,10 @@ if (!app.requestSingleInstanceLock(launch ? { uploadList: launch.uploadList } : 
         void startupFailed(String(e?.message ?? e))
         return
       }
-      // The window is up (and the queues may be running): the app is not ended; the user is told.
+      // The window is up (and the queues may be running): the app is not ended; the user is told. Its channels were all
+      // registered before the window: they answer from now on (else every button would say '준비 중' for the whole run;
+      // review N5), so the troubleshooting screen can restart the app.
+      booted = true
       safety?.unexpected()
     })
   )
@@ -3831,6 +3895,10 @@ function unexpected(kind: CrashKind, e: unknown): void {
 async function startupFailed(message: string): Promise<void> {
   if (startupDialogShown) return
   startupDialogShown = true
+  // Review S3: the start is halted before the dialog shows — boot() looks at this after each of its waits and starts
+  // nothing more (no window, no transfers, no drive). So [닫기] stops only rclone, which nothing uses yet.
+  startAbandoned = true
+  quitting = true
   const inSafeMode = safety?.safeMode.on === true
   let safe = false
   try {
@@ -3851,7 +3919,6 @@ async function startupFailed(message: string): Promise<void> {
   } catch {
     /* no dialog: closed */
   }
-  quitting = true
   try {
     await atMost(daemon?.stop(), 8000)
   } catch {

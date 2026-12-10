@@ -9,6 +9,9 @@ import {
   checkBanner,
   checkSummary,
   defaultPick,
+  canRunWait,
+  hasWorkFile,
+  RESTORE_WORK_NOTE,
   disabledReason,
   formatWhen,
   navNote,
@@ -220,6 +223,27 @@ describe('the list of backups', () => {
   it('ticks what differs and can be read, never rclone.conf', () => {
     expect(defaultPick(set())).toEqual(['favorites.json', 'pace.json'])
     expect(defaultPick(set({ files: set().files.map((f) => ({ ...f, change: '같음' })) }))).toEqual([])
+  })
+
+  it('asks main what it would refuse at most once every 2 s (review S5)', () => {
+    expect(canRunWait(0, 100_000)).toBe(300)
+    expect(canRunWait(100_000, 100_500)).toBe(1500)
+    expect(canRunWait(100_000, 101_990)).toBe(300)
+  })
+
+  it('never ticks the work files nor the drive record by default, and says what restoring them does (review M2)', () => {
+    const work = set({
+      files: [
+        { name: 'favorites.json', label: '즐겨찾기', parsed: true, change: '12 → 9개' },
+        { name: 'transfers.json', label: '전송 목록', parsed: true, change: '2 → 6개' },
+        { name: 'migration.json', label: 'MEGA 옮기기 기록', parsed: true, change: '다름' },
+        { name: 'xdrive.json', label: '드라이브 기록', parsed: true, change: '다름' }
+      ]
+    })
+    expect(defaultPick(work)).toEqual(['favorites.json'])
+    expect(hasWorkFile(work)).toBe(true)
+    expect(hasWorkFile(set())).toBe(false)
+    expect(RESTORE_WORK_NOTE).toContain('저절로 시작하지 않고')
   })
 
   it('sends only readable files, and rclone.conf only when its own box is ticked', () => {
