@@ -23,6 +23,10 @@ import {
   FOLDER_PREVIEW_LABEL,
   ICON_SIZE_CHOICES,
   LIST_FONT_CHOICES,
+  NOTE_AUTO_HELP,
+  NOTE_AUTO_LABEL,
+  NOTE_SECONDS_LABEL,
+  NOTE_TIME_CHOICES,
   ON_OFF_CHOICES,
   PERF_CHOICES,
   PERF_LABEL,
@@ -161,6 +165,23 @@ export default function SettingsScreen({ transfers, active, status, subscription
             value={prefs.undoSeconds}
             choices={UNDO_TIME_CHOICES}
             onChange={(undoSeconds) => void save.run({ undoSeconds })}
+          />
+        </Row>
+        <Row label={NOTE_AUTO_LABEL} help={NOTE_AUTO_HELP}>
+          <Choice
+            label={NOTE_AUTO_LABEL}
+            value={prefs.noteAutoHide ? 'on' : 'off'}
+            choices={ON_OFF_CHOICES}
+            onChange={(v) => void save.run({ noteAutoHide: v === 'on' })}
+          />
+        </Row>
+        <Row label={NOTE_SECONDS_LABEL}>
+          <Choice
+            label={NOTE_SECONDS_LABEL}
+            value={prefs.noteSeconds}
+            choices={NOTE_TIME_CHOICES}
+            disabled={!prefs.noteAutoHide}
+            onChange={(noteSeconds) => void save.run({ noteSeconds })}
           />
         </Row>
         {hasVault && <IndexRow />}

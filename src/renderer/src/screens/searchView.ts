@@ -125,7 +125,12 @@ export function searchWhole(h: History): History {
 
 /** Back to the folder view of the folder the search started from (Esc, an empty box); a folder place stays as it is. */
 export function leaveSearch(h: History): History {
-  return h.here.kind === 'search' ? replaceHere(h, { kind: 'folder', path: h.here.from }) : h
+  if (h.here.kind !== 'search') return h
+  const from = h.here.from
+  // v13.11: the folder behind the search, as it was left (its scroll and picked item) comes back with it.
+  const last = h.back[h.back.length - 1]
+  const keep = last !== undefined && last.kind === 'folder' && last.path === from ? last.keep : undefined
+  return replaceHere(h, { kind: 'folder', path: from, ...(keep !== undefined ? { keep } : {}) })
 }
 
 /** An Esc this soon after a syllable ended is still the press that ended it (some IMEs pass the key on). */
@@ -176,25 +181,16 @@ export function answerFor(answer: Answer | null, query: string, under = ''): Sea
 }
 
 /**
- * A result was opened: its folder is shown and, once that folder is read, the item is picked. `armed` once that read
- * has started (until then the list on display is still the old folder's).
+ * v13.11 (보관함 위치로 이동): where a result is in the vault: the folder holding it, with the result itself to be selected
+ * there (a folder too, unlike opening it).
  */
-export type WantPick = { folder: string; pick: string; armed: boolean }
-
-/**
- * One look at the wish after a render: `pick` is the path to pick now (the wish is used up). The wish is dropped
- * without picking when the folder could not be read, or the screen is somewhere else by now (another folder, or a
- * search again): opening that folder later must not pick the old item.
- */
-export function wantPickStep(
-  want: WantPick | null,
-  at: { searching: boolean; status: 'loading' | 'loaded' | 'error'; path: string }
-): { want: WantPick | null; pick: string | null } {
-  if (want === null) return { want: null, pick: null }
-  if (at.searching || at.path !== want.folder || at.status === 'error') return { want: null, pick: null }
-  if (at.status === 'loading') return { want: want.armed ? want : { ...want, armed: true }, pick: null }
-  return want.armed ? { want: null, pick: want.pick } : { want, pick: null }
+export function locateTarget(hit: Pick<SearchHit, 'path' | 'folder'>): { folder: string; pick: string } {
+  return { folder: hit.folder, pick: hit.path }
 }
+
+/** v13.11: an item to be selected that the folder no longer holds (one, or some of several). */
+export const ITEM_GONE = '그 항목을 찾지 못했습니다.'
+export const SOME_GONE = '일부 항목을 찾지 못했습니다.'
 
 export type ShownResults = { hits: SearchHit[]; total: number; folderOnly: boolean }
 

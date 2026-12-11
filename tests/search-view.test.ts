@@ -22,7 +22,6 @@ import {
   shownResults,
   tooManyLine,
   typeInSearch,
-  wantPickStep,
   wantsThumbs
 } from '../src/renderer/src/screens/searchView'
 import { matchRank, nameKey, queryWords } from '../src/shared/searchText'
@@ -239,33 +238,6 @@ describe('answerFor (A38)', () => {
   it('keeps the old answer while the same query is asked again (after a rename or a delete)', () => {
     const old = { query: '보고서', result }
     expect(answerFor(old, '보고서')).toBe(result)
-  })
-})
-
-describe('wantPickStep (A40)', () => {
-  const want = { folder: 'A/B', pick: 'A/B/x.jpg', armed: false }
-  const at = (o: Partial<Parameters<typeof wantPickStep>[1]> = {}) => ({ searching: false, status: 'loaded' as const, path: 'A/B', ...o })
-  it('does nothing without a wish', () => {
-    expect(wantPickStep(null, at())).toEqual({ want: null, pick: null })
-  })
-  it('waits for the read of the folder to start, then to end, then picks once', () => {
-    // The list on display is still the old folder's: not armed yet.
-    expect(wantPickStep(want, at())).toEqual({ want, pick: null })
-    const armed = wantPickStep(want, at({ status: 'loading' }))
-    expect(armed).toEqual({ want: { ...want, armed: true }, pick: null })
-    expect(wantPickStep(armed.want, at())).toEqual({ want: null, pick: 'A/B/x.jpg' })
-  })
-  it('picks at once when the result is in the folder already on display', () => {
-    expect(wantPickStep({ ...want, armed: true }, at())).toEqual({ want: null, pick: 'A/B/x.jpg' })
-  })
-  it('forgets the wish when the folder could not be read', () => {
-    expect(wantPickStep({ ...want, armed: true }, at({ status: 'error' }))).toEqual({ want: null, pick: null })
-    expect(wantPickStep(want, at({ status: 'error' }))).toEqual({ want: null, pick: null })
-  })
-  it('forgets the wish when the screen went to another folder or back to a search', () => {
-    expect(wantPickStep({ ...want, armed: true }, at({ path: 'A' }))).toEqual({ want: null, pick: null })
-    expect(wantPickStep({ ...want, armed: true }, at({ path: 'A', status: 'loading' }))).toEqual({ want: null, pick: null })
-    expect(wantPickStep({ ...want, armed: true }, at({ searching: true }))).toEqual({ want: null, pick: null })
   })
 })
 

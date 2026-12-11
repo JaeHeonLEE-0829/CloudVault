@@ -6,6 +6,7 @@
 // cleared. The newest FINISHED_KEPT finished jobs are kept.
 import type { MoveChoice, MoveReport, VaultJob } from '../../shared/types'
 import { withoutIds } from '../upload/pickerErrors'
+import { FOCUS_MAX, landedPath } from '../../shared/landed'
 
 /** Finished jobs kept (newest first); older ones are dropped, so the list never grows without bound. */
 export const FINISHED_KEPT = 30
@@ -53,6 +54,16 @@ export function moveTimeText(items: number, ms: number): string {
   const time = seconds < 10 ? (Math.round(seconds * 10) / 10).toFixed(1) : String(Math.round(seconds))
   const rate = Math.max(0, items) / Math.max(seconds, 0.001)
   return `(${time}초, 초당 ${rate.toFixed(1)}개)`
+}
+
+/**
+ * v13.11: where the picked items that went (`went`, the asked paths) are now: the new path a move change told for it (a
+ * kept-both name included), else (a folder merged into one of its name) the target's item of that name. At most FOCUS_MAX.
+ */
+export function arrivedOf(went: readonly string[], changes: readonly { kind: string; from?: string; to?: string }[], target: string): string[] {
+  const to = new Map<string, string>()
+  for (const c of changes) if (c.kind === 'move' && typeof c.from === 'string' && typeof c.to === 'string') to.set(c.from, c.to)
+  return went.slice(0, FOCUS_MAX).map((p) => to.get(p) ?? landedPath(target, p.slice(p.lastIndexOf('/') + 1)))
 }
 
 export class MoveJobs {
@@ -123,7 +134,7 @@ export class MoveJobs {
    * of nothing to do (`total` 0: a resume whose items had all gone already) leaves the list as discard does. A second
    * end, or one of an unknown id, changes nothing.
    */
-  end(id: string, how: JobEnd): void {
+  end(id: string, how: JobEnd, arrived?: readonly string[]): void {
     const run = this.runs.get(id)
     if (!run || !live(run.job)) return
     if ('report' in how && how.report.total <= 0 && how.report.moved <= 0) {
@@ -135,6 +146,9 @@ export class MoveJobs {
     delete j.failedName
     delete j.error
     delete j.kept
+    delete j.arrived
+    // v13.11: the transfer row's 앱에서 열기 selects these.
+    if (arrived !== undefined && arrived.length > 0) j.arrived = arrived.slice(0, FOCUS_MAX)
     if ('report' in how) {
       const r = how.report
       j.count = Math.max(0, Math.floor(r.total))

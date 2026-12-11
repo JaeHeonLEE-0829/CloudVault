@@ -49,6 +49,12 @@ export type UiPrefs = {
    */
   searchHistory: boolean
   recentMax: number
+  /**
+   * v13.11: the notes on the vault screen that say something went into the transfer list ('… 전송 목록에 넣었습니다')
+   * close by themselves after noteSeconds (one of NOTE_CHOICES) while noteAutoHide is on.
+   */
+  noteAutoHide: boolean
+  noteSeconds: number
 }
 
 export const SORT_KEYS: readonly SortKey[] = ['name', 'modTime', 'type', 'size']
@@ -61,6 +67,8 @@ export const ZOOM_CHOICES = [90, 100, 110, 125, 150] as const
 export const THUMB_STORE_GB_CHOICES = [1, 2, 4, 8] as const
 export const thumbStoreBytes = (gb: number): number => gb * 1024 * 1024 * 1024
 export const UNDO_CHOICES = [5, 10, 20, 30] as const
+/** v13.11: how long a transfer note on the vault screen stays (설정 > 보관함). */
+export const NOTE_CHOICES = [5, 10, 20, 30] as const
 export const LIST_FONT_PX: Record<ListFont, number> = { small: 13, normal: 14, large: 16 }
 export const ICON_SIZE_PX: Record<IconSize, number> = { medium: 96, large: 128, xlarge: 192 }
 export const PREVIEW_PX: Record<PreviewSize, number> = { off: 0, normal: 256, large: 384 }
@@ -123,7 +131,9 @@ export const DEFAULT_UI_PREFS: UiPrefs = {
   groupKey: 'none',
   groupDir: 'asc',
   searchHistory: true,
-  recentMax: RECENT_DEFAULT
+  recentMax: RECENT_DEFAULT,
+  noteAutoHide: true,
+  noteSeconds: 10
 }
 
 const THEMES: readonly string[] = ['system', 'light', 'dark']
@@ -169,6 +179,8 @@ export function mergeUiPrefs(current: UiPrefs, patch: unknown): UiPrefs {
   if (typeof patch.recentMax === 'number' && Number.isInteger(patch.recentMax) && patch.recentMax >= RECENT_MIN && patch.recentMax <= RECENT_MAX) {
     next.recentMax = patch.recentMax
   }
+  if (typeof patch.noteAutoHide === 'boolean') next.noteAutoHide = patch.noteAutoHide
+  if (numOf(NOTE_CHOICES, patch.noteSeconds)) next.noteSeconds = patch.noteSeconds
   return next
 }
 

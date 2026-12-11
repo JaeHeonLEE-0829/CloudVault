@@ -1,25 +1,35 @@
 // The bars around the vault screen's list: the path row (back / forward / up, the path, the search box), the pieces of
 // the command row, the column header, the notes and the status line under the list. They only draw; the screen keeps
 // the state and passes what each press does.
-import { useId, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type HTMLAttributes, type ReactNode } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type HTMLAttributes, type ReactNode } from 'react'
 import type { PendingDelete } from '../../../shared/types'
 import type { SortKey, ViewMode } from '../../../shared/uiPrefs'
 import { SORT_LABEL, ariaSort, sortMark, type Sort } from './sortView'
 import { Icon, type IconName } from '../icons'
 import { Button, IconButton, Spinner, cx, useNow } from '../ui'
-import { NAV_TITLES, type NavMove } from './folderHistory'
+import { HOME_TITLE, NAV_TITLES, type NavMove } from './folderHistory'
+import { NOTE_CLOSE, dueIn, noteClock, pauseClock, resumeClock, type NoteClock } from './noteView'
 import { RECENT_CLEAR, RECENT_TITLE, SCOPE_CLEAR, SEARCH_PLACEHOLDER_ALL, SEARCH_PLACEHOLDER_HERE, folderName, recentKeyStep, searchEscape } from './searchView'
 import { undoLine } from './vaultView'
 
-const NAV_ICONS: Record<NavMove, IconName> = { back: 'back', forward: 'forward', up: 'up' }
+const NAV_ICONS: Record<NavMove, IconName> = { back: 'back', forward: 'forward', up: 'up', home: 'home' }
 
-/** [←][→][↑]: dimmed when there is nowhere to go. */
-export function NavButtons(p: { canBack: boolean; canForward: boolean; canUp: boolean; onMove: (m: NavMove) => void }) {
-  const can: Record<NavMove, boolean> = { back: p.canBack, forward: p.canForward, up: p.canUp }
+/** [←][→][↑][⌂]: dimmed when there is nowhere to go. v13.11: [⌂] (the vault's top) right of [↑]. */
+export function NavButtons(p: { canBack: boolean; canForward: boolean; canUp: boolean; canHome: boolean; onMove: (m: NavMove) => void }) {
+  const can: Record<NavMove, boolean> = { back: p.canBack, forward: p.canForward, up: p.canUp, home: p.canHome }
   return (
     <span className="nav-buttons">
-      {(['back', 'forward', 'up'] as const).map((move) => (
-        <IconButton key={move} quiet icon={NAV_ICONS[move]} label={NAV_TITLES[move]} disabled={!can[move]} onClick={() => p.onMove(move)} />
+      {(['back', 'forward', 'up', 'home'] as const).map((move) => (
+        <IconButton
+          key={move}
+          quiet
+          className={move === 'home' ? 'nav-home' : undefined}
+          icon={NAV_ICONS[move]}
+          label={NAV_TITLES[move]}
+          {...(move === 'home' ? { title: HOME_TITLE } : {})}
+          disabled={!can[move]}
+          onClick={() => p.onMove(move)}
+        />
       ))}
     </span>
   )
@@ -529,4 +539,52 @@ export function PendingDeletes({
 /** A block of the notes under the list; it draws nothing (and takes no room) without content. */
 export function Notes({ children }: { children: ReactNode }) {
   return <div className="vnotes">{children}</div>
+}
+
+/**
+ * v13.11: a note that says something went into the transfer list, with [전송 보기] and an × that removes it. It closes by
+ * itself after the time of the settings (`clock`: null, it stays); the time stops while the mouse is over it. A new
+ * note is a new element (its own key): its time starts again.
+ */
+export function TransferNote({
+  children,
+  ok,
+  autoHide,
+  onShow,
+  onClose
+}: {
+  children: ReactNode
+  /** The ok colour (it was put in the list); without it the plain one (it was not started). */
+  ok?: boolean
+  autoHide: { noteAutoHide: boolean; noteSeconds: number }
+  /** [전송 보기]; absent: no such button. */
+  onShow?: () => void
+  onClose: () => void
+}) {
+  // The clock starts when the note is first drawn; the settings as they were then hold for this note.
+  const [clock, setClock] = useState<NoteClock | null>(() => noteClock(autoHide, Date.now()))
+  const close = useRef(onClose)
+  close.current = onClose
+  useEffect(() => {
+    if (clock === null) return
+    const wait = dueIn(clock, Date.now())
+    if (wait === null) return
+    const t = setTimeout(() => close.current(), wait)
+    return () => clearTimeout(t)
+  }, [clock])
+  return (
+    <div
+      className="row vnote"
+      onMouseEnter={() => setClock((c) => (c === null ? c : pauseClock(c, Date.now())))}
+      onMouseLeave={() => setClock((c) => (c === null ? c : resumeClock(c, Date.now())))}
+    >
+      <p className={cx('msg', ok === true && 'msg-ok')}>{children}</p>
+      {onShow !== undefined && (
+        <Button small variant="link" onClick={onShow}>
+          전송 보기
+        </Button>
+      )}
+      <IconButton quiet small className="vnote-x" icon="close" label={NOTE_CLOSE} onClick={onClose} />
+    </div>
+  )
 }

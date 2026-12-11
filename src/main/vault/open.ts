@@ -88,3 +88,19 @@ export async function revealTarget(
   if (!(await exists(xPath))) return { refused: OPEN_TEXT.notFound(letter) }
   return o.path === '' || o.openFolder ? { open: xPath } : { select: xPath }
 }
+
+/**
+ * v13.11: Explorer for a transfer row: `item` (directly in `folder`) selected in its folder when it is there; else what
+ * `revealTarget` does for `folder` itself (opened when `openFolder`). Not connected is refused at once, as before; a
+ * name the drive does not follow, or an item not found there in time, falls back to the folder.
+ */
+export async function revealItemOr(
+  o: { item: string | null; folder: string; openFolder: boolean; mounted: boolean; mountPoint: string },
+  exists: (xPath: string) => Promise<boolean>
+): Promise<{ select: string } | { open: string } | { refused: string }> {
+  if (o.item !== null && o.mounted) {
+    const t = await revealTarget({ path: o.item, openFolder: false, mounted: true, mountPoint: o.mountPoint }, exists)
+    if (!('refused' in t)) return t
+  }
+  return revealTarget({ path: o.folder, openFolder: o.openFolder, mounted: o.mounted, mountPoint: o.mountPoint }, exists)
+}

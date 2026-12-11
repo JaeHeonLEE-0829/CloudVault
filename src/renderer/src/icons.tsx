@@ -7,6 +7,7 @@ export type IconName =
   | 'back'
   | 'forward'
   | 'up'
+  | 'home'
   | 'upload'
   | 'newFolder'
   | 'download'
@@ -38,6 +39,8 @@ const SHAPES: Record<IconName, ReactNode> = {
   back: <path d="M13 8H3.25M7.25 4 3.25 8l4 4" />,
   forward: <path d="M3 8h9.75M8.75 4l4 4-4 4" />,
   up: <path d="M8 13V3.25M4 7.25l4-4 4 4" />,
+  // v13.11: a house (the vault's top folder).
+  home: <path d="M2.5 7.5 8 2.75l5.5 4.75M4 6.25v6.5a.75.75 0 0 0 .75.75h2v-3.5h2.5v3.5h2a.75.75 0 0 0 .75-.75v-6.5" />,
   upload: (
     <>
       <path d="M8 10.25v-8M5 5.25l3-3 3 3" />

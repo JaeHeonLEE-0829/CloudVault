@@ -18,6 +18,7 @@ import type {
   VaultJob
 } from '../../../shared/types'
 import { wrapNameProblem } from '../../../shared/archiveNames'
+import { FOCUS_MAX, batchTops, extractTops } from '../../../shared/landed'
 import { formatBytes, formatCount, formatDateTime, formatSpeed } from '../format'
 import { folderLabel } from './browserView'
 import { batchPercent, formatElapsed, type LinePiece } from './transferView'
@@ -363,6 +364,59 @@ export function finishedJobRows(moves: readonly VaultJob[], extracts: readonly E
   const at = (r: JobRowRef): number => r.job.endedAt ?? (r.kind === 'move' ? r.job.startedAt : r.job.createdAt)
   // A stable sort: rows of one time keep the order given.
   return rows.map((r, i) => ({ r, i })).sort((a, b) => at(b.r) - at(a.r) || a.i - b.i).map((x) => x.r)
+}
+
+/**
+ * v13.11: one line of the transfer list. An extract job is followed directly by the upload batches it queued (`joined`:
+ * how many; each such batch names its job in `under`, `last` on the last of them), wherever the queue's order would put
+ * them; the other batches stay between the rows above and below as before.
+ */
+export type ListRow =
+  | { kind: 'move'; job: VaultJob }
+  | { kind: 'extract'; job: ExtractJob; joined: number }
+  | { kind: 'batch'; batch: TransferBatch; under: string | null; last: boolean }
+
+/**
+ * v13.11: the whole list in order: the rows above (topJobRows), the batches no extract job owns (in the queue's order), the
+ * ended jobs (finishedJobRows); every extract job with its own batches right under it. Which batch is a job's comes from
+ * the job's `batches` (the ids it queued), never from names; a batch is joined to one job only.
+ */
+export function transferRows(batches: readonly TransferBatch[], moves: readonly VaultJob[], extracts: readonly ExtractJob[]): ListRow[] {
+  const top = topJobRows(moves, extracts)
+  const end = finishedJobRows(moves, extracts)
+  const byId = new Map(batches.map((b) => [b.id, b] as const))
+  const owner = new Map<string, string>()
+  for (const r of [...top, ...end]) {
+    if (r.kind !== 'extract') continue
+    for (const id of r.job.batches ?? []) if (byId.has(id) && !owner.has(id)) owner.set(id, r.job.id)
+  }
+  const rows: ListRow[] = []
+  const put = (r: JobRowRef): void => {
+    if (r.kind === 'move') {
+      rows.push(r)
+      return
+    }
+    const own = [...new Set(r.job.batches ?? [])].filter((id) => owner.get(id) === r.job.id).map((id) => byId.get(id)!)
+    rows.push({ kind: 'extract', job: r.job, joined: own.length })
+    own.forEach((batch, i) => rows.push({ kind: 'batch', batch, under: r.job.id, last: i === own.length - 1 }))
+  }
+  top.forEach(put)
+  for (const b of batches) if (!owner.has(b.id)) rows.push({ kind: 'batch', batch: b, under: null, last: false })
+  end.forEach(put)
+  return rows
+}
+
+/**
+ * v13.11: what an extract job's 앱에서 열기 selects in its folder: its batches' top items as they landed when it went up
+ * loose (each may have been kept both), else what the job recorded (its folder, or the wrap folder).
+ */
+export function extractFocus(j: Pick<ExtractJob, 'folder' | 'upload' | 'tops' | 'batches'>, batches: readonly TransferBatch[]): string[] {
+  if (j.upload?.shape === 'loose') {
+    const own = (j.batches ?? []).map((id) => batches.find((b) => b.id === id)).filter((b): b is TransferBatch => b !== undefined)
+    const tops = own.flatMap((b) => batchTops(b))
+    if (tops.length > 0) return [...new Set(tops)].slice(0, FOCUS_MAX)
+  }
+  return extractTops(j)
 }
 
 /** The ended extract jobs, which [끝난 항목 지우기] clears. */

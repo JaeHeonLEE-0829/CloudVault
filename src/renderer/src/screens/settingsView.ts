@@ -143,6 +143,12 @@ export const ON_OFF_CHOICES: readonly ChoiceItem<'on' | 'off'>[] = [
 ]
 
 /** v13.10 C: the recent searches of the vault screen's search box. */
+/** v13.11: the notes on the vault screen that say something went into the transfer list. */
+export const NOTE_AUTO_LABEL = '전송 알림 자동으로 닫기'
+export const NOTE_AUTO_HELP = '보관함 화면의 ‘전송 목록에 넣었습니다’ 알림을 잠시 뒤에 스스로 닫습니다. 마우스를 올려 두는 동안은 닫히지 않습니다.'
+export const NOTE_SECONDS_LABEL = '닫기까지 시간'
+export const NOTE_TIME_CHOICES: readonly ChoiceItem<number>[] = [5, 10, 20, 30].map((v) => ({ value: v, label: `${v}초` }))
+
 export const SEARCH_HISTORY_LABEL = '검색 기록 남기기'
 export const SEARCH_HISTORY_HELP = '보관함 검색창을 누르면 최근에 검색한 말을 보여 줍니다. 이 PC 에만 저장됩니다. 끄면 지금까지의 기록도 지웁니다.'
 export const RECENT_MAX_LABEL = '최근 검색 개수'

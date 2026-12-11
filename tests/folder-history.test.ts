@@ -138,6 +138,6 @@ describe('folder history', () => {
   })
 
   it('has Korean titles', () => {
-    expect(NAV_TITLES).toEqual({ back: '뒤로', forward: '앞으로', up: '위 폴더로' })
+    expect(NAV_TITLES).toEqual({ back: '뒤로', forward: '앞으로', up: '위 폴더로', home: '보관함 처음으로' })
   })
 })

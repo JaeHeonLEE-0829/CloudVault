@@ -40,19 +40,20 @@ import {
   PASSWORD_BUTTON,
   clearPlanAll,
   extractBar,
+  extractFocus,
   extractButtons,
   extractPieces,
   extractStopAriaLabel,
   extractTone,
   extractWhere,
-  finishedJobRows,
   itemCountAll,
   newlyAskingJob,
   passwordAriaLabel,
   saveNoteText,
-  topJobRows,
-  type JobRowRef
+  transferRows,
+  type ListRow
 } from './extractView'
+import { batchTops, moveTops } from '../../../shared/landed'
 import {
   CARD_TITLE,
   JOB_MARK,
@@ -150,8 +151,6 @@ export default function TransfersScreen({ live, xdrive, jobs: jobsLive, extract:
   const jobs = jobsLive.state ?? []
   const extractJobs = extractLive.state ?? []
   const driveLetterNow = useDriveLetter(active)
-  const topRows = topJobRows(jobs, extractJobs)
-  const endRows = finishedJobRows(jobs, extractJobs)
   // The password window of an extract job that asks (closes by itself once the job no longer asks).
   const [passwordFor, setPasswordFor] = useState<string | null>(null)
   const passwordJob = extractJobs.find((j) => j.id === passwordFor && j.status === 'asking') ?? null
@@ -172,12 +171,36 @@ export default function TransfersScreen({ live, xdrive, jobs: jobsLive, extract:
     if (choosing !== null && state && !asking) setChoosing(null)
   }, [choosing, state, asking])
 
-  const jobRow = (row: JobRowRef): ReactNode =>
-    row.kind === 'move' ? (
-      <JobRow key={row.job.id} job={row.job} letter={driveLetterNow} onApplied={jobsLive.set} />
-    ) : (
-      <ExtractRow key={row.job.id} job={row.job} letter={driveLetterNow} batches={state?.batches ?? []} onApplied={extractLive.set} onPassword={() => setPasswordFor(row.job.id)} />
+  // v13.11: one list; an extract job's upload batches right under it (transferRows).
+  const listRow = (row: ListRow, s: TransferState): ReactNode => {
+    if (row.kind === 'move') return <JobRow key={row.job.id} job={row.job} letter={driveLetterNow} onApplied={jobsLive.set} />
+    if (row.kind === 'extract') {
+      return (
+        <ExtractRow
+          key={row.job.id}
+          job={row.job}
+          joined={row.joined > 0}
+          letter={driveLetterNow}
+          batches={s.batches}
+          onApplied={extractLive.set}
+          onPassword={() => setPasswordFor(row.job.id)}
+        />
+      )
+    }
+    const b = row.batch
+    return (
+      <BatchRow
+        key={b.id}
+        batch={b}
+        joined={row.under === null ? null : row.last ? 'last' : 'mid'}
+        isFront={front.has(b.id)}
+        paused={s.paused}
+        letter={driveLetterNow}
+        onApplied={set}
+        onChoose={() => setChoosing(b.id)}
+      />
     )
+  }
 
   // An extract job that starts to ask for a password is brought into view the same way.
   const askedJobsBefore = useRef<ReadonlySet<string>>(new Set())
@@ -331,19 +354,7 @@ export default function TransfersScreen({ live, xdrive, jobs: jobsLive, extract:
               )
             ) : (
               <ul className="tr-list" ref={listRef} tabIndex={-1}>
-                {topRows.map((row) => jobRow(row))}
-                {state.batches.map((b) => (
-                  <BatchRow
-                    key={b.id}
-                    batch={b}
-                    isFront={front.has(b.id)}
-                    paused={state.paused}
-                    letter={driveLetterNow}
-                    onApplied={set}
-                    onChoose={() => setChoosing(b.id)}
-                  />
-                ))}
-                {endRows.map((row) => jobRow(row))}
+                {transferRows(state.batches, jobs, extractJobs).map((row) => listRow(row, state))}
               </ul>
             )}
           </>
@@ -644,9 +655,10 @@ function useNow(active: boolean): number {
  * v13.8 B: the pair of buttons that open a vault folder (in the app's vault screen, in Explorer through the drive) and
  * their error lines, for the rows of ended jobs. `on`: whether the row shows them now.
  */
-function useFolderOpen(path: string, letter: string | null, on: boolean): { buttons: ReactNode; errors: ReactNode } {
-  const app = useAction(() => call('vault:showFolder', { path }))
-  const explorer = useAction(() => call('vault:reveal', { path, open: true }))
+function useFolderOpen(path: string, letter: string | null, on: boolean, select: readonly string[]): { buttons: ReactNode; errors: ReactNode } {
+  // v13.11: what the row put there is selected: all of it in the app, the first in Explorer (it selects one item when asked).
+  const app = useAction(() => call('vault:showFolder', select.length > 0 ? { path, select: [...select] } : { path }))
+  const explorer = useAction(() => call('vault:reveal', select.length > 0 ? { path, open: true, item: select[0] } : { path, open: true }))
   if (!on) return { buttons: null, errors: null }
   const buttons = folderOpenButtons(letter).map((o) => {
     const run = o.key === 'app' ? app : explorer
@@ -666,19 +678,22 @@ function useFolderOpen(path: string, letter: string | null, on: boolean): { butt
 /** An archive being extracted (v13.7): the same block as a batch; its upload is an ordinary batch row below. */
 function ExtractRow({
   job,
+  joined,
   batches,
   letter,
   onApplied,
   onPassword
 }: {
   job: ExtractJob
+  /** v13.11: its upload batches are drawn right under it, joined to it. */
+  joined: boolean
   letter: string | null
   batches: TransferState['batches']
   onApplied: (list: ExtractJob[]) => void
   onPassword: () => void
 }) {
   const stop = useAction(async () => onApplied(await call('archive:jobStop', { id: job.id })))
-  const open = useFolderOpen(job.folder, letter, jobOpensFolder('extract', job.status))
+  const open = useFolderOpen(job.folder, letter, jobOpensFolder('extract', job.status), extractFocus(job, batches))
   const buttons = extractButtons(job)
   const going = job.status === 'running' || job.status === 'stopping'
   const now = useNow(going)
@@ -686,6 +701,7 @@ function ExtractRow({
   return (
     <TransferBlock
       rowProps={{ 'data-job': job.id }}
+      className={joined ? 'has-joined' : undefined}
       asking={job.status === 'asking'}
       mark={<Icon name="archive" />}
       markClass="is-extract"
@@ -720,7 +736,7 @@ function ExtractRow({
 /** A move or merge inside the vault (v13.6 T2): the same block as a batch, with [멈추기] while it goes. */
 function JobRow({ job, letter, onApplied }: { job: VaultJob; letter: string | null; onApplied: (list: VaultJob[]) => void }) {
   const stop = useAction(async () => onApplied(await call('vault:jobStop', { id: job.id })))
-  const open = useFolderOpen(job.target, letter, jobOpensFolder('move', job.status))
+  const open = useFolderOpen(job.target, letter, jobOpensFolder('move', job.status), moveTops(job))
   const stopButton = jobStopButton(job)
   // The time so far ticks each second while the job goes.
   const now = useNow(job.status === 'running' || job.status === 'stopping')
@@ -761,6 +777,7 @@ function JobRow({ job, letter, onApplied }: { job: VaultJob; letter: string | nu
 
 function BatchRow({
   batch,
+  joined,
   isFront,
   paused,
   letter,
@@ -768,6 +785,8 @@ function BatchRow({
   onChoose
 }: {
   batch: TransferBatch
+  /** v13.11: queued by the extract job right above (the last of its batches, or one before the last); null: on its own. */
+  joined: 'mid' | 'last' | null
   /** Runs next in its lane already: [맨 앞으로] has nothing to do. */
   isFront: boolean
   /** The queue is paused (TransferState.paused). */
@@ -785,7 +804,11 @@ function BatchRow({
   // Where the batch put its files: the vault folder on the drive (an upload), the folder on this PC (a download).
   const openTarget = useAction(() => call('transfer:openTarget', { id }))
   const open = openButtons(batch, letter)
-  const showInApp = useAction(() => call('vault:showFolder', { path: batch.target }))
+  // v13.11: with the batch's top items selected there, under the names they got.
+  const showInApp = useAction(() => {
+    const select = batchTops(batch)
+    return call('vault:showFolder', select.length > 0 ? { path: batch.target, select } : { path: batch.target })
+  })
   const running = batch.status === 'running'
   const failed = batch.status === 'failed'
   const failedNames = failed ? failedNamesText(batch) : null
@@ -839,6 +862,7 @@ function BatchRow({
   return (
     <TransferBlock
       rowProps={{ 'data-batch': id }}
+      className={joined === null ? undefined : cx('is-joined', joined === 'last' && 'is-joined-last')}
       asking={batch.status === 'asking'}
       mark={ARROW[batch.direction]}
       markClass={`is-${batch.direction}`}

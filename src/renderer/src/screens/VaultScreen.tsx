@@ -108,6 +108,7 @@ import {
   shownItems,
   stepLines,
   toggleFold,
+  unfoldFor,
   type GroupLayout,
   type Grouping
 } from './groupView'
@@ -125,6 +126,7 @@ import {
   PendingDeletes,
   SearchField,
   StatusLine,
+  TransferNote,
   ViewSwitch,
   type CrumbPart,
   type DropProps,
@@ -176,9 +178,21 @@ import {
   type DeleteInfo
 } from './vaultView'
 import UndoToast from './UndoToast'
+import { noteClosable } from './noteView'
 import RecycleBinScreen from './RecycleBinScreen'
 import { BIN_TITLE } from './recycleBinView'
 import {
+  arrivalStep,
+  canHome,
+  goHome,
+  keepLeft,
+  keptArrival,
+  matchPicks,
+  placeKey,
+  restoreScroll,
+  upStep,
+  type Arrival,
+  type PlaceKeep,
   goBack,
   goForward,
   isGoneError,
@@ -214,10 +228,11 @@ import {
   shownResults,
   tooManyLine,
   typeInSearch,
-  wantPickStep,
   wantsThumbs,
   type Answer,
-  type WantPick
+  ITEM_GONE,
+  SOME_GONE,
+  locateTarget
 } from './searchView'
 import {
   DRAG_TYPE,
@@ -265,9 +280,31 @@ type Props = {
    * What the side menu asks this screen to show: the folders ('files') or the favourites; `n` counts the asks (0: none
    * yet), so that the same one asked again is done again.
    */
-  view: { want: VaultView; n: number; folder?: string }
+  view: { want: VaultView; n: number; folder?: string; select?: string[] }
   /** Told whenever what the screen shows changes, so that the side menu marks the right entry. */
   onView: (view: VaultView) => void
+}
+
+/** v13.11: whether the list on display already is the place's own when a step lands there (its folder is not read again). */
+function armedAt(before: Place, after: Place): boolean {
+  return after.kind !== 'folder' || placePath(before) === after.path
+}
+
+/** v13.11: a step that lands on the folder view as it was left (Esc out of a search): its scroll and item. */
+function restoreFolder(before: History, after: History): Arrival | null {
+  return after.here.kind === 'folder' ? keptArrival(after.here, armedAt(before.here, after.here)) : null
+}
+
+/**
+ * v13.8 / v13.11: 앱에서 열기 of a transfer row: the folder (a step like any other), with what the row put there to be
+ * selected once it is read again (it may hold what was just put there).
+ */
+function askedVisit(h: History, folder: string, select: readonly string[], keep: PlaceKeep | null): { history: History; arrival: Arrival | null } {
+  const history = keepLeft(h, visit(h, { kind: 'folder', path: folder }), keep)
+  const same = placePath(h.here) === folder
+  const arrival: Arrival | null =
+    select.length === 0 ? null : { key: placeKey({ kind: 'folder', path: folder }), picks: [...select], scroll: null, say: 'some', armed: same, ...(same ? { reload: true } : {}) }
+  return { history, arrival }
 }
 
 export default function VaultScreen({
@@ -289,7 +326,32 @@ export default function VaultScreen({
   // a folder of its own.
   const [history, setHistory] = useState<History>(() => startHistory(''))
   const path = placePath(history.here)
-  const setPath = useCallback((to: string): void => setHistory((h) => visit(h, { kind: 'folder', path: to })), [])
+  // v13.11: how the place on display is left (the list's scroll, the item opened from it): asked of the browser at each
+  // step, kept with that place in the history. And what is selected once the place a step goes to is shown.
+  const keepOf = useRef<() => PlaceKeep | null>(() => null)
+  const arrivalRef = useRef<Arrival | null>(null)
+  /**
+   * One step through the places: the place left keeps how it was left (keepLeft). `arrive`: what to select at the place
+   * the step goes to (null: nothing, a fresh place). Only a step that changes the place does either.
+   */
+  const go = useCallback((step: (h: History) => History, arrive?: (before: History, after: History) => Arrival | null): void => {
+    const keep = keepOf.current()
+    setHistory((h) => {
+      const next = step(h)
+      if (next === h) return h
+      const out = keepLeft(h, next, keep)
+      if (out.here !== h.here) arrivalRef.current = arrive?.(h, out) ?? null
+      return out
+    })
+  }, [])
+  const setPath = useCallback(
+    (to: string, arrival?: Omit<Arrival, 'key' | 'armed'>): void =>
+      go(
+        (h) => visit(h, { kind: 'folder', path: to }),
+        arrival === undefined ? undefined : (h, out) => ({ ...arrival, key: placeKey(out.here), armed: placePath(h.here) === to })
+      ),
+    [go]
+  )
   // v13.10 A: the folder whose chip was taken off before a search began (× or Backspace in the empty box): the search
   // started there goes over the whole vault. Another folder, or the start of a search, brings the chip back.
   const [chipDropped, setChipDropped] = useState<string | null>(null)
@@ -301,37 +363,53 @@ export default function VaultScreen({
       canBack: history.back.length > 0,
       canForward: history.forward.length > 0,
       canUp: history.here.kind === 'favorites' ? favParent(favorites, history.here.folderId) !== undefined : upTarget(history.here) !== null,
+      canHome: canHome(history.here),
       here: history.here,
       chipDropped,
       // The favourites: their top (null) or one of their folders.
-      favorites: (folderId: string | null): void => setHistory((h) => visitFavorites(h, folderId)),
+      favorites: (folderId: string | null): void => go((h) => visitFavorites(h, folderId)),
       // The search box: the text it holds now (an empty one ends the search), and leaving the search (Esc, [새 폴더]).
+      // v13.11: back at the folder the search started from, that folder is shown as it was left.
       type: (text: string): void => {
         const dropped = chipDroppedRef.current
-        setHistory((h) => typeInSearch(h, text, dropped !== null && dropped === placePath(h.here)))
+        go((h) => typeInSearch(h, text, dropped !== null && dropped === placePath(h.here)), restoreFolder)
         if (text.trim() !== '') setChipDropped(null)
       },
-      leave: (): void => setHistory((h) => leaveSearch(h)),
+      leave: (): void => go((h) => leaveSearch(h), restoreFolder),
       // v13.10 A: the chip's ×: during a search the same query over the whole vault; before one, no chip in this folder.
       dropChip: (): void => {
         if (history.here.kind === 'search') setHistory((h) => searchWhole(h))
         else if (history.here.kind === 'folder') setChipDropped(history.here.path)
       },
-      move: (m: NavMove): void =>
-        setHistory((h) => {
-          if (m === 'back') return goBack(h) ?? h
-          if (m === 'forward') return goForward(h) ?? h
-          if (h.here.kind === 'favorites') {
-            const parent = favParent(favorites, h.here.folderId)
-            return parent === undefined ? h : visitFavorites(h, parent)
+      // v13.11: Back and Forward show the place as it was left; Up selects the folder just left; Home is a fresh place.
+      move: (m: NavMove): void => {
+        if (m === 'back' || m === 'forward') {
+          go((h) => (m === 'back' ? goBack(h) : goForward(h)) ?? h, (h, out) => keptArrival(out.here, armedAt(h.here, out.here)))
+          return
+        }
+        if (m === 'home') {
+          go(goHome)
+          return
+        }
+        go(
+          (h) => {
+            if (h.here.kind === 'favorites') {
+              const parent = favParent(favorites, h.here.folderId)
+              return parent === undefined ? h : visitFavorites(h, parent)
+            }
+            return upStep(h)?.history ?? h
+          },
+          (h, out) => {
+            const pick = h.here.kind === 'favorites' ? (h.here.folderId === null ? null : favFolderPath(h.here.folderId)) : upStep(h)?.pick ?? null
+            if (pick === null) return null
+            return { key: placeKey(out.here), picks: [pick], scroll: null, say: null, armed: armedAt(h.here, out.here) }
           }
-          const up = upTarget(h.here)
-          return up === null ? h : visit(h, { kind: 'folder', path: up })
-        }),
+        )
+      },
       // The folder `gone` no longer exists: it leaves the history and the place becomes the nearest folder above it.
-      gone: (gone: string): void => setHistory((h) => leaveGone(h, gone))
+      gone: (gone: string): void => go((h) => leaveGone(h, gone))
     }),
-    [history, favorites, chipDropped]
+    [history, favorites, chipDropped, go]
   )
   // A folder of the favourites that was deleted while it is on display (or is gone back to): their top takes its place.
   useEffect(() => {
@@ -351,25 +429,33 @@ export default function VaultScreen({
   // v13.8: a folder asked for before the vault status arrived waits here until the screen can show it (one value; a later
   // ask of any kind replaces or drops it, so it never overrides where the user went themself).
   const pendingFolder = useRef<string | null>(null)
+  // v13.11: what that row put into the folder, to be selected there.
+  const pendingSelect = useRef<string[]>([])
   // The folder the last ask went to, until the user goes elsewhere: if it turns out to be gone the screen says so once.
   const askedFolderRef = useRef<string | null>(null)
   const goneNoteRef = useRef(false)
   useEffect(() => {
     if (view.n === 0) return
     pendingFolder.current = view.want === 'files' && view.folder !== undefined && status?.hasVault !== true ? view.folder : null
+    pendingSelect.current = pendingFolder.current !== null ? (view.select ?? []) : []
     if (view.want === 'bin') {
       setTrashOpen(true)
       return
     }
+    const keep = keepOf.current()
     setHistory((h) => {
       // v13.8: asked for one folder (a transfer row's 앱에서 열기): the folders view, at that folder.
       if (view.want === 'files' && view.folder !== undefined) {
         askedFolderRef.current = view.folder
-        return pendingFolder.current !== null ? h : visit(h, { kind: 'folder', path: view.folder })
+        if (pendingFolder.current !== null) return h
+        const r = askedVisit(h, view.folder, view.select ?? [], keep)
+        arrivalRef.current = r.arrival
+        return r.history
       }
       askedFolderRef.current = null
-      if (view.want === 'favorites') return h.here.kind === 'favorites' ? h : visitFavorites(h, null)
-      return h.here.kind === 'favorites' ? visit(h, { kind: 'folder', path: h.here.from }) : h
+      arrivalRef.current = null
+      if (view.want === 'favorites') return h.here.kind === 'favorites' ? h : keepLeft(h, visitFavorites(h, null), keep)
+      return h.here.kind === 'favorites' ? keepLeft(h, visit(h, { kind: 'folder', path: h.here.from }), keep) : h
     })
     setTrashOpen(false)
     // Only a new ask does this: `view.want` changes with `view.n`.
@@ -387,9 +473,16 @@ export default function VaultScreen({
     // The folder asked for before the vault was known (앱에서 열기 in the first moments).
     if (pendingFolder.current !== null) {
       const want = pendingFolder.current
+      const select = pendingSelect.current
       pendingFolder.current = null
+      pendingSelect.current = []
       askedFolderRef.current = want
-      setHistory((h) => visit(h, { kind: 'folder', path: want }))
+      const keep = keepOf.current()
+      setHistory((h) => {
+        const r = askedVisit(h, want, select, keep)
+        arrivalRef.current = r.arrival
+        return r.history
+      })
     }
     let open = true
     call('trash:status').then(
@@ -436,6 +529,8 @@ export default function VaultScreen({
           favorites={favorites}
           askedFolderRef={askedFolderRef}
           goneNoteRef={goneNoteRef}
+          keepOf={keepOf}
+          arrivalRef={arrivalRef}
         />
         {trashOpen && (
           <RecycleBinScreen active={active} onClose={() => setTrashOpen(false)} />
@@ -522,16 +617,22 @@ type BrowserProps = {
   /** v13.8: the folder 앱에서 열기 asked for, and whether the next folder change says it was gone (owned by the vault screen). */
   askedFolderRef: MutableRefObject<string | null>
   goneNoteRef: MutableRefObject<boolean>
+  /** v13.11: how the place on display is left (set here, asked by the vault screen at each step); what to select once a place is shown. */
+  keepOf: MutableRefObject<() => PlaceKeep | null>
+  arrivalRef: MutableRefObject<Arrival | null>
   /** True while the bin takes its place. */
   hidden: boolean
   /** The folder on display, owned by the vault screen so that the bin can send the browser to a folder. */
   path: string
-  setPath: (path: string) => void
+  /** v13.11: `arrival` — what to select there once it is read. */
+  setPath: (path: string, arrival?: Omit<Arrival, 'key' | 'armed'>) => void
   /** Back, forward and up through the places visited, and what is possible now. */
   nav: {
     canBack: boolean
     canForward: boolean
     canUp: boolean
+    /** v13.11: [⌂] can be used (not at the vault's top). */
+    canHome: boolean
     /** A search place shows results over `path`, the folder it started from. */
     here: Place
     type: (text: string) => void
@@ -597,7 +698,9 @@ function Browser({
   xdrive,
   favorites,
   askedFolderRef,
-  goneNoteRef
+  goneNoteRef,
+  keepOf,
+  arrivalRef
 }: BrowserProps) {
   const [listing, setListing] = useState<Listing>({ status: 'loading' })
   // The gone-folder line was just set by the path effect (read once by the closed-search effect after it).
@@ -609,6 +712,23 @@ function Browser({
   const [favRemoving, setFavRemoving] = useState<{ title: string; lines: string[]; folderIds: string[]; paths: string[] } | null>(null)
   const [download, setDownload] = useState<DownloadNote | null>(null)
   const [upload, setUpload] = useState<UploadNote | null>(null)
+  // v13.11: counts the transfer notes shown (each new one is drawn anew: its time starts again); a new one replaces
+  // the other kind's that only told what was done.
+  const [noteSeq, setNoteSeq] = useState(0)
+  const noteDownload = (d: DownloadNote): void => {
+    setDownload(d)
+    if (noteClosable(d.phase)) {
+      setNoteSeq((n) => n + 1)
+      setUpload((u) => (u !== null && noteClosable(u.phase) ? null : u))
+    }
+  }
+  const noteUpload = (u: UploadNote): void => {
+    setUpload(u)
+    if (noteClosable(u.phase)) {
+      setNoteSeq((n) => n + 1)
+      setDownload((d) => (d !== null && noteClosable(d.phase) ? null : d))
+    }
+  }
   const [dragging, setDragging] = useState(false)
   const request = useRef(0)
   // The read whose answer is awaited: `auto` when the screen started it by itself (see load).
@@ -665,6 +785,8 @@ function Browser({
   const [dropClash, setDropClash] = useState<{ items: DirEntry[]; target: string; clashes: MoveClash[] } | null>(null)
   const moveRunning = useRef(false)
   const menuOpen = useRef(false)
+  // v13.11: the row a menu was opened over (its [보관함 위치로 이동] acts on that one even with several picked).
+  const menuOver = useRef<DirEntry | null>(null)
   const section = useRef<HTMLElement>(null)
   const listBox = useRef<HTMLDivElement>(null)
   // The control of this screen that last had the keyboard focus (never one inside a dialog).
@@ -1402,7 +1524,7 @@ function Browser({
       const next = await call('transfer:enqueueDownload', { items: items.map((i) => ({ path: i.path, isDir: i.isDir })) })
       if (!alive.current) return
       if (next) setTransfers(next)
-      setDownload({ ...base, phase: next ? 'queued' : 'cancelled' })
+      noteDownload({ ...base, phase: next ? 'queued' : 'cancelled' })
     } catch (e) {
       if (alive.current) setDownload({ ...base, phase: 'error', detail: errorMessage(e) })
     }
@@ -1435,6 +1557,8 @@ function Browser({
       return
     }
     if (fav && (entry as FavRow).missing) return
+    // v13.11: [뒤로] to this place selects what was opened from it.
+    opened(entry.path)
     if (entry.isDir) {
       setPath(entry.path)
       return
@@ -1472,7 +1596,7 @@ function Browser({
         return
       }
       setTransfers(r.state)
-      setUpload({ phase: 'queued', count: r.count, dest })
+      noteUpload({ phase: 'queued', count: r.count, dest })
     } catch (e) {
       if (alive.current) setUpload({ phase: 'error', count: 0, dest, detail: errorMessage(e) })
     } finally {
@@ -1540,8 +1664,8 @@ function Browser({
       case 'origin':
         // The folder the item is really in, with the item picked there ([뒤로] returns to the favourites).
         if (rows.length === 1 && rows[0].fav === 'item' && !rows[0].missing) {
-          wantPick.current = { folder: rows[0].folder, pick: rows[0].path, armed: rows[0].folder === path }
-          setPath(rows[0].folder)
+          opened(rows[0].path)
+          setPath(rows[0].folder, { picks: [rows[0].path], scroll: null, say: 'one' })
         }
         return true
       case 'download':
@@ -1629,6 +1753,12 @@ function Browser({
       case 'properties':
         openProperties(items)
         break
+      case 'locate': {
+        // v13.11: the item right-clicked (with several picked, still that one), selected in the folder that holds it.
+        const hit = (menuOver.current !== null && items.some((i) => i.path === menuOver.current?.path) ? menuOver.current : one) as SearchHit | undefined
+        if (searching && hit !== undefined) locateResult(hit)
+        break
+      }
       case 'extract':
         if (items.length > 0) {
           setMoveNote(null)
@@ -1656,7 +1786,8 @@ function Browser({
       over.map((i) => i.path),
       registered
     ),
-    targets: favTargets(favorites, fav ? favPicked(over as FavRow[]).folderIds : [])
+    targets: favTargets(favorites, fav ? favPicked(over as FavRow[]).folderIds : []),
+    results: searching
   })
   /** The menu over the picked rows, or over empty space (null): the folder's and the results', or the favourites' own. */
   const rowMenu = (over: DirEntry[] | null): MenuChoice[] => {
@@ -1690,6 +1821,7 @@ function Browser({
     e.preventDefault()
     e.stopPropagation()
     const sel = contextSelect(selection, entry.path)
+    menuOver.current = entry
     setCurrent(entry.path)
     setSelection(sel)
     const over = pickedInOrder(sel, listed)
@@ -1698,6 +1830,7 @@ function Browser({
 
   const onBodyContext = (e: MouseEvent): void => {
     e.preventDefault()
+    menuOver.current = null
     if (folderView && listing.status !== 'loaded') return
     setSelection(NO_SELECTION)
     void showMenu(rowMenu(null), Math.round(e.clientX), Math.round(e.clientY), [])
@@ -1765,10 +1898,19 @@ function Browser({
   const setCurrent = (path: string): void => {
     current.current = { path, index: order.indexOf(path) }
   }
+  // v13.11: the item last opened from the place on display (a folder entered, a file opened, a result gone to), with
+  // that place's key: Back to this place selects it again. How the place is left is told to the vault screen.
+  const lastOpened = useRef<{ key: string; path: string } | null>(null)
+  const opened = (p: string): void => {
+    lastOpened.current = { key: placeKey(nav.here), path: p }
+  }
+  keepOf.current = () => {
+    const scroller = listBox.current?.querySelector<HTMLElement>('.vlist')
+    const last = lastOpened.current
+    const item = last !== null && last.key === placeKey(navRef.current.here) ? last.path : picked.length === 1 ? picked[0].path : null
+    return { scrollTop: scroller ? scroller.scrollTop : null, item }
+  }
 
-  // A result opened (double click, Enter): its folder is shown, then the item is picked and scrolled into view once that
-  // folder is read. `armed` once the read has started (the list on display until then is the old folder's).
-  const wantPick = useRef<WantPick | null>(null)
   // v13.10 C: a query is kept among the recent searches when Enter is pressed in the box, or a result of it is picked
   // or opened (not at every key). Only the operation is sent: main owns the list and applies the rules (review S1), so
   // nothing this window holds (an old copy, the empty list before the first answer) can overwrite it.
@@ -1781,42 +1923,43 @@ function Browser({
     if (recent.length > 0 && recentKey(recent[0]) === recentKey(q)) return
     call('recent:add', { query: q }).catch(recentFailed)
   }
+  // A result opened (double click, Enter): its folder is shown, then (a file) the item is selected and scrolled into view
+  // once that folder is read (v13.11: with the keyboard focus, as after a click).
   const goToResult = (hit: SearchHit): void => {
     if (searching) recordSearch(query)
     const t = resultTarget(hit)
     setOpenError(null)
     setMoveNote(null)
-    wantPick.current = t.pick === null ? null : { folder: t.folder, pick: t.pick, armed: t.folder === path }
-    setPath(t.folder)
+    opened(hit.path)
+    setPath(t.folder, t.pick === null ? undefined : { picks: [t.pick], scroll: null, say: null })
+  }
+  /** v13.11 보관함 위치로 이동: the folder holding the result, the result selected there (a folder too); gone: said once. */
+  const locateResult = (hit: SearchHit): void => {
+    recordSearch(query)
+    const t = locateTarget(hit)
+    setOpenError(null)
+    setMoveNote(null)
+    opened(hit.path)
+    // A folder that is gone by now says so as 앱에서 열기 does (the folder above is shown).
+    askedFolderRef.current = t.folder
+    setPath(t.folder, { picks: [t.pick], scroll: null, say: 'one' })
   }
   // One row of what scrolls (a line of the list, or a row of tiles) and how many items it holds.
   const lineHeight = iconView ? tileBox(ICON_SIZE_PX[ui.iconSize]).height : rowHeight
-  /** Scrolls so that the item at `index` is in view (in the grid: its row, with the list's padding at both ends). */
-  const showItem = (scroller: HTMLElement, index: number): void => {
+  /** Where the item at `index` stands in what scrolls (in the grid: its row, with the list's padding at both ends). */
+  const bandOf = (index: number): { top: number; height: number } => {
     // v13.10 B: grouped, the item's line (with its group's header when it is the group's first line).
     const gl = groupedNow()
     const band = gl === null ? null : itemBand(gl, index)
-    if (band !== null) {
-      const pad = iconView ? 2 * GRID_PAD_Y : 0
-      scroller.scrollTop = scrollToShow(scroller.scrollTop, scroller.clientHeight, band.top, band.height + pad)
-      return
-    }
+    if (band !== null) return { top: band.top, height: band.height + (iconView ? 2 * GRID_PAD_Y : 0) }
     const columns = iconView ? columnsRef.current : 1
-    const top = Math.floor(index / columns) * lineHeight
-    scroller.scrollTop = scrollToShow(scroller.scrollTop, scroller.clientHeight, top, iconView ? lineHeight + 2 * GRID_PAD_Y : lineHeight)
+    return { top: Math.floor(index / columns) * lineHeight, height: iconView ? lineHeight + 2 * GRID_PAD_Y : lineHeight }
   }
-  useEffect(() => {
-    // The wish goes when the folder could not be read or the screen is somewhere else by now (wantPickStep).
-    const step = wantPickStep(wantPick.current, { searching: searching || fav, status: listing.status, path })
-    wantPick.current = step.want
-    if (step.pick === null) return
-    const at = order.indexOf(step.pick)
-    if (at < 0) return
-    current.current = { path: step.pick, index: at }
-    setSelection(pickOnly(step.pick))
-    const scroller = listBox.current?.querySelector<HTMLElement>('.vlist')
-    if (scroller) showItem(scroller, at)
-  })
+  /** Scrolls so that the item at `index` is in view. */
+  const showItem = (scroller: HTMLElement, index: number): void => {
+    const band = bandOf(index)
+    scroller.scrollTop = scrollToShow(scroller.scrollTop, scroller.clientHeight, band.top, band.height)
+  }
 
   const moveSelection = (e: KeyboardEvent, scroller: HTMLElement): boolean => {
     if (e.ctrlKey || e.altKey || e.metaKey) return false
@@ -1982,7 +2125,7 @@ function Browser({
     setUpload({ phase: 'busy', count: localPaths.length, dest })
     try {
       setTransfers(await call('transfer:enqueueUpload', { localPaths, vaultFolder: dest }))
-      setUpload({ phase: 'queued', count: localPaths.length, dest })
+      noteUpload({ phase: 'queued', count: localPaths.length, dest })
     } catch (err) {
       setUpload({ phase: 'error', count: localPaths.length, dest, detail: errorMessage(err) })
     }
@@ -2024,6 +2167,65 @@ function Browser({
     goneNoteShown.current = false
     wasSearching.current = searching
   }, [searching])
+
+  // v13.11: once the place a step went to is shown (its list read), what the step asked for: the items selected as by a
+  // click (the first scrolled into view, the list given the keyboard focus), the remembered scroll offset, and a line
+  // when items are not there. After the effects above, which clear the selection and the notes of a new place.
+  const placeStatus: 'loading' | 'loaded' | 'error' = fav
+    ? 'loaded'
+    : searching
+      ? searchError !== null || scopeGone
+        ? 'error'
+        : found === null
+          ? 'loading'
+          : 'loaded'
+      : listing.status
+  useEffect(() => {
+    const a = arrivalRef.current
+    if (a === null || hidden) return
+    const key = placeKey(nav.here)
+    if (a.reload === true) {
+      // The folder on display is the one asked for: read again first (it may hold what was just put there).
+      const { reload: _r, ...rest } = a
+      arrivalRef.current = a.key === key ? { ...rest, armed: false } : null
+      if (a.key === key && folderView) void load(path)
+      return
+    }
+    const step = arrivalStep(a, { key, status: placeStatus })
+    arrivalRef.current = step.arrival
+    if (!step.apply) return
+    const m = matchPicks(a.picks, allRows.map((e) => e.path))
+    // A folded group that holds one of them is unfolded first; the rest is done once it is drawn.
+    const unfold = groups === null ? null : unfoldFor(groups, folded, m.found)
+    if (unfold !== null) {
+      setFoldState({ key: foldKey, folded: unfold })
+      arrivalRef.current = { ...a, armed: true }
+      return
+    }
+    const first = m.found[0]
+    if (first !== undefined) {
+      current.current = { path: first, index: order.indexOf(first) }
+      setSelection({ picked: new Set(m.found), anchor: first })
+    }
+    if (a.say !== null && m.missing > 0) setMoveNote(a.say === 'one' ? ITEM_GONE : SOME_GONE)
+    const place = () => {
+      const scroller = listBox.current?.querySelector<HTMLElement>('.vlist')
+      if (!scroller) return
+      const at = first === undefined ? -1 : order.indexOf(first)
+      scroller.scrollTop = restoreScroll({
+        saved: a.scroll,
+        item: at < 0 ? null : bandOf(at),
+        viewHeight: scroller.clientHeight,
+        contentHeight: scroller.scrollHeight
+      })
+    }
+    place()
+    // The tiles' columns are measured once the list is drawn: once more on the next frame, at the same place only.
+    requestAnimationFrame(() => {
+      if (alive.current && placeKey(navRef.current.here) === key) place()
+    })
+    listBox.current?.focus({ preventScroll: true })
+  })
 
   const onItemDragStart = (e: DragEvent<HTMLElement>, entry: DirEntry, thumb: string | null): void => {
     const set = canDrag ? draggedSet(selection, listed, entry.path) : null
@@ -2455,7 +2657,7 @@ function Browser({
       >
         {/* The path row: back / forward / up, where the list is, the search box. */}
         <div className="vbar">
-          <NavButtons canBack={nav.canBack} canForward={nav.canForward} canUp={nav.canUp} onMove={nav.move} />
+          <NavButtons canBack={nav.canBack} canForward={nav.canForward} canUp={nav.canUp} canHome={nav.canHome} onMove={nav.move} />
           {searching ? (
             <div className="found-line">
               <strong className="found-title">찾기 결과</strong>
@@ -2766,14 +2968,9 @@ function Browser({
               </p>
             )}
             {upload?.phase === 'queued' && (
-              <div className="row">
-                <p className="msg msg-ok">
-                  ‘{folderLabel(upload.dest)}’에 올릴 {formatCount(upload.count)}개 항목을 전송 목록에 넣었습니다.
-                </p>
-                <Button small variant="link" onClick={goTransfers}>
-                  전송 보기
-                </Button>
-              </div>
+              <TransferNote key={noteSeq} ok autoHide={ui} onShow={goTransfers} onClose={() => setUpload((u) => (u?.phase === 'queued' ? null : u))}>
+                ‘{folderLabel(upload.dest)}’에 올릴 {formatCount(upload.count)}개 항목을 전송 목록에 넣었습니다.
+              </TransferNote>
             )}
             {upload?.phase === 'error' && <ErrorText>올리지 못했습니다: {upload.detail}</ErrorText>}
 
@@ -2783,14 +2980,15 @@ function Browser({
               </p>
             )}
             {download?.phase === 'queued' && (
-              <div className="row">
-                <p className="msg msg-ok">‘{download.name}’ 내려받기를 전송 목록에 넣었습니다.</p>
-                <Button small variant="link" onClick={goTransfers}>
-                  전송 보기
-                </Button>
-              </div>
+              <TransferNote key={noteSeq} ok autoHide={ui} onShow={goTransfers} onClose={() => setDownload((d) => (d?.phase === 'queued' ? null : d))}>
+                ‘{download.name}’ 내려받기를 전송 목록에 넣었습니다.
+              </TransferNote>
             )}
-            {download?.phase === 'cancelled' && <p className="msg">폴더를 고르지 않아 내려받기를 시작하지 않았습니다.</p>}
+            {download?.phase === 'cancelled' && (
+              <TransferNote key={noteSeq} autoHide={ui} onClose={() => setDownload((d) => (d?.phase === 'cancelled' ? null : d))}>
+                폴더를 고르지 않아 내려받기를 시작하지 않았습니다.
+              </TransferNote>
+            )}
             {download?.phase === 'error' && (
               <ErrorText>
                 ‘{download.name}’을(를) 내려받지 못했습니다: {download.detail}

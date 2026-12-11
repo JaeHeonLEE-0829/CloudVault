@@ -421,6 +421,20 @@ export function toggleFold(folded: ReadonlySet<string>, id: string): Set<string>
   return next
 }
 
+/**
+ * v13.11: the folded groups once those holding any of `paths` are unfolded (an item to be selected must be shown); null
+ * when none of them is in a folded group.
+ */
+export function unfoldFor<T extends { path: string }>(groups: readonly Group<T>[], folded: ReadonlySet<string>, paths: readonly string[]): Set<string> | null {
+  if (folded.size === 0 || paths.length === 0) return null
+  const wanted = new Set(paths)
+  const open = groups.filter((g) => folded.has(g.id) && g.items.some((e) => wanted.has(e.path))).map((g) => g.id)
+  if (open.length === 0) return null
+  const next = new Set(folded)
+  for (const id of open) next.delete(id)
+  return next
+}
+
 /** The header's text for a screen reader and the tooltip: the label, the count, and what a press does. */
 export function headTitle(h: HeadLine): string {
   return `${h.label} (${formatCount(h.count)}) — ${h.folded ? '펼치기' : '접기'}`

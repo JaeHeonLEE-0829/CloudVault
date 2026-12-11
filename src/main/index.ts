@@ -55,7 +55,7 @@ import * as vault from './vault/mount'
 import originalFs from 'original-fs'
 import { checkFolderName, makeBrowserFolder, makeVaultFolder } from './vault/mkdir'
 import { MOVE_TEXT, manyDeleteProblems, notDeletedText, placeRefusal, vaultItemsOf, type ChangeContext } from './vault/changeRules'
-import { goesOn, lookNote, openFailed, openTargetChecked, quickLook, revealTarget } from './vault/open'
+import { goesOn, lookNote, openFailed, openTargetChecked, quickLook, revealItemOr } from './vault/open'
 import { WarmScheduler, refreshOutcome, refreshParams } from './vault/warm'
 import { imageSize } from './vault/thumbRules'
 import { fileKind } from '../shared/fileKinds'
@@ -89,7 +89,7 @@ import {
   type Favorites
 } from '../shared/favorites'
 import { moveClashes, moveFailed, moveVaultItems, renameFailed, renameVaultItem, type MoveChange, type MoveDeps } from './vault/move'
-import { MoveJobs, moveTimeText } from './vault/moveJobs'
+import { MoveJobs, arrivedOf, moveTimeText } from './vault/moveJobs'
 import { limiter } from './vault/limiter'
 import { RecentChanges, type VaultChange } from './vault/recentChanges'
 import { IndexService } from './search/indexService'
@@ -110,6 +110,7 @@ import { downloadChoice, INSIDE_MOUNT, insideMount } from './transfer/downloadTa
 import { loginNotice, needsAwake, newlyNeedsLogin, newlyOffline, noticeText, offlineNotice } from './transfer/notice'
 import { Attention } from './transfer/attention'
 import { isDownloadItems, isVaultPath } from './transfer/paths'
+import { FOCUS_MAX, batchTops } from '../shared/landed'
 import { checkLocalPaths, QUITTING } from './transfer/batches'
 import { blockerOf } from './transfer/blocks'
 import { launchRequestOf } from './upload/launchArgs'
@@ -2235,6 +2236,9 @@ function registerIpc(): void {
     let thrown: unknown
     // Whether anything went (an item moved, or a merged folder was removed): a throw before that leaves no job.
     let wentAny = false
+    // Each item that went, by its real new path (inside a merge: each that went at its own level), and each merged folder
+    // removed; told after the move, a failure part way included. v13.11: also where the job's items arrived.
+    const changes: MoveChange[] = []
     try {
       const deps = await moveDeps().catch((e) => {
         throw new Error(moveFailed(String(e?.message ?? e)))
@@ -2256,9 +2260,6 @@ function registerIpc(): void {
         moveJobs.progress(job, done, moved ?? done, total)
         if (!sender.isDestroyed()) sender.send('vault:moveProgress', { done, total, moved } satisfies Events['vault:moveProgress'])
       }
-      // Each item that went, by its real new path (inside a merge: each that went at its own level), and each merged folder
-      // removed; told after the move, a failure part way included.
-      const changes: MoveChange[] = []
       const started = Date.now()
       try {
         r = await moveVaultItems({
@@ -2305,8 +2306,8 @@ function registerIpc(): void {
       // A report (done, failed, stopped) stays in the list, nothing gone included, except one of nothing to do (a resume
       // whose items had all gone: MoveJobs.end drops it). A throw before anything went (could not start, or the checks
       // or the dry walk refused it) leaves the list: the vault screen already shows why.
-      if (r !== undefined) moveJobs.end(job, { report: r })
-      else if (wentAny) moveJobs.end(job, { error: thrown })
+      if (r !== undefined) moveJobs.end(job, { report: r }, arrivedOf(r.went ?? [], changes, a.target))
+      else if (wentAny) moveJobs.end(job, { error: thrown }, arrivedOf(paths.filter((p) => changes.some((c) => c.kind === 'move' && c.from === p)), changes, a.target))
       else moveJobs.discard(job)
     }
   }
@@ -2585,7 +2586,10 @@ function registerIpc(): void {
   handle('vault:reveal', async (a, _sender, note) => {
     if (!isVaultPath(a?.path)) throw new Error(BAD_VAULT_PATH)
     const mounted = driveConnectedNow()
-    const target = await revealTarget({ path: a.path, openFolder: a.open === true, mounted, mountPoint: settings.mountPoint }, quickOnDrive(note))
+    // v13.11: a folder opened for a transfer row shows the item the row put there selected (the folder alone when the
+    // item is not there); only an item directly in that folder.
+    const item = a.open === true && typeof a.item === 'string' ? itemIn(a.path, a.item) : null
+    const target = await revealItemOr({ item, folder: a.path, openFolder: a.open === true, mounted, mountPoint: settings.mountPoint }, quickOnDrive(note))
     if ('refused' in target) throw new Error(target.refused)
     if ('select' in target) {
       shell.showItemInFolder(target.select)
@@ -2598,7 +2602,12 @@ function registerIpc(): void {
   // vault:reveal checks it; nothing is asked of the drive: the vault screen lists the folder as it always does.
   handle('vault:showFolder', (a) => {
     if (!isVaultPath(a?.path)) throw new Error(BAD_VAULT_PATH)
-    showVaultFolder(a.path.replace(/^\/+|\/+$/g, ''))
+    const folder = a.path.replace(/^\/+|\/+$/g, '')
+    // v13.11: the items a transfer row put there, selected once the folder is read (only items directly in it).
+    const select = Array.isArray(a.select)
+      ? a.select.slice(0, FOCUS_MAX).map((p: unknown) => itemIn(folder, p)).filter((p: string | null): p is string => p !== null)
+      : []
+    showVaultFolder(folder, select)
   })
   // Where a batch put its files: an upload's vault folder on the drive, a download's folder on this PC.
   handle('transfer:openTarget', async (a, _sender, note) => {
@@ -2612,11 +2621,20 @@ function registerIpc(): void {
     }
     const folder = b.target.replace(/^\/+|\/+$/g, '')
     if (!isVaultPath(folder)) throw new Error(BAD_VAULT_PATH)
-    // v13.5 R1/R2, as vault:reveal.
+    // v13.5 R1/R2, as vault:reveal. v13.11: the first item the batch put there is selected in Explorer (Explorer selects
+    // one item when asked from here); the folder alone when there is none or it is not there.
     const mounted = driveConnectedNow()
-    const target = await revealTarget({ path: folder, openFolder: true, mounted, mountPoint: settings.mountPoint }, quickOnDrive(note))
+    const first = batchTops(b)[0]
+    const target = await revealItemOr(
+      { item: first === undefined ? null : itemIn(folder, first), folder, openFolder: true, mounted, mountPoint: settings.mountPoint },
+      quickOnDrive(note)
+    )
     if ('refused' in target) throw new Error(target.refused)
-    const why = await shell.openPath('open' in target ? target.open : target.select)
+    if ('select' in target) {
+      shell.showItemInFolder(target.select)
+      return
+    }
+    const why = await shell.openPath(target.open)
     if (why) throw new Error(openFailed(why))
   })
   handle('downloads:for', (a) => {
@@ -4057,9 +4075,17 @@ function showScreen(screen: ScreenId): void {
 }
 
 /** v13.8: the main window on the vault screen at `folder` (a vault path; checked by the caller). */
-function showVaultFolder(folder: string): void {
+function showVaultFolder(folder: string, select: string[] = []): void {
   showWindow()
-  send('app:navigate', { screen: 'vault', folder })
+  send('app:navigate', select.length > 0 ? { screen: 'vault', folder, select } : { screen: 'vault', folder })
+}
+
+/** v13.11: `item` when it is a vault path directly inside `folder` (as the window sent it), else null. */
+function itemIn(folder: string, item: unknown): string | null {
+  if (!isVaultPath(item) || item === '') return null
+  const p = item.replace(/^\/+|\/+$/g, '')
+  const cut = p.lastIndexOf('/')
+  return (cut < 0 ? '' : p.slice(0, cut)) === folder.replace(/^\/+|\/+$/g, '') && cut < p.length - 1 ? p : null
 }
 
 /** The notifications on show (the last 20): held so that a click a while later still reaches its handler. */

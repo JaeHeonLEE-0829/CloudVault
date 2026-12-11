@@ -26,6 +26,7 @@ import { shownError } from '../transfer/errorText'
 import { withoutIds } from '../upload/pickerErrors'
 import { keepBothName } from '../vault/changeRules'
 import { fromLocalName, toLocalName } from '../vault/rcloneNames'
+import { landedPath } from '../../shared/landed'
 import {
   batchVerdict,
   codepageOf,
@@ -268,7 +269,8 @@ function storedJobOk(j: unknown): j is StoredJob {
     s.marks.length > 0 &&
     // A temp name is `a` and a volume suffix: nothing that could name a place outside the job's folder.
     s.marks.every((m) => !!m && typeof m.path === 'string' && typeof m.local === 'string' && /^a(\.[A-Za-z0-9]+)+$/.test(m.local) && typeof m.size === 'number') &&
-    (s.batches === undefined || (Array.isArray(s.batches) && s.batches.every((b) => typeof b === 'string')))
+    (s.batches === undefined || (Array.isArray(s.batches) && s.batches.every((b) => typeof b === 'string'))) &&
+    (s.tops === undefined || (Array.isArray(s.tops) && s.tops.every((t) => typeof t === 'string')))
   )
 }
 
@@ -306,7 +308,7 @@ function shown(j: StoredJob): ExtractJob {
     hidden: _h,
     ...rest
   } = j
-  const copy: ExtractJob & { doneBatches?: unknown } = { ...rest, ...(rest.batches ? { batches: [...rest.batches] } : {}), ...(rest.ask ? { ask: { ...rest.ask } } : {}) }
+  const copy: ExtractJob & { doneBatches?: unknown } = { ...rest, ...(rest.batches ? { batches: [...rest.batches] } : {}), ...(rest.tops ? { tops: [...rest.tops] } : {}), ...(rest.ask ? { ask: { ...rest.ask } } : {}) }
   // A record of the first build of v13.7 may still carry it.
   delete copy.doneBatches
   return copy
@@ -1040,11 +1042,13 @@ export class ExtractJobs {
           }
           j.upload = { shape: 'folder', name: free, renamed: free !== name }
           j.reserved = [free]
+          j.tops = [landedPath(j.folder, free)]
           sources = [local]
         } else {
           const names = top.map((t) => t.name).sort((a, b) => a.localeCompare(b, 'ko'))
           j.upload = { shape: 'loose', name: fromLocalName(names[0]), renamed: false }
           j.reserved = names.map(fromLocalName)
+          j.tops = j.reserved.map((n) => landedPath(j.folder, n))
           sources = names.map((n) => path.join(dirO, n))
         }
       } else {
@@ -1056,6 +1060,7 @@ export class ExtractJobs {
         this.fs.renameSync(dirO, local)
         j.upload = { shape: 'wrapped', name: free, renamed: free !== name }
         j.reserved = [free]
+        j.tops = [landedPath(j.folder, free)]
         sources = [local]
       }
       this.save()

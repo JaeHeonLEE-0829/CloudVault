@@ -1855,6 +1855,13 @@ input[type='checkbox'] {
   flex: none;
 }
 
+/* v13.11: [⌂] right of [↑]; at the narrowest widths the four buttons close up (the path beside them keeps the room). */
+@container vault (max-width: 839px) {
+  .nav-buttons {
+    gap: 1px;
+  }
+}
+
 /* The path, in a field like the search box beside it: it takes the width the row leaves (VaultBars.tsx folds folders
    away from the front when it is too long). */
 .crumbs,
@@ -2935,6 +2942,26 @@ button.browser-name:hover > span:last-child {
   gap: 4px 12px;
 }
 
+/* v13.11: a transfer note with its × at the end of its line (the line wraps before the × does). */
+.vnote {
+  flex-wrap: nowrap;
+  align-items: center;
+}
+
+.vnote > .msg {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.vnote > .btn {
+  flex: none;
+}
+
+.vnote .vnote-x {
+  flex: none;
+  margin-left: auto;
+}
+
 /* The line that ends the frame: what the list holds or what is picked, then one line of hint. */
 .vstatus {
   position: relative;
@@ -3089,6 +3116,54 @@ button.browser-name:hover > span:last-child {
 
 .tr-row:last-child {
   border-bottom: 0;
+}
+
+/*
+ * v13.11: an extract job and the upload batches it queued, one block: the batches right under the job, indented, with
+ * a line in the archive's colour joining them to it; no rule between the job and its first batch.
+ */
+.tr-list {
+  container: trlist / inline-size;
+}
+
+.tr-row.has-joined {
+  border-bottom-style: dashed;
+}
+
+.tr-row.is-joined {
+  position: relative;
+  padding-left: 30px;
+}
+
+.tr-row.is-joined::before {
+  content: '';
+  position: absolute;
+  left: 20px;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--kind-archive);
+  opacity: 0.45;
+}
+
+.tr-row.is-joined-last::before {
+  bottom: 50%;
+}
+
+.tr-row.is-joined:not(.is-joined-last) {
+  border-bottom-style: dashed;
+}
+
+/* The narrow transfer window (280 px): a smaller indent, the line kept. */
+@container trlist (max-width: 360px) {
+  .tr-row.is-joined {
+    padding-left: 18px;
+  }
+
+  .tr-row.is-joined::before {
+    left: 9px;
+  }
 }
 
 /* Lines 2 and 3 and what is below run across the whole block. */

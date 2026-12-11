@@ -42,6 +42,8 @@ export type TransferBlockProps = {
   trailing?: ReactNode
   /** The row waits for the user's answer: the accent frame. */
   asking?: boolean
+  /** v13.11: more classes of the <li> (a batch joined to its extract job: 'is-joined'). */
+  className?: string
   /** Attributes of the <li>: data-batch, data-job ... */
   rowProps?: Record<`data-${string}`, string>
   /** Below line 3, under the same indent as the block. */
@@ -51,7 +53,7 @@ export type TransferBlockProps = {
 export function TransferBlock(p: TransferBlockProps) {
   return (
     // Focusable by script only: the focus lands here when the row's conflict dialog was answered (see afterDialog).
-    <li className={cx('tr-row', p.asking && 'is-asking')} tabIndex={-1} {...p.rowProps}>
+    <li className={cx('tr-row', p.asking && 'is-asking', p.className)} tabIndex={-1} {...p.rowProps}>
       <span
         className={cx('tr-mark', p.markClass)}
         {...(p.markLabel ? { role: 'img', 'aria-label': p.markLabel } : { 'aria-hidden': true })}

@@ -39,7 +39,9 @@ it('has the documented defaults and pixel tables', () => {
     groupKey: 'none',
     groupDir: 'asc',
     searchHistory: true,
-    recentMax: 4
+    recentMax: 4,
+    noteAutoHide: true,
+    noteSeconds: 10
   })
   expect(LIST_FONT_PX).toEqual({ small: 13, normal: 14, large: 16 })
   expect(ICON_SIZE_PX).toEqual({ medium: 96, large: 128, xlarge: 192 })

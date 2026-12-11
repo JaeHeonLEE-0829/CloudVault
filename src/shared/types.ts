@@ -244,6 +244,12 @@ export type TransferBatch = {
    */
   conflicts?: string[]
   keepBothNames?: Record<string, string>
+  /**
+   * v13.11, uploads only: the vault paths of the batch's top-level items as they land (one per source, the vault name
+   * of the local name), recorded when the batch is queued. A top-level file that 'keepBoth' sent under another name is
+   * found through keepBothNames (shared/landed.ts batchTops). Absent from batches queued before v13.11.
+   */
+  tops?: string[]
   scannedAt?: number
   plannedFiles: number
   plannedBytes: number
@@ -457,6 +463,11 @@ export type VaultJob = {
   error?: string
   /** Merged folders left in place because they were not empty. */
   kept?: number
+  /**
+   * v13.11, once ended: the vault paths (in the target) of the picked items that arrived, under the names they got
+   * there (a kept-both `이름 (1)` included; a merged folder by the folder it was merged into). At most ARRIVED_MAX.
+   */
+  arrived?: string[]
 }
 
 // ---- v13.7: extracting archives (zip, 7z, rar) inside the app (main: src/main/archive/*) ----
@@ -557,6 +568,11 @@ export type ExtractJob = {
    * entry's); `renamed`: the name was taken there, so it got the next free `이름 (n)`.
    */
   upload?: { shape: 'folder' | 'wrapped' | 'loose'; name: string; renamed: boolean }
+  /**
+   * v13.11, from 'upload' on: the vault paths of what goes up at the top of `folder` (the folder, the wrap folder, or
+   * every loose entry), under the names they get there.
+   */
+  tops?: string[]
   /** Ended (done, failed, stopped): the row's sentence, ready to show (no ids, no paths of this PC, never a password). */
   summary?: string
   /** 7-Zip finished with warnings (exit 1). */
@@ -999,12 +1015,14 @@ export type Api = {
   /** Folder dialog for the download folder; null when cancelled. */
   'ui:pickDownloadDir': [void, UiPrefs | null]
   /** Shows a vault item selected in Explorer through X: (`open`, or path '': opens the folder itself). Throws the refusal text. */
-  'vault:reveal': [{ path: string; open?: boolean }, void]
+  /** v13.11: with `open` and `item`, the folder is opened in Explorer with `item` selected (the folder alone when it is not there). */
+  'vault:reveal': [{ path: string; open?: boolean; item?: string }, void]
   /**
    * v13.8: brings the main window forward on the vault screen at this vault folder ('' = the top). From the transfer
    * window too. Throws the refusal text for a path that is not a vault path. No drive call: the screen lists the folder.
    */
-  'vault:showFolder': [{ path: string }, void]
+  /** v13.11: `select` — vault paths in that folder to select there once it is read (a transfer row's 앱에서 열기). */
+  'vault:showFolder': [{ path: string; select?: string[] }, void]
   /** Opens where a batch put its files: an upload's vault folder on X:, a download's PC folder. */
   'transfer:openTarget': [{ id: string }, void]
   /** Where the items of a vault folder (or the given items) were last downloaded to. */
@@ -1099,7 +1117,7 @@ export type Events = {
    * Main asks the main window to show a screen (tray menu, a clicked notification). Never sent to the transfer window.
    * `folder` (v13.8, only with 'vault'): the vault folder to show ('' = the top).
    */
-  'app:navigate': { screen: 'setup' | 'migration' | 'verify' | 'vault' | 'transfers' | 'mega' | 'settings'; folder?: string }
+  'app:navigate': { screen: 'setup' | 'migration' | 'verify' | 'vault' | 'transfers' | 'mega' | 'settings'; folder?: string; select?: string[] }
   /** The request's state changed (rclone is ready, a sign-in ran out): read upload:get again. Only to its picker window. */
   'upload:changed': { id: string }
   /** A small thumbnail made for the folder on display. Only to the main window. */

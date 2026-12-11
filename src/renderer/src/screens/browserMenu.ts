@@ -26,6 +26,8 @@ export type MenuAction =
   | 'properties'
   // v13.7: extract the picked archives.
   | 'extract'
+  // v13.11: a search result: its folder, with it selected there.
+  | 'locate'
 export type MenuEntry = { id: MenuAction; label: string; enabled: boolean }
 
 const entry = (id: MenuAction, label: string, enabled = true): MenuEntry => ({ id, label, enabled })
@@ -37,6 +39,8 @@ export const RECEIVED = '받은 폴더 열기'
 /** v13.5: the last line of every menu over items; over empty space it is the folder on display. */
 export const PROPERTIES = '속성'
 export const PROPERTIES_HERE = '이 폴더의 속성'
+/** v13.11: the first line of the menu over search results. */
+export const LOCATE = '보관함 위치로 이동'
 
 /** v13.7: the line `압축 풀기…` above `속성` when every picked item is an archive; disabled (with the reason in its label) when it can not be extracted as picked. */
 function extractLines(picked: readonly { name: string; isDir: boolean; path?: string }[]): MenuChoice[] {
@@ -64,6 +68,8 @@ export type MenuContext = {
   received: boolean
   starred: 'all' | 'some' | 'none'
   targets: readonly { id: string; label: string }[]
+  /** v13.11: the menu is over search results: [보관함 위치로 이동] leads it (for the item right-clicked). */
+  results?: boolean
 }
 
 /** A chosen menu id as the action and what it names (`favAdd:<folder>`, `favMove:<folder>`). */
@@ -98,11 +104,13 @@ export function menuFor(picked: readonly { name: string; isDir: boolean; path?: 
     if (picked === null || picked.length === 0) {
       return [...menuFor(null), LINE, entry('revealFolder', REVEAL_FOLDER, ctx.mounted), LINE, entry('properties', PROPERTIES_HERE)]
     }
+    const locate: MenuChoice[] = ctx.results === true ? [entry('locate', LOCATE), LINE] : []
     if (picked.length > 1) {
-      return [entry('download', '내려받기'), LINE, ...favLines(ctx), LINE, entry('move', '옮기기'), entry('delete', '삭제'), LINE, ...extractLines(picked), entry('properties', PROPERTIES)]
+      return [...locate, entry('download', '내려받기'), LINE, ...favLines(ctx), LINE, entry('move', '옮기기'), entry('delete', '삭제'), LINE, ...extractLines(picked), entry('properties', PROPERTIES)]
     }
     const [open, download, rename, move, del] = menuFor(picked)
     return [
+      ...locate,
       open,
       download,
       LINE,
