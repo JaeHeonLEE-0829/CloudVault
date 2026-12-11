@@ -6,6 +6,7 @@ import {
   THUMB_BG_BATCH_MS,
   THUMB_DIRECT_GIVE_UP_MS,
   THUMB_GIVE_UP_MS,
+  THUMB_GIVE_UP_TTL_MS,
   THUMB_HOLD_POLL_MS,
   THUMB_SHELL_SLOTS,
   THUMB_UPLOAD_AT_ONCE,
@@ -148,9 +149,9 @@ describe('sizes', () => {
     expect(thumbPx('tile', 2, 128)).toBe(256)
   })
 
-  it('has the specified constants: four Windows windows (v13.1 6 / 8 by level is gone), 15 s, two uploads at a time', () => {
+  it('has the specified constants: four Windows windows (v13.1 6 / 8 by level is gone), 30 s, two uploads at a time', () => {
     expect(THUMB_SHELL_SLOTS).toBe(4)
-    expect(THUMB_GIVE_UP_MS).toBe(15_000)
+    expect(THUMB_GIVE_UP_MS).toBe(30_000)
     expect(THUMB_UPLOAD_AT_ONCE).toBe(2)
   })
 
@@ -304,26 +305,72 @@ describe('T1: the direct read and the Windows way', () => {
     expect(r.fetches).toHaveLength(1)
   })
 
-  it('Windows has none: remembered as "none"; a dead Windows window: failed, not remembered', async () => {
+  it('Windows has none: remembered as "none"; a Windows failure or dead window: tried once more, then failed, not remembered', async () => {
     const r = setup()
     r.svc.want('f', 1, [item('f/none.mp4'), item('f/dead.mp4')])
     r.shells[0].resolve(null)
     r.shells[1].reject(new Error('worker died'))
     await flush()
+    // The failure is not told yet: the file is tried once more.
+    expect(r.made.map((m) => [m.path, m.outcome])).toEqual([['f/none.mp4', 'none']])
+    expect(r.shells.map((s) => s.path)).toEqual(['X:\\f\\none.mp4', 'X:\\f\\dead.mp4', 'X:\\f\\dead.mp4'])
+    r.shells[2].resolve(pics('dead', [64]))
+    await flush()
     expect(r.made.map((m) => [m.path, m.outcome])).toEqual([
       ['f/none.mp4', 'none'],
-      ['f/dead.mp4', 'failed']
+      ['f/dead.mp4', 'made']
     ])
-    expect(r.svc.want('f', 1, [item('f/none.mp4')])).toMatchObject([{ url: null, outcome: 'none' }])
+  })
+
+  it('a Windows failure twice ends as failed, and is not remembered', async () => {
+    const r = setup()
+    r.svc.want('f', 1, [item('f/dead.mp4')])
+    r.shells[0].reject(new Error('Failed to get thumbnail from local thumbnail cache reference'))
+    await flush()
+    r.shells[1].reject(new Error('again'))
+    await flush()
+    expect(r.made.map((m) => [m.path, m.outcome])).toEqual([['f/dead.mp4', 'failed']])
     expect(r.svc.want('f', 1, [item('f/dead.mp4')])).toEqual([])
     expect(r.shells).toHaveLength(3)
   })
 
-  it('a Windows thumbnail is given up on after 15 s: the window reset, told as timeout, remembered; a late answer is ignored', async () => {
+  it('a file given up on is read again once THUMB_GIVE_UP_TTL_MS has passed', async () => {
+    const r = setup({ giveUpMs: 100 })
+    r.svc.want('f', 1, [item('f/slow.mp4')])
+    await vi.advanceTimersByTimeAsync(100)
+    expect(r.made.map((m) => m.outcome)).toEqual(['timeout'])
+    expect(r.svc.want('f', 1, [item('f/slow.mp4')])).toMatchObject([{ outcome: 'timeout' }])
+    await vi.advanceTimersByTimeAsync(THUMB_GIVE_UP_TTL_MS)
+    expect(r.svc.want('f', 1, [item('f/slow.mp4')])).toEqual([])
+    expect(r.shells).toHaveLength(2)
+  })
+
+  it('rows scrolled past keep their place in line as background work instead of being dropped', async () => {
+    const r = setup({ shellSlots: 1 })
+    const rows = (a: number, b: number): ThumbItem[] => Array.from({ length: b - a }, (_, i) => item(`f/v${a + i}.mp4`))
+    r.svc.want('f', 1, rows(0, 4))
+    expect(r.shells.map((s) => s.path)).toEqual(['X:\\f\\v0.mp4'])
+    // Scrolled: rows 10-13 are in view now; 1-3 were waiting and stay behind them.
+    r.svc.want('f', 1, rows(10, 14))
+    r.shells[0].resolve(pics('v0', [64]))
+    await flush()
+    const order: string[] = []
+    for (let i = 1; i < 8 && r.shells[i]; i++) {
+      order.push(r.shells[i].path)
+      r.shells[i].resolve(pics('v' + i, [64]))
+      await flush()
+    }
+    expect(order.slice(0, 4)).toEqual([10, 11, 12, 13].map((n) => 'X:\\f\\v' + n + '.mp4'))
+    expect(order.slice(4).sort()).toEqual([1, 2, 3].map((n) => 'X:\\f\\v' + n + '.mp4'))
+    expect(order).toHaveLength(7)
+    expect(r.made.filter((m) => m.background !== true).map((m) => m.path).sort()).toEqual(['f/v0.mp4', 'f/v10.mp4', 'f/v11.mp4', 'f/v12.mp4', 'f/v13.mp4'])
+  })
+
+  it('a Windows thumbnail is given up on after 30 s: the window reset, told as timeout, remembered; a late answer is ignored', async () => {
     const r = setup()
     r.svc.want('f', 1, [item('f/a.mp4'), item('f/b.mp4'), item('f/c.mp4')])
     expect(r.shells).toHaveLength(2)
-    await vi.advanceTimersByTimeAsync(14_999)
+    await vi.advanceTimersByTimeAsync(29_999)
     expect(r.resets).toEqual([])
     await vi.advanceTimersByTimeAsync(1)
     expect(r.resets.sort()).toEqual([0, 1])
@@ -558,15 +605,15 @@ describe('order, rate and refusals', () => {
   })
 
   it('review S5: a Windows thumbnail that times out while Google refuses is not remembered as given up', async () => {
-    const r = setup({ giveUpMs: 15_000 })
+    const r = setup({ giveUpMs: 30_000 })
     r.state.rate = { atOnce: 3, perSecond: 1000, burst: 1000 }
     r.svc.want('f', 1, [item('f/v.mp4'), item('f/1.jpg'), item('f/2.jpg'), item('f/3.jpg')])
     expect(r.shells.map((s) => s.path)).toEqual(['X:\\f\\v.mp4'])
     for (const f of r.fetches.slice(0, 3)) f.resolve(refused)
     await flush()
     expect(r.pauses).toHaveLength(1)
-    // The video's 15 s run out during the stop: told as a time-out, but read again later.
-    await vi.advanceTimersByTimeAsync(15_000)
+    // The video's 30 s run out during the stop: told as a time-out, but read again later.
+    await vi.advanceTimersByTimeAsync(30_000)
     expect(r.made.map((m) => [m.path, m.outcome])).toEqual([['f/v.mp4', 'timeout']])
     await vi.advanceTimersByTimeAsync(60_000)
     expect(r.svc.want('f', 1, [item('f/v.mp4')])).toEqual([])

@@ -16,7 +16,7 @@ export type ThumbJob = { id: number; path: string; sizes: number[]; quality: num
 /** `maxPixels` (review S6): a decoded picture bigger than this is dropped at once and answered as not decodable. */
 export type DecodeJob = { id: number; bytes: Uint8Array; type: string; sizes: number[]; quality: number; maxPixels?: number }
 /**
- * `pictures` null: Windows has no thumbnail (THUMB_MAKE), or the bytes could not be decoded (THUMB_DECODE).
- * `error`: Windows gave a thumbnail but it could not be made into pictures.
+ * `pictures` null: Windows answered with an empty thumbnail (THUMB_MAKE), or the bytes could not be decoded (THUMB_DECODE).
+ * `error`: Windows failed to give a thumbnail (it may work next time), or it gave one that could not be made into pictures.
  */
 export type ThumbDone = { id: number; pictures: Picture[] | null; error?: true }

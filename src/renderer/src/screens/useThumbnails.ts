@@ -9,6 +9,10 @@ import { THUMB_MAP_MAX, THUMB_WANT_DELAY_MS, capThumbs, shouldSendWants, takesTh
 
 const NO_ENTRIES: readonly DirEntry[] = []
 
+/** How long after a failed or timed-out thumbnail the rows are asked for again (a little after the main process's give-up memory ends). */
+const THUMB_RETRY_MS = 25_000
+const THUMB_RETRIES = 3
+
 const scaleNow = (): number => window.devicePixelRatio || 1
 
 export function useThumbnails(o: {
@@ -66,6 +70,9 @@ export function useThumbnails(o: {
   // What background list was sent in this visit of the folder (null: none yet), and a tick that asks the timer to look again.
   const bgSent = useRef<BackgroundSent>(null)
   const [bgTick, setBgTick] = useState(0)
+  // Rows whose thumbnail failed or timed out are asked for again after THUMB_RETRY_MS, at most THUMB_RETRIES times per visit.
+  const retries = useRef(0)
+  const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const put = useCallback((results: readonly ThumbResult[]) => {
     const taken = results.filter((r) => takesThumb(r, tileNow.current))
@@ -76,9 +83,18 @@ export function useThumbnails(o: {
         taken.map((r) => ({ key: thumbKey(r, r.css), name: thumbName(r.path), outcome: r.outcome, ms: r.ms, background: r.background === true }))
       )
     )
-    // A worker that died says nothing about the file: counted and logged, but not remembered as "no thumbnail".
+    // A worker that died, or a read that timed out, says nothing about the file (a video of the drive often times out
+    // while many are read at once): counted and logged, but not remembered as "no thumbnail", and asked for again later.
     // A background result is counted and logged only: the renderer keeps no pictures of files that are not in view.
-    const keep = taken.filter((r) => r.outcome !== 'failed' && r.background !== true)
+    const again = (r: ThumbResult): boolean => r.outcome === 'failed' || r.outcome === 'timeout'
+    if (retryTimer.current === null && retries.current < THUMB_RETRIES && taken.some((r) => again(r) && r.background !== true)) {
+      retries.current++
+      retryTimer.current = setTimeout(() => {
+        retryTimer.current = null
+        setBgTick((t) => t + 1)
+      }, THUMB_RETRY_MS)
+    }
+    const keep = taken.filter((r) => !again(r) && r.background !== true)
     if (keep.length === 0) return
     setSmall((prev) => {
       const next = new Map(prev)
@@ -97,6 +113,7 @@ export function useThumbnails(o: {
     const mine = ++epoch.current
     mainEmpty.current = true
     bgSent.current = null
+    retries.current = 0
     const off = subscribe('vault:thumbnail', (r) => {
       if (epoch.current === mine && r.folder === folder) put([r])
     })
@@ -108,6 +125,8 @@ export function useThumbnails(o: {
     return () => {
       off()
       offBg()
+      if (retryTimer.current !== null) clearTimeout(retryTimer.current)
+      retryTimer.current = null
       epoch.current++
       call('vault:wantThumbnails', { folder, scale: scaleNow(), items: [], background: [] }).catch(() => undefined)
     }

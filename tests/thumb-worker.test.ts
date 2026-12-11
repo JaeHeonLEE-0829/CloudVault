@@ -56,7 +56,7 @@ describe('thumbnail worker loop', () => {
     expect(r.sent[0].done.pictures?.map((p) => p.px)).toEqual([64, 256, 512])
   })
 
-  it('answers null when Windows has none (it rejects) or the image is empty', async () => {
+  it('answers null when the image is empty, and an error when Windows fails (it may work next time)', async () => {
     const r = rig({
       make: async (p) => {
         if (p.endsWith('\\bad.png')) throw new Error('no thumbnail')
@@ -67,7 +67,7 @@ describe('thumbnail worker loop', () => {
     r.make({ id: 2, path: 'X:\\empty.png', sizes: [64] })
     await r.settle()
     expect(r.sent.map((s) => s.done)).toEqual([
-      { id: 1, pictures: null },
+      { id: 1, pictures: null, error: true },
       { id: 2, pictures: null }
     ])
     expect(r.encoded).toEqual([])

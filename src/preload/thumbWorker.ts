@@ -31,7 +31,9 @@ export function runThumbWorker(deps: {
         const img = await deps.nativeImage.createThumbnailFromPath(job.path, { width: max, height: max })
         png = img.isEmpty() ? null : img.toPNG()
       } catch {
-        png = null
+        // Windows failing is not Windows having none: a video of the drive often fails once ("Failed to get thumbnail
+        // from local thumbnail cache reference") and works the next time, so main may try again.
+        return send({ id: job.id, pictures: null, error: true })
       }
       if (png === null || png.length === 0) return send({ id: job.id, pictures: null })
       try {

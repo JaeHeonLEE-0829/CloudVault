@@ -45,8 +45,12 @@ import type { ThumbStoreKey } from './thumbStore'
 
 /** Windows' thumbnail waits mostly for Google Drive, and Windows starts only ~4 file reads a second: four windows (v13.2: more did not help). */
 export const THUMB_SHELL_SLOTS = 4
-/** A Windows thumbnail is given up on after this long. */
-export const THUMB_GIVE_UP_MS = 15_000
+/** A Windows thumbnail is given up on after this long (a cold video of the drive takes up to ~7 s alone, and four run at once). */
+export const THUMB_GIVE_UP_MS = 30_000
+/** A file given up on is not tried again for this long; after it a scroll or a retry of the screen tries it again. */
+export const THUMB_GIVE_UP_TTL_MS = 20_000
+/** Windows failing (not answering empty) is tried this many times in all before the file ends as failed. */
+export const THUMB_SHELL_TRIES = 2
 /** A direct read (and its decode) is given up on after this long, plus a second for every MB of the file. */
 export const THUMB_DIRECT_GIVE_UP_MS = 30_000
 /** v13.5 P3: how long a picture-size read waits for a token of the bucket, and how long the read itself may take. */
@@ -197,6 +201,8 @@ type Job = {
   viaMount: boolean
   /** Direct reads refused or timed out so far. */
   tries: number
+  /** Windows-way attempts that failed (not "no thumbnail") so far. */
+  shellTries: number
   /** Background: the disk was looked at (or is being looked at) before reading the file. */
   diskLooked: boolean
   looking: boolean
@@ -261,6 +267,32 @@ class ByteLru {
   }
 }
 
+/** A set whose members are forgotten after `ttlMs` (and the oldest past `max`): what was given up on is tried again later. */
+class ExpiringSet {
+  private readonly map = new Map<string, number>()
+  constructor(
+    private readonly max: number,
+    private readonly ttlMs: number
+  ) {}
+  has(key: string): boolean {
+    const at = this.map.get(key)
+    if (at === undefined) return false
+    if (Date.now() - at >= this.ttlMs) {
+      this.map.delete(key)
+      return false
+    }
+    return true
+  }
+  add(key: string): void {
+    this.map.delete(key)
+    this.map.set(key, Date.now())
+    while (this.map.size > this.max) this.map.delete(this.map.keys().next().value as string)
+  }
+  clear(): void {
+    this.map.clear()
+  }
+}
+
 /** A set that forgets its oldest member past `max`. */
 function remember(set: Set<string>, key: string, max: number): void {
   set.delete(key)
@@ -286,10 +318,11 @@ export class ThumbnailService {
   /** fileKeys Windows had no thumbnail for. */
   private readonly none = new Set<string>()
   /**
-   * Job keys given up on: answered "timeout" without reading them again. A changed file has another key. A dead
-   * worker, X: gone, another mount and hover previews are never remembered. Insertion order = age.
+   * Job keys given up on: answered "timeout" without reading them again, for THUMB_GIVE_UP_TTL_MS (a video that timed
+   * out while many were read at once is fine alone). A changed file has another key. A dead worker, X: gone, another
+   * mount and hover previews are never remembered.
    */
-  private readonly gaveUp = new Set<string>()
+  private readonly gaveUp = new ExpiringSet(THUMB_GIVE_UP_MEMORY, THUMB_GIVE_UP_TTL_MS)
   private readonly lanes: Record<Lane, LaneList> = { hover: emptyLane(), view: emptyLane(), upload: emptyLane(), background: emptyLane() }
   private places = 0
   private bgReady: Record<ReadyKind, ReadyQueue> = { direct: { list: [], at: 0 }, shell: { list: [], at: 0 } }
@@ -428,7 +461,9 @@ export class ThumbnailService {
       if (job) named.add(job)
     }
     // The rows in view now replace those before: a job only rows no longer in view asked for is dropped.
-    for (const job of this.jobsIn('view')) if (!named.has(job)) this.dropAsks(job, (a) => a.to === 'view')
+    // Not dropped: rows scrolled past keep their place as background work (their pictures are stored when made, and
+    // answered at once when scrolled back to), so a scroll never throws a queue away.
+    for (const job of this.jobsIn('view')) if (!named.has(job)) this.demote(job)
     this.relane('view', named)
     if (background !== undefined) this.setBackground(folder, css, px, background, seq)
     this.pump()
@@ -720,6 +755,7 @@ export class ThumbnailService {
       local: null,
       viaMount: false,
       tries: 0,
+      shellTries: 0,
       diskLooked: false,
       looking: false,
       ready: null
@@ -886,6 +922,22 @@ export class ThumbnailService {
       job.queued = false
       this.queue(job, false)
     }
+  }
+
+  /** The view ask `a` of a row that left the view, as the background ask of the same row (null: not of the folder on display). */
+  private asBackground(a: ViewAsk): ViewAsk | null {
+    if (a.folder !== this.folder) return null
+    return { ...a, to: 'background', round: this.bgRound }
+  }
+
+  /** A waiting job no row in view asks for any more: its view asks become background asks, so it stays in line. */
+  private demote(job: Job): void {
+    for (const a of [...job.asks]) {
+      if (a.to !== 'view') continue
+      const b = this.asBackground(a)
+      if (b && !job.asks.some((x) => x.to === 'background' && x.folder === b.folder && x.css === b.css && x.px === b.px)) job.asks.push(b)
+    }
+    this.dropAsks(job, (a) => a.to === 'view')
   }
 
   /** Removes the asks `drop` picks from a waiting job (a hover one gets null); a job left without asks is dropped. */
@@ -1444,7 +1496,17 @@ export class ThumbnailService {
       return a.round !== (a.to === 'view' ? this.viewRound : this.bgRound)
     }
     for (const a of job.asks.filter(stale)) if (a.to === 'hover') a.resolve(null)
+    // A row scrolled past while its file was being read keeps its place as background work.
+    const moved: ViewAsk[] = []
+    for (const a of job.asks) {
+      if (a.to !== 'view' || !stale(a)) continue
+      const b = this.asBackground(a)
+      if (b) moved.push(b)
+    }
     job.asks = job.asks.filter((a) => !stale(a))
+    for (const b of moved) {
+      if (!job.asks.some((x) => x.to === 'background' && x.folder === b.folder && x.css === b.css && x.px === b.px)) job.asks.push(b)
+    }
     if (job.asks.length === 0) return
     // Another job of the same key came meanwhile: the asks go with it.
     const other = this.running.get(job.key)?.job ?? this.waiting.get(job.key)
@@ -1542,8 +1604,11 @@ export class ThumbnailService {
     // An answer through the drive counts only while it is still this app's mount: else it may be a failure of the drive.
     const ok = answered && (r.way === 'local-shell' || this.deps.mounted())
     const ms = Date.now() - r.startedAt
-    if (!ok) this.finish(r.job, null, 'failed', ms)
-    else if (pictures === null || pictures.length === 0) {
+    if (!ok) {
+      // Windows failed or its window died (not "no thumbnail"): once more before the file ends as failed.
+      if (!answered && ++r.job.shellTries < THUMB_SHELL_TRIES) this.requeue(r.job)
+      else this.finish(r.job, null, 'failed', ms)
+    } else if (pictures === null || pictures.length === 0) {
       if (!r.job.asks.every((a) => a.to === 'upload')) remember(this.none, fileKey(r.job.item), THUMB_NONE_MEMORY)
       this.finish(r.job, null, 'none', ms)
     } else this.made(r, pictures)
@@ -1557,7 +1622,7 @@ export class ThumbnailService {
   /** A hover preview is never remembered as given up on (v13.1): it was asked for by hand, the next hover tries again. */
   private rememberGiveUp(job: Job): void {
     if (job.asks.some((a) => a.to === 'hover' || a.to === 'upload')) return
-    remember(this.gaveUp, job.key, THUMB_GIVE_UP_MEMORY)
+    this.gaveUp.add(job.key)
   }
 
   /**
