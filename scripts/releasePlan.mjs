@@ -74,3 +74,14 @@ export function planPrune({ entries, built, keep = [], installedHash = null, asa
   }
   return { kept, remove }
 }
+
+/**
+ * Review S5: why nothing may be removed, or null. `installed`: 'missing' (no installed app: nothing is kept for it),
+ * 'read' (hashed), 'unreadable' (there, but could not be read or hashed: which folder matches it is unknown, so nothing
+ * is removed). `processesRead`: false when the running processes could not be listed.
+ */
+export function pruneBlocked({ installed, processesRead }) {
+  if (installed === 'unreadable') return 'the installed app.asar is there but could not be read: nothing removed'
+  if (!processesRead) return 'could not list the running processes: nothing removed'
+  return null
+}

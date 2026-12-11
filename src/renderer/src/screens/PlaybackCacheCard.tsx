@@ -42,9 +42,12 @@ export default function PlaybackCacheCard({ active }: { active: boolean }) {
     setUsage(u ?? { bytes: null, files: null })
   }, [])
   const doer = useDoer()
+  const clearShown = doer.clear
 
   useEffect(() => {
     if (!active) return
+    // A line left from an earlier action does not greet the user when the screen comes back.
+    clearShown()
     let stale = false
     setUsage(null)
     call('cache:get').then(
@@ -58,7 +61,7 @@ export default function PlaybackCacheCard({ active }: { active: boolean }) {
     return () => {
       stale = true
     }
-  }, [active])
+  }, [active, clearShown])
 
   /** One action: the result's view and note are shown, and the size counted again. */
   const act = (key: string, fn: () => Promise<PlaybackCacheResult | null>): void =>
@@ -74,6 +77,10 @@ export default function PlaybackCacheCard({ active }: { active: boolean }) {
     })
 
   const blocked = view?.busy ?? null
+  // A reason that now stands in the way replaces the red line of an earlier attempt.
+  useEffect(() => {
+    if (blocked !== null) clearShown()
+  }, [blocked, clearShown])
   const running = doer.running !== null
   const disabled = view === null || blocked !== null || running
 
@@ -83,8 +90,8 @@ export default function PlaybackCacheCard({ active }: { active: boolean }) {
       <p className="muted">{cacheHelp(letter)}</p>
       {view?.fellBack && <p className="msg msg-warn">{view.fellBack}</p>}
 
-      <Row label={CACHE_PLACE_LABEL} help={freeLine(view) || undefined}>
-        <span className="set-path" title={view?.root ?? undefined}>
+      <Row label={CACHE_PLACE_LABEL} help={freeLine(view) || undefined} narrow>
+        <span className="set-path cache-path" title={view?.root ?? undefined}>
           {placeLine(view)}
         </span>
       </Row>
@@ -155,14 +162,14 @@ export default function PlaybackCacheCard({ active }: { active: boolean }) {
 }
 
 /** The settings screen's row (SettingsScreen's Row; not imported from there, as that screen imports this card). */
-function Row({ label, help, children }: { label: string; help?: string; children: ReactNode }) {
+function Row({ label, help, narrow, children }: { label: string; help?: string; narrow?: boolean; children: ReactNode }) {
   return (
     <div className="set-row">
       <div className="set-label">
         <span className="field-label">{label}</span>
         {help && <span className="field-hint">{help}</span>}
       </div>
-      <div className="set-control">{children}</div>
+      <div className={narrow ? 'set-control cache-control' : 'set-control'}>{children}</div>
     </div>
   )
 }

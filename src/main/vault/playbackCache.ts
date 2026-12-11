@@ -56,6 +56,17 @@ export function cacheEnv(o: { root: string | null; maxGB: number; maxAge: CacheM
   }
 }
 
+/**
+ * Review S3: a remote name that can only name a folder directly under rclone's vfs / vfsMeta: not empty, not '.' or
+ * '..', no path separator and no ':'. Anything else (a broken or hostile settings.json) refuses every cache action that
+ * would remove something.
+ */
+export function plainRemote(name: unknown): name is string {
+  return typeof name === 'string' && name.trim() !== '' && name !== '.' && name !== '..' && !/[\\/:]/.test(name)
+}
+
+export const BAD_REMOTE_TEXT = '보관함 이름(설정의 vaultRemote)이 올바르지 않아 캐시를 건드리지 않았습니다.'
+
 /** 'X:' of a Windows path, or null (a UNC path, a relative one). */
 export function letterOf(p: string): string | null {
   const m = /^([A-Za-z]):/.exec(p)
@@ -100,12 +111,15 @@ export function placeRefusal(f: PlaceFacts): string | null {
   if (letter === null) return '드라이브 문자가 있는 폴더를 골라 주세요.'
   if (f.mountLetters.some((m) => m.toUpperCase() === letter))
     return `${letter} 는 보관함 드라이브(또는 rclone 이 연결한 드라이브)라 그 안에는 둘 수 없습니다. 다른 드라이브의 폴더를 골라 주세요.`
+  // Review N3: a USB drive pulled while the app runs would make the drive's writes fail.
+  if (f.drive === 'removable') return `${letter} 는 이동식 드라이브라 둘 수 없습니다. PC 에 붙어 있는 드라이브의 폴더를 골라 주세요.`
   if (f.drive === 'cdrom' || f.drive === 'none') return `${letter} 에는 쓸 수 없습니다. 다른 드라이브의 폴더를 골라 주세요.`
   if (f.currentRoot) {
     if (samePathKey(root) === samePathKey(f.currentRoot)) return '이미 이 위치를 쓰고 있습니다.'
-    // Our remote's parts of the place in use are deleted once the new place works: the new one must not be inside them.
-    for (const part of ['vfs', 'vfsMeta']) {
-      if (within(root, path.win32.join(f.currentRoot, part))) return '지금 쓰는 캐시 폴더 안에는 둘 수 없습니다. 다른 폴더를 골라 주세요.'
+    // Review S4: one place inside the other, either way: removing one's parts (the old place after a change, or what a
+    // failed change made) could reach the other's live cache.
+    if (within(root, f.currentRoot) || within(f.currentRoot, root)) {
+      return '지금 쓰는 캐시 폴더와 겹치는 곳에는 둘 수 없습니다. 다른 폴더를 골라 주세요.'
     }
   }
   if (f.freeBytes !== null && f.freeBytes < PLACE_MIN_FREE) return `${letter} 의 빈 공간이 5GB 보다 적어 쓸 수 없습니다. 다른 드라이브의 폴더를 골라 주세요.`
@@ -139,18 +153,20 @@ export function driveKindOf(printed: string): DriveKind {
  * gone, it can not be written, it is on the vault's own letter) falls back to rclone's own place for this run: the
  * start is never held up by it. `usable` makes the folder and tries a write in it.
  */
-export function startPlace(
+export async function startPlace(
   s: Pick<Settings, 'playbackCacheDir' | 'mountPoint'>,
-  usable: (root: string) => boolean
-): { root: string | null; fellBack: boolean } {
+  usable: (root: string) => Promise<boolean>
+): Promise<{ root: string | null; fellBack: boolean }> {
   const chosen = chosenPlace(s)
   if (chosen === null) return { root: null, fellBack: false }
+  // Review N3: a network path from the file is never tried at start (it could hold the start for the SMB timeout).
+  if (chosen.startsWith('\\\\')) return { root: null, fellBack: true }
   const root = cacheRootOf(chosen)
   const vaultLetter = letterOf(s.mountPoint)
   if (vaultLetter !== null && letterOf(chosen) === vaultLetter) return { root: null, fellBack: true }
   let ok = false
   try {
-    ok = usable(root)
+    ok = await usable(root)
   } catch {
     ok = false
   }

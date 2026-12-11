@@ -78,3 +78,13 @@ describe('release plan', () => {
     expect([...busy].sort()).toEqual(['v13.7', 'v13.8'])
   })
 })
+
+describe('review S5: when nothing may be removed', () => {
+  it('an installed app.asar that is there but unreadable blocks the prune; a missing one does not', async () => {
+    const { pruneBlocked } = await import('../scripts/releasePlan.mjs')
+    expect(pruneBlocked({ installed: 'unreadable', processesRead: true })).toContain('nothing removed')
+    expect(pruneBlocked({ installed: 'missing', processesRead: true })).toBeNull()
+    expect(pruneBlocked({ installed: 'read', processesRead: true })).toBeNull()
+    expect(pruneBlocked({ installed: 'read', processesRead: false })).toContain('nothing removed')
+  })
+})

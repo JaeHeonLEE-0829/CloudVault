@@ -84,6 +84,8 @@ export function useDoer(onSettled?: () => void): {
   note: Note | null
   perform: (key: string, fn: () => Promise<string | void>) => Promise<void>
   say: (note: Note | null) => void
+  /** v13.9: drops the last error and note (the card that shows them came back, or a reason now stands in their place). */
+  clear: () => void
 } {
   const [running, setRunning] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -118,5 +120,9 @@ export function useDoer(onSettled?: () => void): {
   }, [])
 
   const say = useCallback((n: Note | null) => setNote(n), [])
-  return { running, error, note, perform, say }
+  const clear = useCallback(() => {
+    setError(null)
+    setNote(null)
+  }, [])
+  return { running, error, note, perform, say, clear }
 }

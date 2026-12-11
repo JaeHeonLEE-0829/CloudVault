@@ -14,7 +14,10 @@ import fsPromises from 'node:fs/promises'
 import path from 'node:path'
 import { stageFs } from '../stagefs'
 import { cacheDirs, type CacheDirs } from './interrupted'
-import { CACHE_SUBDIR } from './playbackCache'
+import { BAD_REMOTE_TEXT, CACHE_SUBDIR, plainRemote } from './playbackCache'
+
+/** The write probe's file name starts so (left behind only when a probe was cut off). */
+export const PROBE_PREFIX = '.cloudvault-write-'
 
 type WalkFs = {
   readdir: (dir: string, o: { withFileTypes: true }) => Promise<{ name: string; isDirectory(): boolean; isFile(): boolean }[]>
@@ -91,12 +94,71 @@ export function dirtyRecords(dirs: CacheDirs): number {
 }
 
 /**
+ * Review S3: our remote's two parts under `root`, only for a plain remote name and only when each resolves to a direct
+ * child of `root\vfs` / `root\vfsMeta`. Throws otherwise: nothing is removed through a name that leads elsewhere.
+ */
+export function partsOf(root: string, vaultRemote: string): CacheDirs {
+  if (!plainRemote(vaultRemote)) throw new Error(BAD_REMOTE_TEXT)
+  const dirs = cacheDirs(root, vaultRemote)
+  const child = (p: string, parent: string): boolean => path.resolve(path.dirname(path.resolve(p))) === path.resolve(parent)
+  if (!child(dirs.files, path.join(root, 'vfs')) || !child(dirs.meta, path.join(root, 'vfsMeta'))) throw new Error(BAD_REMOTE_TEXT)
+  return dirs
+}
+
+/**
+ * Review M1: removes `root` only when no file at all is in it (empty folders, or the write probe's leftover). Anything a
+ * mount wrote, or a cache that was there before, stays: then false. A root that is not there: true.
+ */
+export function dropIfNoFiles(root: string): boolean {
+  if (stageFs.statSync(root, { throwIfNoEntry: false }) === undefined) return true
+  const onlyFolders = (dir: string): boolean => {
+    for (const e of stageFs.readdirSync(dir, { withFileTypes: true })) {
+      if (e.isDirectory()) {
+        if (!onlyFolders(path.join(dir, e.name))) return false
+      } else if (!(dir === root && e.name.startsWith(PROBE_PREFIX))) return false
+    }
+    return true
+  }
+  try {
+    if (!onlyFolders(root)) return false
+    stageFs.rmSync(root, { recursive: true, force: true })
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Review N3: the start's check of a saved place, time-boxed: the folder is made and written through the async fs (the
+ * work runs off the main thread), and the start waits at most `ms` for it (a network or dying drive can hold a mkdir
+ * for the SMB timeout). Never rejects; late or failed is false.
+ */
+export async function usableRootTimed(root: string, ms = 5000): Promise<boolean> {
+  const probe = path.join(root, `${PROBE_PREFIX}${process.pid}-${Date.now()}`)
+  const work = (async (): Promise<boolean> => {
+    await fsPromises.mkdir(root, { recursive: true })
+    await fsPromises.writeFile(probe, 'x', { flag: 'wx' })
+    await fsPromises.rm(probe, { force: true })
+    return true
+  })().catch(() => false)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const late = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms)
+  })
+  try {
+    return await Promise.race([work, late])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
  * Removes our remote's `vfs` and `vfsMeta` parts under `root`. `dropEmpty` (a place no longer in use) and `root` is our
  * own CloudVault-cache folder: the folders left empty by that go too (never one that still holds anything). Throws the
  * first failure.
  */
 export function removeParts(root: string, vaultRemote: string, o: { dropEmpty?: boolean } = {}): void {
-  const dirs = cacheDirs(root, vaultRemote)
+  const dirs = partsOf(root, vaultRemote)
   stageFs.rmSync(dirs.files, { recursive: true, force: true })
   stageFs.rmSync(dirs.meta, { recursive: true, force: true })
   if (o.dropEmpty !== true || path.basename(root) !== CACHE_SUBDIR) return
@@ -115,7 +177,7 @@ export function usableRoot(root: string): boolean {
   try {
     stageFs.mkdirSync(root, { recursive: true })
     // The probe's own name is no *.asar: plain fs is fine for it.
-    const probe = path.join(root, `.cloudvault-write-${process.pid}-${Date.now()}`)
+    const probe = path.join(root, `${PROBE_PREFIX}${process.pid}-${Date.now()}`)
     writeFileSync(probe, 'x', { flag: 'wx' })
     rmSync(probe, { force: true })
     return true

@@ -17,12 +17,13 @@ import {
   letterOf,
   placeRefusal,
   placeWords,
+  plainRemote,
   samePathKey,
   startPlace,
   within,
   type PlaceFacts
 } from '../src/main/vault/playbackCache'
-import { cacheBytes, dirtyRecords, onDiskBytes, removeParts, usableRoot } from '../src/main/vault/cacheDisk'
+import { PROBE_PREFIX, cacheBytes, dirtyRecords, dropIfNoFiles, onDiskBytes, partsOf, removeParts, usableRoot, usableRootTimed } from '../src/main/vault/cacheDisk'
 import { cacheDirs } from '../src/main/vault/interrupted'
 import { verdicts, type CheckFacts } from '../src/main/safety/startCheck'
 import { settingsLines } from '../src/main/safety/diagnostics'
@@ -33,6 +34,7 @@ import {
   canUseDefault,
   clearConfirm,
   freeLine,
+  middlePath,
   placeLine,
   usageLine
 } from '../src/renderer/src/screens/cacheView'
@@ -127,32 +129,67 @@ describe('a chosen place', () => {
     expect(placeRefusal({ ...ok, writable: false })).toContain('쓸 수 없습니다')
   })
 
-  it('refuses the place in use, and a place inside the parts that will be deleted', () => {
+  it('review S4: refuses the place in use, and any place inside the other, either way', () => {
     expect(placeRefusal({ ...ok, chosen: 'E:\\Cache', currentRoot: 'E:\\Cache\\CloudVault-cache' })).toContain('이미')
-    expect(placeRefusal({ ...ok, chosen: 'C:\\Users\\u\\AppData\\Local\\rclone\\vfs\\gcrypt\\x' })).toContain('안에는')
-    expect(placeRefusal({ ...ok, chosen: 'C:\\Users\\u\\AppData\\Local\\rclone\\vfsMeta' })).toContain('안에는')
-    // Beside rclone's own folders is fine: only vfs and vfsMeta are deleted there.
-    expect(placeRefusal({ ...ok, chosen: 'C:\\Users\\u\\AppData\\Local\\rclone' })).toBeNull()
+    expect(placeRefusal({ ...ok, chosen: 'C:\\Users\\u\\AppData\\Local\\rclone\\vfs\\gcrypt\\x' })).toContain('겹치는')
+    expect(placeRefusal({ ...ok, chosen: 'C:\\Users\\u\\AppData\\Local\\rclone\\vfsMeta' })).toContain('겹치는')
+    // The new CloudVault-cache would sit inside rclone's own root.
+    expect(placeRefusal({ ...ok, chosen: 'C:\\Users\\u\\AppData\\Local\\rclone' })).toContain('겹치는')
+    // The current root inside the new one's tree (the review's E:\z case).
+    expect(placeRefusal({ ...ok, chosen: 'E:\\z', currentRoot: 'E:\\z\\CloudVault-cache\\vfs\\gcrypt\\inner' })).toContain('겹치는')
+    expect(placeRefusal({ ...ok, chosen: 'E:\\z', currentRoot: 'E:\\z\\CloudVault-cache\\x' })).toContain('겹치는')
+    // Side by side is fine.
+    expect(placeRefusal({ ...ok, chosen: 'E:\\z', currentRoot: 'E:\\y\\CloudVault-cache' })).toBeNull()
+    expect(placeRefusal({ ...ok, chosen: 'E:\\z', currentRoot: 'E:\\zz\\CloudVault-cache' })).toBeNull()
+  })
+
+  it('review N3: refuses a removable drive', () => {
+    expect(placeRefusal({ ...ok, drive: 'removable' })).toContain('이동식')
+  })
+})
+
+describe('review S3: the remote name', () => {
+  it('only a plain name', () => {
+    expect(plainRemote('gcrypt')).toBe(true)
+    for (const bad of ['', ' ', '.', '..', '..\\..\\Foo', 'a/b', 'a\\b', 'x:', 'C:', undefined, 3]) expect(plainRemote(bad)).toBe(false)
+  })
+
+  it('no part path is made (so nothing removed) through a bad name', () => {
+    expect(() => partsOf('C:\\r', '')).toThrow()
+    expect(() => partsOf('C:\\r', '..\\..\\Foo')).toThrow()
+    expect(() => removeParts('C:\\r', '..')).toThrow()
+    expect(partsOf('C:\\r', 'gcrypt')).toEqual({ files: path.join('C:\\r', 'vfs', 'gcrypt'), meta: path.join('C:\\r', 'vfsMeta', 'gcrypt') })
   })
 })
 
 describe('the place at start', () => {
-  it('no chosen place: rclone’s own, no fallback', () => {
-    expect(startPlace({ mountPoint: 'X:' }, () => true)).toEqual({ root: null, fellBack: false })
+  const yes = async (): Promise<boolean> => true
+  const no = async (): Promise<boolean> => false
+
+  it('no chosen place: rclone’s own, no fallback', async () => {
+    expect(await startPlace({ mountPoint: 'X:' }, yes)).toEqual({ root: null, fellBack: false })
   })
 
-  it('a usable chosen place is used', () => {
-    expect(startPlace({ mountPoint: 'X:', playbackCacheDir: 'E:\\C' }, () => true)).toEqual({ root: 'E:\\C\\CloudVault-cache', fellBack: false })
+  it('a usable chosen place is used', async () => {
+    expect(await startPlace({ mountPoint: 'X:', playbackCacheDir: 'E:\\C' }, yes)).toEqual({ root: 'E:\\C\\CloudVault-cache', fellBack: false })
   })
 
-  it('a place that can not be used (drive gone, throws, on the vault’s letter) falls back for this run', () => {
-    expect(startPlace({ mountPoint: 'X:', playbackCacheDir: 'E:\\C' }, () => false)).toEqual({ root: null, fellBack: true })
+  it('a place that can not be used (drive gone, throws, on the vault’s letter, a network path) falls back for this run', async () => {
+    expect(await startPlace({ mountPoint: 'X:', playbackCacheDir: 'E:\\C' }, no)).toEqual({ root: null, fellBack: true })
     expect(
-      startPlace({ mountPoint: 'X:', playbackCacheDir: 'E:\\C' }, () => {
+      await startPlace({ mountPoint: 'X:', playbackCacheDir: 'E:\\C' }, async () => {
         throw new Error('gone')
       })
     ).toEqual({ root: null, fellBack: true })
-    expect(startPlace({ mountPoint: 'X:', playbackCacheDir: 'X:\\C' }, () => true)).toEqual({ root: null, fellBack: true })
+    expect(await startPlace({ mountPoint: 'X:', playbackCacheDir: 'X:\\C' }, yes)).toEqual({ root: null, fellBack: true })
+    // Review N3: a UNC place is not even tried.
+    let tried = false
+    const r = await startPlace({ mountPoint: 'X:', playbackCacheDir: '\\\\server\\share\\c' }, async () => {
+      tried = true
+      return true
+    })
+    expect(r).toEqual({ root: null, fellBack: true })
+    expect(tried).toBe(false)
   })
 })
 
@@ -236,6 +273,33 @@ describe('the cache on disk', () => {
     put('afile', 'x')
     expect(usableRoot(path.join(dir, 'afile', CACHE_SUBDIR))).toBe(false)
   })
+
+  it('the start’s probe: async, false for a root under a file, false when late', async () => {
+    expect(await usableRootTimed(path.join(dir, 'later', CACHE_SUBDIR))).toBe(true)
+    put('afile2', 'x')
+    expect(await usableRootTimed(path.join(dir, 'afile2', CACHE_SUBDIR))).toBe(false)
+    expect(await usableRootTimed(path.join(dir, 'slow', CACHE_SUBDIR), 0)).toBe(false)
+  })
+
+  it('review M1: a folder goes only when no file at all is in it', () => {
+    const root = path.join(dir, CACHE_SUBDIR)
+    // Empty folders and a cut-off probe: removed.
+    mkdirSync(path.join(root, 'vfs', 'gcrypt'), { recursive: true })
+    mkdirSync(path.join(root, 'vfsMeta', 'gcrypt'), { recursive: true })
+    writeFileSync(path.join(root, `${PROBE_PREFIX}1-2`), 'x')
+    expect(dropIfNoFiles(root)).toBe(true)
+    expect(existsSync(root)).toBe(false)
+    // A file the mount wrote (even a clean record): everything stays.
+    put(path.join(CACHE_SUBDIR, 'vfs', 'gcrypt', 'a.bin'), 'data')
+    put(path.join(CACHE_SUBDIR, 'vfsMeta', 'gcrypt', 'a.bin'), '{"Dirty":false}')
+    expect(dropIfNoFiles(root)).toBe(false)
+    expect(existsSync(path.join(root, 'vfs', 'gcrypt', 'a.bin'))).toBe(true)
+    // A probe-like name deeper down is a real file.
+    rmSync(root, { recursive: true })
+    put(path.join(CACHE_SUBDIR, 'vfs', `${PROBE_PREFIX}x`), 'x')
+    expect(dropIfNoFiles(root)).toBe(false)
+    expect(dropIfNoFiles(path.join(dir, 'never-there'))).toBe(true)
+  })
 })
 
 describe('the start check and the diagnostics', () => {
@@ -312,6 +376,17 @@ describe('the card’s texts', () => {
     expect(canUseDefault({ ...view, chosen: true })).toBe(true)
     expect(canUseDefault({ ...view, fellBack: '…' })).toBe(true)
     expect(canUseDefault(null)).toBe(false)
+  })
+
+  it('a long place is shortened in the middle (the tooltip keeps it whole)', () => {
+    const long = 'E:\\' + '아주긴폴더이름'.repeat(8) + '\\하위\\CloudVault-cache'
+    const short = middlePath(long)
+    expect(short.length).toBe(56)
+    expect(short.startsWith('E:\\')).toBe(true)
+    expect(short.endsWith('CloudVault-cache')).toBe(true)
+    expect(short).toContain('…')
+    expect(middlePath('C:\\a')).toBe('C:\\a')
+    expect(placeLine({ ...view, chosen: true, root: long })).toBe(short)
   })
 
   it('the size line', () => {

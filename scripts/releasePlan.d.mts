@@ -11,3 +11,4 @@ export function planPrune(o: {
   asarHash?: Record<string, string | null>
   busy?: ReadonlySet<string>
 }): { kept: { name: string; why: string }[]; remove: { name: string; dir: boolean }[] }
+export function pruneBlocked(o: { installed: 'missing' | 'read' | 'unreadable'; processesRead: boolean }): string | null

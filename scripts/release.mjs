@@ -14,7 +14,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { busyFolders, insideDist, planPrune, validName } from './releasePlan.mjs'
+import { busyFolders, insideDist, planPrune, pruneBlocked, validName } from './releasePlan.mjs'
 
 const DIST = 'C:\\Users\\pllop\\dev\\cloudvault-dist'
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -138,16 +138,29 @@ if (!fs.existsSync(DIST)) {
 const entries = fs.readdirSync(DIST, { withFileTypes: true }).map((e) => ({ name: e.name, dir: e.isDirectory() }))
 const dirs = entries.filter((e) => e.dir).map((e) => e.name)
 const installed = process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs', 'CloudVault', 'resources', 'app.asar') : null
-const installedHash = installed ? hashOrNull(installed) : null
-if (!installedHash) console.log('prune: the installed app.asar could not be read: no folder is kept for it')
+// Missing = not installed (nothing kept for it); there but unreadable = nothing removed at all (review S5).
+let installedHash = null
+let installedState = 'missing'
+if (installed && fs.existsSync(installed)) {
+  try {
+    installedHash = sha256(installed)
+    installedState = 'read'
+  } catch {
+    installedState = 'unreadable'
+  }
+}
+if (installedState === 'missing') console.log('prune: no installed app.asar: no folder is kept for it')
 const asarHash = {}
 for (const name of dirs) asarHash[name] = hashOrNull(path.join(DIST, name, 'win-unpacked', 'resources', 'app.asar'))
-let processes
+let processes = []
+let processesRead = true
 try {
   processes = runningProcesses()
-} catch (e) {
-  fail(`could not list the running processes (${e?.message ?? e}): nothing removed`)
+} catch {
+  processesRead = false
 }
+const blocked = pruneBlocked({ installed: installedState, processesRead })
+if (blocked) fail(blocked)
 const busy = busyFolders(DIST, dirs, processes)
 // This script's own working folder counts as a running process's too.
 for (const name of dirs) if (insideDist(path.join(DIST, name), path.join(process.cwd(), 'x'))) busy.add(name)

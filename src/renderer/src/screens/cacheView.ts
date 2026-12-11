@@ -57,11 +57,22 @@ export function clearConfirm(letter: string | null): string {
   return `${l} 가 잠깐 끊겼다가 다시 연결됩니다. ${l} 에서 열어 둔 파일(재생 중인 동영상 등)은 닫힙니다. 비울까요?`
 }
 
-/** The folder line: the folder in use, marked when it is rclone's own place. */
+/**
+ * A long path shortened in the middle: the start (drive and first folders) and the end (the last folders) stay, '…'
+ * between. The card's CSS also cuts at the end, so nothing can widen the card whatever the width; the tooltip has it whole.
+ */
+export function middlePath(p: string, max = 56): string {
+  if (p.length <= max) return p
+  const keep = max - 1
+  const head = Math.ceil(keep * 0.4)
+  return `${p.slice(0, head)}…${p.slice(p.length - (keep - head))}`
+}
+
+/** The folder line: the folder in use (shortened in the middle), marked when it is rclone's own place. */
 export function placeLine(v: PlaybackCacheView | null): string {
   if (!v) return ''
   if (!v.root) return '확인하지 못했습니다'
-  return v.chosen ? v.root : `${v.root} (기본 위치)`
+  return v.chosen ? middlePath(v.root) : `${middlePath(v.root)} (기본 위치)`
 }
 
 /** 'C: 남은 공간 120 GB'; '' when not known. */

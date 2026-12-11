@@ -3590,6 +3590,18 @@ body:has(> #root > .pw) {
   margin-right: 10px;
 }
 
+/* v13.9: the playback cache's folder. The grid cell may shrink below its text (min-width 0), and the path is one line
+   cut with an ellipsis (the text is also shortened in the middle; the tooltip has it whole): nothing widens the card. */
+.set-control.cache-control {
+  min-width: 0;
+  overflow: hidden;
+}
+.set-control .cache-path {
+  display: block;
+  max-width: 100%;
+  margin-right: 0;
+}
+
 /* The hover preview's size buttons with the slider under them (v13.1 A1). */
 .set-preview {
   display: flex;
