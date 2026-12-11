@@ -11,6 +11,7 @@ import { SETTINGS_CARD_HELP, SETTINGS_CARD_OPEN, SETTINGS_CARD_TITLE } from './s
 import { AutoShowCheck, LimitField } from './TransfersScreen'
 import DriveSettings from './DriveSettings'
 import UsageCard from './UsageCard'
+import PlaybackCacheCard from './PlaybackCacheCard'
 import { ArchivePasswordsCard, ToolsCard } from './ArchivePasswordsCard'
 import {
   DATE_ONLY_CHOICES,
@@ -170,6 +171,8 @@ export default function SettingsScreen({ transfers, active, status, subscription
           </Row>
         )}
       </section>
+
+      {hasVault && <PlaybackCacheCard active={active} />}
 
       <section className="card">
         <h2>내려받기</h2>

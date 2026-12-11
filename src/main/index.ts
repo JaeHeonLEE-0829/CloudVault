@@ -17,6 +17,7 @@ import {
 } from 'electron'
 import appIcon from '../../build/icon.ico?asset'
 import { createHash, randomUUID } from 'node:crypto'
+import { execFile } from 'node:child_process'
 import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -132,6 +133,26 @@ import {
   type CacheDirs,
   type Scan
 } from './vault/interrupted'
+import {
+  CACHE_MAX_AGE_CHOICES,
+  CACHE_MAX_GB_CHOICES,
+  FELL_BACK_TEXT,
+  cacheEnv,
+  cacheMaxAge,
+  cacheMaxGB,
+  cacheRootOf,
+  chosenPlace,
+  driveKindOf,
+  letterOf,
+  placeRefusal as cachePlaceRefusal,
+  placeWords,
+  samePathKey,
+  startPlace,
+  within,
+  type DriveKind,
+  type PlaceFacts
+} from './vault/playbackCache'
+import { cacheBytes, dirtyRecords, removeParts, usableRoot } from './vault/cacheDisk'
 import { deleteInfo, deleteVaultPath, overlaps, refusal, refusalReason, refusalText, usesTrash, type DeleteContext } from './vault/remove'
 import { PendingDeletes } from './vault/pendingDeletes'
 import { DeletedLog, deletedRecord } from './vault/deletedLog'
@@ -148,6 +169,9 @@ import { grownBounds, MAIN_WINDOW, zoomedMin } from './windowZoom'
 import { INBOX_DIR } from '../shared/shellContract'
 import type {
   Api,
+  CacheMaxAge,
+  PlaybackCacheResult,
+  PlaybackCacheView,
   ThumbItem,
   ArchivePasswords,
   Events,
@@ -937,9 +961,11 @@ function activeWork(fresh: boolean): ActiveWork {
 }
 
 /** Why `action` may not run now (the sentence for the screen), or null. `fresh`: a button was pressed (S5). */
-function refusalNow(action: SafetyAction, fresh = true): string | null {
+function refusalNow(action: SafetyAction, fresh = true, ownCacheAction = false): string | null {
   if (quitting) return QUITTING
   if (!booted) return PREPARING
+  // v13.9: a change of the playback cache restarts rclone and lets go of the drive: nothing of the kind beside it.
+  if (cacheActing && !ownCacheAction) return CACHE_ACTING
   return refusalFor(action, activeWork(fresh), driveLetter(settings.mountPoint))
 }
 
@@ -2828,6 +2854,331 @@ function refuseWhileBusy(action: SafetyAction): void {
   if (why) throw new Error(why)
 }
 
+// ---- v13.9 A: the drive's playback cache (vault/playbackCache.ts, vault/cacheDisk.ts) ----
+
+/** The cache root of this run, decided at start and by each change: null = rclone's own place. */
+let cacheRunRoot: string | null = null
+/** The saved place could not be used at this start: rclone's own place is used for this run. */
+let cacheFellBack = false
+/** A cache action (clear, place, limits) is under way: another is refused until it ends. */
+let cacheActing = false
+
+const CACHE_ACTING = '재생 캐시를 바꾸는 중입니다. 끝난 뒤 다시 눌러 주세요.'
+const CACHE_INTERRUPTED_FIRST =
+  '복사가 끊긴 파일 목록이 남아 있어 지금은 위치를 바꿀 수 없습니다. 전송 창에서 그 목록을 정리한 뒤 다시 눌러 주세요.'
+
+/** The daemon's cache environment, read at every launch of rclone. */
+function cacheEnvNow(): Record<string, string> {
+  return cacheEnv({ root: cacheRunRoot, maxGB: cacheMaxGB(settings), maxAge: cacheMaxAge(settings) })
+}
+
+/** Why a cache action may not run now (the busy rule of 'rclone 다시 시작'), from what main holds; `fresh` as refusalNow. */
+function cacheRefusal(fresh: boolean, own = false): string | null {
+  const why = refusalNow('restart-rclone', fresh, own)
+  if (why) return why
+  if (!daemon.running) return 'rclone 을 다시 시작하는 중입니다. 잠시 뒤 다시 눌러 주세요.'
+  return null
+}
+
+function cacheView(): PlaybackCacheView {
+  const root = rcloneCacheDir
+  return {
+    root,
+    chosen: cacheRunRoot !== null,
+    freeBytes: root ? freeBytesOf(root) : null,
+    maxGB: cacheMaxGB(settings),
+    maxAge: cacheMaxAge(settings),
+    fellBack: cacheFellBack ? FELL_BACK_TEXT : null,
+    busy: cacheRefusal(false)
+  }
+}
+
+/**
+ * The fresh look before a cache action: nothing transferred, moved or extracted, nothing being copied into the drive or
+ * waiting to go up (the watcher looked again a moment ago, and rclone's own counters agree), and the letter not held by
+ * another program. Throws the sentence.
+ */
+async function refuseCacheAction(): Promise<void> {
+  await lookAtDriveNow()
+  // Called by the action itself, which has already taken the cache's turn (cacheActing).
+  const why = cacheRefusal(true, true)
+  if (why) throw new Error(why)
+  if (await vault.isMounted(daemon.rc, settings.mountPoint)) {
+    const st = await daemon.rc<{ diskCache?: { uploadsInProgress?: unknown; uploadsQueued?: unknown } }>('vfs/stats', {
+      fs: `${settings.vaultRemote}:`
+    })
+    const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
+    const n = num(st.diskCache?.uploadsInProgress) + num(st.diskCache?.uploadsQueued)
+    if (n > 0) {
+      throw new Error(`${driveLetter(settings.mountPoint)} 에 넣은 파일 ${n}개가 아직 올라가는 중이라 지금은 할 수 없습니다. 다 올라간 뒤 다시 눌러 주세요.`)
+    }
+  } else if (driveExists(settings.mountPoint)) {
+    // Not ours, yet the letter is there: what holds it may write into the cache (as connectDriveOnce).
+    throw new Error(driveTakenText(settings.mountPoint))
+  }
+}
+
+/** What Windows says of a drive ('E:'); 'unknown' when it could not be asked in time. */
+function driveKind(letter: string): Promise<DriveKind> {
+  const l = /^[A-Za-z]:$/.test(letter) ? letter[0].toUpperCase() : null
+  if (l === null) return Promise.resolve('unknown')
+  return new Promise((resolve) => {
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', `[System.IO.DriveInfo]::new('${l}').DriveType.ToString()`],
+      { windowsHide: true, timeout: 8000 },
+      (err, out) => resolve(err ? 'unknown' : driveKindOf(String(out)))
+    )
+  })
+}
+
+/** Why `chosen` can not hold the cache, or null; the write is tried (making <chosen>\CloudVault-cache) only at the end. */
+async function placeProblem(chosen: string): Promise<string | null> {
+  let mountLetters = [driveLetter(settings.mountPoint)]
+  try {
+    const r = await daemon.rc<{ mountPoints?: { MountPoint?: unknown }[] }>('mount/listmounts')
+    for (const m of r.mountPoints ?? []) {
+      const l = typeof m.MountPoint === 'string' ? letterOf(m.MountPoint) : null
+      if (l) mountLetters.push(l)
+    }
+  } catch {
+    /* the vault's own letter is still refused */
+  }
+  mountLetters = [...new Set(mountLetters.map((l) => l.toUpperCase()))]
+  const letter = letterOf(chosen)
+  const facts: PlaceFacts = {
+    chosen,
+    mountLetters,
+    currentRoot: rcloneCacheDir,
+    vaultRemote: settings.vaultRemote,
+    drive: letter ? await driveKind(letter) : 'unknown',
+    freeBytes: freeBytesOf(chosen),
+    writable: true
+  }
+  const first = cachePlaceRefusal(facts)
+  if (first) return first
+  return usableRoot(cacheRootOf(chosen)) ? null : cachePlaceRefusal({ ...facts, writable: false })
+}
+
+/**
+ * Stops and starts rclone with the cache environment as it is now (as safety:restartRclone does), and reads its cache
+ * root again. The drive is let go of first; it is not connected here.
+ */
+async function restartRcloneForCache(): Promise<void> {
+  thumbs?.dropAll()
+  thumbWorkers?.closeAll()
+  rcloneGeneration++
+  warm.reset()
+  await lookAtDriveNow()
+  await atMost(daemon.rc('mount/unmountall'), SHUTDOWN_STEP_MS)
+  await daemon.restart()
+  driveCache = undefined
+  const paths = await daemon.rc<{ cache?: unknown }>('config/paths')
+  if (typeof paths?.cache !== 'string') throw new Error('rclone 이 캐시 위치를 알려 주지 않았습니다.')
+  rcloneCacheDir = paths.cache
+  applyTransferLimits()
+}
+
+/**
+ * A change of the place or the limits: refused while busy; else rclone restarts with the new environment and the drive
+ * comes back when it was connected. The new place must work (rclone names it, the drive's cache is in it) before the
+ * settings are saved and the old place's part of our remote is deleted; otherwise everything goes back as it was.
+ * Resolves to a note for the screen (or null).
+ */
+async function changeCache(next: { chosen?: string | null; maxGB?: number; maxAge?: CacheMaxAge }): Promise<string | null> {
+  // The turn is taken before the first wait: a second press meanwhile is refused.
+  if (cacheActing) throw new Error(CACHE_ACTING)
+  cacheActing = true
+  try {
+    await refuseCacheAction()
+    const placeChange = next.chosen !== undefined
+    if (placeChange && xdrive.state.interrupted.length > 0) throw new Error(CACHE_INTERRUPTED_FIRST)
+    const before = {
+      dir: settings.playbackCacheDir,
+      maxGB: settings.playbackCacheMaxGB,
+      maxAge: settings.playbackCacheMaxAge,
+      runRoot: cacheRunRoot,
+      fellBack: cacheFellBack
+    }
+    const oldRoot = rcloneCacheDir
+    const wanted = driveWanted || (await vault.isMounted(daemon.rc, settings.mountPoint).catch(() => false))
+    const newRoot = placeChange ? (next.chosen ? cacheRootOf(next.chosen) : null) : cacheRunRoot
+    if (placeChange) {
+      if (next.chosen) settings.playbackCacheDir = next.chosen
+      else delete settings.playbackCacheDir
+      cacheRunRoot = newRoot
+    }
+    if (next.maxGB !== undefined) settings.playbackCacheMaxGB = next.maxGB
+    if (next.maxAge !== undefined) settings.playbackCacheMaxAge = next.maxAge
+    appLog(`재생 캐시 바꿈: ${placeWords(newRoot, newRoot !== null)}, 최대 ${cacheMaxGB(settings) || '제한 없음'}${cacheMaxGB(settings) ? 'GB' : ''}, 보관 ${cacheMaxAge(settings)}`)
+    try {
+      await restartRcloneForCache()
+      if (newRoot !== null && samePathKey(rcloneCacheDir ?? '') !== samePathKey(newRoot)) {
+        throw new Error('rclone 이 새 위치를 쓰지 않았습니다.')
+      }
+      if (wanted) {
+        await connectDrive()
+        const st = await daemon.rc<{ diskCache?: { path?: unknown } }>('vfs/stats', { fs: `${settings.vaultRemote}:` })
+        const actual = st.diskCache?.path
+        if (typeof actual === 'string' && rcloneCacheDir && !within(actual, rcloneCacheDir)) {
+          throw new Error('드라이브의 캐시가 새 위치에 있지 않습니다.')
+        }
+      }
+    } catch (e) {
+      const why = e instanceof Error ? e.message : String(e)
+      appLog(`재생 캐시 바꾸기 실패, 원래대로 되돌림: ${why}`)
+      settings.playbackCacheDir = before.dir
+      if (before.dir === undefined) delete settings.playbackCacheDir
+      settings.playbackCacheMaxGB = before.maxGB
+      if (before.maxGB === undefined) delete settings.playbackCacheMaxGB
+      settings.playbackCacheMaxAge = before.maxAge
+      if (before.maxAge === undefined) delete settings.playbackCacheMaxAge
+      cacheRunRoot = before.runRoot
+      cacheFellBack = before.fellBack
+      try {
+        await restartRcloneForCache()
+        if (wanted) await connectDrive()
+      } catch (e2) {
+        appLog(`재생 캐시: 되돌린 뒤 다시 시작하지 못함: ${e2 instanceof Error ? e2.message : String(e2)}`)
+      }
+      // A CloudVault-cache folder made for the place that did not work goes again when it is still empty.
+      if (newRoot !== null && newRoot !== before.runRoot) {
+        try {
+          removeParts(newRoot, settings.vaultRemote, { dropEmpty: true })
+        } catch {
+          /* left as it is */
+        }
+      }
+      throw new Error(`새 설정으로 바꾸지 못해 원래대로 되돌렸습니다: ${why}`)
+    }
+    saveSettings({ byUser: true })
+    if (!placeChange) return null
+    cacheFellBack = false
+    // The old place: our remote's part goes now that the new one works (nothing is moved: it is only a cache).
+    if (oldRoot === null || rcloneCacheDir === null || samePathKey(oldRoot) === samePathKey(rcloneCacheDir)) return null
+    let dirty: number
+    try {
+      dirty = dirtyRecords(cacheDirs(oldRoot, settings.vaultRemote))
+    } catch {
+      dirty = -1
+    }
+    if (dirty !== 0) {
+      appLog(`재생 캐시: 예전 위치에 올라가지 않았을 수 있는 기록 ${dirty < 0 ? '(읽지 못함)' : `${dirty}개`} - 지우지 않고 둠`)
+      return '예전 위치에 아직 올라가지 않았을 수 있는 파일이 있어 그곳의 캐시는 지우지 않고 두었습니다.'
+    }
+    try {
+      removeParts(oldRoot, settings.vaultRemote, { dropEmpty: true })
+    } catch (e) {
+      appLog(`재생 캐시: 예전 위치를 다 지우지 못함: ${cacheFailure(e)}`)
+      return `예전 위치의 캐시를 다 지우지 못했습니다 (${cacheFailure(e)}). 남은 것은 그대로 두었습니다.`
+    }
+    return null
+  } finally {
+    cacheActing = false
+  }
+}
+
+/**
+ * [캐시 비우기]: the drive letter goes away, our remote's cached copies are removed, it comes back (rclone has no call
+ * that empties the cache of a mounted full-mode drive). Checked on a scratch rcd + Q: mount (12-11): after an unmount the
+ * folders can be removed and a mount again reads and caches afresh. Resolves to a note for the screen (or null).
+ */
+async function clearCache(): Promise<string | null> {
+  if (cacheActing) throw new Error(CACHE_ACTING)
+  cacheActing = true
+  try {
+    await refuseCacheAction()
+    const wasMounted = await vault.isMounted(daemon.rc, settings.mountPoint)
+    if (wasMounted) {
+      thumbs?.dropAll()
+      thumbWorkers?.closeAll()
+      warm.reset()
+      await vault.unmount(daemon.rc, settings.mountPoint)
+      await lookAtDriveNow()
+    }
+    let note: string | null = null
+    let failed: string | null = null
+    try {
+      const { cache, dirs } = await readDriveCache()
+      let dirty: number
+      try {
+        dirty = dirtyRecords(dirs)
+      } catch {
+        dirty = -1
+      }
+      if (dirty !== 0) {
+        appLog(`재생 캐시 비우지 않음: 올라가지 않았을 수 있는 기록 ${dirty < 0 ? '(읽지 못함)' : `${dirty}개`}`)
+        note = '아직 올라가지 않았을 수 있는 파일이 있어 비우지 않았습니다. 잠시 뒤 다시 눌러 주세요.'
+      } else {
+        try {
+          removeParts(cache, settings.vaultRemote)
+          appLog('재생 캐시 비움')
+        } catch (e) {
+          failed = cacheFailure(e)
+          appLog(`재생 캐시를 다 비우지 못함: ${failed}`)
+        }
+      }
+    } finally {
+      // The drive comes back whatever happened above.
+      if (wasMounted) await connectDrive()
+    }
+    if (failed) throw new Error(`캐시를 다 비우지 못했습니다 (${failed}). 남은 것은 그대로 두었습니다.`)
+    return note
+  } finally {
+    cacheActing = false
+  }
+}
+
+function registerCacheIpc(): void {
+  handle('cache:get', () => cacheView())
+  handle('cache:usage', async () => {
+    const root = rcloneCacheDir
+    if (!root) return { bytes: null, files: null }
+    try {
+      return await cacheBytes(root, settings.vaultRemote, originalFs.promises as unknown as Parameters<typeof cacheBytes>[2])
+    } catch {
+      return { bytes: null, files: null }
+    }
+  })
+  handle('cache:clear', async (): Promise<PlaybackCacheResult> => {
+    const note = await clearCache()
+    return { view: cacheView(), note: note ?? '재생 캐시를 비웠습니다.' }
+  })
+  handle('cache:pickPlace', async (): Promise<PlaybackCacheResult | null> => {
+    // Refused before the dialog: the change would be refused after the user had picked a folder.
+    const early = cacheRefusal(false)
+    if (early) throw new Error(early)
+    const opts: Electron.OpenDialogOptions = {
+      title: '재생 캐시를 둘 폴더 고르기',
+      properties: ['openDirectory', 'createDirectory'],
+      ...(chosenPlace(settings) ? { defaultPath: chosenPlace(settings)! } : {})
+    }
+    const r = win && !win.isDestroyed() ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts)
+    if (r.canceled || !r.filePaths[0]) return null
+    const chosen = r.filePaths[0]
+    const why = await placeProblem(chosen)
+    if (why) throw new Error(why)
+    const note = await changeCache({ chosen })
+    return { view: cacheView(), note: note ?? `재생 캐시를 ${letterOf(chosen) ?? ''} 드라이브의 고른 폴더로 옮겼습니다.` }
+  })
+  handle('cache:useDefault', async (): Promise<PlaybackCacheResult> => {
+    if (chosenPlace(settings) === null && cacheRunRoot === null) throw new Error('이미 기본 위치를 쓰고 있습니다.')
+    const note = await changeCache({ chosen: null })
+    return { view: cacheView(), note: note ?? '재생 캐시를 기본 위치로 되돌렸습니다.' }
+  })
+  handle('cache:setLimits', async (a): Promise<PlaybackCacheResult> => {
+    const maxGB = a?.maxGB
+    const maxAge = a?.maxAge
+    if (maxGB !== undefined && !(typeof maxGB === 'number' && CACHE_MAX_GB_CHOICES.includes(maxGB))) throw new Error('고를 수 없는 크기입니다.')
+    if (maxAge !== undefined && !CACHE_MAX_AGE_CHOICES.includes(maxAge)) throw new Error('고를 수 없는 기간입니다.')
+    const sameGB = maxGB === undefined || maxGB === cacheMaxGB(settings)
+    const sameAge = maxAge === undefined || maxAge === cacheMaxAge(settings)
+    if (sameGB && sameAge) return { view: cacheView(), note: null }
+    const note = await changeCache({ ...(sameGB ? {} : { maxGB }), ...(sameAge ? {} : { maxAge }) })
+    return { view: cacheView(), note: note ?? '적용했습니다.' }
+  })
+}
+
 function registerSafetyIpc(): void {
   handle('safety:state', () =>
     safety
@@ -2853,7 +3204,7 @@ function registerSafetyIpc(): void {
     return reason ? { ok: false, reason } : { ok: true }
   })
   handle('safety:canRunAll', () => {
-    const early = quitting ? QUITTING : !booted ? PREPARING : null
+    const early = quitting ? QUITTING : !booted ? PREPARING : cacheActing ? CACHE_ACTING : null
     const w = early === null ? activeWork(false) : null
     const out = {} as Record<SafetyAction, { ok: boolean; reason?: string }>
     for (const action of SAFETY_ACTIONS) {
@@ -3036,6 +3387,7 @@ async function gatherFacts(withDrive: boolean): Promise<CheckFacts> {
     winfsp: setup.winfspInstalled(),
     drive: { letter: driveLetter(settings.mountPoint), mounted, exists: mounted === true || driveExists(settings.mountPoint) },
     writable: { profile: canWrite(userData()), cache: rcloneCacheDir ? canWrite(rcloneCacheDir) : null },
+    cacheFellBack,
     disk: diskGuard?.now ?? { level: 'ok', drive: null, freeBytes: null },
     lastRun: s.findings.lastRun,
     safeMode: s.safeMode,
@@ -3184,6 +3536,11 @@ async function buildDiagnostics(withRcloneLog: boolean): Promise<string> {
     ['백업', s ? `${s.backups.info().count}개, rclone 설정 사본 ${s.backups.info().rcloneConfCopies}개` : '알 수 없음'],
     ['끊긴 옮기기', s?.move ? `${s.move.paths.length}개 중 ${s.move.done}개 완료` : '없음'],
     ['예상하지 못한 오류', `${s?.state().unexpected?.count ?? 0}번`],
+    // v13.9: the place as its kind and drive letter only (never the path), and the limits.
+    [
+      '재생 캐시',
+      `${placeWords(rcloneCacheDir, cacheRunRoot !== null)}${cacheFellBack ? ' (고른 위치를 쓸 수 없어 대신함)' : ''}, 최대 ${cacheMaxGB(settings) ? `${cacheMaxGB(settings)}GB` : '제한 없음'}, 보관 ${cacheMaxAge(settings)}`
+    ],
     ['디스크', diskGuard ? `${diskGuard.now.level} (${diskGuard.now.drive ?? '?'})` : '알 수 없음'],
     // v13.7: job counts and the tool's check only (never a name, a path or anything about a password).
     [
@@ -3873,11 +4230,19 @@ async function boot(): Promise<void> {
   uploadsOpen = true
   if (launch) receiveUploadList(launch.uploadList)
   for (const file of waitingLists.splice(0)) receiveUploadList(file)
+  // v13.9 A: the playback cache's place for this run. A saved place that can not be used falls back to rclone's own
+  // for this run (said once in the settings card and the start check); the start never waits on it.
+  const place = startPlace(settings, usableRoot)
+  cacheRunRoot = place.root
+  cacheFellBack = place.fellBack
+  if (place.fellBack) appLog('재생 캐시: 고른 위치를 쓸 수 없어 이번에는 기본 위치를 씀')
+  // v13 B3: the Drive pacer of the performance level. It is the daemon's for as long as the app runs (a restart of
+  // rclone keeps it): a change of the level shows at the next start of the app, as the setting's text says.
+  const pacerEnv = daemonPacerEnv(uiPrefs().perf)
   daemon = new RcloneDaemon({
     logFile: logPath(),
-    // v13 B3: the Drive pacer of the performance level. It is the daemon's for as long as the app runs (a restart of
-    // rclone keeps it): a change of the level shows at the next start of the app, as the setting's text says.
-    env: daemonPacerEnv(uiPrefs().perf),
+    // v13.9 A: the cache's place and limits are read at every launch (a change restarts rclone with them).
+    env: () => ({ ...pacerEnv, ...cacheEnvNow() }),
     // The end of the stderr of an rclone that ended before it answered (it never reached its own log).
     log: appLog,
     onExit: () => {
@@ -4265,6 +4630,7 @@ async function boot(): Promise<void> {
 
   registerIpc()
   registerSafetyIpc()
+  registerCacheIpc()
   registerArchiveIpc()
 
   tray = new Tray(nativeImage.createFromPath(appIcon))

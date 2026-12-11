@@ -64,7 +64,11 @@ export type DaemonOptions = {
   /** rclone.conf to use. Default: rclone's own default location. */
   configPath?: string
   logFile?: string
-  env?: Record<string, string>
+  /**
+   * More environment for rclone. A function is called at every launch (v13.9: the playback cache's place and limits are
+   * read anew when rclone is restarted).
+   */
+  env?: Record<string, string> | (() => Record<string, string>)
   onExit?: (code: number | null) => void
   /** Port of the first start attempt; tests use it to hand rclone a port that is already taken. Default: a free one. */
   firstPort?: number
@@ -176,7 +180,7 @@ export class RcloneDaemon {
           // rclone processes the daemon starts itself (core/command) do not inherit --config; without this they
           // would read rclone's default config, which may be the user's real one, while the daemon runs on another.
           ...(this.opts.configPath ? { RCLONE_CONFIG: this.opts.configPath } : {}),
-          ...this.opts.env
+          ...(typeof this.opts.env === 'function' ? this.opts.env() : this.opts.env)
         }
       })
     } catch (e) {

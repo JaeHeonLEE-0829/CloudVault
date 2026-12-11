@@ -23,6 +23,8 @@ export type CheckFacts = {
   /** `mounted` null: rclone could not be asked (the letter is then not called taken). */
   drive: { letter: string; mounted: boolean | null; exists: boolean }
   writable: { profile: boolean; cache: boolean | null }
+  /** v13.9: the playback cache's saved place could not be used at this start (the default is used for this run). */
+  cacheFellBack?: boolean
   disk: DiskState
   lastRun: 'clean' | 'unclean' | 'first'
   safeMode: SafeMode
@@ -216,6 +218,8 @@ export function verdicts(f: CheckFacts): CheckLine[] {
   if (!f.writable.profile) add({ id: 'writable', verdict: 'problem', text: '앱의 데이터 폴더에 쓸 수 없습니다. 설정과 기록이 저장되지 않습니다.' })
   else if (f.writable.cache === false) add({ id: 'writable', verdict: 'problem', text: `rclone 의 임시 보관 폴더에 쓸 수 없습니다. ${letter} 로 복사할 수 없습니다.` })
   else add({ id: 'writable', verdict: 'ok', text: '데이터 폴더와 임시 보관 폴더에 쓸 수 있습니다.' })
+  if (f.cacheFellBack === true)
+    add({ id: 'cache-place', verdict: 'warn', text: '고른 재생 캐시 위치를 쓸 수 없어 이번에는 기본 위치를 씁니다. 설정 › 재생 캐시에서 확인할 수 있습니다.' })
 
   const where = f.disk.drive ?? '디스크'
   if (f.disk.level === 'critical') {

@@ -632,6 +632,15 @@ export type Settings = {
   pickerWindow?: { x: number; y: number; width: number; height: number }
   /** UI preferences, stored as given; read through uiPrefsOf (shared/uiPrefs). */
   ui?: unknown
+  /**
+   * v13.9: the folder the user chose for the drive's playback cache (rclone keeps it in `<this>\CloudVault-cache`).
+   * Missing: rclone's own place (%LOCALAPPDATA%\rclone).
+   */
+  playbackCacheDir?: string
+  /** v13.9: most the playback cache may hold, in GB: 5, 10, 20, 50 or 0 (no limit). Missing: 10. */
+  playbackCacheMaxGB?: number
+  /** v13.9: how long a cached copy not used is kept. Missing: '1h'. */
+  playbackCacheMaxAge?: CacheMaxAge
   sourceRemote: string
   driveRemote: string
   vaultRemote: string
@@ -695,6 +704,32 @@ export type ThumbLogItem = { name: string; outcome: ThumbOutcome; ms?: number }
 export type ThumbBackgroundBatch = { folder: string; css: number; done: number; log: ThumbLogItem[] }
 /** The thumbnails kept on this PC: how many files, and their size together. */
 export type ThumbUsage = { count: number; bytes: number }
+
+/** v13.9: how long rclone keeps a cached copy of a file of the drive that is not used. */
+export type CacheMaxAge = '1h' | '1d' | '7d'
+
+/** v13.9: the playback cache card (설정 › 재생 캐시). */
+export type PlaybackCacheView = {
+  /** The folder rclone keeps the cache in now; null while rclone has not said. */
+  root: string | null
+  /** Whether that is a folder the user chose (else rclone's own place). */
+  chosen: boolean
+  /** Free bytes of the drive that holds it; null when not known. */
+  freeBytes: number | null
+  /** 0 = no limit. */
+  maxGB: number
+  maxAge: CacheMaxAge
+  /** The saved place could not be used at this start: the default is in use for this run (the sentence), else null. */
+  fellBack: string | null
+  /** Why clearing or changing would be refused now (from what main holds; checked again on the press), else null. */
+  busy: string | null
+}
+
+/** v13.9: the playback cache's size on disk (allocated, not apparent); null when it could not be counted. */
+export type PlaybackCacheUsage = { bytes: number | null; files: number | null }
+
+/** v13.9: the result of [캐시 비우기], [바꾸기…], [기본 위치로] and a limit change. `note`: a sentence to show beside it. */
+export type PlaybackCacheResult = { view: PlaybackCacheView; note: string | null }
 
 /**
  * Where the items of one vault folder were last downloaded to on this PC. `under`: the PC folder that holds the
@@ -930,6 +965,22 @@ export type Api = {
   'thumbs:usage': [void, ThumbUsage]
   /** Removes them all; resolves to what is left (nothing). Throws when a file can not be removed. */
   'thumbs:clear': [void, ThumbUsage]
+  // ---- v13.9 playback cache (main: index.ts, vault/playbackCache.ts, vault/cacheDisk.ts) ----
+  /** Where the cache is, its drive's free room, the limits, and why an action would be refused now. No disk walk. */
+  'cache:get': [void, PlaybackCacheView]
+  /** The cache's size on disk (our remote's part only). */
+  'cache:usage': [void, PlaybackCacheUsage]
+  /**
+   * [캐시 비우기]: the drive letter goes away for a moment, our remote's cached copies are removed, it comes back.
+   * Throws the refusal sentence while anything is being written, uploaded, transferred, moved or extracted.
+   */
+  'cache:clear': [void, PlaybackCacheResult]
+  /** [바꾸기…]: a folder picker, then rclone restarts with the new place (same refusals). null when the picker was closed. */
+  'cache:pickPlace': [void, PlaybackCacheResult | null]
+  /** [기본 위치로]: back to rclone's own place (same refusals and restart). */
+  'cache:useDefault': [void, PlaybackCacheResult]
+  /** 최대 크기 / 보관 기간: saved and applied by a restart of rclone at once (same refusals; nothing changes when refused). */
+  'cache:setLimits': [{ maxGB?: number; maxAge?: CacheMaxAge }, PlaybackCacheResult]
   'ui:get': [void, UiPrefs]
   /** Validated and merged in main; resolves to the complete prefs. */
   'ui:set': [Partial<UiPrefs>, UiPrefs]

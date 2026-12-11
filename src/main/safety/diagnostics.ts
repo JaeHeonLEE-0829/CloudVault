@@ -53,7 +53,11 @@ const SETTINGS_SHOWN: Record<string, Shown> = {
   mountPoint: 'as-is',
   autoMount: 'as-is',
   recoveryKitSaved: 'as-is',
-  extraProtected: 'count'
+  extraProtected: 'count',
+  // v13.9: the playback cache's place is a path (정해짐 / 없음 only); its limits are plain values.
+  playbackCacheDir: 'set',
+  playbackCacheMaxGB: 'as-is',
+  playbackCacheMaxAge: 'as-is'
 }
 
 /** A bare drive letter ('X:') is no path. */
