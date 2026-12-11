@@ -155,7 +155,7 @@ import {
   type PlaceFacts
 } from './vault/playbackCache'
 import { cacheBytes, dirtyRecords, dropIfNoFiles, partsOf, removeParts, usableRoot, usableRootTimed } from './vault/cacheDisk'
-import { runCacheChange, runCacheClear, safeError } from './vault/cacheChange'
+import { restartOnExit, runCacheChange, runCacheClear, safeError } from './vault/cacheChange'
 import { deleteInfo, deleteVaultPath, overlaps, refusal, refusalReason, refusalText, usesTrash, type DeleteContext } from './vault/remove'
 import { PendingDeletes } from './vault/pendingDeletes'
 import { DeletedLog, deletedRecord } from './vault/deletedLog'
@@ -2974,9 +2974,9 @@ async function letGoOfDrive(): Promise<void> {
   await lookAtDriveNow()
 }
 
-/** Stops and starts rclone with the cache environment as it is now; resolves to the cache root rclone names. */
-async function restartRcloneForCache(): Promise<string> {
-  await daemon.restart()
+/** Starts rclone with the cache environment as it is now; resolves to the cache root rclone names. */
+async function startRcloneForCache(): Promise<string> {
+  await daemon.start()
   driveCache = undefined
   const paths = await daemon.rc<{ cache?: unknown }>('config/paths')
   if (typeof paths?.cache !== 'string') throw new Error('rclone 이 캐시 위치를 알려 주지 않았습니다.')
@@ -3040,7 +3040,9 @@ async function changeCache(next: { chosen?: string | null; maxGB?: number; maxAg
         cacheRunRoot = before.runRoot
         cacheFellBack = before.fellBack
       },
-      restart: restartRcloneForCache,
+      unmounted: driveGone,
+      stop: () => daemon.stop(),
+      start: startRcloneForCache,
       connect: connectForCache,
       drivePath: async () => {
         const st = await daemon.rc<{ diskCache?: { path?: unknown } }>('vfs/stats', { fs: `${remote}:` })
@@ -3058,7 +3060,7 @@ async function changeCache(next: { chosen?: string | null; maxGB?: number; maxAg
     })
     return note
   } finally {
-    cacheActing = false
+    endCacheAction()
   }
 }
 
@@ -3081,16 +3083,10 @@ async function clearCache(): Promise<string | null> {
       root,
       wanted,
       unmountAll: letGoOfDrive,
+      unmounted: driveGone,
       dirty: (r) => dirtyRecords(partsOf(r, remote)),
       stop: () => daemon.stop(),
-      start: async () => {
-        await daemon.start()
-        driveCache = undefined
-        const paths = await daemon.rc<{ cache?: unknown }>('config/paths')
-        if (typeof paths?.cache === 'string') rcloneCacheDir = paths.cache
-        applyTransferLimits()
-        return rcloneCacheDir ?? root
-      },
+      start: startRcloneForCache,
       remove: (r) => removeParts(r, remote),
       connect: connectForCache,
       cacheFull: async () => {
@@ -3104,7 +3100,7 @@ async function clearCache(): Promise<string | null> {
       log: appLog
     })
   } finally {
-    cacheActing = false
+    endCacheAction()
   }
 }
 
@@ -3124,10 +3120,31 @@ async function connectForCache(): Promise<void> {
   }
 }
 
+/**
+ * Review S7: rclone ended (or could not be started) during a cache action: the action owned the restart; when it ends
+ * with rclone not running, the daemon's own recovery takes over now (one at a time).
+ */
+function endCacheAction(): void {
+  cacheActing = false
+  if (!quitting && !daemon.running) recoverRclone()
+}
+
+/** Whether the drive is gone after it was let go of: no mount of ours on its letter, and the letter not there. */
+async function driveGone(): Promise<boolean> {
+  if (await vault.isMounted(daemon.rc, settings.mountPoint)) return false
+  return !driveExists(settings.mountPoint)
+}
+
+/** The daemon's recovery is under way (review S7: never two beside each other). */
+let rcloneRecovering = false
+
 /** Review S1: the daemon's own way back (as after rclone ended by itself): it keeps trying, then the drive returns. */
 function recoverRclone(): void {
+  if (rcloneRecovering) return
+  rcloneRecovering = true
   appLog('rclone 을 다시 시작하지 못해 계속 다시 시도합니다')
   void daemon.keepStarting(() => quitting).then((up) => {
+    rcloneRecovering = false
     if (!up) return
     void daemon.rc<{ cache?: unknown }>('config/paths').then(
       (p) => {
@@ -4274,9 +4291,13 @@ async function boot(): Promise<void> {
       rcloneGeneration++
       // v13.5 W2: a new rclone has a new, empty drive cache.
       warm.reset()
-      if (!quitting) {
+      // v13.9 review S7: not while a cache action runs (it stops and starts rclone itself, and recovers after it when
+      // rclone is not running), and not beside a recovery under way.
+      if (restartOnExit({ quitting, cacheActing, recovering: rcloneRecovering })) {
         appLog('rclone 이 끝나 다시 시작합니다')
+        rcloneRecovering = true
         void daemon.keepStarting(() => quitting).then((up) => {
+          rcloneRecovering = false
           if (!up) return
           rcloneCameBack()
         })
