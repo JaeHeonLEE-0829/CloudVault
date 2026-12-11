@@ -34,9 +34,28 @@ export function clampPoint(p: Point, width: number, height: number): Point {
 export type RectLayout =
   | { kind: 'list'; rowHeight: number; count: number; width: number }
   | { kind: 'grid'; columns: number; tileWidth: number; tileHeight: number; padX: number; padY: number; inset: number; count: number }
+  | LinesLayout
+
+/**
+ * v13.10 B: a grouped list or grid. `lines`: the item lines only, top to bottom (group headers are never selected and
+ * folded groups have no lines), each with its band in the content and the items it holds ([start, start + count) of
+ * the shown order). `grid`: the items of a line are tiles (`tileWidth` wide from `padX`, less `inset` on every side);
+ * else a line is one row, touched across its whole width. `height`: everything the layout holds, padding included.
+ */
+export type LinesLayout = {
+  kind: 'lines'
+  grid: boolean
+  lines: readonly { top: number; height: number; start: number; count: number }[]
+  tileWidth: number
+  padX: number
+  inset: number
+  count: number
+  height: number
+}
 
 /** The height of everything the layout holds, in px (the rectangle never goes below it). */
 export function contentHeight(l: RectLayout): number {
+  if (l.kind === 'lines') return l.height
   if (l.kind === 'list') return l.count * l.rowHeight
   return l.padY * 2 + Math.ceil(l.count / Math.max(1, l.columns)) * l.tileHeight
 }
@@ -48,6 +67,7 @@ export function contentHeight(l: RectLayout): number {
 export function touchedIndexes(l: RectLayout, box: Box): number[] {
   const out: number[] = []
   if (l.count <= 0) return out
+  if (l.kind === 'lines') return touchedInLines(l, box)
   if (l.kind === 'list') {
     if (l.rowHeight <= 0) return out
     const first = Math.max(0, Math.floor(box.top / l.rowHeight))
@@ -73,6 +93,45 @@ export function touchedIndexes(l: RectLayout, box: Box): number[] {
       const top = l.padY + r * l.tileHeight + l.inset
       const bottom = l.padY + (r + 1) * l.tileHeight - l.inset
       if (box.right >= left && box.left <= right && box.bottom >= top && box.top <= bottom) out.push(i)
+    }
+  }
+  return out
+}
+
+/** The first line whose band ends below `y` (a binary search; the lines are in order). */
+function firstLineBelow(lines: LinesLayout['lines'], y: number): number {
+  let lo = 0
+  let hi = lines.length
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (lines[mid].top + lines[mid].height <= y) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+
+/**
+ * The items of a grouped layout the rectangle touches. A row (list) is touched by a rectangle crossing its band, with
+ * the list's rule at the edges (one ending exactly on a row's top edge does not reach it); a tile (grid) by one
+ * touching the tile itself, not the gap around it.
+ */
+function touchedInLines(l: LinesLayout, box: Box): number[] {
+  const out: number[] = []
+  const flat = box.bottom <= box.top
+  for (let i = firstLineBelow(l.lines, box.top); i < l.lines.length; i++) {
+    const line = l.lines[i]
+    if (line.top > box.bottom || (!flat && !l.grid && line.top === box.bottom)) break
+    if (!l.grid) {
+      for (let k = 0; k < line.count; k++) out.push(line.start + k)
+      continue
+    }
+    const top = line.top + l.inset
+    const bottom = line.top + line.height - l.inset
+    if (box.bottom < top || box.top > bottom) continue
+    for (let c = 0; c < line.count; c++) {
+      const left = l.padX + c * l.tileWidth + l.inset
+      const right = l.padX + (c + 1) * l.tileWidth - l.inset
+      if (box.right >= left && box.left <= right) out.push(line.start + c)
     }
   }
   return out
@@ -137,6 +196,10 @@ export function mayStartRect(p: { button: number; onItem: boolean; onControl: bo
 
 /** What the layout of the items was like, as a short text: equal when the same items stand in the same places. */
 export function layoutSignature(l: RectLayout): string {
+  if (l.kind === 'lines') {
+    const lastLine = l.lines[l.lines.length - 1]
+    return `lines:${l.grid ? 'g' : 'l'}:${l.tileWidth}:${l.lines.length}:${l.count}:${l.height}:${lastLine === undefined ? 0 : lastLine.count}`
+  }
   return l.kind === 'list'
     ? `list:${l.rowHeight}:${l.count}`
     : `grid:${l.columns}:${l.tileWidth}:${l.tileHeight}:${l.padX}:${l.padY}:${l.count}`

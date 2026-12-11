@@ -65,6 +65,24 @@ class Best {
   }
 }
 
+/** One folder path as compared for a search scope: NFC, case ignored (the vault takes such names as the same one). */
+const scopeKey = (p: string): string => p.normalize('NFC').toLowerCase()
+
+/**
+ * Whether a folder of the index (a `dirs` key: the folder that holds some names) lies in the scope `under`: the folder
+ * itself (its names are inside it) or any folder below it. '' takes every folder.
+ */
+export function scopeTest(under: string): (dir: string) => boolean {
+  if (under === '') return () => true
+  const key = scopeKey(under)
+  const prefix = key + '/'
+  return (dir) => {
+    if (dir === under || dir.startsWith(under + '/')) return true
+    const d = scopeKey(dir)
+    return d === key || d.startsWith(prefix)
+  }
+}
+
 export class NameIndex {
   private readonly dirs = new Map<string, Map<string, Node>>()
   private count = 0
@@ -308,11 +326,17 @@ export class NameIndex {
     for (const name of gone) this.remove(join(dir, name))
   }
 
-  search(query: string, hidden: (path: string) => boolean): { total: number; hits: SearchHit[] } {
+  /**
+   * The names holding every word of `query`, best first (at most SEARCH_MAX; `total` counts all). v13.10 A: `under` keeps
+   * the search to what lies inside that folder at any depth (the folder itself is not found); '' is the whole vault.
+   */
+  search(query: string, hidden: (path: string) => boolean, under = ''): { total: number; hits: SearchHit[] } {
     const words = queryWords(query)
     if (words.length === 0) return { total: 0, hits: [] }
     const ranks = [new Best(), new Best(), new Best()]
+    const inScope = scopeTest(under)
     for (const [dir, m] of this.dirs) {
+      if (!inScope(dir)) continue
       for (const [name, node] of m) {
         const key = node.key ?? name
         if (!matchesWords(key, words)) continue

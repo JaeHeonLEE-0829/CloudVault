@@ -777,8 +777,12 @@ export type Api = {
   'setup:resetVault': [void, void]
   'setup:exportRecoveryKit': [void, { saved: boolean; path?: string }]
   'fs:list': [{ remote: 'source' | 'vault'; path: string; dirsOnly?: boolean }, DirEntry[]]
-  /** Finds by name in the whole vault through the name index; `ready: false` when there is no index yet. */
-  'search:query': [{ query: string }, SearchResult]
+  /**
+   * Finds by name in the whole vault through the name index; `ready: false` when there is no index yet. v13.10 A:
+   * `under` (a vault path) keeps the answer to what lies inside that folder, at any depth (the folder itself is not
+   * found); '' or none is the whole vault.
+   */
+  'search:query': [{ query: string; under?: string }, SearchResult]
   'search:status': [void, IndexStatus]
   /** Reads the whole vault again; a build that is running is left as it is. */
   'search:rebuild': [void, IndexStatus]

@@ -27,6 +27,9 @@ export type IconName =
   | 'origin'
   | 'toFront'
   | 'archive'
+  | 'group'
+  | 'folder'
+  | 'history'
 
 const FOLDER = 'M1.75 4.5a1 1 0 0 1 1-1h3.3l1.5 1.75h5.7a1 1 0 0 1 1 1v5.75a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1z'
 const TRAY = 'M2.5 10.25v2.25a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-2.25'
@@ -128,6 +131,17 @@ const SHAPES: Record<IconName, ReactNode> = {
   ),
   // An arrow up to a bar: the batch goes to the head of its queue.
   toFront: <path d="M3.5 2.75h9M8 13.25V6M4.75 9.25 8 6l3.25 3.25" />,
+  // v13.10 B: two headed blocks of lines: the list in groups (분류).
+  group: <path d="M2.25 3h5.5M4.5 5.75h9.25M4.5 8h9.25M2.25 10.75h5.5M4.5 13.5h9.25" />,
+  // v13.10 A: a plain folder outline (the search's folder chip).
+  folder: <path d={FOLDER} />,
+  // v13.10 C: a clock with an arrow round it: a recent search.
+  history: (
+    <>
+      <path d="M2.9 8a5.1 5.1 0 1 0 1.5-3.6M2.75 2.5v2.4h2.4" />
+      <path d="M8 5.5V8l1.75 1.25" />
+    </>
+  ),
   // A box with a lid: an archive.
   archive: (
     <>

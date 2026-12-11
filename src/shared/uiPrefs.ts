@@ -1,4 +1,5 @@
 // UI preferences: the values, their validation, and the native menu point at a zoom. Pure; used by main and renderer.
+import { RECENT_DEFAULT, RECENT_MAX, RECENT_MIN, cleanRecent, trimRecent } from './recentSearches'
 
 export type ThemeChoice = 'system' | 'light' | 'dark'
 export type ListFont = 'small' | 'normal' | 'large'
@@ -9,6 +10,8 @@ export type PreviewSize = 'off' | 'normal' | 'large'
 /** What the vault list is ordered by (folders always come first), and which way. One choice for every folder. */
 export type SortKey = 'name' | 'modTime' | 'type' | 'size'
 export type SortDir = 'asc' | 'desc'
+/** v13.10 B: what the vault list is grouped by (분류), as Windows Explorer; 'none' is the plain list. One choice for the vault screen as a whole. */
+export type GroupKey = 'none' | 'name' | 'modTime' | 'type' | 'size'
 /** How much of the PC and of Google's allowance transfers may use (v13 B3): 보통 / 빠르게 / 최대. */
 export type PerfLevel = 'normal' | 'fast' | 'max'
 /** Files whose name and size are the same and only the date differs (v13 B3): ask when there are many, always compare the content, or always take them for the same file. */
@@ -37,10 +40,18 @@ export type UiPrefs = {
   rememberUploadPlace: boolean
   /** How much room the thumbnails kept on this PC may take, in GB (v13.2), one of THUMB_STORE_GB_CHOICES. */
   thumbStoreGB: number
+  /** v13.10 B: the grouping of the vault list (folder view and search results) and the order of its groups. */
+  groupKey: GroupKey
+  groupDir: SortDir
+  /** v13.10 C: whether searches are remembered (off: the list is empty), how many (RECENT_MIN … RECENT_MAX), and the list itself, newest first. */
+  searchHistory: boolean
+  recentMax: number
+  recentSearches: string[]
 }
 
 export const SORT_KEYS: readonly SortKey[] = ['name', 'modTime', 'type', 'size']
 export const SORT_DIRS: readonly SortDir[] = ['asc', 'desc']
+export const GROUP_KEYS: readonly GroupKey[] = ['name', 'modTime', 'type', 'size', 'none']
 export const PERF_LEVELS: readonly PerfLevel[] = ['normal', 'fast', 'max']
 export const DATE_ONLY_CHOICES: readonly DateOnlyChoice[] = ['ask', 'compare', 'same']
 export const ZOOM_CHOICES = [90, 100, 110, 125, 150] as const
@@ -106,7 +117,12 @@ export const DEFAULT_UI_PREFS: UiPrefs = {
   perf: 'fast',
   dateOnly: 'compare',
   rememberUploadPlace: true,
-  thumbStoreGB: 2
+  thumbStoreGB: 2,
+  groupKey: 'none',
+  groupDir: 'asc',
+  searchHistory: true,
+  recentMax: RECENT_DEFAULT,
+  recentSearches: []
 }
 
 const THEMES: readonly string[] = ['system', 'light', 'dark']
@@ -146,6 +162,15 @@ export function mergeUiPrefs(current: UiPrefs, patch: unknown): UiPrefs {
   if (oneOf<DateOnlyChoice>(DATE_ONLY_CHOICES, patch.dateOnly)) next.dateOnly = patch.dateOnly
   if (typeof patch.rememberUploadPlace === 'boolean') next.rememberUploadPlace = patch.rememberUploadPlace
   if (numOf(THUMB_STORE_GB_CHOICES, patch.thumbStoreGB)) next.thumbStoreGB = patch.thumbStoreGB
+  if (oneOf<GroupKey>(GROUP_KEYS, patch.groupKey)) next.groupKey = patch.groupKey
+  if (oneOf<SortDir>(SORT_DIRS, patch.groupDir)) next.groupDir = patch.groupDir
+  if (typeof patch.searchHistory === 'boolean') next.searchHistory = patch.searchHistory
+  if (typeof patch.recentMax === 'number' && Number.isInteger(patch.recentMax) && patch.recentMax >= RECENT_MIN && patch.recentMax <= RECENT_MAX) {
+    next.recentMax = patch.recentMax
+  }
+  if (Array.isArray(patch.recentSearches)) next.recentSearches = cleanRecent(patch.recentSearches)
+  // v13.10 C: recording off keeps no list; a smaller count trims it at once (whatever the patch held).
+  next.recentSearches = next.searchHistory ? trimRecent(next.recentSearches, next.recentMax) : []
   return next
 }
 

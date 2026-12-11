@@ -30,8 +30,13 @@ import {
   PREVIEW_CHOICES,
   previewChoiceOf,
   previewSliderText,
+  RECENT_MAX_CHOICES,
+  RECENT_MAX_HELP,
+  RECENT_MAX_LABEL,
   REMEMBER_UPLOAD_HELP,
   REMEMBER_UPLOAD_LABEL,
+  SEARCH_HISTORY_HELP,
+  SEARCH_HISTORY_LABEL,
   SETTINGS_LEAD,
   THEME_CHOICES,
   THUMB_CLEAR_BUTTON,
@@ -159,6 +164,23 @@ export default function SettingsScreen({ transfers, active, status, subscription
           />
         </Row>
         {hasVault && <IndexRow />}
+        <Row label={SEARCH_HISTORY_LABEL} help={SEARCH_HISTORY_HELP}>
+          <Choice
+            label={SEARCH_HISTORY_LABEL}
+            value={prefs.searchHistory ? 'on' : 'off'}
+            choices={ON_OFF_CHOICES}
+            onChange={(v) => void save.run({ searchHistory: v === 'on' })}
+          />
+        </Row>
+        <Row label={RECENT_MAX_LABEL} help={RECENT_MAX_HELP}>
+          <Choice
+            label={RECENT_MAX_LABEL}
+            value={prefs.recentMax}
+            choices={RECENT_MAX_CHOICES}
+            disabled={!prefs.searchHistory}
+            onChange={(recentMax) => void save.run({ recentMax })}
+          />
+        </Row>
         {hasVault && <ThumbRow active={active} />}
         {hasVault && (
           <Row label={THUMB_LIMIT_LABEL} help={THUMB_LIMIT_HELP}>

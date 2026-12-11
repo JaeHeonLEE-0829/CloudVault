@@ -236,9 +236,27 @@ export function listScrollTarget(k: {
  * columns), Home / End the ends, PageUp / PageDown `pageItems` (at least a row); clamped. No current item (`index` null)
  * starts at the first item, End at the last.
  */
-export function arrowTarget(p: { key: string; index: number | null; count: number; columns: number; pageItems: number }): number | null {
+export function arrowTarget(p: {
+  key: string
+  index: number | null
+  count: number
+  columns: number
+  pageItems: number
+  /**
+   * v13.10 B: grouped lines (headers between them, a group starting a new line): the item `lines` lines away from
+   * `index` (groupView.stepLines). Up / Down go one line, PageUp / PageDown `pageItems / columns` lines.
+   */
+  vstep?: (index: number, lines: number) => number
+}): number | null {
   const { key, index, count, columns } = p
   if (count <= 0) return null
+  if (p.vstep !== undefined && index !== null) {
+    const page = Math.max(1, Math.floor(p.pageItems / Math.max(1, columns)))
+    if (key === 'ArrowUp') return p.vstep(index, -1)
+    if (key === 'ArrowDown') return p.vstep(index, 1)
+    if (key === 'PageUp') return p.vstep(index, -page)
+    if (key === 'PageDown') return p.vstep(index, page)
+  }
   let step: number
   switch (key) {
     case 'ArrowUp':

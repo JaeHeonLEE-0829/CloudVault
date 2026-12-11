@@ -72,6 +72,8 @@ export function nextSelection(p: {
   order: readonly string[]
   columns: number
   pageItems: number
+  /** v13.10 B: grouped lines; see arrowTarget. */
+  vstep?: (index: number, lines: number) => number
 }): { sel: Selection; current: CurrentItem; to: number } | null {
   const { key, order, columns } = p
   const count = order.length
@@ -84,9 +86,9 @@ export function nextSelection(p: {
     if (sideways && columns <= 1) return null
     if (key === 'ArrowDown' || key === 'ArrowRight') to = at
     else if (key === 'ArrowUp' || key === 'ArrowLeft') to = p.current.index > count - 1 ? at : Math.max(0, at - 1)
-    else to = arrowTarget({ key, index: at, count, columns, pageItems: p.pageItems })
+    else to = arrowTarget({ key, index: at, count, columns, pageItems: p.pageItems, vstep: p.vstep })
   } else {
-    to = arrowTarget({ key, index: listedAt >= 0 ? listedAt : null, count, columns, pageItems: p.pageItems })
+    to = arrowTarget({ key, index: listedAt >= 0 ? listedAt : null, count, columns, pageItems: p.pageItems, vstep: p.vstep })
   }
   if (to === null) return null
   const path = order[to]

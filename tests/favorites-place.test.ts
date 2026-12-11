@@ -28,10 +28,10 @@ describe('the favourites as a place of the vault screen', () => {
     expect(upTarget({ kind: 'favorites', folderId: 'f1', from: '사진' })).toBeNull()
   })
 
-  it('a search typed in the favourites is a new place over the folder behind them', () => {
+  it('a search typed in the favourites is a new place over the folder behind them, over the whole vault (v13.10 A)', () => {
     const fav = visitFavorites(startHistory('사진'), null)
     const s = typeInSearch(fav, 'a')
-    expect(s.here).toEqual({ kind: 'search', query: 'a', from: '사진' })
+    expect(s.here).toEqual({ kind: 'search', query: 'a', from: '사진', whole: true })
     expect(goBack(s)?.here).toEqual(fav.here)
     expect(leaveSearch(fav)).toBe(fav)
   })

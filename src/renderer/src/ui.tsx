@@ -3,13 +3,14 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ButtonHTMLAttributes,
   type ReactNode
 } from 'react'
 import { Icon, type IconName } from './icons'
-import { visibleRange } from './listRange'
+import { offsetsOf, rowAt, visibleRange, visibleRangeOf } from './listRange'
 
 export function cx(...parts: (string | false | null | undefined)[]): string {
   return parts.filter(Boolean).join(' ')
@@ -298,10 +299,13 @@ export function VirtualList<T>({
   className,
   overscan = 10,
   pad = 0,
+  heights,
   onRangeChange
 }: {
   items: readonly T[]
   rowHeight: number
+  /** v13.10 B: the height of each row when they differ (group headers among the rows); `rowHeight` is then unused. */
+  heights?: readonly number[]
   getKey: (item: T, index: number) => string
   renderRow: (item: T, index: number) => ReactNode
   className?: string
@@ -328,7 +332,9 @@ export function VirtualList<T>({
   rangeCb.current = onRangeChange
   // The rows start `pad` below the top of what scrolls.
   const rowsTop = Math.max(0, scrollTop - pad)
-  const [seenFirst, seenLast] = visibleRange(rowsTop, viewHeight, rowHeight, items.length)
+  // Rows of differing heights: their tops, found by a binary search (the same rules as the fixed rows).
+  const offsets = useMemo(() => (heights === undefined ? null : offsetsOf(heights.slice(0, items.length))), [heights, items.length])
+  const [seenFirst, seenLast] = offsets === null ? visibleRange(rowsTop, viewHeight, rowHeight, items.length) : visibleRangeOf(offsets, rowsTop, viewHeight)
   const lastRange = useRef('')
   useEffect(() => {
     const key = `${seenFirst}:${seenLast}`
@@ -337,13 +343,16 @@ export function VirtualList<T>({
     rangeCb.current?.(seenFirst, seenLast)
   }, [seenFirst, seenLast])
 
-  const first = Math.max(0, Math.floor(rowsTop / rowHeight) - overscan)
-  const last = Math.min(items.length, Math.ceil((rowsTop + viewHeight) / rowHeight) + overscan)
+  const count = offsets === null ? items.length : offsets.length - 1
+  const first = offsets === null ? Math.max(0, Math.floor(rowsTop / rowHeight) - overscan) : Math.max(0, rowAt(offsets, rowsTop) - overscan)
+  const last = offsets === null ? Math.min(items.length, Math.ceil((rowsTop + viewHeight) / rowHeight) + overscan) : Math.min(count, seenLast + overscan)
   const rows: ReactNode[] = []
   for (let i = first; i < last; i++) {
+    const top = offsets === null ? i * rowHeight : offsets[i]
+    const height = offsets === null ? rowHeight : offsets[i + 1] - offsets[i]
     // The boxes around a row are layout only: the row itself (an option, a tree item) belongs to the list around them.
     rows.push(
-      <div key={getKey(items[i], i)} className="vrow" role="presentation" style={{ top: pad + i * rowHeight, height: rowHeight }}>
+      <div key={getKey(items[i], i)} className="vrow" role="presentation" style={{ top: pad + top, height }}>
         {renderRow(items[i], i)}
       </div>
     )
@@ -351,7 +360,7 @@ export function VirtualList<T>({
 
   return (
     <div ref={ref} className={cx('vlist', className)} role="presentation" onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}>
-      <div className="vlist-inner" role="presentation" style={{ height: items.length * rowHeight + 2 * pad }}>
+      <div className="vlist-inner" role="presentation" style={{ height: (offsets === null ? items.length * rowHeight : offsets[count]) + 2 * pad }}>
         {rows}
       </div>
     </div>

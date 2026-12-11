@@ -1966,12 +1966,21 @@ input[type='checkbox'] {
   color: var(--muted);
 }
 
-/* The search box at the right end of the path row: 240 to 320 px. */
+/* The search box at the right end of the path row: 240 to 320 px. The wrapper holds the box and (v13.10 C) the panel of
+   recent searches that opens under it. */
+.search-wrap {
+  position: relative;
+  display: flex;
+  flex: 0 0 clamp(240px, 32cqw, 320px);
+  min-width: 0;
+}
+
 .search-field {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex: 0 0 clamp(240px, 32cqw, 320px);
+  flex: 1 1 auto;
+  min-width: 0;
   height: 30px;
   padding: 0 8px 0 12px;
   border: 1px solid var(--btn-border);
@@ -2034,6 +2043,230 @@ input[type='checkbox'] {
 
 .search-clear:hover {
   color: var(--text);
+}
+
+/* v13.10 A: the folder the search is kept inside, as a chip at the start of the box (as MEGA): its icon, its name (cut
+   with an ellipsis; the whole path is the tooltip) and an ×. It never takes more than half the box. */
+.search-field.has-chip {
+  gap: 4px;
+  padding-left: 8px;
+}
+
+.search-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 50%;
+  height: 22px;
+  padding: 0 2px 0 6px;
+  border-radius: 4px;
+  background: var(--accent-bg);
+  color: var(--accent-text);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.search-chip > .icon {
+  flex: none;
+}
+
+.search-chip-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.search-chip-x {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+}
+
+.search-chip-x:hover {
+  background: var(--hover);
+}
+
+.search-chip-x:focus-visible {
+  outline-offset: -1px;
+}
+
+/* v13.10 C: the recent searches under the empty, focused box. */
+.search-recent {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 30;
+  padding: 4px 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-small);
+  background: var(--surface);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
+}
+
+.search-recent-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 28px;
+  padding: 0 12px;
+  font-size: 12px;
+}
+
+.search-recent-title {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.search-recent-clear {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent-text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.search-recent-clear:hover {
+  text-decoration: underline;
+}
+
+.search-recent-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.search-recent-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  padding: 0 8px 0 12px;
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.search-recent-row > .icon {
+  color: var(--muted);
+}
+
+.search-recent-row.is-on {
+  background: var(--hover);
+}
+
+.search-recent-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.search-recent-x {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+  opacity: 0;
+}
+
+.search-recent-row.is-on .search-recent-x {
+  opacity: 1;
+}
+
+.search-recent-x:hover {
+  background: var(--press);
+  color: var(--text);
+}
+
+/* v13.10 B: [분류] marks that a grouping is in use. */
+.btn.cmd-group.is-on > .icon {
+  color: var(--accent-text);
+}
+
+/* v13.10 B: a group's header line in the list (one row high) and in the tiles (a full-width row): its label, its count,
+   a thin rule and the chevron; a press folds or unfolds the group. */
+.group-head {
+  display: flex;
+  align-items: center;
+  height: 100%;
+  padding: 0 8px;
+}
+
+.group-head.is-tiles {
+  align-items: flex-end;
+  padding: 0 8px 2px;
+}
+
+.group-head-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.group-head-btn:hover {
+  background: var(--hover);
+}
+
+.group-head-btn:active {
+  background: var(--press);
+}
+
+.group-label {
+  flex: none;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.group-count {
+  flex: none;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.group-rule {
+  flex: 1 1 auto;
+  min-width: 8px;
+  height: 1px;
+  background: var(--border);
 }
 
 /* [목록|큰 아이콘]: two icon buttons joined into one control. */
@@ -2147,21 +2380,27 @@ input[type='checkbox'] {
    narrowest step then needs 700 px, 4 more than the smallest window leaves: there the two lines between the groups
    give up their side margins (16 px in all).
    v13 added the star (an icon button, 34 px with its gap) to the four: every width moved up by 36 px (reckoned, not
-   measured in a window), and at the narrowest step the star itself goes. */
-@container vault (max-width: 1207px) {
+   measured in a window), and at the narrowest step the star itself goes.
+   v13.10 added [분류] beside [정렬] (the same size: about 84 px with its text, 38 px as the icon alone; reckoned, not
+   measured): the widths moved up by 84 (1207 → 1291) and by 38 (893 → 931, 801 → 839). The narrowest step would then
+   need about 738 px, 42 more than the smallest window leaves: there the gaps inside the row go from 8 to 4 px (14 gaps,
+   56 px). */
+@container vault (max-width: 1291px) {
   .vgroup-picked .btn-label,
-  .cmd-sort .btn-label {
+  .cmd-sort .btn-label,
+  .cmd-group .btn-label {
     display: none;
   }
 
   .vgroup-picked .btn,
-  .btn.cmd-sort {
+  .btn.cmd-sort,
+  .btn.cmd-group {
     width: 30px;
     padding: 0;
   }
 }
 
-@container vault (max-width: 893px) {
+@container vault (max-width: 931px) {
   .cmd-trash .btn-label {
     display: none;
   }
@@ -2172,9 +2411,15 @@ input[type='checkbox'] {
   }
 }
 
-@container vault (max-width: 801px) {
+@container vault (max-width: 839px) {
   .cmd-new .btn-label {
     display: none;
+  }
+
+  /* v13.10: the command row's gaps narrow (see above). */
+  .vbar:has(> .vgroup),
+  .vbar > .vgroup {
+    gap: 4px;
   }
 
   /* The narrowest row has no room for the star: the right-click menu still adds to the favourites. */

@@ -499,7 +499,8 @@ export class IndexService extends EventEmitter {
     return { known: true, items }
   }
 
-  search(query: string): SearchResult {
+  /** v13.10 A: `under` keeps the search inside that vault folder ('' : the whole vault). */
+  search(query: string, under = ''): SearchResult {
     const ix = this.active
     if (!ix) return { ready: false, total: 0, hits: [] }
     const pending = this.deps.pending()
@@ -517,7 +518,7 @@ export class IndexService extends EventEmitter {
         return false
       }
     }
-    return { ready: true, ...ix.search(query, hidden) }
+    return { ready: true, ...ix.search(query, hidden, under) }
   }
 
   /** One check: saves a changed index; starts the daily rebuild when it is due and the transfers rest. */

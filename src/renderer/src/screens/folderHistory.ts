@@ -6,7 +6,8 @@
  */
 export type Place =
   | { kind: 'folder'; path: string }
-  | { kind: 'search'; query: string; from: string }
+  /** v13.10 A: `whole` — the search goes over the whole vault, not only inside `from` (the chip was taken off). */
+  | { kind: 'search'; query: string; from: string; whole?: boolean }
   | { kind: 'favorites'; folderId: string | null; from: string }
 export type History = { readonly back: readonly Place[]; readonly here: Place; readonly forward: readonly Place[] }
 
@@ -25,7 +26,7 @@ export function placePath(p: Place): string {
 function samePlace(a: Place, b: Place): boolean {
   if (a.kind === 'folder') return b.kind === 'folder' && a.path === b.path
   if (a.kind === 'favorites') return b.kind === 'favorites' && a.folderId === b.folderId
-  return b.kind === 'search' && a.query === b.query && a.from === b.from
+  return b.kind === 'search' && a.query === b.query && a.from === b.from && (a.whole === true) === (b.whole === true)
 }
 
 /** Goes to a new place: the current one moves behind, what was ahead is forgotten. The same place changes nothing. */

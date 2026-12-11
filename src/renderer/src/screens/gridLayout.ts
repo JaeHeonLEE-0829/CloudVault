@@ -35,3 +35,6 @@ export function gridRows<T>(items: readonly T[], columns: number): T[][] {
 export function itemRange(rowRange: [number, number], columns: number, count: number): [number, number] {
   return [Math.min(count, rowRange[0] * columns), Math.min(count, rowRange[1] * columns)]
 }
+
+/** v13.10 B: the height of a group's header line in the large-icon view (in the list it is one row). */
+export const GROUP_HEAD_GRID_PX = 36

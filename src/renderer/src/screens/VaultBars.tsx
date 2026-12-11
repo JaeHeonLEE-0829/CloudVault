@@ -1,14 +1,14 @@
 // The bars around the vault screen's list: the path row (back / forward / up, the path, the search box), the pieces of
 // the command row, the column header, the notes and the status line under the list. They only draw; the screen keeps
 // the state and passes what each press does.
-import { useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type HTMLAttributes, type ReactNode } from 'react'
+import { useId, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type HTMLAttributes, type ReactNode } from 'react'
 import type { PendingDelete } from '../../../shared/types'
 import type { SortKey, ViewMode } from '../../../shared/uiPrefs'
 import { SORT_LABEL, ariaSort, sortMark, type Sort } from './sortView'
 import { Icon, type IconName } from '../icons'
 import { Button, IconButton, Spinner, cx, useNow } from '../ui'
 import { NAV_TITLES, type NavMove } from './folderHistory'
-import { SEARCH_PLACEHOLDER, searchEscape } from './searchView'
+import { RECENT_CLEAR, RECENT_TITLE, SCOPE_CLEAR, SEARCH_PLACEHOLDER_ALL, SEARCH_PLACEHOLDER_HERE, folderName, recentKeyStep, searchEscape } from './searchView'
 import { undoLine } from './vaultView'
 
 const NAV_ICONS: Record<NavMove, IconName> = { back: 'back', forward: 'forward', up: 'up' }
@@ -137,64 +137,192 @@ export function Crumbs({
   return <CrumbTrail parts={parts} />
 }
 
-/** The search box at the right end of the path row. */
-export function SearchField(p: { query: string; searching: boolean; onType: (text: string) => void; onLeave: () => void }) {
+/**
+ * The search box at the right end of the path row. v13.10 A: `chip` (a vault folder) stands at its start while the
+ * search is kept inside that folder; its × (or Backspace in the empty box) goes back to the whole vault. v13.10 C: while
+ * the box has the focus and is empty, the recent searches open under it (`recent`: null when they are not kept).
+ */
+export function SearchField(p: {
+  query: string
+  searching: boolean
+  onType: (text: string) => void
+  onLeave: () => void
+  chip: string | null
+  onDropChip: () => void
+  recent: readonly string[] | null
+  /** A recent search pressed (or Enter on it): it is run in the scope shown. */
+  onRun: (text: string) => void
+  onRemoveRecent: (text: string) => void
+  onClearRecent: () => void
+  /** Enter in the box with a query: the query is kept as a recent search. */
+  onEnter: (text: string) => void
+}) {
   const input = useRef<HTMLInputElement>(null)
   // The composition of the IME as the box itself saw it: under way, and when the last one ended (event time).
   const ime = useRef<{ composing: boolean; endedAt: number | null }>({ composing: false, endedAt: null })
+  const [focused, setFocused] = useState(false)
+  // Esc shut the panel: it stays shut until the box gets the focus again or is typed in.
+  const [shut, setShut] = useState(false)
+  // The highlighted recent search (-1: none, the box itself).
+  const [hi, setHi] = useState(-1)
+  const listId = useId()
+  const recent = p.recent ?? []
+  const open = focused && !shut && p.query === '' && recent.length > 0
+  const at = open && hi >= 0 && hi < recent.length ? hi : -1
+  const placeholder = p.chip !== null ? SEARCH_PLACEHOLDER_HERE : SEARCH_PLACEHOLDER_ALL
+  const type = (text: string): void => {
+    setShut(false)
+    setHi(-1)
+    p.onType(text)
+  }
   return (
-    <label className="search-field">
-      <Icon name="search" />
-      {/* Not type="search": that box empties itself on Esc (whatever the IME is doing), and what Esc does here is
-          the app's rule alone. The role keeps what it is to a screen reader; the ✕ below stands in for its own. */}
-      <input
-        ref={input}
-        role="searchbox"
-        className="search-box"
-        placeholder={SEARCH_PLACEHOLDER}
-        aria-label={SEARCH_PLACEHOLDER}
-        value={p.query}
-        onChange={(e) => p.onType(e.target.value)}
-        onCompositionStart={() => {
-          ime.current.composing = true
-        }}
-        onCompositionEnd={(e) => {
-          ime.current = { composing: false, endedAt: e.nativeEvent.timeStamp }
-        }}
-        onBlur={() => {
-          ime.current.composing = false
-        }}
-        onKeyDown={(e) => {
-          // Esc leaves the search. While the IME composes a syllable the key is the IME's and is not touched; the Esc
-          // some IMEs pass on right after ending the syllable is the same press, and must not close the search.
-          const { composing, endedAt } = ime.current
-          const what = searchEscape(
-            { key: e.key, code: e.code, isComposing: e.nativeEvent.isComposing || composing },
-            p.searching,
-            endedAt === null ? null : e.nativeEvent.timeStamp - endedAt
-          )
-          if (what === 'ignore') return
-          e.preventDefault()
-          if (what === 'leave') p.onLeave()
-        }}
-      />
-      {p.query !== '' && (
-        // For the mouse only, like the ✕ a search box has by itself: no stop for Tab, no name of its own.
-        <button
-          type="button"
-          className="search-clear"
-          tabIndex={-1}
-          aria-hidden="true"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => {
-            p.onType('')
-            input.current?.focus()
+    <div className="search-wrap">
+      <label className={cx('search-field', p.chip !== null && 'has-chip')}>
+        <Icon name="search" />
+        {p.chip !== null && (
+          <span className="search-chip" title={`보관함/${p.chip}`}>
+            <Icon name="folder" size={14} />
+            <span className="search-chip-name">{folderName(p.chip)}</span>
+            <button
+              type="button"
+              className="search-chip-x"
+              aria-label={SCOPE_CLEAR}
+              title={SCOPE_CLEAR}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={(e) => {
+                e.preventDefault()
+                p.onDropChip()
+                input.current?.focus()
+              }}
+            >
+              <Icon name="close" size={10} />
+            </button>
+          </span>
+        )}
+        {/* Not type="search": that box empties itself on Esc (whatever the IME is doing), and what Esc does here is
+            the app's rule alone. The role keeps what it is to a screen reader; the ✕ below stands in for its own. */}
+        <input
+          ref={input}
+          role="searchbox"
+          className="search-box"
+          placeholder={placeholder}
+          aria-label={p.chip !== null ? `${placeholder}: ${folderName(p.chip)}` : placeholder}
+          aria-controls={open ? listId : undefined}
+          aria-activedescendant={at >= 0 ? `${listId}-${at}` : undefined}
+          value={p.query}
+          onChange={(e) => type(e.target.value)}
+          onFocus={() => {
+            setFocused(true)
+            setShut(false)
+            setHi(-1)
           }}
-        >
-          <Icon name="close" size={12} />
-        </button>
+          onCompositionStart={() => {
+            ime.current.composing = true
+          }}
+          onCompositionEnd={(e) => {
+            ime.current = { composing: false, endedAt: e.nativeEvent.timeStamp }
+          }}
+          onBlur={() => {
+            ime.current.composing = false
+            setFocused(false)
+          }}
+          onKeyDown={(e) => {
+            const { composing, endedAt } = ime.current
+            const busy = e.nativeEvent.isComposing || composing || e.key === 'Process'
+            // The panel's keys: ↓ / ↑ move, Enter runs, Delete removes, Esc shuts it.
+            if (open && !busy) {
+              const step = recentKeyStep(e.key, at, recent.length)
+              if (step !== null) {
+                e.preventDefault()
+                e.stopPropagation()
+                if (step.action === 'run' && at >= 0) p.onRun(recent[at])
+                else if (step.action === 'remove' && at >= 0) p.onRemoveRecent(recent[at])
+                else if (step.action === 'close') setShut(true)
+                setHi(step.hi)
+                return
+              }
+            }
+            if (!busy && e.key === 'Enter' && p.query.trim() !== '') {
+              p.onEnter(p.query)
+              return
+            }
+            // Backspace in the empty box takes the chip off (as MEGA).
+            if (!busy && e.key === 'Backspace' && p.query === '' && p.chip !== null) {
+              e.preventDefault()
+              p.onDropChip()
+              return
+            }
+            // Esc leaves the search. While the IME composes a syllable the key is the IME's and is not touched; the Esc
+            // some IMEs pass on right after ending the syllable is the same press, and must not close the search.
+            const what = searchEscape(
+              { key: e.key, code: e.code, isComposing: e.nativeEvent.isComposing || composing },
+              p.searching,
+              endedAt === null ? null : e.nativeEvent.timeStamp - endedAt
+            )
+            if (what === 'ignore') return
+            e.preventDefault()
+            if (what === 'leave') p.onLeave()
+          }}
+        />
+        {p.query !== '' && (
+          // For the mouse only, like the ✕ a search box has by itself: no stop for Tab, no name of its own.
+          <button
+            type="button"
+            className="search-clear"
+            tabIndex={-1}
+            aria-hidden="true"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              type('')
+              input.current?.focus()
+            }}
+          >
+            <Icon name="close" size={12} />
+          </button>
+        )}
+      </label>
+      {open && (
+        // The mouse never takes the focus from the box: the panel stays open while it is used.
+        <div className="search-recent" onMouseDown={(e) => e.preventDefault()}>
+          <div className="search-recent-head">
+            <span className="search-recent-title">{RECENT_TITLE}</span>
+            <button type="button" className="search-recent-clear" tabIndex={-1} onClick={p.onClearRecent}>
+              {RECENT_CLEAR}
+            </button>
+          </div>
+          <ul id={listId} className="search-recent-list" role="listbox" aria-label={RECENT_TITLE}>
+            {recent.map((q, i) => (
+              <li
+                key={q}
+                id={`${listId}-${i}`}
+                role="option"
+                aria-selected={i === at}
+                className={cx('search-recent-row', i === at && 'is-on')}
+                title={q}
+                onMouseEnter={() => setHi(i)}
+                onClick={() => p.onRun(q)}
+              >
+                <Icon name="history" size={14} />
+                <span className="search-recent-text">{q}</span>
+                <button
+                  type="button"
+                  className="search-recent-x"
+                  tabIndex={-1}
+                  aria-label={`‘${q}’ 지우기`}
+                  title="이 검색 지우기"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    p.onRemoveRecent(q)
+                  }}
+                >
+                  <Icon name="close" size={10} />
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
-    </label>
+    </div>
   )
 }
 

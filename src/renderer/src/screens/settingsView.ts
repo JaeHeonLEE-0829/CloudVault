@@ -2,6 +2,7 @@
 // Pure, so it can be tested without a window; SettingsScreen.tsx draws it.
 import { formatBytes } from '../../../shared/formatBytes'
 import type { ThumbUsage } from '../../../shared/types'
+import { RECENT_MAX, RECENT_MIN } from '../../../shared/recentSearches'
 import { THUMB_STORE_GB_CHOICES, type DateOnlyChoice, type IconSize, type ListFont, type PerfLevel, type ThemeChoice, type UiPrefs, type ViewMode } from '../../../shared/uiPrefs'
 
 export type ChoiceItem<T> = { value: T; label: string }
@@ -140,3 +141,13 @@ export const ON_OFF_CHOICES: readonly ChoiceItem<'on' | 'off'>[] = [
   { value: 'on', label: '켜기' },
   { value: 'off', label: '끄기' }
 ]
+
+/** v13.10 C: the recent searches of the vault screen's search box. */
+export const SEARCH_HISTORY_LABEL = '검색 기록 남기기'
+export const SEARCH_HISTORY_HELP = '보관함 검색창을 누르면 최근에 검색한 말을 보여 줍니다. 이 PC 에만 저장됩니다. 끄면 지금까지의 기록도 지웁니다.'
+export const RECENT_MAX_LABEL = '최근 검색 개수'
+export const RECENT_MAX_HELP = '검색창 아래에 보여 줄 최근 검색의 수입니다. 줄이면 넘치는 것은 바로 지웁니다.'
+export const RECENT_MAX_CHOICES: readonly ChoiceItem<number>[] = Array.from({ length: RECENT_MAX - RECENT_MIN + 1 }, (_, i) => ({
+  value: RECENT_MIN + i,
+  label: String(RECENT_MIN + i)
+}))

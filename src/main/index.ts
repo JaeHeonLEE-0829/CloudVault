@@ -1959,7 +1959,12 @@ function registerIpc(): void {
     return { saved: true, path: r.filePath }
   })
 
-  handle('search:query', (a) => indexService.search(String(a?.query ?? '')))
+  handle('search:query', (a) => {
+    // v13.10 A: the folder the search is kept inside (a vault path; '' or none: the whole vault).
+    const under = a?.under
+    if (under !== undefined && !isVaultPath(under)) throw new Error(BAD_VAULT_PATH)
+    return indexService.search(String(a?.query ?? ''), under ?? '')
+  })
   handle('search:status', () => indexService.status())
   handle('search:rebuild', () => indexService.rebuild())
 

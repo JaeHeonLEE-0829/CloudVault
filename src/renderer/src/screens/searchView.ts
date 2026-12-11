@@ -3,9 +3,13 @@ import type { DirEntry, IndexStatus, SearchHit, SearchResult } from '../../../sh
 import { matchRank, matchesWords, nameKey, queryWords } from '../../../shared/searchText'
 import type { ViewMode } from '../../../shared/uiPrefs'
 import { formatCount, formatDateTime } from '../format'
-import { placePath, replaceHere, visit, type History } from './folderHistory'
+import { placePath, replaceHere, visit, type History, type Place } from './folderHistory'
 
-export const SEARCH_PLACEHOLDER = '보관함에서 찾기'
+/** v13.10 A: the search box's placeholder over the whole vault, and with the chip of a folder (as MEGA). */
+export const SEARCH_PLACEHOLDER_ALL = '보관함 모두 검색'
+export const SEARCH_PLACEHOLDER_HERE = '이 폴더에서 찾기'
+/** The chip's ×. */
+export const SCOPE_CLEAR = '보관함 모두 검색으로'
 /** How long the query must stay as it is before the index is asked. */
 export const SEARCH_DELAY_MS = 200
 export const NOTHING_FOUND = '찾은 것이 없습니다.'
@@ -14,8 +18,19 @@ export const INDEX_HELP = '찾기에 쓰는 이름 목록입니다. 이름은 �
 /** The most results shown. */
 export const MAX_HITS = 500
 
-export function foundLine(total: number): string {
-  return `찾은 것 ${formatCount(total)}개`
+/**
+ * The count of what was found. v13.10 A: with `under` it says where: '' the whole vault, else inside that folder (by
+ * its name). Without it (the fallback over one folder) the count alone.
+ */
+export function foundLine(total: number, under?: string): string {
+  const count = `찾은 것 ${formatCount(total)}개`
+  if (under === undefined) return count
+  return under === '' ? `보관함 전체에서 ${count}` : `‘${folderName(under)}’ 안에서 ${count}`
+}
+
+/** The last name of a vault path ('' for the top). */
+export function folderName(path: string): string {
+  return path.slice(path.lastIndexOf('/') + 1)
 }
 
 export function tooManyLine(total: number): string | null {
@@ -72,13 +87,40 @@ export function resultTarget(hit: SearchHit): { folder: string; pick: string | n
 
 /**
  * The text of the search box changed: the first letter starts a search, later ones replace it, an empty box ends it.
- * White space alone is an empty box (no search place, no step to go back to).
+ * White space alone is an empty box (no search place, no step to go back to). v13.10 A: a new search is kept inside
+ * the folder on display unless `whole` (the chip was taken off before typing), it starts from the favourites, or the
+ * folder is the vault's top; its scope then stays as it is for the whole search.
  */
-export function typeInSearch(h: History, text: string): History {
+export function typeInSearch(h: History, text: string, whole = false): History {
   if (text.trim() === '') return leaveSearch(h)
   // From a folder or from the favourites the search is a new place ([뒤로] returns there).
-  if (h.here.kind !== 'search') return visit(h, { kind: 'search', query: text, from: placePath(h.here) })
-  return replaceHere(h, { kind: 'search', query: text, from: h.here.from })
+  if (h.here.kind !== 'search') {
+    const from = placePath(h.here)
+    const all = whole || h.here.kind !== 'folder' || from === ''
+    return visit(h, { kind: 'search', query: text, from, ...(all ? { whole: true } : {}) })
+  }
+  return replaceHere(h, { ...h.here, query: text })
+}
+
+/** v13.10 A: the folder a search is kept inside ('' : the whole vault). Not a search: ''. */
+export function searchUnder(here: Place): string {
+  return here.kind === 'search' && here.whole !== true ? here.from : ''
+}
+
+/**
+ * v13.10 A: the folder the chip in the search box names, or null for none. In a search: its scope. Over a folder: that
+ * folder, unless it is the top or the chip was taken off there (`dropped`: the folder it was taken off in). Over the
+ * favourites: none (their search goes over the whole vault).
+ */
+export function scopeChip(here: Place, dropped: string | null): string | null {
+  if (here.kind === 'search') return searchUnder(here) === '' ? null : here.from
+  if (here.kind === 'folder') return here.path === '' || here.path === dropped ? null : here.path
+  return null
+}
+
+/** v13.10 A: the chip's × during a search: the same query over the whole vault (no new step in the history). */
+export function searchWhole(h: History): History {
+  return h.here.kind === 'search' && h.here.whole !== true ? replaceHere(h, { ...h.here, whole: true }) : h
 }
 
 /** Back to the folder view of the folder the search started from (Esc, an empty box); a folder place stays as it is. */
@@ -122,15 +164,15 @@ export function resultTileTitle(hit: SearchHit): string {
 /** Shown in place of the results, and of their count, until the answer to a new query comes. */
 export const SEARCHING = '찾는 중…'
 
-/** An answer of the index, with the query it was asked for. */
-export type Answer = { query: string; result: SearchResult }
+/** An answer of the index, with the query (and v13.10 A: the scope, '' or none the whole vault) it was asked for. */
+export type Answer = { query: string; under?: string; result: SearchResult }
 
 /**
  * The answer to show for the query on display: only one made for that very query. A changed query shows nothing of
  * the old one; the same query asked again (after a rename, move or delete) keeps its answer until the new one comes.
  */
-export function answerFor(answer: Answer | null, query: string): SearchResult | null {
-  return answer !== null && answer.query === query ? answer.result : null
+export function answerFor(answer: Answer | null, query: string, under = ''): SearchResult | null {
+  return answer !== null && answer.query === query && (answer.under ?? '') === under ? answer.result : null
 }
 
 /**
@@ -171,4 +213,36 @@ export function shownResults(
   if (entries === null) return null
   const all = filterFolder(entries, from, query)
   return { hits: all.slice(0, MAX_HITS), total: all.length, folderOnly: true }
+}
+
+/** v13.10 C: the panel of recent searches under the empty search box (as MEGA). */
+export const RECENT_TITLE = '최근에 검색함'
+export const RECENT_CLEAR = '모두 지우기'
+
+/**
+ * A key in the search box while the recent searches are open; `hi` is the highlighted one (-1: none, the box itself).
+ * ↓ / ↑ move (↑ from the first goes back to the box; held at the last), Enter runs the highlighted one, Delete removes
+ * it (the highlight stays at its place, or on the new last), Esc shuts the panel. Null: not the panel's key (Enter and
+ * Delete without a highlight are the box's own).
+ */
+export function recentKeyStep(
+  key: string,
+  hi: number,
+  count: number
+): { hi: number; action: 'move' | 'run' | 'remove' | 'close' } | null {
+  if (count <= 0) return null
+  switch (key) {
+    case 'ArrowDown':
+      return { hi: Math.min(count - 1, hi + 1), action: 'move' }
+    case 'ArrowUp':
+      return { hi: Math.max(-1, hi - 1), action: 'move' }
+    case 'Enter':
+      return hi >= 0 ? { hi: -1, action: 'run' } : null
+    case 'Delete':
+      return hi >= 0 ? { hi: Math.min(hi, count - 2), action: 'remove' } : null
+    case 'Escape':
+      return { hi: -1, action: 'close' }
+    default:
+      return null
+  }
 }

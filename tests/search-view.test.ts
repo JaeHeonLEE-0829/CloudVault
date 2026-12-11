@@ -6,7 +6,8 @@ import {
   NOTHING_FOUND,
   REBUILD_BUTTON,
   SEARCH_DELAY_MS,
-  SEARCH_PLACEHOLDER,
+  SEARCH_PLACEHOLDER_ALL,
+  SEARCH_PLACEHOLDER_HERE,
   drawsTiles,
   filterFolder,
   foundLine,
@@ -40,7 +41,8 @@ const entry = (name: string, isDir = false, folder = 'A'): DirEntry => ({
 
 describe('search texts', () => {
   it('uses the designed constants', () => {
-    expect(SEARCH_PLACEHOLDER).toBe('보관함에서 찾기')
+    expect(SEARCH_PLACEHOLDER_ALL).toBe('보관함 모두 검색')
+    expect(SEARCH_PLACEHOLDER_HERE).toBe('이 폴더에서 찾기')
     expect(SEARCH_DELAY_MS).toBe(200)
     expect(NOTHING_FOUND).toBe('찾은 것이 없습니다.')
     expect(REBUILD_BUTTON).toBe('색인 새로 고침')

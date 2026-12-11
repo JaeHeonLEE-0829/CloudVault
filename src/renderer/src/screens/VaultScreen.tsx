@@ -94,7 +94,24 @@ import {
 import type { VaultView } from '../nav'
 import { setUiPrefs, useUiPrefs } from '../uiPrefs'
 import { BrowserGrid, GridTile } from './BrowserGrid'
-import { GRID_PAD_X, GRID_PAD_Y, TILE_GAP, tileBox } from './gridLayout'
+import { GroupedView } from './GroupedView'
+import { GRID_PAD_X, GRID_PAD_Y, GROUP_HEAD_GRID_PX, TILE_GAP, tileBox } from './gridLayout'
+import {
+  GROUP_BUTTON,
+  groupEntries,
+  groupFromMenu,
+  groupLayout,
+  groupMenu,
+  groupTitle,
+  itemBand,
+  rectLines,
+  shownItems,
+  stepLines,
+  toggleFold,
+  type GroupLayout,
+  type Grouping
+} from './groupView'
+import { addRecent, removeRecent, sameRecent } from '../../../shared/recentSearches'
 import { useRectSelect } from './useRectSelect'
 import { ICON_SIZE_PX, LIST_FONT_PX, previewBucket, previewCssOf, type ViewMode } from '../../../shared/uiPrefs'
 import {
@@ -190,6 +207,9 @@ import {
   leaveSearch,
   resultTarget,
   resultTileTitle,
+  scopeChip,
+  searchUnder,
+  searchWhole,
   shownResults,
   tooManyLine,
   typeInSearch,
@@ -269,17 +289,33 @@ export default function VaultScreen({
   const [history, setHistory] = useState<History>(() => startHistory(''))
   const path = placePath(history.here)
   const setPath = useCallback((to: string): void => setHistory((h) => visit(h, { kind: 'folder', path: to })), [])
+  // v13.10 A: the folder whose chip was taken off before a search began (× or Backspace in the empty box): the search
+  // started there goes over the whole vault. Another folder, or the start of a search, brings the chip back.
+  const [chipDropped, setChipDropped] = useState<string | null>(null)
+  const chipDroppedRef = useRef(chipDropped)
+  chipDroppedRef.current = chipDropped
+  useEffect(() => setChipDropped(null), [path])
   const nav = useMemo(
     () => ({
       canBack: history.back.length > 0,
       canForward: history.forward.length > 0,
       canUp: history.here.kind === 'favorites' ? favParent(favorites, history.here.folderId) !== undefined : upTarget(history.here) !== null,
       here: history.here,
+      chipDropped,
       // The favourites: their top (null) or one of their folders.
       favorites: (folderId: string | null): void => setHistory((h) => visitFavorites(h, folderId)),
       // The search box: the text it holds now (an empty one ends the search), and leaving the search (Esc, [새 폴더]).
-      type: (text: string): void => setHistory((h) => typeInSearch(h, text)),
+      type: (text: string): void => {
+        const dropped = chipDroppedRef.current
+        setHistory((h) => typeInSearch(h, text, dropped !== null && dropped === placePath(h.here)))
+        if (text.trim() !== '') setChipDropped(null)
+      },
       leave: (): void => setHistory((h) => leaveSearch(h)),
+      // v13.10 A: the chip's ×: during a search the same query over the whole vault; before one, no chip in this folder.
+      dropChip: (): void => {
+        if (history.here.kind === 'search') setHistory((h) => searchWhole(h))
+        else if (history.here.kind === 'folder') setChipDropped(history.here.path)
+      },
       move: (m: NavMove): void =>
         setHistory((h) => {
           if (m === 'back') return goBack(h) ?? h
@@ -294,7 +330,7 @@ export default function VaultScreen({
       // The folder `gone` no longer exists: it leaves the history and the place becomes the nearest folder above it.
       gone: (gone: string): void => setHistory((h) => leaveGone(h, gone))
     }),
-    [history, favorites]
+    [history, favorites, chipDropped]
   )
   // A folder of the favourites that was deleted while it is on display (or is gone back to): their top takes its place.
   useEffect(() => {
@@ -469,6 +505,8 @@ type Reasons = { changed: string[]; becameActive: boolean; focusRegained: boolea
 const NO_REASONS: Reasons = { changed: [], becameActive: false, focusRegained: false }
 /** No entries: the folder list is not on display (a search, the favourites). */
 const NO_ROWS: readonly DirEntry[] = []
+/** v13.10 B: no group folded. */
+const NO_FOLDS: ReadonlySet<string> = new Set()
 
 /** The latest delete the user asked for (the ids that one call added), and the answer to its undo while that shows. */
 type LastDelete = { ids: string[]; names: string[]; result: string | null }
@@ -500,6 +538,9 @@ type BrowserProps = {
     move: (m: NavMove) => void
     gone: (path: string) => void
     favorites: (folderId: string | null) => void
+    /** v13.10 A: the folder whose search chip was taken off before a search (null: none), and the chip's ×. */
+    chipDropped: string | null
+    dropChip: () => void
   }
   /** Whether the bin can be used; null while it is being asked (nothing is shown then). */
   trashStatus: TrashStatus | null
@@ -831,6 +872,8 @@ function Browser({
   // stopped changing (`again` asks once more: a rename, move or delete, or the index changing); a late answer is dropped.
   const searching = nav.here.kind === 'search'
   const query = nav.here.kind === 'search' ? nav.here.query : ''
+  // v13.10 A: the folder the search is kept inside ('' : the whole vault), fixed when the search began.
+  const under = searchUnder(nav.here)
   // The favourites (v13 A6): their folders and registered items take the list's place, as the results of a search do.
   const fav = nav.here.kind === 'favorites'
   const favFolder = nav.here.kind === 'favorites' ? nav.here.folderId : null
@@ -860,9 +903,9 @@ function Browser({
       return
     }
     const timer = setTimeout(() => {
-      call('search:query', { query }).then(
+      call('search:query', under === '' ? { query } : { query, under }).then(
         (r) => {
-          if (mine === searchRequest.current) setAnswer({ query, result: r })
+          if (mine === searchRequest.current) setAnswer({ query, under, result: r })
         },
         (e: unknown) => {
           if (mine === searchRequest.current) setSearchError(errorMessage(e))
@@ -870,15 +913,15 @@ function Browser({
       )
     }, SEARCH_DELAY_MS)
     return () => clearTimeout(timer)
-  }, [searching, query, again, indexStamp])
+  }, [searching, query, under, again, indexStamp])
   const found = useMemo(
-    () => (searching ? shownResults(answerFor(answer, query), listing.status === 'loaded' ? entries : null, path, query) : null),
-    [searching, answer, listing.status, entries, path, query]
+    () => (searching ? shownResults(answerFor(answer, query, under), listing.status === 'loaded' ? entries : null, path, query) : null),
+    [searching, answer, listing.status, entries, path, query, under]
   )
   // The answer to the query on display has not come yet (and has not failed): the list and the count say so. (An
   // answer without an index over a folder that could not be read never becomes a list: nothing is being found then.)
   const finding =
-    searching && found === null && searchError === null && !(listing.status === 'error' && answerFor(answer, query) !== null)
+    searching && found === null && searchError === null && !(listing.status === 'error' && answerFor(answer, query, under) !== null)
   // Whether the order was changed during this search: until then the results stay in the order found.
   const [sortTouched, setSortTouched] = useState(false)
   useEffect(() => {
@@ -919,8 +962,22 @@ function Browser({
   )
   const favInfo = useFavoriteInfo(favAsked, `${indexStamp}:${index?.state === 'ready' ? index.count : ''}:${again}:${vaultStamp}`)
   const favList = useMemo(() => (fav ? sortEntries(favRows(favorites, favFolder, favInfo), sort) : []), [fav, favorites, favFolder, favInfo, sort])
-  // The rows the list holds: the folder's entries, the results, or the favourites.
-  const listed: DirEntry[] = fav ? favList : searching ? hits : entries
+  // The rows the place holds: the folder's entries, the results, or the favourites (in the list's order).
+  const allRows: DirEntry[] = fav ? favList : searching ? hits : entries
+  // v13.10 B: the grouping (분류) of the folder view and the results (not the favourites). The date groups are worked out
+  // against the time the rows were last made. Folded groups are this place's own: another folder, place or key unfolds all.
+  const grouping = useMemo<Grouping>(() => ({ key: ui.groupKey, dir: ui.groupDir }), [ui.groupKey, ui.groupDir])
+  const groups = useMemo(() => (fav ? null : groupEntries(allRows, grouping, new Date())), [fav, allRows, grouping])
+  const foldKey = `${searching ? 'search' : 'folder'}\n${path}\n${under}\n${grouping.key}`
+  const [foldState, setFoldState] = useState<{ key: string; folded: ReadonlySet<string> }>({ key: '', folded: NO_FOLDS })
+  const folded = foldState.key === foldKey ? foldState.folded : NO_FOLDS
+  const onFold = useCallback(
+    (id: string) => setFoldState((f) => ({ key: foldKey, folded: toggleFold(f.key === foldKey ? f.folded : NO_FOLDS, id) })),
+    [foldKey]
+  )
+  // The rows the list shows, in the order shown: grouped, the folded groups' rows left out (they are not selected, not
+  // reached by the keyboard or the rectangle, and Ctrl+A leaves them out).
+  const listed: DirEntry[] = useMemo(() => (groups === null ? allRows : shownItems(groups, folded)), [groups, allRows, folded])
   const foundNote = found === null ? null : found.folderOnly ? folderOnlyLine(index) : tooManyLine(found.total)
 
   const order = useMemo(() => listed.map((e) => e.path), [listed])
@@ -993,7 +1050,7 @@ function Browser({
     enabled: !hidden && active && thumbsOn,
     mounted,
     // T3: the rest of the folder on display is made in the background (not in a search or the favourites).
-    all: folderView ? listed : NO_ROWS,
+    all: folderView ? allRows : NO_ROWS,
     range,
     ...(tile === undefined ? {} : { tile })
   })
@@ -1643,9 +1700,32 @@ function Browser({
   }, [])
   // v13.8 C: a rectangle dragged from empty space selects what it touches (the layout numbers, not the drawn rows, tell what).
   const rectEl = useRef<HTMLDivElement>(null)
+  // v13.10 B: where the lines of the grouped list stand now (the same numbers GroupedView draws with); null: not grouped.
+  const groupedNow = (): GroupLayout<DirEntry> | null =>
+    groups === null
+      ? null
+      : groupLayout(groups, folded, {
+          columns: iconView ? columnsRef.current : 1,
+          headPx: iconView ? GROUP_HEAD_GRID_PX : rowHeight,
+          linePx: iconView ? tileBox(ICON_SIZE_PX[ui.iconSize]).height : rowHeight
+        })
   const rect = useRectSelect(listBox, rectEl, () => ({
     layout: (width) => {
       if (listed.length === 0) return null
+      const gl = groupedNow()
+      if (gl !== null) {
+        const pad = iconView ? GRID_PAD_Y : 0
+        return {
+          kind: 'lines',
+          grid: iconView,
+          lines: rectLines(gl, pad),
+          tileWidth: tileBox(ICON_SIZE_PX[ui.iconSize]).width,
+          padX: GRID_PAD_X,
+          inset: TILE_GAP / 2,
+          count: gl.count,
+          height: gl.height + 2 * pad
+        }
+      }
       if (!iconView) return { kind: 'list', rowHeight, count: listed.length, width }
       const box = tileBox(ICON_SIZE_PX[ui.iconSize])
       return {
@@ -1672,7 +1752,23 @@ function Browser({
   // A result opened (double click, Enter): its folder is shown, then the item is picked and scrolled into view once that
   // folder is read. `armed` once the read has started (the list on display until then is the old folder's).
   const wantPick = useRef<WantPick | null>(null)
+  // v13.10 C: a query is kept among the recent searches when Enter is pressed in the box, or a result of it is picked
+  // or opened (not at every key). The same query again goes to the top; nothing is saved when nothing changes.
+  const recordSearch = (q: string): void => {
+    if (!ui.searchHistory) return
+    const next = addRecent(ui.recentSearches, q, ui.recentMax)
+    if (sameRecent(next, ui.recentSearches)) return
+    setUiPrefs({ recentSearches: next }).catch((e: unknown) => {
+      if (alive.current) setOpenError(errorMessage(e))
+    })
+  }
+  const saveRecent = (list: string[]): void => {
+    setUiPrefs({ recentSearches: list }).catch((e: unknown) => {
+      if (alive.current) setOpenError(errorMessage(e))
+    })
+  }
   const goToResult = (hit: SearchHit): void => {
+    if (searching) recordSearch(query)
     const t = resultTarget(hit)
     setOpenError(null)
     setMoveNote(null)
@@ -1683,6 +1779,14 @@ function Browser({
   const lineHeight = iconView ? tileBox(ICON_SIZE_PX[ui.iconSize]).height : rowHeight
   /** Scrolls so that the item at `index` is in view (in the grid: its row, with the list's padding at both ends). */
   const showItem = (scroller: HTMLElement, index: number): void => {
+    // v13.10 B: grouped, the item's line (with its group's header when it is the group's first line).
+    const gl = groupedNow()
+    const band = gl === null ? null : itemBand(gl, index)
+    if (band !== null) {
+      const pad = iconView ? 2 * GRID_PAD_Y : 0
+      scroller.scrollTop = scrollToShow(scroller.scrollTop, scroller.clientHeight, band.top, band.height + pad)
+      return
+    }
     const columns = iconView ? columnsRef.current : 1
     const top = Math.floor(index / columns) * lineHeight
     scroller.scrollTop = scrollToShow(scroller.scrollTop, scroller.clientHeight, top, iconView ? lineHeight + 2 * GRID_PAD_Y : lineHeight)
@@ -1703,6 +1807,8 @@ function Browser({
   const moveSelection = (e: KeyboardEvent, scroller: HTMLElement): boolean => {
     if (e.ctrlKey || e.altKey || e.metaKey) return false
     const columns = iconView ? columnsRef.current : 1
+    // v13.10 B: grouped, Up / Down / Page keys go by lines, the headers and the folded groups skipped.
+    const gl = groupedNow()
     const moved = nextSelection({
       key: e.key,
       shiftKey: e.shiftKey,
@@ -1710,7 +1816,8 @@ function Browser({
       current: current.current,
       order,
       columns,
-      pageItems: Math.max(1, Math.floor(scroller.clientHeight / lineHeight)) * columns
+      pageItems: Math.max(1, Math.floor(scroller.clientHeight / lineHeight)) * columns,
+      ...(gl === null ? {} : { vstep: (index: number, lines: number) => stepLines(gl, index, lines) })
     })
     if (moved === null) return false
     e.preventDefault()
@@ -1778,6 +1885,25 @@ function Browser({
       const id = await call('vault:menu', { items: sortMenu(sort), x: Math.round(box.left), y: Math.round(box.bottom) })
       const next = id === null ? null : sortFromMenu(sort, id)
       if (next !== null && alive.current) changeSort(next)
+    } catch (e) {
+      if (alive.current) setOpenError(errorMessage(e))
+    } finally {
+      menuOpen.current = false
+    }
+  }
+
+  // v13.10 B: [분류]: the four keys and (없음), and the two directions, under the button.
+  const openGroupMenu = async (button: HTMLElement): Promise<void> => {
+    if (menuOpen.current) return
+    menuOpen.current = true
+    hidePreview()
+    const box = button.getBoundingClientRect()
+    try {
+      const id = await call('vault:menu', { items: groupMenu(grouping), x: Math.round(box.left), y: Math.round(box.bottom) })
+      const next = id === null ? null : groupFromMenu(grouping, id)
+      if (next !== null && alive.current && (next.key !== grouping.key || next.dir !== grouping.dir)) {
+        await setUiPrefs({ groupKey: next.key, groupDir: next.dir })
+      }
     } catch (e) {
       if (alive.current) setOpenError(errorMessage(e))
     } finally {
@@ -2102,6 +2228,7 @@ function Browser({
     // A vault folder takes what is dragged (a move); in the favourites view only their own folders do.
     ...(fav ? (favFolderId(entry.path) !== null ? favDropOn(favFolderId(entry.path)) : {}) : entry.isDir ? dropOn(entry.path) : {}),
     onClick: (e: MouseEvent) => {
+      if (searching) recordSearch(query)
       setCurrent(entry.path)
       setSelection((s) => clickSelect(s, order, entry.path, { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey }))
     },
@@ -2265,7 +2392,7 @@ function Browser({
   let statusText = ''
   if (picked.length > 0) statusText = selectionSummary(picked)
   else if (finding) statusText = SEARCHING
-  else if (searching) statusText = found !== null ? foundLine(foundTotal) : ''
+  else if (searching) statusText = found !== null ? foundLine(foundTotal, found.folderOnly ? undefined : under) : ''
   else if (fav) statusText = favCountLine(listed.length)
   else if (listing.status === 'loaded') statusText = `${formatCount(entries.length)}개 항목`
   // A drop of dragged rows takes the line while it runs and for ten seconds after: what went where, with [되돌리기].
@@ -2328,7 +2455,22 @@ function Browser({
           ) : (
             <Crumbs path={path} onGo={setPath} dropOn={dropOn} dropAt={dropAt} />
           )}
-          <SearchField query={query} searching={searching} onType={nav.type} onLeave={nav.leave} />
+          <SearchField
+            query={query}
+            searching={searching}
+            onType={nav.type}
+            onLeave={nav.leave}
+            chip={scopeChip(nav.here, nav.chipDropped)}
+            onDropChip={nav.dropChip}
+            recent={ui.searchHistory ? ui.recentSearches : null}
+            onRun={(q) => {
+              recordSearch(q)
+              nav.type(q)
+            }}
+            onRemoveRecent={(q) => saveRecent(removeRecent(ui.recentSearches, q))}
+            onClearRecent={() => saveRecent([])}
+            onEnter={recordSearch}
+          />
         </div>
 
         {/* The command row. Every button keeps its place: picking rows only lights up the four that act on them. */}
@@ -2381,6 +2523,14 @@ function Browser({
               title={`${SORT_BUTTON}: ${SORT_LABEL[sort.key]} · ${DIR_LABEL[sort.dir]}`}
               aria-haspopup="menu"
               onClick={(e) => void openSortMenu(e.currentTarget)}
+            />
+            <CommandButton
+              icon="group"
+              label={GROUP_BUTTON}
+              className={cx('cmd-group', grouping.key !== 'none' && !fav && 'is-on')}
+              title={groupTitle(grouping)}
+              aria-haspopup="menu"
+              onClick={(e) => void openGroupMenu(e.currentTarget)}
             />
             <ViewSwitch view={ui.view} onChange={(view) => void saveView.run(view)} />
             <IconButton
@@ -2454,7 +2604,20 @@ function Browser({
             {/* A new query shows nothing of the old one: until its answer comes, this line (the status line says the same). */}
             {finding && <Loading>{SEARCHING}</Loading>}
             {searching && found !== null && hits.length === 0 && <Empty>{NOTHING_FOUND}</Empty>}
-            {searching && hits.length > 0 && iconView && (
+            {searching && hits.length > 0 && groups !== null && (
+              <GroupedView
+                groups={groups}
+                folded={folded}
+                onFold={onFold}
+                iconPx={iconView ? ICON_SIZE_PX[ui.iconSize] : null}
+                rowHeight={rowHeight}
+                resetKey={`search:${query}`}
+                onRange={onRange}
+                onColumns={onColumns}
+                renderItem={iconView ? renderTile : renderRow}
+              />
+            )}
+            {searching && hits.length > 0 && groups === null && iconView && (
               <BrowserGrid
                 entries={hits}
                 iconPx={ICON_SIZE_PX[ui.iconSize]}
@@ -2464,7 +2627,7 @@ function Browser({
                 renderTile={renderTile}
               />
             )}
-            {searching && hits.length > 0 && !iconView && (
+            {searching && hits.length > 0 && groups === null && !iconView && (
               <VirtualList
                 key={`search:${query}`}
                 className="browser-list"
@@ -2509,7 +2672,20 @@ function Browser({
             {folderView && listing.status === 'loaded' && entries.length === 0 && (
               <Empty>이 폴더는 비어 있습니다. 파일이나 폴더를 여기로 끌어다 놓으면 올라갑니다.</Empty>
             )}
-            {folderView && listing.status === 'loaded' && entries.length > 0 && iconView && (
+            {folderView && listing.status === 'loaded' && entries.length > 0 && groups !== null && (
+              <GroupedView
+                groups={groups}
+                folded={folded}
+                onFold={onFold}
+                iconPx={iconView ? ICON_SIZE_PX[ui.iconSize] : null}
+                rowHeight={rowHeight}
+                resetKey={path}
+                onRange={onRange}
+                onColumns={onColumns}
+                renderItem={iconView ? renderTile : renderRow}
+              />
+            )}
+            {folderView && listing.status === 'loaded' && entries.length > 0 && groups === null && iconView && (
               <BrowserGrid
                 entries={entries}
                 iconPx={ICON_SIZE_PX[ui.iconSize]}
@@ -2519,7 +2695,7 @@ function Browser({
                 renderTile={renderTile}
               />
             )}
-            {folderView && listing.status === 'loaded' && entries.length > 0 && !iconView && (
+            {folderView && listing.status === 'loaded' && entries.length > 0 && groups === null && !iconView && (
               <VirtualList
                 key={path}
                 className="browser-list"
