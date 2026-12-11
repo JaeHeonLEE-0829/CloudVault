@@ -1,5 +1,5 @@
 // v13.10 review fixes: the recent searches owned by main in their own file, kept out of the backups (M1, S1); the
-// grouped layout made once per change (S3); a search scope that is gone (note).
+// grouped layout made once per change (S3).
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -7,7 +7,6 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { RECENT_FILE, RecentStore, type RecentPrefs } from '../src/main/search/recentStore'
 import { BackupStore, restorePlan } from '../src/main/safety/backups'
 import { NOT_BACKED_UP, STATE_FILES } from '../src/main/safety/stateFiles'
-import { NameIndex } from '../src/main/search/nameIndex'
 import { layoutMemo, rectLines, type Group } from '../src/renderer/src/screens/groupView'
 import type { DirEntry } from '../src/shared/types'
 
@@ -156,23 +155,5 @@ describe('the grouped layout is made once per change (review S3)', () => {
     expect(of(groups, folded, { ...p, columns: 2 })).not.toBe(second)
     expect(of([...groups], folded, { ...p, columns: 2 })).not.toBe(of(groups, folded, { ...p, columns: 2 }))
     expect(of(groups, folded, { ...p, linePx: 120 }).height).toBe(36 * 2 + 120 * 2)
-  })
-})
-
-describe('a search scope that is gone (note)', () => {
-  it('knows a folder by its entry, by what is inside it, case and NFC ignored', () => {
-    const ix = new NameIndex()
-    ix.put('사진', { name: '사진', isDir: true, size: 0, modTime: '' }, 1)
-    ix.put('사진/제주/a.jpg', { name: 'a.jpg', isDir: false, size: 1, modTime: '' }, 1)
-    ix.put('Docs', { name: 'Docs', isDir: true, size: 0, modTime: '' }, 1)
-    expect(ix.knowsFolder('사진')).toBe(true)
-    expect(ix.knowsFolder('사진/제주')).toBe(true)
-    expect(ix.knowsFolder('사진'.normalize('NFD'))).toBe(true)
-    expect(ix.knowsFolder('docs')).toBe(true)
-    expect(ix.knowsFolder('')).toBe(true)
-    expect(ix.knowsFolder('사진/없음')).toBe(false)
-    ix.remove('사진')
-    expect(ix.knowsFolder('사진')).toBe(false)
-    expect(ix.knowsFolder('사진/제주')).toBe(false)
   })
 })

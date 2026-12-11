@@ -363,25 +363,6 @@ export class NameIndex {
     return { total, hits }
   }
 
-  /**
-   * v13.10 A: whether the index knows a folder at `path` (by its own entry, or by names inside it); case and NFC ignored
-   * as for a search scope. The top ('') always.
-   */
-  knowsFolder(path: string): boolean {
-    if (path === '') return true
-    if (this.dirs.has(path) || this.dirs.get(parentOf(path))?.get(lastPiece(path))?.e.isDir === true) return true
-    const key = scopeKey(path)
-    for (const dir of this.dirs.keys()) {
-      const d = scopeKey(dir)
-      if (d === key || d.startsWith(key + '/')) return true
-    }
-    for (const [dir, m] of this.dirs) {
-      if (scopeKey(dir) !== scopeKey(parentOf(path))) continue
-      for (const [name, node] of m) if (node.e.isDir && scopeKey(name) === scopeKey(lastPiece(path))) return true
-    }
-    return false
-  }
-
   /** Every folder with what it holds, for the file. */
   folders(): Iterable<[string, Iterable<[string, IndexEntry]>]> {
     const dirs = this.dirs

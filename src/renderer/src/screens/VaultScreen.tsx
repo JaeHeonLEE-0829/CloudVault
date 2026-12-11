@@ -714,6 +714,8 @@ function Browser({
       if (target !== '' && isGoneError(errorMessage(e)) && shown.current.path === target) {
         // 앱에서 열기 asked for it: say once that the parent is shown instead (the path effect below shows it).
         if (askedFolderRef.current === target) goneNoteRef.current = true
+        // v13.10 (sandbox pass 2, T5): a search kept inside that folder (gone back to with [뒤로]) says so too, once.
+        if (navRef.current.here.kind === 'search') goneNoteRef.current = true
         navRef.current.gone(target)
         return
       }
@@ -981,8 +983,10 @@ function Browser({
   // The rows the list shows, in the order shown: grouped, the folded groups' rows left out (they are not selected, not
   // reached by the keyboard or the rectangle, and Ctrl+A leaves them out).
   const listed: DirEntry[] = useMemo(() => (groups === null ? allRows : shownItems(groups, folded)), [groups, allRows, folded])
-  // v13.10 A: the scope's folder is not in the vault any more (main said so): that is said, not a silent 0.
-  const scopeGone = searching && answerFor(answer, query, under)?.scopeGone === true
+  // v13.10 A: the scope's folder is not in the vault any more — only when its own listing says so (a folder the index
+  // does not know yet is not 'gone': its search says 찾은 것이 없습니다). Usually the gone read leaves the search at once
+  // for the folder above, with FOLDER_GONE_NOTE (see load).
+  const scopeGone = searching && under !== '' && listing.status === 'error' && isGoneError(listing.message)
   const foundNote = found === null ? null : scopeGone ? SCOPE_GONE : found.folderOnly ? folderOnlyLine(index) : tooManyLine(found.total)
 
   const order = useMemo(() => listed.map((e) => e.path), [listed])

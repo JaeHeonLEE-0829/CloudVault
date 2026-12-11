@@ -52,8 +52,7 @@ export type DirEntry = {
 /** One match of the name search; `folder` is the folder holding it ('' = the top of the vault). */
 export type SearchHit = DirEntry & { folder: string }
 /** `ready` false: there is no usable index yet. */
-/** v13.10 A: `scopeGone` — the folder the search was kept inside is not in the vault (any more): nothing is found there. */
-export type SearchResult = { ready: boolean; total: number; hits: SearchHit[]; scopeGone?: boolean }
+export type SearchResult = { ready: boolean; total: number; hits: SearchHit[] }
 export type IndexStatus =
   | { state: 'none' }
   | { state: 'building'; count: number; has: { count: number; builtAt: number } | null }
