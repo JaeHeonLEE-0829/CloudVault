@@ -600,6 +600,8 @@ function Browser({
   goneNoteRef
 }: BrowserProps) {
   const [listing, setListing] = useState<Listing>({ status: 'loading' })
+  // The gone-folder line was just set by the path effect (read once by the closed-search effect after it).
+  const goneNoteShown = useRef(false)
   // Counts the reads somebody asked for (another folder, [새로 고침], after a change): the pictures on folder tiles are asked again.
   const [reads, setReads] = useState(0)
   // The favourites view: the name box of a folder of its own, and the question before folders that hold something go.
@@ -739,6 +741,9 @@ function Browser({
     setMoving(null)
     setOpenError(null)
     setMoveNote(goneNoteRef.current ? FOLDER_GONE_NOTE : null)
+    // v13.10 (sandbox pass 3, T5): the same commit may also close a search (a gone search folder left for the one
+    // above): the effect of a closed search below must not take this line away again.
+    goneNoteShown.current = goneNoteRef.current
     goneNoteRef.current = false
     if (askedFolderRef.current !== null && askedFolderRef.current !== path) askedFolderRef.current = null
     // What a drop left on the status line goes too (a move still running keeps its line).
@@ -2013,8 +2018,10 @@ function Browser({
   useEffect(() => {
     if (searchClosed(wasSearching.current, searching)) {
       setDragMove((d) => (settled(d) ? null : d))
-      setMoveNote(null)
+      // Not the line that says a gone folder's parent is shown: it was set for this very change (see the path effect).
+      if (!goneNoteShown.current) setMoveNote(null)
     }
+    goneNoteShown.current = false
     wasSearching.current = searching
   }, [searching])
 
