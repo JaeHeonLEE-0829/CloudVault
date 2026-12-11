@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest'
 import {
   CHANGE_TEXT,
   CLEAR_TEXT,
+  QUIT_TEXT,
   errorCode,
   restartOnExit,
   runCacheChange,
@@ -33,11 +34,20 @@ type Opts = {
   removeOld?: Error
   removeFails?: boolean
   full?: (boolean | null)[]
+  /** Review M4: the app starts quitting right after this step. */
+  quitAfter?: string
 }
 
 /** A fake world: rclone running or not, the values in memory (old / new), and every step recorded in order. */
 function world(o: Opts) {
+  let quit = false
   const steps: string[] = []
+  const push0 = steps.push.bind(steps)
+  steps.push = (...xs: string[]): number => {
+    const n = push0(...xs)
+    if (o.quitAfter !== undefined && xs.includes(o.quitAfter)) quit = true
+    return n
+  }
   const starts = [...(o.starts ?? [])]
   const connects = [...(o.connect ?? [])]
   const unmounted = [...(o.unmounted ?? [true])]
@@ -79,6 +89,7 @@ function world(o: Opts) {
       if (e) throw e
     },
     running: () => running,
+    quitting: () => quit,
     recover: () => void steps.push('recover'),
     log: (line: string) => void steps.push(`log ${line}`)
   }
@@ -381,5 +392,56 @@ describe('review S7: rclone ending by itself', () => {
     w.steps.length = 0
     expect(await runCacheClear(w.c)).toBe(CLEAR_TEXT.dirty)
     expect(w.did()).toEqual(['unmount', 'gone?', 'dirty old', 'start old', 'connect'])
+  })
+})
+
+describe('review M4: quitting during a cache action', () => {
+  it('quit during a clear after the stop: rclone stays stopped, nothing removed, nothing started or mounted', async () => {
+    const w = world({ quitAfter: 'stop' })
+    expect(await message(runCacheClear(w.c))).toBe(QUIT_TEXT)
+    expect(w.did()).toEqual(['unmount', 'gone?', 'dirty old', 'stop'])
+    expect(w.isRunning()).toBe(false)
+  })
+
+  it('quit during a clear while removing: rclone is not started again, the drive not mounted', async () => {
+    const w = world({ quitAfter: 'remove' })
+    expect(await message(runCacheClear(w.c))).toBe(QUIT_TEXT)
+    expect(w.did()).toEqual(['unmount', 'gone?', 'dirty old', 'stop', 'dirty old', 'remove'])
+    expect(w.did()).not.toContain('recover')
+    expect(w.isRunning()).toBe(false)
+  })
+
+  it('quit during a clear right after the unmount: it ends there (rclone left to shutdown)', async () => {
+    const w = world({ quitAfter: 'gone?' })
+    expect(await message(runCacheClear(w.c))).toBe(QUIT_TEXT)
+    expect(w.did()).toEqual(['unmount', 'gone?'])
+  })
+
+  it('quit during a change after the stop: nothing applied, nothing started, rclone stays stopped', async () => {
+    const w = world({ quitAfter: 'stop' })
+    expect(await message(runCacheChange(w.d))).toBe(QUIT_TEXT)
+    expect(w.did()).toEqual(['unmount', 'gone?', 'dirty old', 'stop'])
+    expect(w.isRunning()).toBe(false)
+  })
+
+  it('quit during a change after the new rclone started: old values back in memory, no mount, no rollback start, nothing removed', async () => {
+    const w = world({ quitAfter: 'start new' })
+    expect(await message(runCacheChange(w.d))).toBe(QUIT_TEXT)
+    expect(w.did()).toEqual(['unmount', 'gone?', 'dirty old', 'stop', 'dirty old', 'apply', 'start new', 'revert'])
+    expect(w.steps.some((x) => x.startsWith('drop') || x.startsWith('removeOld'))).toBe(false)
+  })
+
+  it('quit right after a successful save: the change stands, the old place is not removed', async () => {
+    const w = world({ quitAfter: 'save' })
+    expect(await runCacheChange(w.d)).toBeNull()
+    expect(w.did().slice(-2)).toEqual(['connect', 'save'])
+  })
+
+  it('a failed revert to the default place: what the default place took and did not upload is said', async () => {
+    const w = world({ newRoot: null, drivePath: 'Z:\\elsewhere', dirty: { 'C:\\def': [2] } })
+    w.d.oldRoot = NEW
+    const msg = await message(runCacheChange(w.d))
+    expect(msg).toContain(CHANGE_TEXT.dirtyAtNew.trim())
+    expect(w.steps.some((x) => x.startsWith('drop'))).toBe(false)
   })
 })

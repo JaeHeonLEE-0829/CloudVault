@@ -17,6 +17,8 @@ export type Work = {
   pendingDeletes: number
   /** v13.7: archive jobs before their upload (received, checked, asking or extracted now, or waiting for their turn). */
   extracting?: number
+  /** v13.9 review M4: a change or clear of the playback cache (quitting waits for it, 1 minute at most). */
+  cacheAction?: boolean
 }
 
 export function isBusy(w: Work): boolean {
@@ -29,7 +31,8 @@ export function isBusy(w: Work): boolean {
     w.backingUp ||
     w.restoring ||
     w.pendingDeletes > 0 ||
-    (w.extracting ?? 0) > 0
+    (w.extracting ?? 0) > 0 ||
+    w.cacheAction === true
   )
 }
 
@@ -53,6 +56,7 @@ export function quitLines(w: Work, letter: string): string[] {
   if ((w.extracting ?? 0) > 0) {
     lines.push(`압축 풀기 ${w.extracting}개가 끝나지 않았습니다. 멈추며, 다음에 다시 풀어야 합니다 (압축 파일은 그대로입니다).`)
   }
+  if (w.cacheAction === true) lines.push('재생 캐시를 바꾸거나 비우는 중입니다. 안전한 곳에서 멈춘 뒤 끕니다 (1분까지 기다립니다).')
   return lines
 }
 

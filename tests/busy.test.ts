@@ -59,3 +59,11 @@ describe('work under way when the app is quit, the PC shuts down or sleeps', () 
     expect(shouldAutoShow({ ...o, active: false })).toBe(false)
   })
 })
+
+describe('v13.9 review M4: a playback cache action', () => {
+  it('counts as work under way when quitting, with its own line', () => {
+    expect(isBusy({ ...none, cacheAction: true })).toBe(true)
+    expect(isBusy({ ...none, cacheAction: false })).toBe(false)
+    expect(quitLines({ ...none, cacheAction: true }, 'X:')).toEqual(['재생 캐시를 바꾸거나 비우는 중입니다. 안전한 곳에서 멈춘 뒤 끕니다 (1분까지 기다립니다).'])
+  })
+})

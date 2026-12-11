@@ -35,6 +35,11 @@ type Base = {
   start: () => Promise<string>
   connect: () => Promise<void>
   running: () => boolean
+  /**
+   * Review M4: the app is quitting. From then on the action starts no rclone and mounts nothing (shutdown() waits for it
+   * and then stops rclone itself), and removes nothing: it ends where it is.
+   */
+  quitting: () => boolean
   /** The daemon's own recovery (keepStarting, then the drive back): when rclone could not be started. */
   recover: () => void
   log: (line: string) => void
@@ -67,7 +72,7 @@ export const CHANGE_TEXT = {
   failed: (why: string) => `새 설정으로 바꾸지 못해 원래대로 되돌렸습니다: ${why.replace(/\.$/, '')}.`,
   leftAtNew: ' 새 위치에 남은 파일은 지우지 않고 그대로 두었습니다.',
   dirtyAtNew:
-    ' 그동안 드라이브에 저장된 파일 중 아직 올라가지 않은 것이 새 위치에 남아 있습니다. 같은 위치를 다시 고르면 올라갑니다.',
+    ' 그동안 드라이브에 저장된 파일 중 아직 올라가지 않은 것이 새 위치에 남아 있습니다. 같은 위치로 다시 바꾸면 올라갑니다.',
   recovering: ' rclone 을 다시 시작하는 중입니다. 잠시 기다려 주세요.',
   driveOff: ' 드라이브는 다시 연결하지 못했습니다. [연결] 을 눌러 주세요.',
   oldKept: '예전 위치에 아직 올라가지 않았을 수 있는 파일이 있어 그곳의 캐시는 지우지 않고 두었습니다.',
@@ -129,14 +134,26 @@ export function restartOnExit(o: { quitting: boolean; cacheActing: boolean; reco
   return !o.quitting && !o.cacheActing && !o.recovering
 }
 
-/** Starts rclone; when it can not, the daemon's recovery takes over. False then. */
+/** The sentence of an action that ended because the app is quitting. */
+export const QUIT_TEXT = '앱을 끄는 중이라 재생 캐시 작업을 여기서 멈췄습니다. 아무것도 지우지 않았습니다.'
+
+/** Review M4: ends the action here when the app is quitting. */
+function stopIfQuitting(d: Base): void {
+  if (d.quitting()) {
+    d.log('재생 캐시: 앱을 끄는 중이라 여기서 멈춤')
+    throw new Error(QUIT_TEXT)
+  }
+}
+
+/** Starts rclone; when it can not, the daemon's recovery takes over. False then (and always while quitting). */
 async function startOrRecover(d: Base, what: string): Promise<boolean> {
+  if (d.quitting()) return false
   try {
     await d.start()
     return true
   } catch (e) {
     d.log(withCode(`재생 캐시: ${what} rclone 을 시작하지 못함`, e))
-    if (!d.running()) d.recover()
+    if (!d.running() && !d.quitting()) d.recover()
     return false
   }
 }
@@ -144,6 +161,7 @@ async function startOrRecover(d: Base, what: string): Promise<boolean> {
 /** Connects the drive when it was wanted; false when that failed (logged with a code only). */
 async function connectIfWanted(d: Base): Promise<boolean> {
   if (!d.wanted) return true
+  if (d.quitting()) return false
   try {
     await d.connect()
     return true
@@ -170,8 +188,10 @@ async function letGo(d: Base): Promise<void> {
     // Still mounted: nothing to connect; a drive half gone is brought back if it can be.
     if (!d.running()) await startOrRecover(d, '그만둔 뒤')
     await connectIfWanted(d)
+    stopIfQuitting(d)
     throw new Error(CHANGE_TEXT.stillMounted)
   }
+  stopIfQuitting(d)
 }
 
 /** Runs a change (see the head of this file). Resolves to a note for the screen, or null; throws the sentence. */
@@ -188,11 +208,14 @@ export async function runCacheChange(d: ChangeDeps): Promise<string | null> {
     }
   }
   await d.stop()
+  // Quitting: rclone stays stopped, nothing switches.
+  stopIfQuitting(d)
   if (d.placeChange) {
     // Nothing can write any more: a record that came in after the first look is seen now (M3).
     const n = dirtyOf(d.dirty, d.oldRoot)
     if (n !== 0) {
       d.log(`재생 캐시 위치 바꾸지 않음 (멈춘 뒤): 예전 위치에 올라가지 않았을 수 있는 기록 ${countWords(n)}`)
+      stopIfQuitting(d)
       const up = await startOrRecover(d, '그만둔 뒤')
       if (up) await connectIfWanted(d)
       throw new Error(CHANGE_TEXT.dirtyOld + (up ? '' : CHANGE_TEXT.recovering))
@@ -203,20 +226,30 @@ export async function runCacheChange(d: ChangeDeps): Promise<string | null> {
   let rootNow = ''
   let newRunning = false
   try {
+    stopIfQuitting(d)
     rootNow = await d.start()
     newRunning = true
     step = 'place'
     if (d.newRoot !== null && samePathKey(rootNow) !== samePathKey(d.newRoot)) throw new Error('place')
     if (d.wanted) {
       step = 'connect'
+      stopIfQuitting(d)
       await d.connect()
       step = 'verify'
       const p = await d.drivePath()
       if (p !== null && !within(p, rootNow)) throw new Error('verify')
     }
     step = 'save'
+    stopIfQuitting(d)
     d.save()
   } catch (e) {
+    if (d.quitting()) {
+      // Review M4: the old values back in memory (nothing saved them; a save at quitting keeps the old place), nothing
+      // started, mounted or removed: shutdown() stops whatever rclone runs.
+      d.revert()
+      d.log('재생 캐시: 앱을 끄는 중이라 바꾸지 않고 멈춤')
+      throw new Error(QUIT_TEXT)
+    }
     const why = withCode(STEP_TEXT[step], e)
     d.log(`재생 캐시 바꾸기 실패, 원래대로 되돌림: ${why}`)
     let extra = ''
@@ -229,7 +262,9 @@ export async function runCacheChange(d: ChangeDeps): Promise<string | null> {
       }
       await d.stop()
     }
-    const newPlace = d.placeChange && d.newRoot !== null && samePathKey(d.newRoot) !== samePathKey(d.oldRoot) ? d.newRoot : null
+    // The place the new rclone used: the chosen one, or (back to the default) the one it named (review pass 3).
+    const usedRoot = d.newRoot ?? (rootNow !== '' ? rootNow : null)
+    const newPlace = d.placeChange && usedRoot !== null && samePathKey(usedRoot) !== samePathKey(d.oldRoot) ? usedRoot : null
     const dirtyNew = newPlace !== null && newRunning ? dirtyOf(d.dirty, newPlace) : 0
     d.revert()
     const up = await startOrRecover(d, '되돌린 뒤')
@@ -239,14 +274,15 @@ export async function runCacheChange(d: ChangeDeps): Promise<string | null> {
       if (dirtyNew !== 0) {
         d.log(`재생 캐시: 새 위치에 올라가지 않았을 수 있는 기록 ${countWords(dirtyNew)} - 그대로 둠`)
         extra += CHANGE_TEXT.dirtyAtNew
-      } else if (d.createdNewRoot && !d.dropIfNoFiles(newPlace)) {
+      } else if (d.newRoot !== null && d.createdNewRoot && !d.dropIfNoFiles(newPlace)) {
         // Only a folder made for this attempt, and only with no file in it; a place that already held a cache stays.
         extra += CHANGE_TEXT.leftAtNew
       }
     }
     throw new Error(CHANGE_TEXT.failed(why) + extra)
   }
-  if (!d.placeChange) return null
+  // Quitting right after the save: the change stands; the old place is left for now (nothing removed after quitting).
+  if (!d.placeChange || d.quitting()) return null
   return removeOldPlace(d, rootNow)
 }
 
@@ -309,6 +345,8 @@ export async function runCacheClear(d: ClearDeps): Promise<string | null> {
     return CLEAR_TEXT.dirty
   }
   await d.stop()
+  // Quitting: rclone stays stopped and nothing is removed.
+  stopIfQuitting(d)
   // Nothing can write any more: a record that came in after the first look is seen now (M3).
   const after = dirtyOf(d.dirty, d.root)
   let partial = false
@@ -324,7 +362,7 @@ export async function runCacheClear(d: ClearDeps): Promise<string | null> {
     }
   }
   // rclone (and the drive, with its cache) come back whatever happened above.
-  if (!(await startOrRecover(d, '비운 뒤'))) throw new Error(CLEAR_TEXT.notStarted)
+  if (!(await startOrRecover(d, '비운 뒤'))) throw new Error(d.quitting() ? QUIT_TEXT : CLEAR_TEXT.notStarted)
   if (d.wanted) {
     for (let attempt = 1; ; attempt++) {
       await connectOrThrow(d)
@@ -334,7 +372,7 @@ export async function runCacheClear(d: ClearDeps): Promise<string | null> {
       if (attempt >= 2) throw new Error(CLEAR_TEXT.noCache)
       await d.unmountAll()
       await d.stop()
-      if (!(await startOrRecover(d, '비운 뒤'))) throw new Error(CLEAR_TEXT.notStarted)
+      if (!(await startOrRecover(d, '비운 뒤'))) throw new Error(d.quitting() ? QUIT_TEXT : CLEAR_TEXT.notStarted)
     }
   }
   if (after !== 0) return CLEAR_TEXT.dirty
@@ -344,6 +382,7 @@ export async function runCacheClear(d: ClearDeps): Promise<string | null> {
 
 async function connectOrThrow(d: Base): Promise<void> {
   if (!d.wanted) return
+  stopIfQuitting(d)
   try {
     await d.connect()
   } catch (e) {

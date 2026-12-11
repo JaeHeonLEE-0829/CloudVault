@@ -87,6 +87,8 @@ export class RcloneDaemon {
   private auth = ''
   private child?: ChildProcess
   private stopping = false
+  /** v13.9 review M4: stop({ final: true }) (quitting): no start may launch rclone again in this run. */
+  private finished = false
   /** The stderr of an rclone that never answered was logged, and none has come up since (see logStderr). */
   private stderrLogged = false
 
@@ -108,6 +110,9 @@ export class RcloneDaemon {
 
   async start(): Promise<void> {
     if (this.running) return
+    // A start after the final stop (a cache action or a recovery still under way while the app quits) launches nothing,
+    // and never clears the stop flag the final stop set.
+    if (this.finished) throw new Error('앱을 끄는 중이라 rclone 을 시작하지 않습니다.')
     this.stopping = false
     // freePort() closes its port again before rclone binds it, so another process can take it in between;
     // rclone then exits at once. Another port is tried before giving up.
@@ -115,6 +120,8 @@ export class RcloneDaemon {
       const port = attempt === 1 && this.opts.firstPort !== undefined ? this.opts.firstPort : await freePort()
       const up = !this.stopping && (await this.launch(port))
       if (up && !this.stopping) return
+      // v13.9 review M4: the final stop came while this one was coming up: it is not left running behind the app.
+      if (up && this.finished && this.child && this.child.exitCode === null) this.child.kill()
       // Given up, or stop() was called meanwhile: no further rclone is launched.
       if (this.stopping || attempt >= START_ATTEMPTS) throw new Error('rclone rcd 가 시작 직후 종료되었습니다.')
     }
@@ -257,7 +264,8 @@ export class RcloneDaemon {
     }
   }
 
-  async stop(): Promise<void> {
+  async stop(o: { final?: boolean } = {}): Promise<void> {
+    if (o.final === true) this.finished = true
     // Also seen by a start() that has not launched rclone yet.
     this.stopping = true
     if (!this.child) return

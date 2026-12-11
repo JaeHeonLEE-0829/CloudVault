@@ -937,7 +937,9 @@ function work(): Work {
     // A delete being sent can not be cancelled by quitting: it is not one of those that are dropped.
     pendingDeletes: pendingDeletes.list().filter((d) => !d.sending).length,
     // v13.7: archive jobs before their upload (an uploading one's batches are counted above).
-    extracting: extractJobs?.working() ?? 0
+    extracting: extractJobs?.working() ?? 0,
+    // v13.9 review M4: quitting asks first, and waits for it.
+    cacheAction: cacheActing
   }
 }
 
@@ -2976,6 +2978,8 @@ async function letGoOfDrive(): Promise<void> {
 
 /** Starts rclone with the cache environment as it is now; resolves to the cache root rclone names. */
 async function startRcloneForCache(): Promise<string> {
+  // v13.9 review M4: no rclone is started for a cache action once quitting has begun.
+  if (quitting) throw new Error('quitting')
   await daemon.start()
   driveCache = undefined
   const paths = await daemon.rc<{ cache?: unknown }>('config/paths')
@@ -2993,7 +2997,7 @@ async function startRcloneForCache(): Promise<string> {
 async function changeCache(next: { chosen?: string | null; maxGB?: number; maxAge?: CacheMaxAge }, createdNewRoot = false): Promise<string | null> {
   // The turn is taken before the first wait: a second press meanwhile is refused.
   if (cacheActing) throw new Error(CACHE_ACTING)
-  cacheActing = true
+  beginCacheAction()
   try {
     if (!plainRemote(settings.vaultRemote)) throw new Error(BAD_REMOTE_TEXT)
     await refuseCacheAction()
@@ -3049,6 +3053,7 @@ async function changeCache(next: { chosen?: string | null; maxGB?: number; maxAg
         return typeof st.diskCache?.path === 'string' ? st.diskCache.path : null
       },
       running: () => daemon.running,
+      quitting: () => quitting,
       recover: recoverRclone,
       save: () => {
         saveSettings({ byUser: true })
@@ -3071,7 +3076,7 @@ async function changeCache(next: { chosen?: string | null; maxGB?: number; maxAg
  */
 async function clearCache(): Promise<string | null> {
   if (cacheActing) throw new Error(CACHE_ACTING)
-  cacheActing = true
+  beginCacheAction()
   try {
     if (!plainRemote(settings.vaultRemote)) throw new Error(BAD_REMOTE_TEXT)
     await refuseCacheAction()
@@ -3096,6 +3101,7 @@ async function clearCache(): Promise<string | null> {
         return m === 3 || m === 'full'
       },
       running: () => daemon.running,
+      quitting: () => quitting,
       recover: recoverRclone,
       log: appLog
     })
@@ -3111,6 +3117,7 @@ function cacheLetterTaken(): string {
 
 /** connectDrive for the cache actions: a taken letter is told in the app's own words (no rclone text). */
 async function connectForCache(): Promise<void> {
+  if (quitting) throw new Error('quitting')
   try {
     await connectDrive()
   } catch (e) {
@@ -3126,7 +3133,22 @@ async function connectForCache(): Promise<void> {
  */
 function endCacheAction(): void {
   cacheActing = false
+  const done = cacheDone
+  cacheDone = null
+  cacheRun = null
+  done?.()
   if (!quitting && !daemon.running) recoverRclone()
+}
+
+/** v13.9 review M4: the running cache action, for shutdown() to wait on (resolved when it has ended). */
+let cacheRun: Promise<void> | null = null
+let cacheDone: (() => void) | null = null
+
+function beginCacheAction(): void {
+  cacheActing = true
+  cacheRun = new Promise<void>((resolve) => {
+    cacheDone = resolve
+  })
 }
 
 /** Whether the drive is gone after it was let go of: no mount of ours on its letter, and the letter not there. */
@@ -4146,6 +4168,8 @@ function applyTransferLimits(retry = true): void {
 
 /** The longest one step of quitting waits on an rc call that has no time limit of its own. */
 const SHUTDOWN_STEP_MS = 5000
+/** v13.9 review M4: how long quitting waits for a running cache action to reach its safe point. */
+const CACHE_QUIT_WAIT_MS = 60_000
 
 async function shutdown(): Promise<void> {
   warm.reset()
@@ -4163,6 +4187,12 @@ async function shutdown(): Promise<void> {
   // Quitting drops the deletes not sent yet: they are never sent (spec 5.5).
   pendingDeletes.cancelAll()
   quitting = true
+  // v13.9 review M4: a cache action ends at a safe point once quitting is set (it starts and mounts nothing more, removes
+  // nothing more); rclone is stopped below only after it has ended — 1 minute at most.
+  if (cacheRun) {
+    appLog('종료: 재생 캐시 작업이 멈추기를 기다림')
+    await atMost(cacheRun, CACHE_QUIT_WAIT_MS)
+  }
   // v13.7: an archive job ends where it is (7-Zip ended, the download's job stopped); the next start says it was cut.
   await atMost(extractJobs?.shutdown(), SHUTDOWN_STEP_MS)
   // No reminder of an unanswered question is given any more (it never throws).
@@ -4193,7 +4223,8 @@ async function shutdown(): Promise<void> {
   if (settings.fastMode) await megacmd.cancelAll().catch(() => undefined)
   // A hung rclone answers neither this nor core/quit: each waits 5 s at most, and daemon.stop() kills what is left.
   await atMost(daemon?.rc?.('mount/unmountall'), SHUTDOWN_STEP_MS)
-  await daemon?.stop().catch(() => undefined)
+  // final: nothing started after this (a recovery or a cache action still under way) launches rclone again.
+  await daemon?.stop({ final: true }).catch(() => undefined)
   diskGuard?.stop()
   // v13.4 S2: a clean quit (the start marker of this run is cleared; a restart the user asked for is one too).
   safety?.marker.ended()

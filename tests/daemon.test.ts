@@ -270,3 +270,15 @@ describe('RcloneDaemon stop', () => {
     }
   }, 60_000)
 })
+
+describe('v13.9 review M4: the final stop', () => {
+  it('no start after it launches anything, and it is not undone by a start', async () => {
+    let launched = false
+    const d = new RcloneDaemon({ rclonePath: process.execPath, firstPort: 1, log: () => (launched = true) })
+    await d.stop({ final: true })
+    await expect(d.start()).rejects.toThrow('앱을 끄는 중')
+    await expect(d.start()).rejects.toThrow('앱을 끄는 중')
+    expect(d.running).toBe(false)
+    expect(launched).toBe(false)
+  })
+})
