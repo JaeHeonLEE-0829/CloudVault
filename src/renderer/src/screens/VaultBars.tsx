@@ -543,7 +543,7 @@ export function Notes({ children }: { children: ReactNode }) {
 
 /**
  * v13.11: a note that says something went into the transfer list, with [전송 보기] and an × that removes it. It closes by
- * itself after the time of the settings (`clock`: null, it stays); the time stops while the mouse is over it. A new
+ * itself after the time of the settings (`clock`: null, it stays); the time stops while the mouse is over it or the focus is in it. A new
  * note is a new element (its own key): its time starts again.
  */
 export function TransferNote({
@@ -565,6 +565,13 @@ export function TransferNote({
   const [clock, setClock] = useState<NoteClock | null>(() => noteClock(autoHide, Date.now()))
   const close = useRef(onClose)
   close.current = onClose
+  // The time stops while the mouse is over the note or the keyboard focus is in it (review N5), and goes on when neither is.
+  const held = useRef({ hover: false, focus: false })
+  const hold = (what: 'hover' | 'focus', on: boolean): void => {
+    held.current[what] = on
+    const paused = held.current.hover || held.current.focus
+    setClock((c) => (c === null ? c : paused ? pauseClock(c, Date.now()) : resumeClock(c, Date.now())))
+  }
   useEffect(() => {
     if (clock === null) return
     const wait = dueIn(clock, Date.now())
@@ -575,8 +582,12 @@ export function TransferNote({
   return (
     <div
       className="row vnote"
-      onMouseEnter={() => setClock((c) => (c === null ? c : pauseClock(c, Date.now())))}
-      onMouseLeave={() => setClock((c) => (c === null ? c : resumeClock(c, Date.now())))}
+      onMouseEnter={() => hold('hover', true)}
+      onMouseLeave={() => hold('hover', false)}
+      onFocus={() => hold('focus', true)}
+      onBlur={(e) => {
+        if (!(e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget))) hold('focus', false)
+      }}
     >
       <p className={cx('msg', ok === true && 'msg-ok')}>{children}</p>
       {onShow !== undefined && (

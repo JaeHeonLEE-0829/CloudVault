@@ -191,6 +191,8 @@ export function locateTarget(hit: Pick<SearchHit, 'path' | 'folder'>): { folder:
 /** v13.11: an item to be selected that the folder no longer holds (one, or some of several). */
 export const ITEM_GONE = '그 항목을 찾지 못했습니다.'
 export const SOME_GONE = '일부 항목을 찾지 못했습니다.'
+/** v13.11 (review S1): a transfer row's 앱에서 열기 when nothing it put there is known (skipped, not sent yet). */
+export const NONE_LANDED = '올린 항목을 찾지 못했습니다.'
 
 export type ShownResults = { hits: SearchHit[]; total: number; folderOnly: boolean }
 

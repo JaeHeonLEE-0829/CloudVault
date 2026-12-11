@@ -15,6 +15,7 @@ import type { ScanGroup, ScanResult } from './scan'
 import type { Reach } from './offline'
 import { listFilePath } from './tempfiles'
 import type { TransferBatch } from '../../shared/types'
+import { noteLanded } from '../../shared/landed'
 import type { PerfLevel } from '../../shared/uiPrefs'
 
 /**
@@ -108,7 +109,15 @@ export async function sendRouted(
   await ctx.rc('core/stats-delete', { group: run.group })
   for (const job of jobs) {
     const { g, overwrite } = job
-    const reporter = ctx.uploaded && batch.direction === 'up' ? uploadReporter(ctx.uploaded, batch.target, g.srcFs, job) : undefined
+    const told = ctx.uploaded && batch.direction === 'up' ? uploadReporter(ctx.uploaded, batch.target, g.srcFs, job) : undefined
+    // v13.11 (review S1): what landed is the batch's own: its top-level item is recorded under the name rclone wrote.
+    const reporter: Arrived | undefined =
+      batch.direction === 'up'
+        ? (r, name, size) => {
+            noteLanded(batch, job.to ?? name)
+            told?.(r, name, size)
+          }
+        : told
     // With the bytes the run has sent so far: the job's own bytes left are counted from here.
     beginJob(run, job.size, Math.max(0, batch.doneBytes - run.baseBytes))
     if (job.to === undefined) {
@@ -165,6 +174,7 @@ export async function sendRouted(
       }
       const cmd = buildMkdir({ fs: g.dstFs, remote: dir, protectedRemotes })
       await ctx.rc(cmd.path, cmd.params)
+      noteLanded(batch, dir)
       made++
     }
   }

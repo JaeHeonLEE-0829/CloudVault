@@ -25,8 +25,6 @@ import { FULL_MESSAGE, LaneBlocks, blockerOf } from './blocks'
 import { applyBwLimit, effectiveLimits } from './bwlimit'
 import { failedCount, notSending, plan, type Run, type RunPace } from './counting'
 import { formBatches } from './batches'
-import { fromLocalName } from '../vault/rcloneNames'
-import { landedPath } from '../../shared/landed'
 import type { VerdictStore } from './compared'
 import { learned, newCheckEta, nextCheckTimeLeft, type CheckEtaState } from './estimator'
 import { loadPace, paceSecondsPerFile, priorsOf, savePace, withLearned, type Pace } from './paceStore'
@@ -506,8 +504,6 @@ export class TransferQueue extends EventEmitter {
   private enqueue(direction: TransferDirection, sources: string[], target: string, nameOf: (p: string) => string): TransferBatch[] {
     this.refuseUnread()
     const batches = formBatches(direction, sources, target, nameOf, Date.now(), randomUUID)
-    // v13.11: where an upload's top-level items land (the vault name of each local name), for the row's 앱에서 열기.
-    if (direction === 'up') for (const b of batches) b.tops = b.sources.map((s) => landedPath(target, fromLocalName(path.basename(s))))
     this.state.batches.push(...batches)
     this.changed(() => {
       for (const b of batches) {

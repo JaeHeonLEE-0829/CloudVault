@@ -58,12 +58,21 @@ export function moveTimeText(items: number, ms: number): string {
 
 /**
  * v13.11: where the picked items that went (`went`, the asked paths) are now: the new path a move change told for it (a
- * kept-both name included), else (a folder merged into one of its name) the target's item of that name. At most FOCUS_MAX.
+ * kept-both name included), else (a folder merged into one of its name) the folder its children went into, as spelled there. At most FOCUS_MAX.
  */
 export function arrivedOf(went: readonly string[], changes: readonly { kind: string; from?: string; to?: string }[], target: string): string[] {
   const to = new Map<string, string>()
   for (const c of changes) if (c.kind === 'move' && typeof c.from === 'string' && typeof c.to === 'string') to.set(c.from, c.to)
-  return went.slice(0, FOCUS_MAX).map((p) => to.get(p) ?? landedPath(target, p.slice(p.lastIndexOf('/') + 1)))
+  const root = target === '' ? '' : `${target}/`
+  return went.slice(0, FOCUS_MAX).map((p) => {
+    const direct = to.get(p)
+    if (direct !== undefined) return direct
+    // Review note N1: a merged folder by the spelling its children went into (the folder that was there already).
+    for (const [from, dest] of to) {
+      if (from.startsWith(`${p}/`) && dest.startsWith(root)) return landedPath(target, dest.slice(root.length).split('/')[0])
+    }
+    return landedPath(target, p.slice(p.lastIndexOf('/') + 1))
+  })
 }
 
 export class MoveJobs {

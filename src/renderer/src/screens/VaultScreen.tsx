@@ -188,6 +188,7 @@ import {
   keepLeft,
   keptArrival,
   matchPicks,
+  mayTakeFocus,
   placeKey,
   restoreScroll,
   upStep,
@@ -231,6 +232,7 @@ import {
   wantsThumbs,
   type Answer,
   ITEM_GONE,
+  NONE_LANDED,
   SOME_GONE,
   locateTarget
 } from './searchView'
@@ -280,7 +282,7 @@ type Props = {
    * What the side menu asks this screen to show: the folders ('files') or the favourites; `n` counts the asks (0: none
    * yet), so that the same one asked again is done again.
    */
-  view: { want: VaultView; n: number; folder?: string; select?: string[] }
+  view: { want: VaultView; n: number; folder?: string; select?: string[]; noneLanded?: true }
   /** Told whenever what the screen shows changes, so that the side menu marks the right entry. */
   onView: (view: VaultView) => void
 }
@@ -295,15 +297,36 @@ function restoreFolder(before: History, after: History): Arrival | null {
   return after.here.kind === 'folder' ? keptArrival(after.here, armedAt(before.here, after.here)) : null
 }
 
+/** Review M1: the search box emptied: the folder comes back as it was left, but the focus stays in the box. */
+function restoreFolderQuietly(before: History, after: History): Arrival | null {
+  return after.here.kind === 'folder' ? keptArrival(after.here, armedAt(before.here, after.here), 'keep') : null
+}
+
 /**
  * v13.8 / v13.11: 앱에서 열기 of a transfer row: the folder (a step like any other), with what the row put there to be
  * selected once it is read again (it may hold what was just put there).
  */
-function askedVisit(h: History, folder: string, select: readonly string[], keep: PlaceKeep | null): { history: History; arrival: Arrival | null } {
+function askedVisit(
+  h: History,
+  folder: string,
+  select: readonly string[],
+  keep: PlaceKeep | null,
+  noneLanded = false
+): { history: History; arrival: Arrival | null } {
   const history = keepLeft(h, visit(h, { kind: 'folder', path: folder }), keep)
   const same = placePath(h.here) === folder
   const arrival: Arrival | null =
-    select.length === 0 ? null : { key: placeKey({ kind: 'folder', path: folder }), picks: [...select], scroll: null, say: 'some', armed: same, ...(same ? { reload: true } : {}) }
+    select.length === 0 && !noneLanded
+      ? null
+      : {
+          key: placeKey({ kind: 'folder', path: folder }),
+          picks: [...select],
+          scroll: null,
+          say: select.length === 0 ? 'none' : 'some',
+          focus: 'take',
+          armed: same,
+          ...(same ? { reload: true } : {})
+        }
   return { history, arrival }
 }
 
@@ -345,10 +368,10 @@ export default function VaultScreen({
     })
   }, [])
   const setPath = useCallback(
-    (to: string, arrival?: Omit<Arrival, 'key' | 'armed'>): void =>
+    (to: string, arrival?: Omit<Arrival, 'key' | 'armed' | 'focus'>): void =>
       go(
         (h) => visit(h, { kind: 'folder', path: to }),
-        arrival === undefined ? undefined : (h, out) => ({ ...arrival, key: placeKey(out.here), armed: placePath(h.here) === to })
+        arrival === undefined ? undefined : (h, out) => ({ ...arrival, key: placeKey(out.here), focus: 'take', armed: placePath(h.here) === to })
       ),
     [go]
   )
@@ -372,7 +395,7 @@ export default function VaultScreen({
       // v13.11: back at the folder the search started from, that folder is shown as it was left.
       type: (text: string): void => {
         const dropped = chipDroppedRef.current
-        go((h) => typeInSearch(h, text, dropped !== null && dropped === placePath(h.here)), restoreFolder)
+        go((h) => typeInSearch(h, text, dropped !== null && dropped === placePath(h.here)), restoreFolderQuietly)
         if (text.trim() !== '') setChipDropped(null)
       },
       leave: (): void => go((h) => leaveSearch(h), restoreFolder),
@@ -402,7 +425,7 @@ export default function VaultScreen({
           (h, out) => {
             const pick = h.here.kind === 'favorites' ? (h.here.folderId === null ? null : favFolderPath(h.here.folderId)) : upStep(h)?.pick ?? null
             if (pick === null) return null
-            return { key: placeKey(out.here), picks: [pick], scroll: null, say: null, armed: armedAt(h.here, out.here) }
+            return { key: placeKey(out.here), picks: [pick], scroll: null, say: null, focus: 'take', armed: armedAt(h.here, out.here) }
           }
         )
       },
@@ -431,6 +454,7 @@ export default function VaultScreen({
   const pendingFolder = useRef<string | null>(null)
   // v13.11: what that row put into the folder, to be selected there.
   const pendingSelect = useRef<string[]>([])
+  const pendingNone = useRef(false)
   // The folder the last ask went to, until the user goes elsewhere: if it turns out to be gone the screen says so once.
   const askedFolderRef = useRef<string | null>(null)
   const goneNoteRef = useRef(false)
@@ -438,6 +462,7 @@ export default function VaultScreen({
     if (view.n === 0) return
     pendingFolder.current = view.want === 'files' && view.folder !== undefined && status?.hasVault !== true ? view.folder : null
     pendingSelect.current = pendingFolder.current !== null ? (view.select ?? []) : []
+    pendingNone.current = pendingFolder.current !== null && view.noneLanded === true
     if (view.want === 'bin') {
       setTrashOpen(true)
       return
@@ -448,7 +473,7 @@ export default function VaultScreen({
       if (view.want === 'files' && view.folder !== undefined) {
         askedFolderRef.current = view.folder
         if (pendingFolder.current !== null) return h
-        const r = askedVisit(h, view.folder, view.select ?? [], keep)
+        const r = askedVisit(h, view.folder, view.select ?? [], keep, view.noneLanded === true)
         arrivalRef.current = r.arrival
         return r.history
       }
@@ -474,12 +499,14 @@ export default function VaultScreen({
     if (pendingFolder.current !== null) {
       const want = pendingFolder.current
       const select = pendingSelect.current
+      const none = pendingNone.current
       pendingFolder.current = null
       pendingSelect.current = []
+      pendingNone.current = false
       askedFolderRef.current = want
       const keep = keepOf.current()
       setHistory((h) => {
-        const r = askedVisit(h, want, select, keep)
+        const r = askedVisit(h, want, select, keep, none)
         arrivalRef.current = r.arrival
         return r.history
       })
@@ -625,7 +652,7 @@ type BrowserProps = {
   /** The folder on display, owned by the vault screen so that the bin can send the browser to a folder. */
   path: string
   /** v13.11: `arrival` — what to select there once it is read. */
-  setPath: (path: string, arrival?: Omit<Arrival, 'key' | 'armed'>) => void
+  setPath: (path: string, arrival?: Omit<Arrival, 'key' | 'armed' | 'focus'>) => void
   /** Back, forward and up through the places visited, and what is possible now. */
   nav: {
     canBack: boolean
@@ -2207,7 +2234,8 @@ function Browser({
       current.current = { path: first, index: order.indexOf(first) }
       setSelection({ picked: new Set(m.found), anchor: first })
     }
-    if (a.say !== null && m.missing > 0) setMoveNote(a.say === 'one' ? ITEM_GONE : SOME_GONE)
+    if (a.say === 'none') setMoveNote(NONE_LANDED)
+    else if (a.say !== null && m.missing > 0) setMoveNote(a.say === 'one' ? ITEM_GONE : SOME_GONE)
     const place = () => {
       const scroller = listBox.current?.querySelector<HTMLElement>('.vlist')
       if (!scroller) return
@@ -2224,7 +2252,12 @@ function Browser({
     requestAnimationFrame(() => {
       if (alive.current && placeKey(navRef.current.here) === key) place()
     })
-    listBox.current?.focus({ preventScroll: true })
+    // Review M1: the focus only when the step asked for it and nothing else holds it (a text box, a dialog, a menu).
+    const el = document.activeElement
+    const focused = el instanceof HTMLInputElement && el.classList.contains('search-box') ? 'search' : isTextTarget(el) ? 'text' : 'other'
+    if (mayTakeFocus(a.focus, { focused, dialogOpen: document.querySelector('dialog[open]') !== null, menuOpen: menuOpen.current })) {
+      listBox.current?.focus({ preventScroll: true })
+    }
   })
 
   const onItemDragStart = (e: DragEvent<HTMLElement>, entry: DirEntry, thumb: string | null): void => {

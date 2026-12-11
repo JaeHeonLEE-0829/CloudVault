@@ -2,6 +2,7 @@
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import type { TransferBatch, TransferDirection, TransferState } from '../../shared/types'
+import { FOCUS_MAX } from '../../shared/landed'
 
 export function emptyTransferState(): TransferState {
   return { batches: [], paused: false, blocked: {}, limits: {} }
@@ -84,7 +85,10 @@ export function saveTransferState(file: string, s: TransferState): void {
   const tmp = file + '.tmp'
   const fd = openSync(tmp, 'w')
   const { offline: _offline, unreadable: _unreadable, held: _held, ...rest } = s
-  const batches = s.batches.map(({ current: _current, currentMore: _currentMore, stopping: _stopping, stage: _stage, ...b }) => b)
+  // v13.11 (review S3): a batch's landed top items, at most FOCUS_MAX.
+  const batches = s.batches.map(({ current: _current, currentMore: _currentMore, stopping: _stopping, stage: _stage, ...b }) =>
+    Array.isArray(b.tops) && b.tops.length > FOCUS_MAX ? { ...b, tops: b.tops.slice(0, FOCUS_MAX) } : b
+  )
   try {
     writeFileSync(fd, JSON.stringify({ ...rest, batches }, null, 2))
     fsyncSync(fd)
@@ -92,6 +96,15 @@ export function saveTransferState(file: string, s: TransferState): void {
     closeSync(fd)
   }
   renameSync(tmp, file)
+}
+
+/**
+ * v13.11 (review S3): the state as the windows get it: without the batches' landed top items (only main reads them,
+ * for 앱에서 열기 / 탐색기에서 열기), so the progress sent several times a second does not carry them.
+ */
+export function stateForWindows(s: TransferState): TransferState {
+  if (!s.batches.some((b) => b.tops !== undefined)) return s
+  return { ...s, batches: s.batches.map(({ tops: _tops, ...b }) => b) }
 }
 
 /** After a restart nothing is really running: running/scanning batches wait again. */

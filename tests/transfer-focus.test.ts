@@ -1,8 +1,12 @@
 // v13.11: the transfer list with each extract job's upload batches under it, and what a row's 앱에서 열기 /
 // 탐색기에서 열기 focuses (the items as they landed, from the row's own data).
 import { describe, expect, it } from 'vitest'
-import { extractFocus, transferRows, type ListRow } from '../src/renderer/src/screens/extractView'
-import { FOCUS_MAX, batchTops, extractTops, landedPath, moveTops } from '../src/shared/landed'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { transferRows, type ListRow } from '../src/renderer/src/screens/extractView'
+import { FOCUS_MAX, batchNames, batchTops, extractTops, landedPath, moveTops, noteLanded } from '../src/shared/landed'
+import { emptyTransferState, saveTransferState, stateForWindows } from '../src/main/transfer/state'
 import { arrivedOf, MoveJobs } from '../src/main/vault/moveJobs'
 import { OPEN_TEXT, revealItemOr } from '../src/main/vault/open'
 import type { ExtractJob, TransferBatch, VaultJob } from '../src/shared/types'
@@ -49,43 +53,71 @@ describe('transferRows: an extract job and its upload batches side by side', () 
   })
 })
 
-describe('batchTops: an upload batch top items as they landed', () => {
-  it('as recorded when queued, a kept-both top file by its new name', () => {
-    const b = batch('u', { target: '사진/2024', tops: ['사진/2024/a.jpg', '사진/2024/폴더', '사진/2024/b.txt'], keepBothNames: { 'a.jpg': 'a (2).jpg', '폴더/x.jpg': '폴더/x (2).jpg' } })
-    expect(batchTops(b)).toEqual(['사진/2024/a (2).jpg', '사진/2024/폴더', '사진/2024/b.txt'])
-  })
-  it('none for a download or a batch from before v13.11', () => {
-    expect(batchTops(batch('d', { direction: 'down', tops: ['x'] }))).toEqual([])
-    expect(batchTops(batch('old', { sources: ['C:\\a\\b.jpg'] }))).toEqual([])
-  })
-  it('at the top of the vault, and never more than FOCUS_MAX', () => {
-    expect(batchTops(batch('t', { target: '', tops: ['a'], keepBothNames: { a: 'a (2)' } }))).toEqual(['a (2)'])
-    const many = Array.from({ length: FOCUS_MAX + 5 }, (_, i) => `f${i}`)
-    expect(batchTops(batch('m', { tops: many }))).toHaveLength(FOCUS_MAX)
+describe('the top items an upload batch put there (review S1, S3)', () => {
+  it('noteLanded: the top item of what landed, once, under the name written; downloads never', () => {
+    const b = batch('u', { target: '사진/2024' })
+    noteLanded(b, 'a (2).jpg')
+    noteLanded(b, '폴더/x.jpg')
+    noteLanded(b, '폴더/y/z.jpg')
+    noteLanded(b, 'a (2).jpg')
+    expect(batchTops(b)).toEqual(['사진/2024/a (2).jpg', '사진/2024/폴더'])
+    const d = batch('d', { direction: 'down', target: 'C:/x' })
+    noteLanded(d, 'a.jpg')
+    expect(d.tops).toBeUndefined()
+    expect(batchTops(batch('none'))).toEqual([])
     expect(landedPath('/A/', 'x')).toBe('A/x')
+  })
+  it('never more than FOCUS_MAX: recorded, saved, and not sent to the windows at all', () => {
+    const b = batch('m', { target: '' })
+    for (let i = 0; i < FOCUS_MAX + 5; i++) noteLanded(b, `f${i}`)
+    expect(b.tops).toHaveLength(FOCUS_MAX)
+    const big = batch('big', { tops: Array.from({ length: FOCUS_MAX + 7 }, (_, i) => `g${i}`) })
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudvault-tops-'))
+    try {
+      const file = path.join(dir, 'transfers.json')
+      saveTransferState(file, { ...emptyTransferState(), batches: [big, batch('plain')] })
+      const saved = JSON.parse(fs.readFileSync(file, 'utf8'))
+      expect(saved.batches[0].tops).toHaveLength(FOCUS_MAX)
+      expect(saved.batches[1].tops).toBeUndefined()
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+    const st = { ...emptyTransferState(), batches: [big, batch('plain')] }
+    expect(stateForWindows(st).batches.every((x) => x.tops === undefined)).toBe(true)
+    expect(st.batches[0].tops).toHaveLength(FOCUS_MAX + 7)
+    const none = { ...emptyTransferState(), batches: [batch('plain')] }
+    expect(stateForWindows(none)).toBe(none)
+  })
+  it('batchNames (review S2): the kept-both record keyed by the vault name, its value used as it is', () => {
+    const b = batch('k', { sources: ['C:\\pc\\a\uFF1Fb.txt', 'C:/pc/plain.txt', 'C:\\pc\\새 폴더'], keepBothNames: { 'a?b.txt': 'a?b (2).txt' } })
+    const toVault = (n: string): string => n.replace('\uFF1F', '?')
+    expect(batchNames(b, toVault)).toEqual(['a?b (2).txt', 'plain.txt', '새 폴더'])
   })
 })
 
 describe('extract and move jobs', () => {
-  it('an extract job: its recorded tops, else its one folder; loose entries from its batches (kept-both names included)', () => {
-    expect(extractTops(job({ tops: ['여행/사진'] }))).toEqual(['여행/사진'])
+  it('an extract job: what its batches really put there while they are listed, else what it recorded', () => {
+    const j = job({ upload: { shape: 'loose', name: 'a.jpg', renamed: false }, tops: ['여행/a.jpg', '여행/b.jpg'], batches: ['u1', 'u2'] })
+    const u1 = batch('u1', { target: '여행', tops: ['여행/a.jpg', '여행/b (2).jpg'] })
+    const u2 = batch('u2', { target: '여행' })
+    expect(extractTops(j, [u1, u2, batch('other', { tops: ['x'] })])).toEqual(['여행/a.jpg', '여행/b (2).jpg'])
+    // Its batches there, nothing landed yet: nothing (the screen says so).
+    expect(extractTops(j, [u2])).toEqual([])
+    // Its batches cleared already: what the job recorded.
+    expect(extractTops(j, [])).toEqual(['여행/a.jpg', '여행/b.jpg'])
     expect(extractTops(job({ upload: { shape: 'wrapped', name: '사진 (2)', renamed: true } }))).toEqual(['여행/사진 (2)'])
     expect(extractTops(job({ upload: { shape: 'loose', name: 'a', renamed: false } }))).toEqual([])
-    const loose = job({ upload: { shape: 'loose', name: 'a.jpg', renamed: false }, tops: ['여행/a.jpg', '여행/b.jpg'], batches: ['u1'] })
-    const b = batch('u1', { target: '여행', tops: ['여행/a.jpg', '여행/b.jpg'], keepBothNames: { 'b.jpg': 'b (2).jpg' } })
-    expect(extractFocus(loose, [b])).toEqual(['여행/a.jpg', '여행/b (2).jpg'])
-    // Its batches cleared already: what the job recorded.
-    expect(extractFocus(loose, [])).toEqual(['여행/a.jpg', '여행/b.jpg'])
   })
 
-  it('a move job: where the picked items arrived (a kept-both name, a merged folder by its name)', () => {
+  it('a move job: where the picked items arrived (a kept-both name, a merged folder as it is spelled there)', () => {
     const changes = [
       { kind: 'move', from: 'A/x.jpg', to: 'B/x (1).jpg' },
-      { kind: 'move', from: 'A/F/inner.txt', to: 'B/F/inner.txt' },
+      { kind: 'move', from: 'A/F/inner.txt', to: 'B/f/inner.txt' },
       { kind: 'remove', path: 'A/F' },
       { kind: 'move', from: 'A/y.jpg', to: 'B/y.jpg' }
     ]
-    expect(arrivedOf(['A/x.jpg', 'A/F', 'A/y.jpg'], changes, 'B')).toEqual(['B/x (1).jpg', 'B/F', 'B/y.jpg'])
+    expect(arrivedOf(['A/x.jpg', 'A/F', 'A/y.jpg'], changes, 'B')).toEqual(['B/x (1).jpg', 'B/f', 'B/y.jpg'])
+    expect(arrivedOf(['A/G'], [], '')).toEqual(['G'])
     expect(arrivedOf([], changes, 'B')).toEqual([])
     expect(moveTops(move({ arrived: ['B/x (1).jpg'] }))).toEqual(['B/x (1).jpg'])
     expect(moveTops(move())).toEqual([])

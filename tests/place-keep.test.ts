@@ -10,6 +10,7 @@ import {
   keepLeft,
   keptArrival,
   matchPicks,
+  mayTakeFocus,
   navKey,
   placeKey,
   restoreScroll,
@@ -20,7 +21,7 @@ import {
   type History,
   type Place
 } from '../src/renderer/src/screens/folderHistory'
-import { ITEM_GONE, SOME_GONE, leaveSearch, locateTarget, typeInSearch } from '../src/renderer/src/screens/searchView'
+import { ITEM_GONE, NONE_LANDED, SOME_GONE, leaveSearch, locateTarget, typeInSearch } from '../src/renderer/src/screens/searchView'
 import { LOCATE, menuFor, type MenuContext } from '../src/renderer/src/screens/browserMenu'
 import { unfoldFor, type Group } from '../src/renderer/src/screens/groupView'
 import { NOTE_CLOSE, dueIn, noteClock, noteClosable, pauseClock, resumeClock } from '../src/renderer/src/screens/noteView'
@@ -66,8 +67,8 @@ describe('keepLeft: the place left keeps how it was left', () => {
 describe('what Back / Forward / Up select', () => {
   it('Back: the remembered item and offset', () => {
     const p: Place = { kind: 'folder', path: 'A', keep: { scrollTop: 840, item: 'A/F' } }
-    expect(keptArrival(p, false)).toEqual({ key: placeKey(p), picks: ['A/F'], scroll: 840, say: null, armed: false })
-    expect(keptArrival({ ...p, keep: { scrollTop: 12, item: null } }, true)).toEqual({ key: placeKey(p), picks: [], scroll: 12, say: null, armed: true })
+    expect(keptArrival(p, false)).toEqual({ key: placeKey(p), picks: ['A/F'], scroll: 840, say: null, focus: 'take', armed: false })
+    expect(keptArrival({ ...p, keep: { scrollTop: 12, item: null } }, true, 'keep')).toEqual({ key: placeKey(p), picks: [], scroll: 12, say: null, focus: 'keep', armed: true })
   })
 
   it('Up: the folder above with the folder just left to be selected (no offset: centred)', () => {
@@ -103,7 +104,7 @@ describe('what Back / Forward / Up select', () => {
 })
 
 describe('arrivalStep: waits for the place own list', () => {
-  const a: Arrival = { key: placeKey(folder('A')), picks: ['A/F'], scroll: 100, say: null, armed: false }
+  const a: Arrival = { key: placeKey(folder('A')), picks: ['A/F'], scroll: 100, say: null, focus: 'take', armed: false }
   const at = (o: Partial<{ key: string; status: 'loading' | 'loaded' | 'error' }> = {}) => ({ key: a.key, status: 'loaded' as const, ...o })
   it('nothing to do without one', () => {
     expect(arrivalStep(null, at())).toEqual({ arrival: null, apply: false })
@@ -124,13 +125,36 @@ describe('arrivalStep: waits for the place own list', () => {
 })
 
 describe('matchPicks', () => {
-  it('finds the items as the list spells them, and counts the missing', () => {
-    const paths = ['A/Photo.jpg', 'A/b', 'A/한글']
+  it('finds the items by their exact path only, and counts the missing (review N1)', () => {
+    const paths = ['A/Photo.JPG', 'A/photo.jpg', 'A/b']
     expect(matchPicks(['A/b'], paths)).toEqual({ found: ['A/b'], missing: 0 })
-    expect(matchPicks(['A/photo.JPG', 'A/gone', 'A/b'], paths)).toEqual({ found: ['A/Photo.jpg', 'A/b'], missing: 1 })
-    // NFD and NFC are the same name.
-    expect(matchPicks(['A/한글'.normalize('NFD')], paths)).toEqual({ found: ['A/한글'], missing: 0 })
+    expect(matchPicks(['A/gone', 'A/b', 'A/b'], paths)).toEqual({ found: ['A/b'], missing: 1 })
+    // Photo.JPG gone: its other-case twin is not taken for it.
+    expect(matchPicks(['A/Photo.JPG'], ['A/photo.jpg'])).toEqual({ found: [], missing: 1 })
     expect(matchPicks([], paths)).toEqual({ found: [], missing: 0 })
+  })
+})
+
+describe('mayTakeFocus (review M1)', () => {
+  const at = (o: Partial<Parameters<typeof mayTakeFocus>[1]> = {}) => ({ focused: 'other' as const, dialogOpen: false, menuOpen: false, ...o })
+  it('emptying the search box restores the folder without taking the focus from the box', () => {
+    let h: History = startHistory('A')
+    h = keepLeft(h, typeInSearch(h, 'abc'), { scrollTop: 400, item: 'A/x' })
+    const out = typeInSearch(h, '')
+    // The folder comes back as it was left; the arrival made for it keeps the focus where it is.
+    expect(out.here).toEqual({ kind: 'folder', path: 'A', keep: { scrollTop: 400, item: 'A/x' } })
+    const quiet = keptArrival(out.here, true, 'keep')!
+    expect(mayTakeFocus(quiet.focus, at({ focused: 'search' }))).toBe(false)
+    expect(mayTakeFocus(quiet.focus, at())).toBe(false)
+  })
+  it('Esc or a step of the user own takes it, from the search box too', () => {
+    expect(mayTakeFocus('take', at({ focused: 'search' }))).toBe(true)
+    expect(mayTakeFocus('take', at())).toBe(true)
+  })
+  it('never while another text box, a dialog or a menu has it', () => {
+    expect(mayTakeFocus('take', at({ focused: 'text' }))).toBe(false)
+    expect(mayTakeFocus('take', at({ dialogOpen: true }))).toBe(false)
+    expect(mayTakeFocus('take', at({ menuOpen: true }))).toBe(false)
   })
 })
 
@@ -212,6 +236,7 @@ describe('보관함 위치로 이동', () => {
     expect(locateTarget({ path: 'F', folder: '' })).toEqual({ folder: '', pick: 'F' })
     expect(ITEM_GONE).toBe('그 항목을 찾지 못했습니다.')
     expect(SOME_GONE).toBe('일부 항목을 찾지 못했습니다.')
+    expect(NONE_LANDED).toBe('올린 항목을 찾지 못했습니다.')
   })
 })
 

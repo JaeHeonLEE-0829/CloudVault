@@ -18,7 +18,6 @@ import type {
   VaultJob
 } from '../../../shared/types'
 import { wrapNameProblem } from '../../../shared/archiveNames'
-import { FOCUS_MAX, batchTops, extractTops } from '../../../shared/landed'
 import { formatBytes, formatCount, formatDateTime, formatSpeed } from '../format'
 import { folderLabel } from './browserView'
 import { batchPercent, formatElapsed, type LinePiece } from './transferView'
@@ -404,19 +403,6 @@ export function transferRows(batches: readonly TransferBatch[], moves: readonly 
   for (const b of batches) if (!owner.has(b.id)) rows.push({ kind: 'batch', batch: b, under: null, last: false })
   end.forEach(put)
   return rows
-}
-
-/**
- * v13.11: what an extract job's 앱에서 열기 selects in its folder: its batches' top items as they landed when it went up
- * loose (each may have been kept both), else what the job recorded (its folder, or the wrap folder).
- */
-export function extractFocus(j: Pick<ExtractJob, 'folder' | 'upload' | 'tops' | 'batches'>, batches: readonly TransferBatch[]): string[] {
-  if (j.upload?.shape === 'loose') {
-    const own = (j.batches ?? []).map((id) => batches.find((b) => b.id === id)).filter((b): b is TransferBatch => b !== undefined)
-    const tops = own.flatMap((b) => batchTops(b))
-    if (tops.length > 0) return [...new Set(tops)].slice(0, FOCUS_MAX)
-  }
-  return extractTops(j)
 }
 
 /** The ended extract jobs, which [끝난 항목 지우기] clears. */

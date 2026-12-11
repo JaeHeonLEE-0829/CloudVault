@@ -110,8 +110,9 @@ import { downloadChoice, INSIDE_MOUNT, insideMount } from './transfer/downloadTa
 import { loginNotice, needsAwake, newlyNeedsLogin, newlyOffline, noticeText, offlineNotice } from './transfer/notice'
 import { Attention } from './transfer/attention'
 import { isDownloadItems, isVaultPath } from './transfer/paths'
-import { FOCUS_MAX, batchTops } from '../shared/landed'
+import { FOCUS_MAX, batchNames, batchTops, extractTops } from '../shared/landed'
 import { checkLocalPaths, QUITTING } from './transfer/batches'
+import { stateForWindows } from './transfer/state'
 import { blockerOf } from './transfer/blocks'
 import { launchRequestOf } from './upload/launchArgs'
 import { clearStaleInbox, LIST_TOO_BIG, LIST_UNREADABLE, readUploadList } from './upload/listFile'
@@ -653,7 +654,7 @@ function enqueueUploadChecked(localPaths: unknown, vaultFolder: unknown): { coun
   const checkedPaths = checkLocalPaths(localPaths)
   if (!isVaultPath(vaultFolder)) throw new Error(BAD_VAULT_PATH)
   transferQueue.enqueueUpload(checkedPaths, vaultFolder)
-  return { count: checkedPaths.length, state: transferQueue.state }
+  return { count: checkedPaths.length, state: stateForWindows(transferQueue.state) }
 }
 
 /** The strings of a list that came over IPC (anything else is left out). */
@@ -1295,12 +1296,8 @@ function makeExtractJobs(): void {
       uploadsInto: (folder) =>
         transferQueue.state.batches
           .filter((b) => b.direction === 'up' && (UNFINISHED.includes(b.status) || b.status === 'failed') && pairKey(b.target) === pairKey(folder))
-          .flatMap((b) =>
-            b.sources.map((s) => {
-              const base = path.win32.basename(s)
-              return fromLocalName(b.keepBothNames?.[base] ?? base)
-            })
-          )
+          // Review S2: keepBothNames is keyed by the vault name (as rclone lists the local side), its values vault names.
+          .flatMap((b) => batchNames(b, fromLocalName))
     },
     // Review note 10: a 7-Zip a crash left running is ended at the next start (only exactly ours).
     procs: windowsProcs,
@@ -2539,7 +2536,7 @@ function registerIpc(): void {
   })
   handle('backup:stop', () => backup.stop())
 
-  handle('transfer:get', () => transferQueue.state)
+  handle('transfer:get', () => stateForWindows(transferQueue.state))
   handle('transfer:enqueueUpload', (a) => enqueueUploadChecked(a?.localPaths, a?.vaultFolder).state)
   handle('vault:pickUpload', async (a) => {
     if (quitting) throw new Error(QUITTING)
@@ -2609,9 +2606,29 @@ function registerIpc(): void {
       : []
     showVaultFolder(folder, select)
   })
+  // v13.11: 앱에서 열기 of an upload batch or an extract job: its folder, with what it really put there selected (from
+  // main's own records; none landed: the screen says so).
+  handle('transfer:showInApp', (a) => {
+    const r = rowFocus(a)
+    showVaultFolder(r.folder, r.items, r.items.length === 0)
+  })
   // Where a batch put its files: an upload's vault folder on the drive, a download's folder on this PC.
   handle('transfer:openTarget', async (a, _sender, note) => {
-    const b = transferQueue.state.batches.find((x) => x.id === a?.id)
+    if (a !== null && typeof a === 'object' && 'extract' in a) {
+      const r = rowFocus(a)
+      const mounted = driveConnectedNow()
+      const first = r.items[0]
+      const t = await revealItemOr({ item: first ?? null, folder: r.folder, openFolder: true, mounted, mountPoint: settings.mountPoint }, quickOnDrive(note))
+      if ('refused' in t) throw new Error(t.refused)
+      if ('select' in t) {
+        shell.showItemInFolder(t.select)
+        return
+      }
+      const why = await shell.openPath(t.open)
+      if (why) throw new Error(openFailed(why))
+      return
+    }
+    const b = transferQueue.state.batches.find((x) => x.id === (a as { id?: unknown } | null)?.id)
     if (!b) throw new Error(DOWNLOAD_GONE)
     if (b.direction === 'down') {
       if (!(await onDisk(b.target))) throw new Error(DOWNLOAD_GONE)
@@ -2812,7 +2829,7 @@ function registerIpc(): void {
     const choice = await downloadChoice(uiPrefs().downloadDir, async (p) => (await stat(p)).isDirectory(), settings.mountPoint)
     if (choice.kind === 'direct') {
       transferQueue.enqueueDownload(a.items, choice.dir)
-      return transferQueue.state
+      return stateForWindows(transferQueue.state)
     }
     const last = settings.lastDownloadFolder
     const r = await dialog.showOpenDialog(win!, {
@@ -2826,23 +2843,23 @@ function registerIpc(): void {
     settings.lastDownloadFolder = r.filePaths[0]
     saveSettings()
     transferQueue.enqueueDownload(a.items, r.filePaths[0])
-    return transferQueue.state
+    return stateForWindows(transferQueue.state)
   })
   handle('transfer:answer', (a) => {
     transferQueue.answer(a.id, a.policy)
-    return transferQueue.state
+    return stateForWindows(transferQueue.state)
   })
   // The answer to a batch's question about files that differ in the date only (v13 B3). 앞으로 묻지 않기: the answer
   // becomes the setting (설정 > 전송 > 날짜만 다른 파일), for every later batch.
   handle('transfer:answerDates', (a) => {
-    if (a?.choice !== 'compare' && a?.choice !== 'same') return transferQueue.state
+    if (a?.choice !== 'compare' && a?.choice !== 'same') return stateForWindows(transferQueue.state)
     transferQueue.answerDates(a.id, a.choice)
     if (a.remember === true) {
       settings.ui = mergeUiPrefs(uiPrefs(), { dateOnly: a.choice })
       saveSettings({ byUser: true })
       send('ui:changed', uiPrefs())
     }
-    return transferQueue.state
+    return stateForWindows(transferQueue.state)
   })
   handle('transfer:cancel', (a) => {
     // Review S1: a waiting upload batch leaves the list without an end of its own, and an earlier run of it may have
@@ -2850,35 +2867,35 @@ function registerIpc(): void {
     const leaving = transferQueue.state.batches.find((b) => b.id === a?.id)
     transferQueue.cancel(a.id)
     if (leaving?.direction === 'up' && leaving.status === 'waiting') void forgetFolder(leaving.target).catch(() => undefined)
-    return transferQueue.state
+    return stateForWindows(transferQueue.state)
   })
   handle('transfer:retry', (a) => {
     transferQueue.retry(a.id)
-    return transferQueue.state
+    return stateForWindows(transferQueue.state)
   })
   handle('transfer:moveToFront', (a) => {
     transferQueue.moveToFront(a.id)
-    return transferQueue.state
+    return stateForWindows(transferQueue.state)
   })
   handle('transfer:clearFinished', () => {
     transferQueue.clearFinished()
-    return transferQueue.state
+    return stateForWindows(transferQueue.state)
   })
   handle('transfer:pause', () => {
     transferQueue.pause()
-    return transferQueue.state
+    return stateForWindows(transferQueue.state)
   })
   handle('transfer:resume', () => {
     transferQueue.resume()
-    return transferQueue.state
+    return stateForWindows(transferQueue.state)
   })
   handle('transfer:retryOffline', () => {
     transferQueue.retryOfflineNow()
-    return transferQueue.state
+    return stateForWindows(transferQueue.state)
   })
   handle('transfer:setLimits', async (a) => {
     await transferQueue.setLimits(a)
-    return transferQueue.state
+    return stateForWindows(transferQueue.state)
   })
 
   handle('window:openTransfers', () => openTransferWindow())
@@ -4075,9 +4092,33 @@ function showScreen(screen: ScreenId): void {
 }
 
 /** v13.8: the main window on the vault screen at `folder` (a vault path; checked by the caller). */
-function showVaultFolder(folder: string, select: string[] = []): void {
+function showVaultFolder(folder: string, select: string[] = [], noneLanded = false): void {
   showWindow()
-  send('app:navigate', select.length > 0 ? { screen: 'vault', folder, select } : { screen: 'vault', folder })
+  send('app:navigate', select.length > 0 ? { screen: 'vault', folder, select } : noneLanded ? { screen: 'vault', folder, noneLanded: true } : { screen: 'vault', folder })
+}
+
+/**
+ * v13.11: an upload batch's (`id`) or an extract job's (`extract`) folder and the top items it really put there (review
+ * S1: landed only), as recorded by main; only items directly in the folder. Throws when there is no such row.
+ */
+function rowFocus(a: unknown): { folder: string; items: string[] } {
+  const ask = a as { id?: unknown; extract?: unknown } | null
+  let folder: string
+  let items: string[]
+  if (typeof ask?.extract === 'string') {
+    const j = extractJobs?.list().find((x) => x.id === ask.extract)
+    if (!j) throw new Error(DOWNLOAD_GONE)
+    folder = j.folder
+    items = extractTops(j, transferQueue.state.batches)
+  } else {
+    const b = transferQueue.state.batches.find((x) => x.id === ask?.id)
+    if (!b || b.direction !== 'up') throw new Error(DOWNLOAD_GONE)
+    folder = b.target
+    items = batchTops(b)
+  }
+  folder = folder.replace(/^\/+|\/+$/g, '')
+  if (!isVaultPath(folder)) throw new Error(BAD_VAULT_PATH)
+  return { folder, items: items.map((p) => itemIn(folder, p)).filter((p): p is string => p !== null) }
 }
 
 /** v13.11: `item` when it is a vault path directly inside `folder` (as the window sent it), else null. */
@@ -4737,7 +4778,7 @@ async function boot(): Promise<void> {
   let offlineBefore = false
   transferQueue.on('update', (state) => {
     try {
-      send('transfer:update', state)
+      send('transfer:update', stateForWindows(state))
     } catch {
       /* the window is going away; the next update reaches the next one */
     }

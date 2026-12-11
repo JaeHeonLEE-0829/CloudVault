@@ -68,7 +68,7 @@ export default function App() {
   const openingScreenChosen = useRef(false)
   const [groupChoice, setGroupChoice] = useState<boolean | null>(readGroupChoice)
   // The vault screen's views (v13): what the side menu last asked it to show, and what it shows now.
-  const [vaultAsk, setVaultAsk] = useState<{ want: VaultView; n: number; folder?: string; select?: string[] }>({ want: 'files', n: 0 })
+  const [vaultAsk, setVaultAsk] = useState<{ want: VaultView; n: number; folder?: string; select?: string[]; noneLanded?: true }>({ want: 'files', n: 0 })
   const [vaultView, setVaultView] = useState<VaultView>('files')
   // The settings pane's part (v13.4): the settings, or 문제 해결 under them.
   const [settingsPart, setSettingsPart] = useState<SettingsPart>('main')
@@ -127,9 +127,9 @@ export default function App() {
   // screen below must not replace it.
   useEffect(
     () =>
-      subscribe('app:navigate', ({ screen: id, folder, select }) => {
+      subscribe('app:navigate', ({ screen: id, folder, select, noneLanded }) => {
         // v13.8: the vault screen at a given folder (the transfer rows' 앱에서 열기); v13.11: with what the row put there selected.
-        if (id === 'vault' && folder !== undefined) setVaultAsk((a) => ({ want: 'files', n: a.n + 1, folder, ...(select && select.length > 0 ? { select } : {}) }))
+        if (id === 'vault' && folder !== undefined) setVaultAsk((a) => ({ want: 'files', n: a.n + 1, folder, ...(select && select.length > 0 ? { select } : {}), ...(noneLanded ? { noneLanded } : {}) }))
         if (SCREENS.some((s) => s.id === id)) navigate(id)
       }),
     [navigate]

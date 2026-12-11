@@ -40,7 +40,6 @@ import {
   PASSWORD_BUTTON,
   clearPlanAll,
   extractBar,
-  extractFocus,
   extractButtons,
   extractPieces,
   extractStopAriaLabel,
@@ -53,7 +52,7 @@ import {
   transferRows,
   type ListRow
 } from './extractView'
-import { batchTops, moveTops } from '../../../shared/landed'
+import { moveTops } from '../../../shared/landed'
 import {
   CARD_TITLE,
   JOB_MARK,
@@ -655,10 +654,13 @@ function useNow(active: boolean): number {
  * v13.8 B: the pair of buttons that open a vault folder (in the app's vault screen, in Explorer through the drive) and
  * their error lines, for the rows of ended jobs. `on`: whether the row shows them now.
  */
-function useFolderOpen(path: string, letter: string | null, on: boolean, select: readonly string[]): { buttons: ReactNode; errors: ReactNode } {
-  // v13.11: what the row put there is selected: all of it in the app, the first in Explorer (it selects one item when asked).
-  const app = useAction(() => call('vault:showFolder', select.length > 0 ? { path, select: [...select] } : { path }))
-  const explorer = useAction(() => call('vault:reveal', select.length > 0 ? { path, open: true, item: select[0] } : { path, open: true }))
+function useFolderOpen(
+  open: { app: () => Promise<unknown>; explorer: () => Promise<unknown> },
+  letter: string | null,
+  on: boolean
+): { buttons: ReactNode; errors: ReactNode } {
+  const app = useAction(open.app)
+  const explorer = useAction(open.explorer)
   if (!on) return { buttons: null, errors: null }
   const buttons = folderOpenButtons(letter).map((o) => {
     const run = o.key === 'app' ? app : explorer
@@ -693,7 +695,12 @@ function ExtractRow({
   onPassword: () => void
 }) {
   const stop = useAction(async () => onApplied(await call('archive:jobStop', { id: job.id })))
-  const open = useFolderOpen(job.folder, letter, jobOpensFolder('extract', job.status), extractFocus(job, batches))
+  // v13.11: main knows what the job really put there (its batches' landed items): all selected in the app, the first in Explorer.
+  const open = useFolderOpen(
+    { app: () => call('transfer:showInApp', { extract: job.id }), explorer: () => call('transfer:openTarget', { extract: job.id }) },
+    letter,
+    jobOpensFolder('extract', job.status)
+  )
   const buttons = extractButtons(job)
   const going = job.status === 'running' || job.status === 'stopping'
   const now = useNow(going)
@@ -736,7 +743,16 @@ function ExtractRow({
 /** A move or merge inside the vault (v13.6 T2): the same block as a batch, with [멈추기] while it goes. */
 function JobRow({ job, letter, onApplied }: { job: VaultJob; letter: string | null; onApplied: (list: VaultJob[]) => void }) {
   const stop = useAction(async () => onApplied(await call('vault:jobStop', { id: job.id })))
-  const open = useFolderOpen(job.target, letter, jobOpensFolder('move', job.status), moveTops(job))
+  // v13.11: the moved items that arrived: all selected in the app, the first in Explorer (it selects one item when asked).
+  const arrived = moveTops(job)
+  const open = useFolderOpen(
+    {
+      app: () => call('vault:showFolder', arrived.length > 0 ? { path: job.target, select: arrived } : { path: job.target }),
+      explorer: () => call('vault:reveal', arrived.length > 0 ? { path: job.target, open: true, item: arrived[0] } : { path: job.target, open: true })
+    },
+    letter,
+    jobOpensFolder('move', job.status)
+  )
   const stopButton = jobStopButton(job)
   // The time so far ticks each second while the job goes.
   const now = useNow(job.status === 'running' || job.status === 'stopping')
@@ -804,11 +820,8 @@ function BatchRow({
   // Where the batch put its files: the vault folder on the drive (an upload), the folder on this PC (a download).
   const openTarget = useAction(() => call('transfer:openTarget', { id }))
   const open = openButtons(batch, letter)
-  // v13.11: with the batch's top items selected there, under the names they got.
-  const showInApp = useAction(() => {
-    const select = batchTops(batch)
-    return call('vault:showFolder', select.length > 0 ? { path: batch.target, select } : { path: batch.target })
-  })
+  // v13.11: with the top items the batch really put there selected (main keeps them, review S1/S3).
+  const showInApp = useAction(() => call('transfer:showInApp', { id }))
   const running = batch.status === 'running'
   const failed = batch.status === 'failed'
   const failedNames = failed ? failedNamesText(batch) : null

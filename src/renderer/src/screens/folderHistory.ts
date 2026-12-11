@@ -162,8 +162,10 @@ export function placeKey(p: Place): string {
 
 /**
  * v13.11: what is selected once a place is shown: `picks` (vault paths) selected, the first scrolled into view (from
- * `scroll`, the remembered offset; null: centred when out of view), the list given the keyboard focus. `say`: what to
- * say when picks are not found ('one': 그 항목을 찾지 못했습니다, 'some': 일부 항목을 찾지 못했습니다). `armed`: the list on
+ * `scroll`, the remembered offset; null: centred when out of view), the list given the keyboard focus when `focus` is
+ * 'take' (see mayTakeFocus; 'keep': the search was ended by emptying its box, the focus stays there, review M1). `say`:
+ * what to say when picks are not found ('one': 그 항목을 찾지 못했습니다, 'some': 일부 항목을 찾지 못했습니다, 'none':
+ * 올린 항목을 찾지 못했습니다, said even without picks). `armed`: the list on
  * display is already the place's own (until then it is the place before's). `reload`: read the folder again first (it
  * may hold what was just put there).
  */
@@ -171,16 +173,27 @@ export type Arrival = {
   key: string
   picks: string[]
   scroll: number | null
-  say: 'one' | 'some' | null
+  say: 'one' | 'some' | 'none' | null
+  focus: 'take' | 'keep'
   armed: boolean
   reload?: boolean
 }
 
 /** Back / Forward landed on a place that was left before: its remembered scroll and item. Null: nothing to restore. */
-export function keptArrival(here: Place, armed: boolean): Arrival | null {
+export function keptArrival(here: Place, armed: boolean, focus: Arrival['focus'] = 'take'): Arrival | null {
   const k = here.keep
   if (k === undefined) return null
-  return { key: placeKey(here), picks: k.item === null ? [] : [k.item], scroll: k.scrollTop, say: null, armed }
+  return { key: placeKey(here), picks: k.item === null ? [] : [k.item], scroll: k.scrollTop, say: null, focus, armed }
+}
+
+/**
+ * Review M1: whether an arrival may give the list the keyboard focus now. Never for 'keep' (the search ended by emptying
+ * its box), never while a dialog or a menu is open, never while another text box has it. From the search box only for an
+ * ending the user chose (Esc, a step of their own: 'take').
+ */
+export function mayTakeFocus(focus: Arrival['focus'], at: { focused: 'search' | 'text' | 'other'; dialogOpen: boolean; menuOpen: boolean }): boolean {
+  if (focus !== 'take' || at.dialogOpen || at.menuOpen) return false
+  return at.focused !== 'text'
 }
 
 /**
@@ -195,18 +208,16 @@ export function arrivalStep(a: Arrival | null, at: { key: string; status: 'loadi
   return a.armed ? { arrival: null, apply: true } : { arrival: a, apply: false }
 }
 
-/** Names as the vault pairs them (NFC, letter case ignored): what a row of the transfer list knows may be spelled as the folder already spells it. */
-const looseKey = (p: string): string => p.normalize('NFC').toLowerCase()
-
-/** v13.11: which of `wanted` the list holds (its own spelling, in the order wanted), and how many it does not. */
+/**
+ * v13.11: which of `wanted` the list holds (in the order wanted), and how many it does not. By the exact path only
+ * (review N1): what main recorded is the name as written there.
+ */
 export function matchPicks(wanted: readonly string[], paths: readonly string[]): { found: string[]; missing: number } {
   const exact = new Set(paths)
-  const loose = new Map<string, string>()
-  for (const p of paths) if (!loose.has(looseKey(p))) loose.set(looseKey(p), p)
   const found: string[] = []
   let missing = 0
   for (const w of wanted) {
-    const hit = exact.has(w) ? w : loose.get(looseKey(w))
+    const hit = exact.has(w) ? w : undefined
     if (hit === undefined) missing++
     else if (!found.includes(hit)) found.push(hit)
   }

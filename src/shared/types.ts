@@ -245,9 +245,9 @@ export type TransferBatch = {
   conflicts?: string[]
   keepBothNames?: Record<string, string>
   /**
-   * v13.11, uploads only: the vault paths of the batch's top-level items as they land (one per source, the vault name
-   * of the local name), recorded when the batch is queued. A top-level file that 'keepBoth' sent under another name is
-   * found through keepBothNames (shared/landed.ts batchTops). Absent from batches queued before v13.11.
+   * v13.11 (review S1), uploads only: the vault paths of the top-level items this batch really put into `target` (a
+   * file it sent or replaced, a folder it sent something into or made), as rclone wrote them (a kept-both name
+   * included), in the order they landed; at most FOCUS_MAX. Saved; never sent to the windows (review S3).
    */
   tops?: string[]
   scannedAt?: number
@@ -1024,7 +1024,13 @@ export type Api = {
   /** v13.11: `select` — vault paths in that folder to select there once it is read (a transfer row's 앱에서 열기). */
   'vault:showFolder': [{ path: string; select?: string[] }, void]
   /** Opens where a batch put its files: an upload's vault folder on X:, a download's PC folder. */
-  'transfer:openTarget': [{ id: string }, void]
+  /** v13.11: `{ extract }` — an extract job's folder, with the first item it put there selected. */
+  'transfer:openTarget': [{ id: string } | { extract: string }, void]
+  /**
+   * v13.11: 앱에서 열기 of an upload batch (`id`) or an extract job (`extract`): the main window at its folder, with the
+   * top items it put there selected (main reads them from its own records).
+   */
+  'transfer:showInApp': [{ id: string } | { extract: string }, void]
   /** Where the items of a vault folder (or the given items) were last downloaded to. */
   'downloads:for': [{ dir: string } | { paths: string[] }, DownloadMarks]
   /** Shows the downloaded copy of a vault item in Explorer (its folder when the item itself is gone). */
@@ -1117,7 +1123,7 @@ export type Events = {
    * Main asks the main window to show a screen (tray menu, a clicked notification). Never sent to the transfer window.
    * `folder` (v13.8, only with 'vault'): the vault folder to show ('' = the top).
    */
-  'app:navigate': { screen: 'setup' | 'migration' | 'verify' | 'vault' | 'transfers' | 'mega' | 'settings'; folder?: string; select?: string[] }
+  'app:navigate': { screen: 'setup' | 'migration' | 'verify' | 'vault' | 'transfers' | 'mega' | 'settings'; folder?: string; select?: string[]; noneLanded?: true }
   /** The request's state changed (rclone is ready, a sign-in ran out): read upload:get again. Only to its picker window. */
   'upload:changed': { id: string }
   /** A small thumbnail made for the folder on display. Only to the main window. */
