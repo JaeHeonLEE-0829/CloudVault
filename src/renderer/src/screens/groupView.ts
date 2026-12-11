@@ -84,7 +84,9 @@ export const DATE_GROUPS: readonly { id: string; label: string }[] = [
 const dayStart = (y: number, m: number, d: number): number => new Date(y, m, d).getTime()
 
 /** The starts (local midnight, epoch ms) of the buckets around `now`, newest first. */
-export function dateBounds(now: Date): { today: number; yesterday: number; thisWeek: number; lastWeek: number; thisMonth: number; lastMonth: number; thisYear: number } {
+export type DateBounds = { today: number; yesterday: number; thisWeek: number; lastWeek: number; thisMonth: number; lastMonth: number; thisYear: number }
+
+export function dateBounds(now: Date): DateBounds {
   const y = now.getFullYear()
   const m = now.getMonth()
   const d = now.getDate()
@@ -107,9 +109,13 @@ export function dateBounds(now: Date): { today: number; yesterday: number; thisW
  * a day of last week that is also this month is 지난주.
  */
 export function dateBand(modTime: string, now: Date): number {
+  return dateBandIn(modTime, dateBounds(now))
+}
+
+/** dateBand with the bounds worked out once (groupEntries: once per list, not per item). */
+export function dateBandIn(modTime: string, b: DateBounds): number {
   const t = modTime === '' ? NaN : Date.parse(modTime)
   if (Number.isNaN(t)) return 0
-  const b = dateBounds(now)
   if (t >= b.today) return 8
   if (t >= b.yesterday) return 7
   if (t >= b.thisWeek) return 6
@@ -170,13 +176,15 @@ export function typeGroup(e: { name: string; isDir: boolean }): GroupId {
   return e.isDir ? { id: 't:folder', label, rank: 0 } : { id: `t:${label}`, label, rank: 1, sub: label }
 }
 
-/** The group of an item for a key ('none': null). `now` is used by the date only. */
-export function groupOf(e: DirEntry, key: GroupKey, now: Date): GroupId | null {
+/** The group of an item for a key ('none': null). `now` (or its bounds, worked out once) is used by the date only. */
+export function groupOf(e: DirEntry, key: GroupKey, now: Date | DateBounds): GroupId | null {
   switch (key) {
     case 'name':
       return nameGroup(e.name)
-    case 'modTime':
-      return dateGroup(e.modTime, now)
+    case 'modTime': {
+      const band = dateBandIn(e.modTime, now instanceof Date ? dateBounds(now) : now)
+      return { ...DATE_GROUPS[band], rank: band }
+    }
     case 'type':
       return typeGroup(e)
     case 'size':
@@ -198,8 +206,9 @@ const collator = new Intl.Collator('ko', { numeric: true, sensitivity: 'base' })
 export function groupEntries<T extends DirEntry>(items: readonly T[], g: Grouping, now: Date): Group<T>[] | null {
   if (g.key === 'none') return null
   const byId = new Map<string, { gid: GroupId; items: T[] }>()
+  const bounds = dateBounds(now)
   for (const e of items) {
-    const gid = groupOf(e, g.key, now)
+    const gid = groupOf(e, g.key, bounds)
     if (gid === null) continue
     let slot = byId.get(gid.id)
     if (slot === undefined) {
@@ -319,6 +328,22 @@ export function groupLayout<T>(
   return { lines, tops, heights, lineOf, columns, count: k, height: y }
 }
 
+/**
+ * v13.10 review S3: one layout for the list and everything that reads it (the rectangle each frame, the arrow keys, the
+ * scrolling). The function keeps the last answer and gives it again while the groups, the folded set (both by identity)
+ * and the numbers are the same, so the layout is made once per change, not once per frame or key.
+ */
+export function layoutMemo<T>(): (groups: readonly Group<T>[], folded: ReadonlySet<string>, p: { columns: number; headPx: number; linePx: number }) => GroupLayout<T> {
+  let last: { groups: readonly Group<T>[]; folded: ReadonlySet<string>; key: string; layout: GroupLayout<T> } | null = null
+  return (groups, folded, p) => {
+    const key = `${Math.max(1, Math.floor(p.columns))}:${p.headPx}:${p.linePx}`
+    if (last !== null && last.groups === groups && last.folded === folded && last.key === key) return last.layout
+    const layout = groupLayout(groups, folded, p)
+    last = { groups, folded, key, layout }
+    return layout
+  }
+}
+
 /** The items [first, last) of the shown order drawn by the lines [a, b). */
 export function itemsInLines<T>(l: GroupLayout<T>, a: number, b: number): [number, number] {
   let first = -1
@@ -366,8 +391,22 @@ export function stepLines<T>(l: GroupLayout<T>, k: number, lines: number): numbe
   return to.start + Math.min(col, to.items.length - 1)
 }
 
-/** The item lines as the rectangle selection takes them: their band in the content (with `padY` above the first) and their items. */
-export function rectLines<T>(l: GroupLayout<T>, padY: number): { top: number; height: number; start: number; count: number }[] {
+type RectLine = { top: number; height: number; start: number; count: number }
+const rectCache = new WeakMap<object, { padY: number; lines: RectLine[] }>()
+
+/**
+ * The item lines as the rectangle selection takes them: their band in the content (with `padY` above the first) and
+ * their items. Kept per layout (review S3): the same layout asked again each frame gives the same array.
+ */
+export function rectLines<T>(l: GroupLayout<T>, padY: number): RectLine[] {
+  const hit = rectCache.get(l)
+  if (hit !== undefined && hit.padY === padY) return hit.lines
+  const lines = makeRectLines(l, padY)
+  rectCache.set(l, { padY, lines })
+  return lines
+}
+
+function makeRectLines<T>(l: GroupLayout<T>, padY: number): RectLine[] {
   const out: { top: number; height: number; start: number; count: number }[] = []
   l.lines.forEach((line, i) => {
     if (line.kind === 'items') out.push({ top: padY + l.tops[i], height: l.heights[i], start: line.start, count: line.items.length })

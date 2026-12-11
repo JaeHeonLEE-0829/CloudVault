@@ -159,7 +159,8 @@ export function SearchField(p: {
 }) {
   const input = useRef<HTMLInputElement>(null)
   // The composition of the IME as the box itself saw it: under way, and when the last one ended (event time).
-  const ime = useRef<{ composing: boolean; endedAt: number | null }>({ composing: false, endedAt: null })
+  // `enter`: Enter was pressed to end a syllable; the query is kept once the composition ends (review note).
+  const ime = useRef<{ composing: boolean; endedAt: number | null; enter: boolean }>({ composing: false, endedAt: null, enter: false })
   const [focused, setFocused] = useState(false)
   // Esc shut the panel: it stays shut until the box gets the focus again or is typed in.
   const [shut, setShut] = useState(false)
@@ -218,17 +219,24 @@ export function SearchField(p: {
           }}
           onCompositionStart={() => {
             ime.current.composing = true
+            ime.current.enter = false
           }}
           onCompositionEnd={(e) => {
-            ime.current = { composing: false, endedAt: e.nativeEvent.timeStamp }
+            const enter = ime.current.enter
+            ime.current = { composing: false, endedAt: e.nativeEvent.timeStamp, enter: false }
+            // The Enter that ended the syllable: the finished text is kept as a recent search (no second Enter needed).
+            const text = e.currentTarget.value
+            if (enter && text.trim() !== '') p.onEnter(text)
           }}
           onBlur={() => {
             ime.current.composing = false
+            ime.current.enter = false
             setFocused(false)
           }}
           onKeyDown={(e) => {
             const { composing, endedAt } = ime.current
             const busy = e.nativeEvent.isComposing || composing || e.key === 'Process'
+            if (busy && (e.key === 'Enter' || e.code === 'Enter' || e.code === 'NumpadEnter')) ime.current.enter = true
             // The panel's keys: ↓ / ↑ move, Enter runs, Delete removes, Esc shuts it.
             if (open && !busy) {
               const step = recentKeyStep(e.key, at, recent.length)
@@ -246,8 +254,9 @@ export function SearchField(p: {
               p.onEnter(p.query)
               return
             }
-            // Backspace in the empty box takes the chip off (as MEGA).
-            if (!busy && e.key === 'Backspace' && p.query === '' && p.chip !== null) {
+            // Backspace in the empty box takes the chip off (as MEGA): a fresh press only, so a held Backspace that empties
+            // the query does not take the chip with it.
+            if (!busy && !e.repeat && e.key === 'Backspace' && p.query === '' && p.chip !== null) {
               e.preventDefault()
               p.onDropChip()
               return

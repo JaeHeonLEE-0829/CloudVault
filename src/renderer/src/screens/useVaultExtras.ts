@@ -10,6 +10,13 @@ import { THUMB_WANT_DELAY_MS, dropPreviews, previewWants, type FolderPreviews } 
 
 // Module level: useLive needs a stable loader.
 const getFavorites = (): Promise<Favorites> => call('favorites:get')
+const getRecent = (): Promise<string[]> => call('recent:list')
+const NO_RECENT: readonly string[] = []
+
+/** v13.10 C: the recent searches, as main keeps them (empty until the first answer); main applies every change. */
+export function useRecentSearches(): readonly string[] {
+  return useLive('recent:changed', getRecent).state ?? NO_RECENT
+}
 
 /** The favourites of this PC, kept current by the main process (empty until the first answer). */
 export function useFavorites(): Favorites {

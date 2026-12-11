@@ -246,3 +246,6 @@ export function recentKeyStep(
       return null
   }
 }
+
+/** v13.10 A: the folder the search is kept inside is not in the vault (any more), e.g. a search gone back to after it was deleted. */
+export const SCOPE_GONE = '그 폴더가 지금은 없습니다.'

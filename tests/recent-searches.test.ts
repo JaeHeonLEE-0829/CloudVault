@@ -68,42 +68,20 @@ describe('the recent list', () => {
 })
 
 describe('the preferences (v13.10 C)', () => {
-  it('start on, 4, empty', () => {
+  it('start on, 4; the list itself is not a preference (review M1)', () => {
     expect(DEFAULT_UI_PREFS.searchHistory).toBe(true)
     expect(DEFAULT_UI_PREFS.recentMax).toBe(4)
-    expect(DEFAULT_UI_PREFS.recentSearches).toEqual([])
+    expect('recentSearches' in DEFAULT_UI_PREFS).toBe(false)
+    // A list in a patch or an older settings file is not taken into the preferences (so never into settings.json).
+    expect('recentSearches' in mergeUiPrefs(DEFAULT_UI_PREFS, { recentSearches: ['a'] })).toBe(false)
+    expect('recentSearches' in uiPrefsOf({ recentSearches: ['a'] })).toBe(false)
+    expect(settingsLines({ ui: mergeUiPrefs(DEFAULT_UI_PREFS, { recentSearches: ['비밀'] }) }).join('\n')).not.toContain('recentSearches')
   })
 
   it('take a count 1…10 only', () => {
     expect(mergeUiPrefs(DEFAULT_UI_PREFS, { recentMax: 10 }).recentMax).toBe(10)
     expect(mergeUiPrefs(DEFAULT_UI_PREFS, { recentMax: 1 }).recentMax).toBe(1)
     for (const bad of [0, 11, 2.5, '5', null]) expect(mergeUiPrefs(DEFAULT_UI_PREFS, { recentMax: bad }).recentMax).toBe(4)
-  })
-
-  it('trim the list at once when the count goes down', () => {
-    const cur = { ...DEFAULT_UI_PREFS, recentMax: 6, recentSearches: ['a', 'b', 'c', 'd', 'e', 'f'] }
-    expect(mergeUiPrefs(cur, { recentMax: 2 }).recentSearches).toEqual(['a', 'b'])
-  })
-
-  it('empty the list when recording is turned off, and keep nothing while it is off', () => {
-    const cur = { ...DEFAULT_UI_PREFS, recentSearches: ['a', 'b'] }
-    const off = mergeUiPrefs(cur, { searchHistory: false })
-    expect(off.recentSearches).toEqual([])
-    expect(mergeUiPrefs(off, { recentSearches: ['x'] }).recentSearches).toEqual([])
-    expect(mergeUiPrefs(off, { searchHistory: true }).recentSearches).toEqual([])
-  })
-
-  it('clean a list from a patch or the stored file, and hold it to the count', () => {
-    expect(mergeUiPrefs(DEFAULT_UI_PREFS, { recentSearches: ['a', 'A', 'b', 'c', 'd', 'e'] }).recentSearches).toEqual(['a', 'b', 'c', 'd'])
-    expect(mergeUiPrefs(DEFAULT_UI_PREFS, { recentSearches: 'a' }).recentSearches).toEqual([])
-    expect(uiPrefsOf({ recentMax: 2, recentSearches: ['x', 'y', 'z'] }).recentSearches).toEqual(['x', 'y'])
-  })
-
-  it('show in the diagnostics as a count only', () => {
-    const lines = settingsLines({ ui: { ...DEFAULT_UI_PREFS, recentSearches: ['비밀 폴더 이름', 'b'] } })
-    const line = lines.find((l) => l.startsWith('ui.recentSearches'))
-    expect(line).toBe('ui.recentSearches: (2개)')
-    expect(lines.join('\n')).not.toContain('비밀')
   })
 })
 

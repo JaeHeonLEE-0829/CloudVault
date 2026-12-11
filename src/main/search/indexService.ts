@@ -518,7 +518,10 @@ export class IndexService extends EventEmitter {
         return false
       }
     }
-    return { ready: true, ...ix.search(query, hidden, under) }
+    const found = ix.search(query, hidden, under)
+    // v13.10 A: a scope that is no longer in the vault (a search gone back to after its folder was deleted) says so.
+    if (under !== '' && found.total === 0 && (!ix.knowsFolder(under) || hidden(under))) return { ready: true, ...found, scopeGone: true }
+    return { ready: true, ...found }
   }
 
   /** One check: saves a changed index; starts the daily rebuild when it is due and the transfers rest. */

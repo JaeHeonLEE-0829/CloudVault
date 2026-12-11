@@ -52,7 +52,8 @@ export type DirEntry = {
 /** One match of the name search; `folder` is the folder holding it ('' = the top of the vault). */
 export type SearchHit = DirEntry & { folder: string }
 /** `ready` false: there is no usable index yet. */
-export type SearchResult = { ready: boolean; total: number; hits: SearchHit[] }
+/** v13.10 A: `scopeGone` — the folder the search was kept inside is not in the vault (any more): nothing is found there. */
+export type SearchResult = { ready: boolean; total: number; hits: SearchHit[]; scopeGone?: boolean }
 export type IndexStatus =
   | { state: 'none' }
   | { state: 'building'; count: number; has: { count: number; builtAt: number } | null }
@@ -784,6 +785,14 @@ export type Api = {
    */
   'search:query': [{ query: string; under?: string }, SearchResult]
   'search:status': [void, IndexStatus]
+  /**
+   * v13.10 C: the recent searches, owned by main (recent-searches.json, never in the backups). Each answers the list as
+   * it is now, newest first; main applies the rules (no repeats, the count, nothing while recording is off).
+   */
+  'recent:list': [void, string[]]
+  'recent:add': [{ query: string }, string[]]
+  'recent:remove': [{ query: string }, string[]]
+  'recent:clear': [void, string[]]
   /** Reads the whole vault again; a build that is running is left as it is. */
   'search:rebuild': [void, IndexStatus]
   'migration:get': [void, MigrationState]
@@ -1123,6 +1132,8 @@ export type Events = {
   'archive:passwords': ArchivePasswords
   /** The UI preferences changed. To the main and the transfer window. */
   'ui:changed': UiPrefs
+  /** v13.10 C: the recent searches changed (an add, a remove, a clear, or the settings). */
+  'recent:changed': string[]
   /** A download was recorded or a record dropped: read downloads:for again. Only to the main window. */
   'downloads:changed': { at: number }
   /** The app changed these vault folders (their direct content). Only to the main window. */

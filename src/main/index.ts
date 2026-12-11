@@ -93,6 +93,7 @@ import { MoveJobs, moveTimeText } from './vault/moveJobs'
 import { limiter } from './vault/limiter'
 import { RecentChanges, type VaultChange } from './vault/recentChanges'
 import { IndexService } from './search/indexService'
+import { RECENT_FILE, RecentStore } from './search/recentStore'
 import { menuPoint, mergeUiPrefs, previewCssOf, thumbStoreBytes, uiPrefsOf, type UiPrefs } from '../shared/uiPrefs'
 import { evaluate, LocalBackup, nextMorning, recordQuota, warningText, daysUntil } from './subscription'
 import { KeptRecent } from './keepRecent'
@@ -275,6 +276,8 @@ let bin: RecycleBin
 let binListStop: AbortController | null = null
 /** The name index of the vault (spec 7): made in boot() before any channel is registered. */
 let indexService: IndexService
+/** v13.10 C: the recent searches (recent-searches.json, never backed up); made in boot() with the index. */
+let recentStore: RecentStore
 /** X: was connected by the app and has not been disconnected by the user since: it comes back with rclone. */
 let driveWanted = false
 /** The transfer window was closed during the current activity: it does not open by itself again until that ends. */
@@ -598,7 +601,17 @@ function send<K extends keyof Events>(event: K, payload: Events[K]): void {
 }
 
 /** v13.7: channels about archive passwords: app.log gets neither their calls nor the text of a failure (only that one failed). */
-const SECRET_CHANNELS: readonly string[] = ['archive:password', 'archive:passwords', 'archive:passwordAdd', 'archive:passwordRemove']
+const SECRET_CHANNELS: readonly string[] = [
+  'archive:password',
+  'archive:passwords',
+  'archive:passwordAdd',
+  'archive:passwordRemove',
+  // v13.10 C: the recent searches carry query text.
+  'recent:list',
+  'recent:add',
+  'recent:remove',
+  'recent:clear'
+]
 
 /** Reads that are not named like one but come as often (several on every window focus); their failures still log. */
 const QUIET_CHANNELS: readonly string[] = [
@@ -1966,6 +1979,16 @@ function registerIpc(): void {
     return indexService.search(String(a?.query ?? ''), under ?? '')
   })
   handle('search:status', () => indexService.status())
+  // v13.10 C: the recent searches (recentStore.ts). The query text never reaches app.log (quiet channels; a failure
+  // logs the channel name only, see SECRET_CHANNELS).
+  const recentChanged = (list: string[]): string[] => {
+    send('recent:changed', list)
+    return list
+  }
+  handle('recent:list', () => recentStore.list())
+  handle('recent:add', (a) => recentChanged(recentStore.add(String(a?.query ?? ''))))
+  handle('recent:remove', (a) => recentChanged(recentStore.remove(String(a?.query ?? ''))))
+  handle('recent:clear', () => recentChanged(recentStore.clear()))
   handle('search:rebuild', () => indexService.rebuild())
 
   handle('fs:list', async (a) => {
@@ -2740,6 +2763,8 @@ function registerIpc(): void {
     void thumbStore?.setLimit(thumbStoreBytes(uiPrefs().thumbStoreGB))
     const next = uiPrefs()
     send('ui:changed', next)
+    // v13.10 C: recording turned off deletes the list's file; a smaller count trims it.
+    send('recent:changed', recentStore.sync())
     return next
   })
   handle('ui:pickDownloadDir', async () => {
@@ -4482,6 +4507,14 @@ async function boot(): Promise<void> {
     }
   })
 
+  // v13.10 C: the recent searches. Kept to the settings at once: recording off leaves no file behind.
+  recentStore = new RecentStore(path.join(userData(), RECENT_FILE), () => uiPrefs(), appLog)
+  recentStore.sync()
+  // A settings file written by an early v13.10 test build kept the list inside it: take it out (only the preferences stay).
+  if (settings.ui && typeof settings.ui === 'object' && 'recentSearches' in (settings.ui as Record<string, unknown>)) {
+    settings.ui = uiPrefs()
+    saveSettings()
+  }
   // The name index (spec 7): made here, before any channel is registered; it starts at the end of boot().
   indexService = new IndexService({
     rc: () => daemon.rc,

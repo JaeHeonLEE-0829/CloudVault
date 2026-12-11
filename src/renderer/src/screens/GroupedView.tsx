@@ -6,7 +6,9 @@ import type { DirEntry } from '../../../shared/types'
 import { formatCount } from '../format'
 import { ChevronIcon, VirtualList, cx } from '../ui'
 import { GRID_PAD_X, GRID_PAD_Y, GROUP_HEAD_GRID_PX, TILE_GAP, TILE_PAD, gridColumns, tileBox } from './gridLayout'
-import { groupLayout, headTitle, itemsInLines, type Group, type HeadLine, type Line } from './groupView'
+import { headTitle, itemsInLines, type Group, type GroupLayout, type HeadLine, type Line } from './groupView'
+
+export type LayoutOf = (groups: readonly Group<DirEntry>[], folded: ReadonlySet<string>, p: { columns: number; headPx: number; linePx: number }) => GroupLayout<DirEntry>
 
 function GroupHead({ head, tiles, onFold }: { head: HeadLine; tiles: boolean; onFold: (id: string) => void }) {
   return (
@@ -33,6 +35,7 @@ function GroupHead({ head, tiles, onFold }: { head: HeadLine; tiles: boolean; on
 export function GroupedView({
   groups,
   folded,
+  layoutOf,
   onFold,
   iconPx,
   rowHeight,
@@ -43,6 +46,8 @@ export function GroupedView({
 }: {
   groups: readonly Group<DirEntry>[]
   folded: ReadonlySet<string>
+  /** The layout of the lines, shared with the screen (groupView.layoutMemo). */
+  layoutOf: LayoutOf
   onFold: (id: string) => void
   /** The large-icon view: the css size of the icon square; null for the list. */
   iconPx: number | null
@@ -76,10 +81,9 @@ export function GroupedView({
     if (tiles) onColumns(columns)
   }, [tiles, columns, onColumns])
 
-  const layout = useMemo(
-    () => groupLayout(groups, folded, { columns, headPx: tiles ? GROUP_HEAD_GRID_PX : rowHeight, linePx: tiles ? box.height : rowHeight }),
-    [groups, folded, columns, tiles, rowHeight, box.height]
-  )
+  // The screen's own layout function (review S3): the same numbers give the very same layout to the screen's selection,
+  // keys and scrolling, made once per change.
+  const layout = layoutOf(groups, folded, { columns, headPx: tiles ? GROUP_HEAD_GRID_PX : rowHeight, linePx: tiles ? box.height : rowHeight })
   // The lines in view become the items in view; folding or a new column count changes that without a scroll.
   const [lineRange, setLineRange] = useState<[number, number]>([0, 0])
   useEffect(() => {

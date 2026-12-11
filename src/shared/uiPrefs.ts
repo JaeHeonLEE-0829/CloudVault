@@ -1,5 +1,5 @@
 // UI preferences: the values, their validation, and the native menu point at a zoom. Pure; used by main and renderer.
-import { RECENT_DEFAULT, RECENT_MAX, RECENT_MIN, cleanRecent, trimRecent } from './recentSearches'
+import { RECENT_DEFAULT, RECENT_MAX, RECENT_MIN } from './recentSearches'
 
 export type ThemeChoice = 'system' | 'light' | 'dark'
 export type ListFont = 'small' | 'normal' | 'large'
@@ -43,10 +43,12 @@ export type UiPrefs = {
   /** v13.10 B: the grouping of the vault list (folder view and search results) and the order of its groups. */
   groupKey: GroupKey
   groupDir: SortDir
-  /** v13.10 C: whether searches are remembered (off: the list is empty), how many (RECENT_MIN … RECENT_MAX), and the list itself, newest first. */
+  /**
+   * v13.10 C: whether searches are remembered and how many (RECENT_MIN … RECENT_MAX). The list itself is not a
+   * preference: main keeps it in recent-searches.json, out of settings.json and so out of the backups (recentStore.ts).
+   */
   searchHistory: boolean
   recentMax: number
-  recentSearches: string[]
 }
 
 export const SORT_KEYS: readonly SortKey[] = ['name', 'modTime', 'type', 'size']
@@ -121,8 +123,7 @@ export const DEFAULT_UI_PREFS: UiPrefs = {
   groupKey: 'none',
   groupDir: 'asc',
   searchHistory: true,
-  recentMax: RECENT_DEFAULT,
-  recentSearches: []
+  recentMax: RECENT_DEFAULT
 }
 
 const THEMES: readonly string[] = ['system', 'light', 'dark']
@@ -168,9 +169,6 @@ export function mergeUiPrefs(current: UiPrefs, patch: unknown): UiPrefs {
   if (typeof patch.recentMax === 'number' && Number.isInteger(patch.recentMax) && patch.recentMax >= RECENT_MIN && patch.recentMax <= RECENT_MAX) {
     next.recentMax = patch.recentMax
   }
-  if (Array.isArray(patch.recentSearches)) next.recentSearches = cleanRecent(patch.recentSearches)
-  // v13.10 C: recording off keeps no list; a smaller count trims it at once (whatever the patch held).
-  next.recentSearches = next.searchHistory ? trimRecent(next.recentSearches, next.recentMax) : []
   return next
 }
 

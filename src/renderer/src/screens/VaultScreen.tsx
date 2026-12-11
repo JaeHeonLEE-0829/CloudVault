@@ -57,7 +57,7 @@ import {
 import { useThumbnails } from './useThumbnails'
 import { HoverPreview, decodedSize } from './hoverPreview'
 import { ThumbProgressLine } from './ThumbProgressLine'
-import { receivedFolder, useDownloadMarks, useFavoriteInfo, useFavorites, useFolderPreviews } from './useVaultExtras'
+import { receivedFolder, useDownloadMarks, useFavoriteInfo, useFavorites, useFolderPreviews, useRecentSearches } from './useVaultExtras'
 import { useDriveLetter } from '../useDriveLetter'
 import { EntryIcon, ThumbArt } from './EntryArt'
 import { FavNameDialog, FavRemoveDialog } from './FavoritesDialogs'
@@ -100,7 +100,7 @@ import {
   GROUP_BUTTON,
   groupEntries,
   groupFromMenu,
-  groupLayout,
+  layoutMemo,
   groupMenu,
   groupTitle,
   itemBand,
@@ -111,7 +111,7 @@ import {
   type GroupLayout,
   type Grouping
 } from './groupView'
-import { addRecent, removeRecent, sameRecent } from '../../../shared/recentSearches'
+import { recentKey } from '../../../shared/recentSearches'
 import { useRectSelect } from './useRectSelect'
 import { ICON_SIZE_PX, LIST_FONT_PX, previewBucket, previewCssOf, type ViewMode } from '../../../shared/uiPrefs'
 import {
@@ -207,6 +207,7 @@ import {
   leaveSearch,
   resultTarget,
   resultTileTitle,
+  SCOPE_GONE,
   scopeChip,
   searchUnder,
   searchWhole,
@@ -861,6 +862,8 @@ function Browser({
   }, [applyPending, addDeleteError, want])
 
   const ui = useUiPrefs()
+  // v13.10 C: the recent searches, as main keeps them.
+  const recent = useRecentSearches()
   // The order of the list: one choice, kept in the settings, the same in every folder.
   const sort = useMemo<Sort>(() => ({ key: ui.sortKey, dir: ui.sortDir }), [ui.sortKey, ui.sortDir])
   const entries = useMemo(
@@ -978,7 +981,9 @@ function Browser({
   // The rows the list shows, in the order shown: grouped, the folded groups' rows left out (they are not selected, not
   // reached by the keyboard or the rectangle, and Ctrl+A leaves them out).
   const listed: DirEntry[] = useMemo(() => (groups === null ? allRows : shownItems(groups, folded)), [groups, allRows, folded])
-  const foundNote = found === null ? null : found.folderOnly ? folderOnlyLine(index) : tooManyLine(found.total)
+  // v13.10 A: the scope's folder is not in the vault any more (main said so): that is said, not a silent 0.
+  const scopeGone = searching && answerFor(answer, query, under)?.scopeGone === true
+  const foundNote = found === null ? null : scopeGone ? SCOPE_GONE : found.folderOnly ? folderOnlyLine(index) : tooManyLine(found.total)
 
   const order = useMemo(() => listed.map((e) => e.path), [listed])
 
@@ -1050,7 +1055,8 @@ function Browser({
     enabled: !hidden && active && thumbsOn,
     mounted,
     // T3: the rest of the folder on display is made in the background (not in a search or the favourites).
-    all: folderView ? allRows : NO_ROWS,
+    // Review S2: the rows in the order shown (grouped, folded groups left out), the same order `range` counts in.
+    all: folderView ? listed : NO_ROWS,
     range,
     ...(tile === undefined ? {} : { tile })
   })
@@ -1695,6 +1701,8 @@ function Browser({
   // The tiles to a row of the grid (1 in the list); the item last clicked or moved to with an arrow, which the arrow
   // keys go on from (with the place it stood, for when it is gone).
   const columnsRef = useRef(1)
+  // v13.10 review S3: the grouped layout, made once per change and shared with GroupedView.
+  const layoutOf = useMemo(() => layoutMemo<DirEntry>(), [])
   const onColumns = useCallback((n: number) => {
     columnsRef.current = n
   }, [])
@@ -1704,7 +1712,7 @@ function Browser({
   const groupedNow = (): GroupLayout<DirEntry> | null =>
     groups === null
       ? null
-      : groupLayout(groups, folded, {
+      : layoutOf(groups, folded, {
           columns: iconView ? columnsRef.current : 1,
           headPx: iconView ? GROUP_HEAD_GRID_PX : rowHeight,
           linePx: iconView ? tileBox(ICON_SIZE_PX[ui.iconSize]).height : rowHeight
@@ -1753,19 +1761,16 @@ function Browser({
   // folder is read. `armed` once the read has started (the list on display until then is the old folder's).
   const wantPick = useRef<WantPick | null>(null)
   // v13.10 C: a query is kept among the recent searches when Enter is pressed in the box, or a result of it is picked
-  // or opened (not at every key). The same query again goes to the top; nothing is saved when nothing changes.
-  const recordSearch = (q: string): void => {
-    if (!ui.searchHistory) return
-    const next = addRecent(ui.recentSearches, q, ui.recentMax)
-    if (sameRecent(next, ui.recentSearches)) return
-    setUiPrefs({ recentSearches: next }).catch((e: unknown) => {
-      if (alive.current) setOpenError(errorMessage(e))
-    })
+  // or opened (not at every key). Only the operation is sent: main owns the list and applies the rules (review S1), so
+  // nothing this window holds (an old copy, the empty list before the first answer) can overwrite it.
+  const recentFailed = (e: unknown): void => {
+    if (alive.current) setOpenError(errorMessage(e))
   }
-  const saveRecent = (list: string[]): void => {
-    setUiPrefs({ recentSearches: list }).catch((e: unknown) => {
-      if (alive.current) setOpenError(errorMessage(e))
-    })
+  const recordSearch = (q: string): void => {
+    if (!ui.searchHistory || q.trim() === '') return
+    // The same query already on top: nothing to send.
+    if (recent.length > 0 && recentKey(recent[0]) === recentKey(q)) return
+    call('recent:add', { query: q }).catch(recentFailed)
   }
   const goToResult = (hit: SearchHit): void => {
     if (searching) recordSearch(query)
@@ -2392,7 +2397,7 @@ function Browser({
   let statusText = ''
   if (picked.length > 0) statusText = selectionSummary(picked)
   else if (finding) statusText = SEARCHING
-  else if (searching) statusText = found !== null ? foundLine(foundTotal, found.folderOnly ? undefined : under) : ''
+  else if (searching) statusText = found !== null ? (scopeGone ? SCOPE_GONE : foundLine(foundTotal, found.folderOnly ? undefined : under)) : ''
   else if (fav) statusText = favCountLine(listed.length)
   else if (listing.status === 'loaded') statusText = `${formatCount(entries.length)}개 항목`
   // A drop of dragged rows takes the line while it runs and for ten seconds after: what went where, with [되돌리기].
@@ -2462,13 +2467,13 @@ function Browser({
             onLeave={nav.leave}
             chip={scopeChip(nav.here, nav.chipDropped)}
             onDropChip={nav.dropChip}
-            recent={ui.searchHistory ? ui.recentSearches : null}
+            recent={ui.searchHistory ? recent : null}
             onRun={(q) => {
               recordSearch(q)
               nav.type(q)
             }}
-            onRemoveRecent={(q) => saveRecent(removeRecent(ui.recentSearches, q))}
-            onClearRecent={() => saveRecent([])}
+            onRemoveRecent={(q) => void call('recent:remove', { query: q }).catch(recentFailed)}
+            onClearRecent={() => void call('recent:clear').catch(recentFailed)}
             onEnter={recordSearch}
           />
         </div>
@@ -2603,11 +2608,12 @@ function Browser({
             <div ref={rectEl} className="rect-select" hidden aria-hidden="true" />
             {/* A new query shows nothing of the old one: until its answer comes, this line (the status line says the same). */}
             {finding && <Loading>{SEARCHING}</Loading>}
-            {searching && found !== null && hits.length === 0 && <Empty>{NOTHING_FOUND}</Empty>}
+            {searching && found !== null && hits.length === 0 && <Empty>{scopeGone ? SCOPE_GONE : NOTHING_FOUND}</Empty>}
             {searching && hits.length > 0 && groups !== null && (
               <GroupedView
                 groups={groups}
                 folded={folded}
+                layoutOf={layoutOf}
                 onFold={onFold}
                 iconPx={iconView ? ICON_SIZE_PX[ui.iconSize] : null}
                 rowHeight={rowHeight}
@@ -2676,6 +2682,7 @@ function Browser({
               <GroupedView
                 groups={groups}
                 folded={folded}
+                layoutOf={layoutOf}
                 onFold={onFold}
                 iconPx={iconView ? ICON_SIZE_PX[ui.iconSize] : null}
                 rowHeight={rowHeight}

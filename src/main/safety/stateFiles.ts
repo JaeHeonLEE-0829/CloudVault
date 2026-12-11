@@ -70,6 +70,14 @@ export const STATE_FILES: readonly StateFile[] = [
   }
 ]
 
+/**
+ * Files of the profile that are NEVER put in a backup set, nor restored, nor listed in the diagnostics (v13.10 review
+ * M1). recent-searches.json holds the text of the user's recent searches: when the user clears them or turns
+ * recording off the file is deleted, and that must be the end of them — a copy in up to 14 backup sets would keep the
+ * text for about two weeks and a restore would bring it back. Losing it costs nothing (it is only a convenience).
+ */
+export const NOT_BACKED_UP: readonly string[] = ['recent-searches.json']
+
 export const RCLONE_CONF = 'rclone.conf'
 export const RCLONE_CONF_LABEL = 'rclone 설정 (보관함 열쇠·로그인)'
 

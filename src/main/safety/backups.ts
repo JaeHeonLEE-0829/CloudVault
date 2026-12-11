@@ -12,7 +12,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, s
 import path from 'node:path'
 import { UNTICKED_FILES, type BackupFileView, type BackupInfo, type BackupReason, type BackupSetView } from '../../shared/safety'
 import { blockFor, readJson, writeFlushed, writeJsonAtomic } from './files'
-import { RCLONE_CONF, RCLONE_CONF_LABEL, STATE_FILES, confRemotes, countOf, judgeBytes, judgeConf, stateFile } from './stateFiles'
+import { NOT_BACKED_UP, RCLONE_CONF, RCLONE_CONF_LABEL, STATE_FILES, confRemotes, countOf, judgeBytes, judgeConf, stateFile } from './stateFiles'
 
 /** Sets kept: the newest 14, and never fewer than the 3 newest in which every file read. */
 export const KEEP_NEWEST = 14
@@ -114,7 +114,10 @@ export type RestorePlan = { put: string[]; skipped: { name: string; why: 'bad' |
 export function restorePlan(manifest: Pick<Manifest, 'files'>, ask: RestoreAsk): RestorePlan {
   const put: string[] = []
   const skipped: RestorePlan['skipped'] = []
-  const wanted = ask.files === undefined ? STATE_FILES.map((f) => f.name).filter((n) => !UNTICKED_FILES.includes(n)) : [...new Set(ask.files)]
+  const wanted = (ask.files === undefined ? STATE_FILES.map((f) => f.name).filter((n) => !UNTICKED_FILES.includes(n)) : [...new Set(ask.files)]).filter(
+    // v13.10 review M1: a file kept out of the backups is never put back either.
+    (n) => !NOT_BACKED_UP.includes(n)
+  )
   if (ask.rcloneConf === true && !wanted.includes(RCLONE_CONF)) wanted.push(RCLONE_CONF)
   for (const name of wanted) {
     if (name === RCLONE_CONF && ask.rcloneConf !== true) continue
@@ -301,7 +304,8 @@ export class BackupStore {
     const files: ManifestFile[] = []
     try {
       mkdirSync(partial, { recursive: true })
-      const sources: { name: string; from: string; judge: (b: Buffer) => 'ok' | 'bad' | 'other'; origin?: string }[] = STATE_FILES.map((f) => ({
+      // v13.10 review M1: never the files kept out of backups on purpose (recent searches), even if one were listed.
+      const sources: { name: string; from: string; judge: (b: Buffer) => 'ok' | 'bad' | 'other'; origin?: string }[] = STATE_FILES.filter((f) => !NOT_BACKED_UP.includes(f.name)).map((f) => ({
         name: f.name,
         from: path.join(this.deps.profile, f.name),
         judge: (b: Buffer) => judgeBytes(f, b)
