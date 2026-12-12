@@ -125,6 +125,7 @@ import { UploadMaker } from './vault/thumbUpload'
 import { ThumbStore } from './vault/thumbStore'
 import { createServeFetcher, readThumbSource } from './vault/thumbFetch'
 import { createVideoMaker, ffmpegPath, type VideoMaker } from './vault/videoThumb'
+import { PREFILL_STORE_SHARE, startVideoPrefill } from './vault/videoPrefill'
 import { createThumbDecoder, createThumbWorkers } from './thumbWorkers'
 import { xPathOf } from '../shared/vaultNames'
 import {
@@ -268,6 +269,8 @@ let thumbWorkers: ReturnType<typeof createThumbWorkers> | undefined
 let thumbDecoder: ReturnType<typeof createThumbDecoder> | undefined
 let thumbFetcher: ReturnType<typeof createServeFetcher> | undefined
 let thumbVideo: VideoMaker | undefined
+/** v13.14: the vault's video thumbnails made ahead. */
+let videoPrefill: { stop: () => void } | undefined
 let thumbs: ThumbnailService | undefined
 /** v13.2 T4: thumbnails of files just uploaded. */
 let uploadMaker: UploadMaker | undefined
@@ -4275,6 +4278,7 @@ async function shutdown(): Promise<void> {
   thumbs?.dropAll()
   thumbWorkers?.closeAll()
   thumbDecoder?.closeAll()
+  videoPrefill?.stop()
   thumbVideo?.close()
   thumbFetcher?.close()
   // The picker windows and their requests are not work under way: they simply go (spec 7).
@@ -4610,6 +4614,18 @@ async function boot(): Promise<void> {
     }
   })
   vaultChangeListeners.push((c) => indexService.changed(c))
+  // v13.14: every video of the vault gets its thumbnail ahead, in the lowest lane of the thumbnail service.
+  videoPrefill = startVideoPrefill({
+    videos: () => indexService.videos(),
+    ready: () => thumbVideo?.ready() === true && thumbFetcher?.ready() === true,
+    make: (item) => thumbs?.prefillVideo(item) ?? Promise.resolve(false),
+    room: async () => {
+      const store = thumbStore
+      if (!store || store.growthMode !== 'free') return false
+      return (await store.stats()).bytes < store.limit * PREFILL_STORE_SHARE
+    },
+    log: appLog
+  })
   // A registered favourite follows the app's own move or rename (v13 A6).
   vaultChangeListeners.push((c) => {
     if (c.kind !== 'move') return
