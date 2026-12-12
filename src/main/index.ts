@@ -124,6 +124,7 @@ import { ThumbnailService, previewCssOk, tileCssOk } from './vault/thumbnails'
 import { UploadMaker } from './vault/thumbUpload'
 import { ThumbStore } from './vault/thumbStore'
 import { createServeFetcher, readThumbSource } from './vault/thumbFetch'
+import { createVideoMaker, ffmpegPath, type VideoMaker } from './vault/videoThumb'
 import { createThumbDecoder, createThumbWorkers } from './thumbWorkers'
 import { xPathOf } from '../shared/vaultNames'
 import {
@@ -266,6 +267,7 @@ let xdrive: XDriveWatcher
 let thumbWorkers: ReturnType<typeof createThumbWorkers> | undefined
 let thumbDecoder: ReturnType<typeof createThumbDecoder> | undefined
 let thumbFetcher: ReturnType<typeof createServeFetcher> | undefined
+let thumbVideo: VideoMaker | undefined
 let thumbs: ThumbnailService | undefined
 /** v13.2 T4: thumbnails of files just uploaded. */
 let uploadMaker: UploadMaker | undefined
@@ -4273,6 +4275,7 @@ async function shutdown(): Promise<void> {
   thumbs?.dropAll()
   thumbWorkers?.closeAll()
   thumbDecoder?.closeAll()
+  thumbVideo?.close()
   thumbFetcher?.close()
   // The picker windows and their requests are not work under way: they simply go (spec 7).
   try {
@@ -4501,6 +4504,13 @@ async function boot(): Promise<void> {
     const base = daemon.serveBase()
     return base ? { ...base, fs: `${settings.vaultRemote}:` } : null
   })
+  // v13.12: videos are made by ffmpeg (build/ffmpeg → resources\ffmpeg) from the parts of the file read through rclone's
+  // ranged reads, under the same token bucket and refusal pause as the pictures; Windows' thumbnail is only the fallback.
+  const ffmpegExe = ffmpegPath({ packaged: app.isPackaged, resourcesPath: process.resourcesPath, appPath: app.getAppPath() })
+  thumbVideo = createVideoMaker({
+    ffmpeg: existsSync(ffmpegExe) ? ffmpegExe : null,
+    read: (p, start, end, signal, background) => thumbs?.readRange(p, start, end, signal, background) ?? Promise.resolve({ ok: false, refused: false, why: 'not ready' })
+  })
   // Counted and pruned once now (the PNG files of v13.1 removed), in the background: the first thumbnails wait for neither.
   thumbStore = new ThumbStore(path.join(userData(), 'thumbs'), { maxBytes: thumbStoreBytes(uiPrefs().thumbStoreGB) })
   void thumbStore.start()
@@ -4508,6 +4518,7 @@ async function boot(): Promise<void> {
     shell: thumbWorkers,
     decoder: thumbDecoder,
     fetcher: thumbFetcher,
+    video: thumbVideo,
     xPath: (p) => xPathOf(settings.mountPoint, p),
     mounted: () => xdrive.state.mounted,
     onMade: (r) => send('vault:thumbnail', r),

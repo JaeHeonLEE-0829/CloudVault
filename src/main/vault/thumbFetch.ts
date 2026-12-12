@@ -36,6 +36,12 @@ export type Fetcher = {
    * scratch rcd, rclone 1.76). A server that ignores the range (200) is read only up to `bytes`. `length` is null.
    */
   head?(vaultPath: string, o: { bytes: number; signal: AbortSignal }): Promise<FetchResult>
+  /**
+   * v13.12: bytes start…endInclusive of a file in one ranged read (video thumbnails read the parts of a video that its
+   * index and frame lie in). Only a 206 answer counts (a 200 would be the whole file); length is the file's size from
+   * Content-Range, to tell that it is still the file listed.
+   */
+   range?(vaultPath: string, o: { start: number; endInclusive: number; signal: AbortSignal }): Promise<FetchResult>
 }
 
 /** How much of an error answer is read to tell a refusal from another failure. */
@@ -56,14 +62,30 @@ export function createServeFetcher(base: () => ServeBase | null): Fetcher & { cl
     head: (vaultPath, o) => {
       const b = base()
       if (b === null) return Promise.resolve({ ok: false, refused: false, status: 0, why: 'rclone is not running' })
-      return head(agent, b, vaultPath, o)
+      return ranged(agent, b, vaultPath, { start: 0, want: Math.max(1, Math.floor(o.bytes)), signal: o.signal, whole: true, total: false })
+    },
+    range: (vaultPath, o) => {
+      const b = base()
+      if (b === null) return Promise.resolve({ ok: false, refused: false, status: 0, why: 'rclone is not running' })
+      const want = o.endInclusive - o.start + 1
+      if (!(o.start >= 0) || !(want >= 1)) return Promise.resolve({ ok: false, refused: false, status: 0, why: 'bad range' })
+      return ranged(agent, b, vaultPath, { start: o.start, want, signal: o.signal, whole: false, total: true })
     },
     close: () => agent.destroy()
   }
 }
 
-/** One ranged GET of the first `o.bytes` (v13.5 P3). */
-function head(agent: http.Agent, b: ServeBase, vaultPath: string, o: { bytes: number; signal: AbortSignal }): Promise<FetchResult> {
+/**
+ * One ranged GET of `o.want` bytes from `o.start` (v13.5 P3: the first bytes for a picture's size; v13.12: any part).
+ * `whole`: an answer of 200 (a server that ignored the range) is read only up to `want` (right only from the start).
+ * `total`: `length` is the file's size from Content-Range.
+ */
+function ranged(
+  agent: http.Agent,
+  b: ServeBase,
+  vaultPath: string,
+  o: { start: number; want: number; signal: AbortSignal; whole: boolean; total: boolean }
+): Promise<FetchResult> {
   return new Promise<FetchResult>((resolve) => {
     let settled = false
     let req: http.ClientRequest | undefined
@@ -77,14 +99,17 @@ function head(agent: http.Agent, b: ServeBase, vaultPath: string, o: { bytes: nu
       o.signal.removeEventListener('abort', onAbort)
       resolve(r)
     }
-    const want = Math.max(1, Math.floor(o.bytes))
+    const want = o.want
     if (o.signal.aborted) return done({ ok: false, refused: false, status: 0, why: 'aborted' })
     o.signal.addEventListener('abort', onAbort)
     try {
-      const headers = { Authorization: b.auth, Range: `bytes=0-${want - 1}` }
+      const headers = { Authorization: b.auth, Range: `bytes=${o.start}-${o.start + want - 1}` }
       req = http.request(`${b.url}${servePath(b.fs, vaultPath)}`, { method: 'GET', agent, headers }, (res) => {
         const status = res.statusCode ?? 0
-        const good = status === 206 || status === 200
+        const good = status === 206 || (status === 200 && o.whole)
+        const range = res.headers['content-range']
+        const totalSize = o.total && typeof range === 'string' ? /\/(\d+)$/.exec(range) : null
+        const length = totalSize ? Number(totalSize[1]) : null
         const chunks: Buffer[] = []
         let got = 0
         res.on('data', (c: Buffer) => {
@@ -97,14 +122,14 @@ function head(agent: http.Agent, b: ServeBase, vaultPath: string, o: { bytes: nu
           got += c.length
           if (got >= want) {
             // Enough (a server that ignored the range sends the whole file): the rest is not read.
-            done({ ok: true, bytes: Buffer.concat(chunks).subarray(0, want), length: null, lastModified: null })
+            done({ ok: true, bytes: Buffer.concat(chunks).subarray(0, want), length, lastModified: null })
             res.destroy()
           }
         })
         res.on('error', () => done({ ok: false, refused: false, status: 0, why: 'cut off' }))
         res.on('aborted', () => done({ ok: false, refused: false, status: 0, why: 'cut off' }))
         res.on('end', () => {
-          if (good) return done({ ok: true, bytes: Buffer.concat(chunks), length: null, lastModified: null })
+          if (good) return done({ ok: true, bytes: Buffer.concat(chunks), length, lastModified: null })
           const text = Buffer.concat(chunks).toString('utf8')
           done({ ok: false, refused: looksRefused(status, text), status, why: `HTTP ${status}` })
         })

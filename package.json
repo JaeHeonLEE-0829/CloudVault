@@ -41,7 +41,8 @@
                                            "from":  "build/shell-out/CloudVault.Shell.dll",
                                            "to":  "shell/CloudVault.Shell.dll"
                                        },
-                                       { "from":  "build/7zip", "to":  "7zip" }
+                                       { "from":  "build/7zip", "to":  "7zip" },
+                                       { "from":  "build/ffmpeg", "to":  "ffmpeg" }
                                    ],
                   "nsis":  {
                                "oneClick":  false,

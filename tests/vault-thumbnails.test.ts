@@ -2,6 +2,7 @@
 // can be answered from outside; fake timers (and with them the clock of the token bucket).
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { FetchResult } from '../src/main/vault/thumbFetch'
+import type { VideoMakeResult, VideoMaker } from '../src/main/vault/videoThumb'
 import {
   THUMB_BG_BATCH_MS,
   THUMB_DIRECT_GIVE_UP_MS,
@@ -10,6 +11,9 @@ import {
   THUMB_HOLD_POLL_MS,
   THUMB_SHELL_SLOTS,
   THUMB_UPLOAD_AT_ONCE,
+  THUMB_VIDEO_AT_ONCE,
+  THUMB_VIDEO_GIVE_UP_MS,
+  THUMB_VIDEO_READ_GIVE_UP_MS,
   ThumbnailService,
   previewCssOk,
   thumbPx,
@@ -25,6 +29,7 @@ import type { ThumbBackgroundBatch, ThumbItem, ThumbResult } from '../src/shared
 type ShellCall = { slot: number; path: string; sizes: readonly number[]; resolve: (p: Picture[] | null) => void; reject: (e: Error) => void }
 type DecodeCall = { bytes: Uint8Array; type: string; sizes: readonly number[]; resolve: (p: Picture[] | null) => void; reject: (e: Error) => void }
 type FetchCall = { path: string; signal: AbortSignal; resolve: (r: FetchResult) => void }
+type RangeCall = { path: string; start: number; end: number; signal: AbortSignal; resolve: (r: FetchResult) => void }
 
 const FREE = { atOnce: 8, perSecond: 1000, burst: 1000 }
 
@@ -32,6 +37,7 @@ function setup(over: Partial<ThumbDeps> = {}) {
   const shells: ShellCall[] = []
   const decodes: DecodeCall[] = []
   const fetches: FetchCall[] = []
+  const ranges: RangeCall[] = []
   const resets: number[] = []
   const made: ThumbResult[] = []
   const pauses: (number | null)[] = []
@@ -49,7 +55,8 @@ function setup(over: Partial<ThumbDeps> = {}) {
     },
     fetcher: {
       ready: () => state.ready,
-      get: (path, o) => new Promise((resolve) => void fetches.push({ path, signal: o.signal, resolve }))
+      get: (path, o) => new Promise((resolve) => void fetches.push({ path, signal: o.signal, resolve })),
+      range: (path, o) => new Promise((resolve) => void ranges.push({ path, start: o.start, end: o.endInclusive, signal: o.signal, resolve }))
     },
     xPath: (p) => (p.includes(':') ? null : `X:\\${p.replace(/\//g, '\\')}`),
     mounted: () => state.mounted,
@@ -68,7 +75,7 @@ function setup(over: Partial<ThumbDeps> = {}) {
   })
   /** Background answers told so far (their batches come within THUMB_BG_BATCH_MS). */
   const bgDone = (): number => bg.reduce((n, b) => n + b.done, 0)
-  return { svc, shells, decodes, fetches, resets, made, pauses, reads, state, bg, bgDone }
+  return { svc, shells, decodes, fetches, ranges, resets, made, pauses, reads, state, bg, bgDone }
 }
 
 /** A disk store in memory: `stored` by key text, every get and put recorded. */
@@ -1233,5 +1240,207 @@ describe('v13.3 P1: the hover preview at once', () => {
     expect(r.fetches).toHaveLength(2)
     await serve(r, 1, 'B')
     await expect(sharp).resolves.toBe(url('B', 1024))
+  })
+})
+
+describe('v13.12: videos made by ffmpeg from ranged reads', () => {
+  type Make = { item: ThumbItem; maxPx: number; background: boolean; resolve: (r: VideoMakeResult) => void }
+
+  function videoSetup(over: Partial<ThumbDeps> = {}) {
+    const makes: Make[] = []
+    const v = { ready: true }
+    const video: VideoMaker = {
+      ready: () => v.ready,
+      make: (it, o) => new Promise<VideoMakeResult>((resolve) => void makes.push({ item: it, maxPx: o.maxPx, background: o.background === true, resolve })),
+      close: () => undefined
+    }
+    return { ...setup({ video, ...over }), makes, v }
+  }
+  const rows = (n: number): ThumbItem[] => Array.from({ length: n }, (_, i) => item(`f/v${i}.mp4`))
+
+  it('a video goes to the maker, not to Windows; its frame is decoded as a PNG and stored like any picture', async () => {
+    const r = videoSetup()
+    r.svc.want('f', 1, [item('f/a.mp4')])
+    expect(r.makes).toHaveLength(1)
+    expect(r.makes[0].maxPx).toBe(512)
+    expect(r.shells).toEqual([])
+    r.makes[0].resolve({ ok: true, png: new Uint8Array(pngHead()) })
+    await flush()
+    expect(r.decodes).toHaveLength(1)
+    expect(r.decodes[0].type).toBe('image/png')
+    r.decodes[0].resolve(pics('a', r.decodes[0].sizes))
+    await flush()
+    expect(r.made.map((m) => [m.path, m.outcome])).toEqual([['f/a.mp4', 'made']])
+    expect(r.shells).toEqual([])
+  })
+
+  it('needs no drive letter', async () => {
+    const r = videoSetup()
+    r.state.mounted = false
+    r.svc.want('f', 1, [item('f/a.mp4')])
+    expect(r.makes).toHaveLength(1)
+  })
+
+  it('at most THUMB_VIDEO_AT_ONCE at a time; the next starts when one ends', async () => {
+    const r = videoSetup()
+    r.svc.want('f', 1, rows(9))
+    expect(r.makes).toHaveLength(THUMB_VIDEO_AT_ONCE)
+    r.makes[0].resolve({ ok: false, kind: 'novideo', why: '' })
+    await flush()
+    expect(r.makes).toHaveLength(THUMB_VIDEO_AT_ONCE + 1)
+  })
+
+  it('a video with no picture stream is "none" and is remembered', async () => {
+    const r = videoSetup()
+    r.svc.want('f', 1, [item('f/a.mp4')])
+    r.makes[0].resolve({ ok: false, kind: 'novideo', why: '' })
+    await flush()
+    expect(r.made.map((m) => m.outcome)).toEqual(['none'])
+    expect(r.svc.want('f', 1, [item('f/a.mp4')])).toMatchObject([{ outcome: 'none' }])
+  })
+
+  it('no frame: Windows tries it, and ffmpeg is not asked for that file again', async () => {
+    const r = videoSetup()
+    r.svc.want('f', 1, [item('f/a.mp4')])
+    r.makes[0].resolve({ ok: false, kind: 'noframe', why: 'x' })
+    await flush()
+    expect(r.shells.map((s) => s.path)).toEqual(['X:\\f\\a.mp4'])
+    r.shells[0].reject(new Error('w'))
+    await flush()
+    r.shells[1].reject(new Error('w'))
+    await flush()
+    expect(r.made.map((m) => m.outcome)).toEqual(['failed'])
+    r.svc.want('f', 1, [item('f/a.mp4')])
+    await flush()
+    expect(r.makes).toHaveLength(1)
+    expect(r.shells).toHaveLength(3)
+  })
+
+  it('ffmpeg that fails for another reason: Windows tries it, and ffmpeg is asked again next time', async () => {
+    const r = videoSetup()
+    r.svc.want('f', 1, [item('f/a.mp4')])
+    r.makes[0].resolve({ ok: false, kind: 'error', why: 'x' })
+    await flush()
+    expect(r.shells).toHaveLength(1)
+    r.shells[0].resolve(pics('w', [64, 256, 512]))
+    await flush()
+    expect(r.made.map((m) => m.outcome)).toEqual(['made'])
+    r.svc.want('f', 1, [item('f/b.mp4')])
+    expect(r.makes).toHaveLength(2)
+  })
+
+  it('a decode that fails sends the file to Windows too', async () => {
+    const r = videoSetup()
+    r.svc.want('f', 1, [item('f/a.mp4')])
+    r.makes[0].resolve({ ok: true, png: new Uint8Array(pngHead()) })
+    await flush()
+    r.decodes[0].resolve(null)
+    await flush()
+    expect(r.shells).toHaveLength(1)
+  })
+
+  it('a refused file is read again, and the refusals are counted where they came (not once more)', async () => {
+    const r = videoSetup()
+    r.svc.want('f', 1, [item('f/a.mp4')])
+    r.makes[0].resolve({ ok: false, kind: 'refused', why: '' })
+    await flush()
+    expect(r.pauses).toEqual([])
+    expect(r.makes).toHaveLength(2)
+    expect(r.made).toEqual([])
+  })
+
+  it('a changed file is not made, and not read again for a while', async () => {
+    const r = videoSetup()
+    r.svc.want('f', 1, [item('f/a.mp4')])
+    r.makes[0].resolve({ ok: false, kind: 'changed', why: '' })
+    await flush()
+    expect(r.made.map((m) => m.outcome)).toEqual(['failed'])
+    expect(r.svc.want('f', 1, [item('f/a.mp4')])).toMatchObject([{ outcome: 'timeout' }])
+    expect(r.makes).toHaveLength(1)
+  })
+
+  it('a video that takes too long is given up on like a direct read: the make is aborted and it is read again', async () => {
+    const r = videoSetup()
+    r.svc.want('f', 1, [item('f/a.mp4')])
+    await vi.advanceTimersByTimeAsync(THUMB_VIDEO_GIVE_UP_MS)
+    expect(r.makes).toHaveLength(2)
+  })
+
+  it('without the maker (or when it is not usable) videos go the Windows way as before', async () => {
+    const r = videoSetup()
+    r.v.ready = false
+    r.svc.want('f', 1, [item('f/a.mp4')])
+    expect(r.makes).toEqual([])
+    expect(r.shells).toHaveLength(1)
+  })
+
+  it('the background list: at most half of THUMB_VIDEO_AT_ONCE, after the rows in view', async () => {
+    const r = videoSetup()
+    r.svc.want('f', 1, rows(2), undefined, rows(12).slice(2))
+    await flush()
+    expect(r.makes.slice(0, 2).map((m) => m.background)).toEqual([false, false])
+    expect(r.makes.filter((m) => m.background)).toHaveLength(Math.floor(THUMB_VIDEO_AT_ONCE / 2))
+    expect(r.makes.length).toBeLessThanOrEqual(THUMB_VIDEO_AT_ONCE)
+  })
+
+  describe('readRange', () => {
+    const sig = new AbortController().signal
+
+    it('reads through the fetcher and gives the size the drive says', async () => {
+      const r = videoSetup()
+      const p = r.svc.readRange('f/a.mp4', 5, 14, sig)
+      await flush()
+      expect(r.ranges.map((x) => [x.path, x.start, x.end])).toEqual([['f/a.mp4', 5, 14]])
+      r.ranges[0].resolve({ ok: true, bytes: Buffer.alloc(10), length: 99, lastModified: null })
+      expect(await p).toMatchObject({ ok: true, length: 99 })
+    })
+
+    it('waits for a token like every other Drive read, and the background only for its own half', async () => {
+      const r = videoSetup()
+      r.state.rate = { atOnce: 8, perSecond: 2, burst: 2 }
+      const a = r.svc.readRange('f/a.mp4', 0, 9, sig)
+      const b = r.svc.readRange('f/a.mp4', 10, 19, sig)
+      const c = r.svc.readRange('f/a.mp4', 20, 29, sig)
+      await flush()
+      expect(r.ranges).toHaveLength(2)
+      await vi.advanceTimersByTimeAsync(600)
+      expect(r.ranges).toHaveLength(3)
+      for (const x of r.ranges) x.resolve({ ok: true, bytes: Buffer.alloc(10), length: 1, lastModified: null })
+      await Promise.all([a, b, c])
+    })
+
+    it('three refusals in a row stop the reads for a minute, and the next read is refused at once', async () => {
+      const r = videoSetup()
+      for (let i = 0; i < 3; i++) {
+        const p = r.svc.readRange('f/a.mp4', 0, 9, sig)
+        await flush()
+        r.ranges[i].resolve({ ok: false, refused: true, status: 429, why: 'HTTP 429' })
+        expect(await p).toMatchObject({ ok: false, refused: true })
+      }
+      expect(r.pauses).toHaveLength(1)
+      expect(await r.svc.readRange('f/a.mp4', 0, 9, sig)).toMatchObject({ ok: false, refused: true, why: 'paused' })
+      expect(r.ranges).toHaveLength(3)
+    })
+
+    it('a call that takes too long counts as a refusal and is cut off', async () => {
+      const r = videoSetup()
+      const p = r.svc.readRange('f/a.mp4', 0, 9, sig)
+      await flush()
+      await vi.advanceTimersByTimeAsync(THUMB_VIDEO_READ_GIVE_UP_MS)
+      expect(r.ranges[0].signal.aborted).toBe(true)
+      r.ranges[0].resolve({ ok: false, refused: false, status: 0, why: 'aborted' })
+      expect(await p).toMatchObject({ ok: false, refused: true, why: 'slow' })
+    })
+
+    it('a stop from outside ends the wait and the call', async () => {
+      const r = videoSetup()
+      const ctl = new AbortController()
+      const p = r.svc.readRange('f/a.mp4', 0, 9, ctl.signal)
+      await flush()
+      ctl.abort()
+      expect(r.ranges[0].signal.aborted).toBe(true)
+      r.ranges[0].resolve({ ok: false, refused: false, status: 0, why: 'aborted' })
+      expect(await p).toMatchObject({ ok: false, refused: false })
+    })
   })
 })

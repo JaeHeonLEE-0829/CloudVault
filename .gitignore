@@ -5,3 +5,4 @@ dist/
 .tmp-test/
 build/shell-out/
 build/shell-test/
+build/ffmpeg/ffmpeg.exe

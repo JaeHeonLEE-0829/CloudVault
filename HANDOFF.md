@@ -13,3 +13,13 @@
   2. 셸 15초 제한이 4개 동시 + 차가운 파일에는 짧아 정상 파일이 시간 초과 → 그 결과를 **세션 내내 기억**(`gaveUp`)하고 렌더러도 `null` 로 영구 기억해 다시 시도하지 않았다. → 제한 30초, 기억은 20초 TTL(`ExpiringSet`), 렌더러는 `timeout`/`failed` 를 기억하지 않고 25초 뒤 최대 3번 다시 요청.
   3. 스크롤하면 `wantNow` 가 화면 밖으로 나간 행의 대기(view ask)를 **전부 버려** 대기줄이 사라졌다(배경 목록은 폴더당 한 번만 보내서 그때 화면에 있던 행은 목록에 없음). → 버리지 않고 background ask 로 강등(`demote`), 읽는 중이던 작업이 재시도될 때도 같은 처리(`requeue`).
 - 새 테스트: `tests/vault-thumbnails.test.ts` (강등, TTL, 셸 실패 재시도), `tests/thumb-worker.test.ts` (예외 → error).
+
+## 동영상 썸네일 (v13.12: ffmpeg + 범위 읽기)
+- v13.11.1 의 보정(오류≠없음, 포기 TTL, 스크롤 강등)은 증상 완화였고, v13.12 는 구조를 바꿨다. 상세 측정·설계: `docs/superpowers/specs/2026-12-12-v13.12-video-thumbnails-design.md`.
+- 측정 요약: Windows 셸 방식은 4개 동시에 33% 실패(작은 mp4 포함) · 0.65개/초. 새 방식은 22/22 성공 · 8개 동시 1.1~1.9개/초(영상당 Drive 호출 3~4회, 6~12MB).
+- 구성: `src/main/vault/videoThumb.ts`(블록 캐시 `RangeSession` + 127.0.0.1 서버 `VideoProxy` + ffmpeg 실행기), `thumbFetch.ts` 의 `Fetcher.range`, `thumbnails.ts` 의 `'video'` 경로와 `readRange`(토큰 버킷·거절 중단 공유). 실패하면 셸 방식으로 폴백.
+- **ffmpeg.exe(128MB)는 git 에 없다**(GitHub 100MB 제한). `node scripts/fetch-ffmpeg.mjs` 가 `build/ffmpeg/` 에 채운다(고정 zip: `C:\Users\pllop\dev\ffmpeg-pinned\`, 없으면 다운로드, SHA-256 검증). `release.mjs` 가 빌드 전에 자동 실행. 새 PC/클론에서는 이 스크립트를 먼저 실행해야 `tests/video-thumb.test.ts` 의 실제 ffmpeg 시험이 돈다(없으면 건너뜀).
+- 블록 읽기 함정: 읽기 확장을 매 블록마다 한 칸씩 밀면 호출이 2배가 된다(7.7→3.7). 비어 있는 블록에서만 4블록을 한 번에 읽는다. 순회 중 바뀌는 변수를 클로저로 잡으면(`a`) 엉뚱한 구간이 잘린다.
+- 동시 16개 이상은 이득 없음(4코어 CPU 포화). 8개 동시 + below-normal 우선순위. `-skip_frame nokey`, 작은 probesize, 더 큰 블록은 효과 없음(측정).
+- 이 PC 의 `D:\CloudVault\.git` 은 빈 저장소다. 커밋·푸시는 `%APPDATA%\cloudvault\source-history.git`(core.worktree=D:/CloudVault) 로: `git --git-dir=... --work-tree=D:\CloudVault ...`.
+- PowerShell: 소스 파일의 CRLF/LF 가 섞여 있다(tests/vault-thumbnails.test.ts 는 CRLF, src 는 LF). 여러 줄 치환은 edit 도구를 쓸 것. 큰따옴표 here-string 은 `${…}`·백틱을 먹는다.

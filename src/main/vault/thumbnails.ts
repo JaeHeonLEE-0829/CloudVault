@@ -20,6 +20,7 @@ import { THUMB_LARGE_CSS, THUMB_SMALL_CSS, extensionOf, thumbKind } from '../../
 import type { ThumbRate } from '../transfer/perf'
 import type { Fetcher, FetchResult } from './thumbFetch'
 import { RefusalBackoff, TokenBucket } from './thumbRate'
+import type { RangeAnswer, VideoMakeResult, VideoMaker } from './videoThumb'
 import {
   DIRECT_EXTENSIONS,
   DIRECT_MAX_BYTES,
@@ -51,6 +52,11 @@ export const THUMB_GIVE_UP_MS = 30_000
 export const THUMB_GIVE_UP_TTL_MS = 20_000
 /** Windows failing (not answering empty) is tried this many times in all before the file ends as failed. */
 export const THUMB_SHELL_TRIES = 2
+/** v13.12: videos made by ffmpeg from ranged reads (videoThumb.ts) at a time, and how long one is given up on (two ffmpeg runs). */
+export const THUMB_VIDEO_AT_ONCE = 8
+export const THUMB_VIDEO_GIVE_UP_MS = 100_000
+/** One ranged read of a video is given up on after this long: it counts as Google being slow (a refusal). */
+export const THUMB_VIDEO_READ_GIVE_UP_MS = 30_000
 /** A direct read (and its decode) is given up on after this long, plus a second for every MB of the file. */
 export const THUMB_DIRECT_GIVE_UP_MS = 30_000
 /** v13.5 P3: how long a picture-size read waits for a token of the bucket, and how long the read itself may take. */
@@ -153,6 +159,8 @@ export type ThumbDeps = {
   backgroundHeld?: () => boolean
   /** Reads a PC file whole (T4), null when it can not be read or is bigger than `maxBytes`. */
   readLocal?: (path: string, maxBytes: number) => Promise<Uint8Array | null>
+  /** v13.12: makes video thumbnails from ranged reads (needs `fetcher.range`); without it videos go the Windows way. */
+  video?: VideoMaker
   /** Without it nothing is kept on the disk. */
   disk?: ThumbDisk
   giveUpMs?: number
@@ -220,10 +228,11 @@ type Entry = { job: Job; place: number }
 type LaneList = { head: Entry[]; tail: Entry[]; dead: number; cursor: number }
 const emptyLane = (): LaneList => ({ head: [], tail: [], dead: 0, cursor: 0 })
 /** Background files ready for a read, by the way they are read; `at` is the first not started yet. */
-type ReadyKind = 'direct' | 'shell'
+type ReadyKind = 'direct' | 'shell' | 'video'
 type ReadyQueue = { list: Entry[]; at: number }
+const emptyReady = (): Record<ReadyKind, ReadyQueue> => ({ direct: { list: [], at: 0 }, video: { list: [], at: 0 }, shell: { list: [], at: 0 } })
 
-type Way = 'direct' | 'windows' | 'local-decode' | 'local-shell' | 'mount-shell'
+type Way = 'direct' | 'windows' | 'local-decode' | 'local-shell' | 'mount-shell' | 'video'
 
 type Running = {
   job: Job
@@ -239,6 +248,10 @@ type Running = {
   holding: number
   /** The direct read has its bytes (what runs now is the decode). */
   fetchDone: boolean
+  /** A video run (v13.12) counted in videoRunning (and bgVideo), not yet counted out. */
+  videoCounted: boolean
+  /** It runs for the background lane (kept: `lane` is reset when the run ends). */
+  background: boolean
 }
 
 /** Values (data URLs) kept by the length of their text; the least recently used go first (the newest always stays). */
@@ -325,7 +338,7 @@ export class ThumbnailService {
   private readonly gaveUp = new ExpiringSet(THUMB_GIVE_UP_MEMORY, THUMB_GIVE_UP_TTL_MS)
   private readonly lanes: Record<Lane, LaneList> = { hover: emptyLane(), view: emptyLane(), upload: emptyLane(), background: emptyLane() }
   private places = 0
-  private bgReady: Record<ReadyKind, ReadyQueue> = { direct: { list: [], at: 0 }, shell: { list: [], at: 0 } }
+  private bgReady: Record<ReadyKind, ReadyQueue> = emptyReady()
   /** Background jobs in a ready queue now. */
   private bgReadyCount = 0
   /** Files whose direct read failed for good (404, too big, not decodable; review S4): the Windows way only, and while X: is not there they are answered as given up. */
@@ -364,6 +377,8 @@ export class ThumbnailService {
   private bytesHeld = 0
   private bgRunning = 0
   private bgShell = 0
+  private videoRunning = 0
+  private bgVideo = 0
   private uploadRunning = 0
   private decodes = 0
   private decodePixels = 0
@@ -683,8 +698,15 @@ export class ThumbnailService {
     const name = baseName(item.path)
     if (thumbKind(name) === null) return 'none'
     if (this.deps.fetcher !== undefined && directKind(name, item.size)) return 'ok'
+    // A video ffmpeg makes from ranged reads needs no drive letter.
+    if (this.videoReady(name)) return 'ok'
     if (this.deps.xPath(item.path) === null) return 'none'
     return this.deps.mounted() ? 'ok' : 'skip'
+  }
+
+  /** Whether a video of this name can be made by ffmpeg from ranged reads (v13.12): the maker is usable and rclone serves ranges. */
+  private videoReady(name: string): boolean {
+    return thumbKind(name) === 'video' && this.deps.video?.ready() === true && this.deps.fetcher?.range !== undefined
   }
 
   /** The answer memory holds for the rendition of `px` of `item`; undefined when only a read can tell. */
@@ -807,7 +829,7 @@ export class ThumbnailService {
     const tail = l.tail
     for (let i = head.length - 1; i >= 0; i--) if (this.live(head[i], lane)) yield head[i].job
     if (lane === 'background') {
-      for (const q of [this.bgReady.direct, this.bgReady.shell]) {
+      for (const q of [this.bgReady.direct, this.bgReady.video, this.bgReady.shell]) {
         const list = q.list
         for (let i = q.at; i < list.length; i++) if (this.live(list[i], lane)) yield list[i].job
       }
@@ -859,6 +881,7 @@ export class ThumbnailService {
 
   /** How a background job will be read: directly, or the Windows way (to the shell windows). */
   private readyKindOf(job: Job): ReadyKind {
+    if (!job.windowsOnly && this.videoReady(job.name)) return 'video'
     return !job.windowsOnly && this.deps.fetcher !== undefined && directKind(job.name, job.item.size) ? 'direct' : 'shell'
   }
 
@@ -915,7 +938,7 @@ export class ThumbnailService {
       next.push({ job, place: job.place })
     }
     this.lanes[lane] = { head: [], tail: next, dead: 0, cursor: 0 }
-    if (lane === 'background') this.bgReady = { direct: { list: [], at: 0 }, shell: { list: [], at: 0 } }
+    if (lane === 'background') this.bgReady = emptyReady()
     // One that is still waiting in this lane but was not named (none should be) is kept, at the back.
     for (const job of old) {
       if (this.waiting.get(job.key) !== job || !job.queued || job.lane !== lane || order.has(job)) continue
@@ -1017,6 +1040,7 @@ export class ThumbnailService {
     const mounted = this.deps.mounted() && this.deps.xPath(job.item.path) !== null
     if (job.viaMount) return mounted ? 'mount-shell' : null
     if (!job.windowsOnly && this.deps.fetcher?.ready() && directKind(job.name, job.item.size)) return 'direct'
+    if (!job.windowsOnly && this.deps.fetcher?.ready() && this.videoReady(job.name)) return 'video'
     return mounted ? 'windows' : null
   }
 
@@ -1031,6 +1055,10 @@ export class ThumbnailService {
     if (lane === 'background') {
       if (this.bgRunning >= Math.max(1, Math.floor(rate.atOnce / 2))) return false
       if (shell && this.bgShell >= Math.max(1, Math.floor(this.slots.length / 2))) return false
+    }
+    if (way === 'video') {
+      if (this.videoRunning >= THUMB_VIDEO_AT_ONCE) return false
+      if (lane === 'background' && this.bgVideo >= Math.max(1, Math.floor(THUMB_VIDEO_AT_ONCE / 2))) return false
     }
     if (way === 'direct') {
       if (this.fetching >= rate.atOnce) return false
@@ -1074,7 +1102,7 @@ export class ThumbnailService {
       }
       // What can not start in this lane any more this time: the jobs after one that could not start the same way wait
       // too. These lanes are short (the rows in view, the hover, at most 200 uploads); the walk ends once nothing can start.
-      const blocked = new Set<'direct' | 'shell' | 'local'>()
+      const blocked = new Set<'direct' | 'shell' | 'local' | 'video'>()
       for (const job of this.walk(lane)) {
         if (blocked.has('direct') && blocked.has('shell') && (lane !== 'upload' || blocked.has('local'))) break
         if (job.looking) continue
@@ -1085,8 +1113,13 @@ export class ThumbnailService {
           continue
         }
         const drive = way === 'direct' || way === 'windows'
-        const kind = way === 'direct' ? 'direct' : way === 'local-decode' ? 'local' : 'shell'
+        const kind = way === 'direct' ? 'direct' : way === 'local-decode' ? 'local' : way === 'video' ? 'video' : 'shell'
         if (blocked.has(kind)) continue
+        // A video's reads take their tokens one by one as they are made (readRange), not one at its start.
+        if (way === 'video' && paused !== null) {
+          blocked.add(kind)
+          continue
+        }
         if (drive && (paused !== null || noTokens)) {
           blocked.add(kind)
           continue
@@ -1127,7 +1160,7 @@ export class ThumbnailService {
       else this.toReady(job, false)
     }
     let wakeAt = Infinity
-    for (const kind of ['direct', 'shell'] as const) {
+    for (const kind of ['direct', 'video', 'shell'] as const) {
       const q = this.bgReady[kind]
       while (q.at < q.list.length) {
         const e = q.list[q.at]
@@ -1143,7 +1176,7 @@ export class ThumbnailService {
           this.noWay(job)
           continue
         }
-        const wayKind: ReadyKind = way === 'direct' ? 'direct' : 'shell'
+        const wayKind: ReadyKind = way === 'direct' ? 'direct' : way === 'video' ? 'video' : 'shell'
         if (wayKind !== kind) {
           // Its way changed (rclone or X: came or went): it waits in the other queue.
           q.at++
@@ -1151,7 +1184,7 @@ export class ThumbnailService {
           continue
         }
         if (driveBlocked || !this.room(job, way, 'background', rate)) break
-        if (!this.token('background', now, rate)) {
+        if (way !== 'video' && !this.token('background', now, rate)) {
           wakeAt = Math.min(wakeAt, now + this.tokenWait('background', now, rate))
           break
         }
@@ -1232,12 +1265,15 @@ export class ThumbnailService {
       timer: null,
       abort: null,
       holding: 0,
-      fetchDone: false
+      fetchDone: false,
+      videoCounted: false,
+      background: lane === 'background'
     }
     this.running.set(job.key, r)
     if (lane === 'background') this.bgRunning++
     if (lane === 'upload') this.uploadRunning++
     if (way === 'direct') return this.startDirect(r)
+    if (way === 'video') return this.startVideo(r)
     if (way === 'local-decode') return this.startLocal(r)
     const path = way === 'local-shell' ? (job.local as string) : this.deps.xPath(job.item.path)
     if (path === null) {
@@ -1258,6 +1294,11 @@ export class ThumbnailService {
     }
     if (r.lane === 'background') this.bgRunning--
     if (r.lane === 'upload') this.uploadRunning--
+    if (r.videoCounted) {
+      r.videoCounted = false
+      this.videoRunning--
+      if (r.background) this.bgVideo--
+    }
     r.lane = 'view' // counted out once
   }
 
@@ -1368,7 +1409,7 @@ export class ThumbnailService {
   }
 
   /** Decodes read bytes in the decode window, within THUMB_DECODE_AT_ONCE and THUMB_DECODE_PIXELS. */
-  private decode(r: Running, bytes: Uint8Array): void {
+  private decode(r: Running, bytes: Uint8Array, mime?: string): void {
     const size = imageSize(bytes)
     const pixels = size ? size.width * size.height : UNKNOWN_PIXELS
     // A view into a bigger buffer (Node pools small ones) would send all of that buffer to the window: only the file goes.
@@ -1390,7 +1431,7 @@ export class ThumbnailService {
       ;(hang as { unref?: () => void }).unref?.()
       let made: Promise<Picture[] | null>
       try {
-        made = this.deps.decoder.decode(own, mimeOf(r.job.name), r.job.sizes)
+        made = this.deps.decoder.decode(own, mime ?? mimeOf(r.job.name), r.job.sizes)
       } catch (e) {
         made = Promise.reject(e)
       }
@@ -1452,13 +1493,16 @@ export class ThumbnailService {
    * stop (or begins it) is read again after it without counting. Outside a stop a file is tried THUMB_MAX_TRIES times,
    * then ends without a picture - never remembered as given up (review S5): the file was fine, Google was not.
    */
-  private refused(r: Running, timedOut = false): void {
+  private refused(r: Running, timedOut = false, count = true): void {
     r.over = true
     this.endRun(r)
     const job = r.job
     const now = Date.now()
-    if (this.backoff.refused(now)) this.pauseBegan = now
-    this.pausedNow(now)
+    // `count` false: the refusals were counted as they came (a video's ranged reads, readRange).
+    if (count) {
+      if (this.backoff.refused(now)) this.pauseBegan = now
+      this.pausedNow(now)
+    }
     const paused = this.backoff.pausedUntil(now) !== null
     if (!paused) job.tries++
     if (paused || job.tries < THUMB_MAX_TRIES) return this.requeue(job)
@@ -1518,6 +1562,117 @@ export class ThumbnailService {
     this.waiting.set(job.key, job)
     job.queued = false
     this.queue(job, true)
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // Videos made by ffmpeg from ranged reads (v13.12)
+  // ---------------------------------------------------------------------------------------------------------------
+
+  /**
+   * One ranged read of a video for the maker (videoThumb.ts), under the token bucket and the refusal pause of every other
+   * Drive read for thumbnails: a token for each call (the background's from its own half, as for a file in the list), and
+   * none while Google's refusals have stopped the reads. A refusal or a call that takes too long counts as Google's.
+   */
+  async readRange(path: string, start: number, endInclusive: number, signal: AbortSignal, background = false): Promise<RangeAnswer> {
+    const fetcher = this.deps.fetcher
+    if (!fetcher?.range || !fetcher.ready()) return { ok: false, refused: false, why: 'no direct read' }
+    const lane: Lane = background ? 'background' : 'view'
+    for (;;) {
+      if (signal.aborted) return { ok: false, refused: false, why: 'aborted' }
+      const now = Date.now()
+      const rate = this.rate()
+      this.bucket.set(rate.perSecond, rate.burst, now)
+      this.bgBucket.set(rate.perSecond / 2, bgBurst(rate), now)
+      // Stopped: the job is read again after the stop, without counting (the refusal that began it was counted).
+      if (this.pausedNow(now) !== null) return { ok: false, refused: true, why: 'paused' }
+      if (this.token(lane, now, rate)) break
+      const wait = this.tokenWait(lane, now, rate)
+      await new Promise((resolve) => setTimeout(resolve, Number.isFinite(wait) ? Math.max(10, Math.min(wait, 1000)) : 1000))
+    }
+    const ctl = new AbortController()
+    const stop = (): void => ctl.abort()
+    signal.addEventListener('abort', stop, { once: true })
+    let slow = false
+    const timer = setTimeout(() => {
+      slow = true
+      ctl.abort()
+    }, THUMB_VIDEO_READ_GIVE_UP_MS)
+    ;(timer as { unref?: () => void }).unref?.()
+    try {
+      const r = await fetcher.range(path, { start, endInclusive, signal: ctl.signal })
+      if (r.ok) {
+        this.backoff.ok()
+        return { ok: true, bytes: r.bytes, length: r.length }
+      }
+      if (r.refused || slow) {
+        const now = Date.now()
+        if (this.backoff.refused(now)) this.pauseBegan = now
+        this.pausedNow(now)
+        return { ok: false, refused: true, why: slow ? 'slow' : r.why }
+      }
+      return { ok: false, refused: false, why: r.why }
+    } catch (e) {
+      return { ok: false, refused: false, why: String((e as Error)?.message ?? e) }
+    } finally {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', stop)
+    }
+  }
+
+  private startVideo(r: Running): void {
+    const maker = this.deps.video as VideoMaker
+    r.videoCounted = true
+    this.videoRunning++
+    if (r.background) this.bgVideo++
+    r.abort = new AbortController()
+    // The ranged reads, the two ffmpeg runs and the decode all lie within this; what is left of it after the frame is
+    // read counts as the decode's (directTimedOut).
+    r.timer = setTimeout(() => this.directTimedOut(r), THUMB_VIDEO_GIVE_UP_MS)
+    ;(r.timer as { unref?: () => void }).unref?.()
+    const maxPx = Math.max(...r.job.sizes)
+    let made: Promise<VideoMakeResult>
+    try {
+      made = maker.make(r.job.item, { maxPx, signal: r.abort.signal, background: r.background })
+    } catch (e) {
+      made = Promise.resolve<VideoMakeResult>({ ok: false, kind: 'error', why: String(e) })
+    }
+    made.then(
+      (res) => this.videoMade(r, res),
+      (e: unknown) => this.videoMade(r, { ok: false, kind: 'error', why: String(e) })
+    )
+  }
+
+  private videoMade(r: Running, res: VideoMakeResult): void {
+    if (r.over) return
+    if (res.ok) {
+      r.fetchDone = true
+      this.decode(r, res.png, 'image/png')
+      return
+    }
+    switch (res.kind) {
+      case 'refused':
+        // Counted already, read by read (readRange): tried again, after the stop when there is one.
+        this.refused(r, false, false)
+        break
+      case 'changed':
+        // The file is not the one listed: nothing is made under its old key, nor is it read again for a while.
+        r.over = true
+        this.endRun(r)
+        this.rememberGiveUp(r.job)
+        this.finish(r.job, null, 'failed', Date.now() - r.startedAt)
+        break
+      case 'novideo':
+        r.over = true
+        this.endRun(r)
+        if (!r.job.asks.every((a) => a.to === 'upload')) remember(this.none, fileKey(r.job.item), THUMB_NONE_MEMORY)
+        this.finish(r.job, null, 'none', Date.now() - r.startedAt)
+        break
+      default:
+        // No frame could be taken (or ffmpeg would not run): the Windows way, which may know this one. A file ffmpeg
+        // found no frame in is not tried by ffmpeg again this session.
+        this.windowsWay(r, res.kind === 'noframe')
+    }
+    this.pump()
   }
 
   // ---------------------------------------------------------------------------------------------------------------

@@ -114,6 +114,7 @@ function run(cmd, cmdArgs) {
 
 // ---- build ----
 if (!dryRun && fs.existsSync(out) && fs.readdirSync(out).length > 0) fail(`${out} already exists and is not empty: give another version name`)
+run('node', ['scripts/fetch-ffmpeg.mjs'])
 run('node', ['scripts/build-shell.mjs'])
 run('npx', ['electron-vite', 'build'])
 run('npx', ['electron-builder', '--win', dirTarget ? 'dir' : 'nsis', `--config.directories.output=${out.replace(/\\/g, '/')}`])
