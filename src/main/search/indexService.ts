@@ -9,7 +9,7 @@
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import path from 'node:path'
-import type { DirEntry, FavoriteInfo, FolderPreview, IndexStatus, PropertiesView, SearchResult, ThumbItem } from '../../shared/types'
+import type { DirEntry, FavoriteInfo, FolderPreview, IndexStatus, PropertiesView, SearchResult } from '../../shared/types'
 import { waitJob, type RcCaller } from '../rclone/client'
 import { RECENT_MS, type VaultChange } from '../vault/recentChanges'
 import { INDEX_FILE, loadIndex, saveIndex } from './indexFile'
@@ -467,11 +467,6 @@ export class IndexService extends EventEmitter {
       if (items.length > 0) out.push({ path: p, items })
     }
     return out
-  }
-
-  /** v13.14: every video of the vault (none while there is no index), for the thumbnails made ahead. */
-  videos(): ThumbItem[] {
-    return this.active?.videos() ?? []
   }
 
   /**

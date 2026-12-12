@@ -363,21 +363,6 @@ export class NameIndex {
     return { total, hits }
   }
 
-  /** v13.14: every video the drive shows, folder by folder, each folder by name (what videoPrefill makes ahead). */
-  videos(): ThumbItem[] {
-    const out: ThumbItem[] = []
-    for (const [dir, m] of this.dirs) {
-      const names: string[] = []
-      for (const [name, node] of m) if (!node.e.isDir && thumbKind(name) === 'video' && showsOnX(name)) names.push(name)
-      names.sort(collator.compare)
-      for (const name of names) {
-        const e = m.get(name)!.e
-        out.push({ path: join(dir, name), size: e.size, modTime: e.modTime })
-      }
-    }
-    return out
-  }
-
   /** Every folder with what it holds, for the file. */
   folders(): Iterable<[string, Iterable<[string, IndexEntry]>]> {
     const dirs = this.dirs

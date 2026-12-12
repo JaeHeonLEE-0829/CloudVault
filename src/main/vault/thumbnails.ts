@@ -138,8 +138,6 @@ export type Decoder = {
 export type ThumbDisk = {
   get(key: ThumbStoreKey): Promise<string | null>
   put(key: ThumbStoreKey, data: Uint8Array): unknown
-  /** v13.14: kept, without marking it as used (else `get`). */
-  has?(key: ThumbStoreKey): Promise<boolean>
 }
 
 export type ThumbDeps = {
@@ -178,9 +176,8 @@ export type ThumbDeps = {
 
 const DEFAULT_RATE: ThumbRate = { atOnce: 32, perSecond: 10, burst: 60 }
 
-/** v13.14 'prefill': videos of the whole vault made ahead (prefillVideo), after everything else. */
-type Lane = 'hover' | 'view' | 'upload' | 'background' | 'prefill'
-const LANES: readonly Lane[] = ['hover', 'view', 'upload', 'background', 'prefill']
+type Lane = 'hover' | 'view' | 'upload' | 'background'
+const LANES: readonly Lane[] = ['hover', 'view', 'upload', 'background']
 
 /**
  * A row in view (or of the background list) waiting for the picture of `px` px, shown at `css`. `item`: the file as this
@@ -189,8 +186,8 @@ const LANES: readonly Lane[] = ['hover', 'view', 'upload', 'background', 'prefil
 type ViewAsk = { to: 'view' | 'background'; folder: string; css: number; px: number; round: number; item: ThumbItem }
 /** The hover preview: the rendition of `px` (BIG_PX: the big one) of file `fk`; asks of one `group` (one hover) go together. */
 type HoverAsk = { to: 'hover'; folder: string; px: number; group: number; fk: string; resolve: (url: string | null) => void }
-/** A file just uploaded (T4): true when its pictures were kept. `prefill` (v13.14): a video made ahead, in the prefill lane. */
-type UploadAsk = { to: 'upload'; resolve: (ok: boolean) => void; prefill?: true }
+/** A file just uploaded (T4): true when its pictures were kept. */
+type UploadAsk = { to: 'upload'; resolve: (ok: boolean) => void }
 type Ask = ViewAsk | HoverAsk | UploadAsk
 
 const ASK_LANE: Record<Ask['to'], Lane> = { hover: 'hover', view: 'view', upload: 'upload', background: 'background' }
@@ -342,7 +339,7 @@ export class ThumbnailService {
    * mount and hover previews are never remembered.
    */
   private readonly gaveUp = new ExpiringSet(THUMB_GIVE_UP_MEMORY, THUMB_GIVE_UP_TTL_MS)
-  private readonly lanes: Record<Lane, LaneList> = { hover: emptyLane(), view: emptyLane(), upload: emptyLane(), background: emptyLane(), prefill: emptyLane() }
+  private readonly lanes: Record<Lane, LaneList> = { hover: emptyLane(), view: emptyLane(), upload: emptyLane(), background: emptyLane() }
   private places = 0
   private bgReady: Record<ReadyKind, ReadyQueue> = emptyReady()
   /** Background jobs in a ready queue now. */
@@ -664,37 +661,6 @@ export class ThumbnailService {
     return this.uploadJob(item, null)
   }
 
-  /**
-   * v13.14: the thumbnails of vault video `item` made ahead (videoPrefill.ts), so that a folder opened later shows them
-   * from the disk at once. Only by ffmpeg, after every other lane, within the background's half of the video runs and
-   * its tokens, and not while background work is held. True when its pictures are on the disk (already, or made now).
-   */
-  async prefillVideo(item: ThumbItem): Promise<boolean> {
-    const disk = this.deps.disk
-    if (!disk || !this.videoReady(baseName(item.path)) || !this.deps.fetcher?.ready()) return false
-    const fk = fileKey(item)
-    if (this.none.has(fk) || this.directFailed.has(fk)) return false
-    try {
-      // The renditions are made and kept together: the largest one there means all are. Not marked as used (every pass
-      // would make every video the newest in the store, and the pictures would go first).
-      const key = storeKey(item, renditionName(Math.max(...sizesOf(false))))
-      if (disk.has ? await disk.has(key) : (await disk.get(key)) !== null) return true
-    } catch {
-      // Looked at as not there.
-    }
-    return new Promise<boolean>((resolve) => {
-      const ask: UploadAsk = { to: 'upload', resolve, prefill: true }
-      const run = this.running.get(fk)
-      if (run) return void run.job.asks.push(ask)
-      const had = this.waiting.get(fk)
-      const job = had ?? this.newJob(fk, item)
-      job.asks.push(ask)
-      // One the screen waits for already keeps its place (prefill is the lowest ask).
-      if (!had) this.queue(job, false)
-      this.pump()
-    })
-  }
-
   /** T3: drops the background list (of `folder` only, when given): its files are no longer read. */
   dropBackground(folder?: string): void {
     this.bgRound++
@@ -846,7 +812,7 @@ export class ThumbnailService {
   private laneOf(job: Job): Lane {
     if (job.local !== null || job.viaMount) return 'upload'
     let best = LANES.length
-    for (const a of job.asks) best = Math.min(best, LANES.indexOf(a.to === 'upload' && a.prefill ? 'prefill' : ASK_LANE[a.to]))
+    for (const a of job.asks) best = Math.min(best, LANES.indexOf(ASK_LANE[a.to]))
     return LANES[best] ?? 'background'
   }
 
@@ -1095,7 +1061,7 @@ export class ThumbnailService {
     }
     if (way === 'video') {
       if (this.videoRunning >= THUMB_VIDEO_AT_ONCE) return false
-      if ((lane === 'background' || lane === 'prefill') && this.bgVideo >= Math.max(1, Math.floor(THUMB_VIDEO_AT_ONCE / 2))) return false
+      if (lane === 'background' && this.bgVideo >= Math.max(1, Math.floor(THUMB_VIDEO_AT_ONCE / 2))) return false
     }
     if (way === 'direct') {
       if (this.fetching >= rate.atOnce) return false
@@ -1137,11 +1103,6 @@ export class ThumbnailService {
         wakeAt = Math.min(wakeAt, this.pumpBackground(now, rate, paused !== null || noTokens))
         continue
       }
-      if (lane === 'prefill' && this.held()) {
-        const l = this.lanes.prefill
-        if (l.head.length > 0 || l.tail.length > 0) poll = true
-        continue
-      }
       // What can not start in this lane any more this time: the jobs after one that could not start the same way wait
       // too. These lanes are short (the rows in view, the hover, at most 200 uploads); the walk ends once nothing can start.
       const blocked = new Set<'direct' | 'shell' | 'local' | 'video'>()
@@ -1150,12 +1111,6 @@ export class ThumbnailService {
         if (job.looking) continue
         const way = this.wayOf(job)
         if (way === null) {
-          this.unqueue(job)
-          this.noWay(job)
-          continue
-        }
-        // Made ahead only by ffmpeg: a file it could not do is left to the screen (the Windows way, when it is opened).
-        if (lane === 'prefill' && way !== 'video') {
           this.unqueue(job)
           this.noWay(job)
           continue
@@ -1315,8 +1270,7 @@ export class ThumbnailService {
       holding: 0,
       fetchDone: false,
       videoCounted: false,
-      // Prefill counts as background: its reads take the background's tokens, its runs the background's half.
-      background: lane === 'background' || lane === 'prefill'
+      background: lane === 'background'
     }
     this.running.set(job.key, r)
     if (lane === 'background') this.bgRunning++

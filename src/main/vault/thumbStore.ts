@@ -160,11 +160,6 @@ export class ThumbStore {
     return url
   }
 
-  /** v13.14: whether the picture is kept, without reading it or marking it as used (the prefill's look). */
-  has(key: ThumbStoreKey): Promise<boolean> {
-    return exists(path.join(this.dir, thumbFileName(key)))
-  }
-
   /** Keeps a made picture (WebP, or PNG / JPEG; anything else is not kept). Prunes when the total passes the limit. */
   put(key: ThumbStoreKey, data: Uint8Array): Promise<void> {
     if (!(data instanceof Uint8Array) || data.length === 0 || pictureMime(data) === null) return Promise.resolve()

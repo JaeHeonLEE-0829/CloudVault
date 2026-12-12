@@ -1385,69 +1385,6 @@ describe('v13.12: videos made by ffmpeg from ranged reads', () => {
     expect(r.makes.length).toBeLessThanOrEqual(THUMB_VIDEO_AT_ONCE)
   })
 
-  describe('v13.14: prefillVideo (the vault made ahead)', () => {
-    function prefillSetup() {
-      const makes: Make[] = []
-      const video: VideoMaker = {
-        ready: () => true,
-        make: (it, o) => new Promise<VideoMakeResult>((resolve) => void makes.push({ item: it, maxPx: o.maxPx, background: o.background === true, resolve })),
-        close: () => undefined
-      }
-      return { ...diskSetup({ video }), makes }
-    }
-
-    it('makes and stores the pictures in the background share; one on the disk is not made again', async () => {
-      const r = prefillSetup()
-      const p = r.svc.prefillVideo(item('f/a.mp4'))
-      await flush()
-      expect(r.makes).toHaveLength(1)
-      expect(r.makes[0].background).toBe(true)
-      r.makes[0].resolve({ ok: true, png: new Uint8Array(pngHead()) })
-      await flush()
-      r.decodes[0].resolve(pics('a', r.decodes[0].sizes))
-      await expect(p).resolves.toBe(true)
-      expect(r.puts.length).toBeGreaterThan(0)
-      await expect(r.svc.prefillVideo(item('f/a.mp4'))).resolves.toBe(true)
-      expect(r.makes).toHaveLength(1)
-      expect(r.made).toEqual([])
-    })
-
-    it('waits while background work is held, takes at most half the video runs, and the screen still gets its own', async () => {
-      const r = prefillSetup()
-      r.state.held = true
-      for (let i = 0; i < THUMB_VIDEO_AT_ONCE; i++) void r.svc.prefillVideo(item(`p/v${i}.mp4`))
-      await flush()
-      expect(r.makes).toEqual([])
-      r.state.held = false
-      r.svc.poke()
-      expect(r.makes).toHaveLength(THUMB_VIDEO_AT_ONCE / 2)
-      r.svc.want('f', 1, [item('f/a.mp4')])
-      expect(r.makes).toHaveLength(THUMB_VIDEO_AT_ONCE / 2 + 1)
-      expect(r.makes[r.makes.length - 1].background).toBe(false)
-    })
-
-    it('a video ffmpeg can not do ends false, without the Windows way', async () => {
-      const r = prefillSetup()
-      const p = r.svc.prefillVideo(item('f/a.mp4'))
-      await flush()
-      r.makes[0].resolve({ ok: false, kind: 'noframe', why: 'x' })
-      await expect(p).resolves.toBe(false)
-      expect(r.shells).toEqual([])
-      // and it is not tried again this session
-      await expect(r.svc.prefillVideo(item('f/a.mp4'))).resolves.toBe(false)
-      expect(r.makes).toHaveLength(1)
-    })
-
-    it('not a video, or no ffmpeg: false at once', async () => {
-      const r = prefillSetup()
-      await expect(r.svc.prefillVideo(item('f/a.jpg'))).resolves.toBe(false)
-      const s = videoSetup()
-      // no disk: nothing could be kept
-      await expect(s.svc.prefillVideo(item('f/a.mp4'))).resolves.toBe(false)
-      expect([...r.makes, ...s.makes]).toEqual([])
-    })
-  })
-
   describe('readRange', () => {
     const sig = new AbortController().signal
 
