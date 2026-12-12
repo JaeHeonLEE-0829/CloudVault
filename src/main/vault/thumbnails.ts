@@ -52,8 +52,11 @@ export const THUMB_GIVE_UP_MS = 30_000
 export const THUMB_GIVE_UP_TTL_MS = 20_000
 /** Windows failing (not answering empty) is tried this many times in all before the file ends as failed. */
 export const THUMB_SHELL_TRIES = 2
-/** v13.12: videos made by ffmpeg from ranged reads (videoThumb.ts) at a time, and how long one is given up on (two ffmpeg runs). */
-export const THUMB_VIDEO_AT_ONCE = 8
+/**
+ * v13.12: videos made by ffmpeg from ranged reads (videoThumb.ts) at a time, and how long one is given up on (two ffmpeg
+ * runs). v13.13: 16 (a run now decodes one key frame and reads ~5 MB: a file waits on Drive, not on the CPU).
+ */
+export const THUMB_VIDEO_AT_ONCE = 16
 export const THUMB_VIDEO_GIVE_UP_MS = 100_000
 /** One ranged read of a video is given up on after this long: it counts as Google being slow (a refusal). */
 export const THUMB_VIDEO_READ_GIVE_UP_MS = 30_000

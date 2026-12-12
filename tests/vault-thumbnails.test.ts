@@ -1283,7 +1283,7 @@ describe('v13.12: videos made by ffmpeg from ranged reads', () => {
 
   it('at most THUMB_VIDEO_AT_ONCE at a time; the next starts when one ends', async () => {
     const r = videoSetup()
-    r.svc.want('f', 1, rows(9))
+    r.svc.want('f', 1, rows(THUMB_VIDEO_AT_ONCE + 1))
     expect(r.makes).toHaveLength(THUMB_VIDEO_AT_ONCE)
     r.makes[0].resolve({ ok: false, kind: 'novideo', why: '' })
     await flush()
@@ -1376,7 +1376,9 @@ describe('v13.12: videos made by ffmpeg from ranged reads', () => {
 
   it('the background list: at most half of THUMB_VIDEO_AT_ONCE, after the rows in view', async () => {
     const r = videoSetup()
-    r.svc.want('f', 1, rows(2), undefined, rows(12).slice(2))
+    // the app's rate (the background's own cap, atOnce / 2, is then above the video one)
+    r.state.rate = { atOnce: 32, perSecond: 1000, burst: 1000 }
+    r.svc.want('f', 1, rows(2), undefined, rows(THUMB_VIDEO_AT_ONCE + 4).slice(2))
     await flush()
     expect(r.makes.slice(0, 2).map((m) => m.background)).toEqual([false, false])
     expect(r.makes.filter((m) => m.background)).toHaveLength(Math.floor(THUMB_VIDEO_AT_ONCE / 2))

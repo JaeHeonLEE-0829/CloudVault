@@ -23,3 +23,8 @@
 - 동시 16개 이상은 이득 없음(4코어 CPU 포화). 8개 동시 + below-normal 우선순위. `-skip_frame nokey`, 작은 probesize, 더 큰 블록은 효과 없음(측정).
 - 이 PC 의 `D:\CloudVault\.git` 은 빈 저장소다. 커밋·푸시는 `%APPDATA%\cloudvault\source-history.git`(core.worktree=D:/CloudVault) 로: `git --git-dir=... --work-tree=D:\CloudVault ...`.
 - PowerShell: 소스 파일의 CRLF/LF 가 섞여 있다(tests/vault-thumbnails.test.ts 는 CRLF, src 는 LF). 여러 줄 치환은 edit 도구를 쓸 것. 큰따옴표 here-string 은 `${…}`·백틱을 먹는다.
+
+## 동영상 썸네일 v13.13 (1.85배)
+- 병목은 두 가지였다. ① 대역폭: 이 PC의 Drive 다운로드 합계는 약 16~21MB/s다. ffmpeg가 `bytes=N-`로 요청하자 프록시가 소켓을 앞질러 채우면서 필요 없는 블록까지 읽었다(영상당 13~23MB). `-request_size 262144 -multiple_requests 1`을 주면 범위가 정해진 요청이 와서 4MB 안팎이 된다. ② CPU: 정확한 탐색은 키프레임부터 목표까지 디코딩한다(1080p HEVC는 3~4 CPU초).
+- **함정:** `-noaccurate_seek`만 주면 image2pipe가 음수 시각의 키프레임을 버리고 계속 디코딩한다. `-fps_mode passthrough`를 함께 줘야 0.1초가 된다.
+- 측정 시 주의: 사용자 PC는 평소 게임과 브라우저로 CPU 50%를 쓴다. 대역폭 확인은 `bw.js`식 병렬 범위 읽기, ffmpeg CPU는 `-benchmark`(utime)로 한다. 같은 설정도 편차가 커서(0.8↔1.5개/초) 번갈아 반복 측정해야 한다.

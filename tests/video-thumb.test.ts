@@ -61,22 +61,21 @@ describe('RangeSession', () => {
   it('reads a block that is not there with the VIDEO_SPAN_BLOCKS - 1 after it, and each block once', async () => {
     const f = memoryFile(40 * MB)
     const s = new RangeSession('a.mp4', 40 * MB, f.read, live)
+    for (let i = 10; i < 10 + 2 * VIDEO_SPAN_BLOCKS; i++) await s.block(i)
     await s.block(10)
-    await s.block(11)
-    await s.block(13)
-    await s.block(14)
     expect(f.calls).toEqual([
       [10 * MB, (10 + VIDEO_SPAN_BLOCKS) * MB - 1],
-      [14 * MB, (14 + VIDEO_SPAN_BLOCKS) * MB - 1]
+      [(10 + VIDEO_SPAN_BLOCKS) * MB, (10 + 2 * VIDEO_SPAN_BLOCKS) * MB - 1]
     ])
   })
 
   it('a file shorter than the prefetch is read whole, its last block short', async () => {
-    const f = memoryFile(2 * MB + 5)
-    const s = new RangeSession('a.mp4', 2 * MB + 5, f.read, live)
+    const size = (VIDEO_HEAD_BLOCKS - 1) * MB + 5
+    const f = memoryFile(size)
+    const s = new RangeSession('a.mp4', size, f.read, live)
     s.prefetch()
-    expect(f.calls).toEqual([[0, 2 * MB + 4]])
-    expect((await s.block(2)).length).toBe(5)
+    expect(f.calls).toEqual([[0, size - 1]])
+    expect((await s.block(VIDEO_HEAD_BLOCKS - 1)).length).toBe(5)
   })
 
   it('a refused read, a changed file, a short answer and the byte limit fail every block after it', async () => {
@@ -91,10 +90,10 @@ describe('RangeSession', () => {
     const short = new RangeSession('a', 10 * MB, async () => ({ ok: true, bytes: new Uint8Array(5), length: 10 * MB }), live)
     await expect(short.block(0)).rejects.toThrow('read')
 
-    const big = new RangeSession('a', 100 * MB, memoryFile(100 * MB).read, live, false, 6 * MB)
+    const big = new RangeSession('a', 100 * MB, memoryFile(100 * MB).read, live, false, 2 * VIDEO_SPAN_BLOCKS * MB)
     await big.block(0)
-    await big.block(4)
-    await expect(big.block(8)).rejects.toThrow('big')
+    await big.block(10)
+    await expect(big.block(20)).rejects.toThrow('big')
   })
 
   it('a prefetch whose blocks nobody asks for is no unhandled rejection', async () => {
@@ -185,6 +184,14 @@ describe('the ffmpeg runs', () => {
     expect(f.join(' ')).toContain('min(iw\\,512)')
     expect(f.join(' ')).toContain('-f image2pipe -c:v png -')
     expect(f.some((a) => /^[a-z]:\\/i.test(a))).toBe(false)
+    // v13.13: bounded requests, a short probe, the key frame with its own time (else ffmpeg decodes on to the place)
+    for (const a of [p, f]) expect(a[a.indexOf('-request_size') + 1]).toBe('262144')
+    expect(f.indexOf('-noaccurate_seek')).toBeLessThan(f.indexOf('-i'))
+    expect(f[f.indexOf('-fps_mode') + 1]).toBe('passthrough')
+    const full = frameArgs('http://127.0.0.1:1/t', 9.05, 512, false)
+    expect(full).not.toContain('-noaccurate_seek')
+    expect(full).not.toContain('-probesize')
+    expect(full).toContain('-protocol_whitelist')
   })
 
   it('finds ffmpeg in the resources of the installed app, in build/ffmpeg otherwise', () => {
@@ -235,14 +242,30 @@ describe('createVideoMaker (fake ffmpeg)', () => {
     m.close()
   })
 
-  it('a frame that is not there at that place is tried at the start', async () => {
+  it('a frame that is not there at that place is tried the full way, then at the start', async () => {
     const f = fakeSpawn((args) => {
       if (!args.includes('-frames:v')) return { err: PROBE_OK, code: 1 }
       return args[args.indexOf('-ss') + 1] === '0.00' ? { out: PNG } : { code: 1 }
     })
     const m = createVideoMaker({ ffmpeg: 'ffmpeg.exe', read: readOk, spawn: f.spawn, verify: false })
     expect((await m.make(item, opt)).ok).toBe(true)
+    expect(f.runs).toHaveLength(4)
+    expect(f.runs[1]).toContain('-noaccurate_seek')
+    expect(f.runs[2]).not.toContain('-noaccurate_seek')
+    expect(f.runs[2][f.runs[2].indexOf('-ss') + 1]).toBe('10.00')
+    expect(f.runs[3]).not.toContain('-noaccurate_seek')
+    m.close()
+  })
+
+  it('the quick run failing is followed by the full one at the same place', async () => {
+    const f = fakeSpawn((args) => {
+      if (!args.includes('-frames:v')) return { err: PROBE_OK, code: 1 }
+      return args.includes('-noaccurate_seek') ? { code: 1 } : { out: PNG }
+    })
+    const m = createVideoMaker({ ffmpeg: 'ffmpeg.exe', read: readOk, spawn: f.spawn, verify: false })
+    expect((await m.make(item, opt)).ok).toBe(true)
     expect(f.runs).toHaveLength(3)
+    expect(f.runs[2]).not.toContain('-probesize')
     m.close()
   })
 

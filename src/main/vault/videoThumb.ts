@@ -6,10 +6,11 @@
 // How: ffmpeg is given a URL of a small server on 127.0.0.1 (one unguessable path per file, nothing else is served). The
 // server answers ffmpeg's range requests from 1 MB blocks that it reads from rclone (`read`, which the thumbnail service
 // holds to its Drive token bucket and refusal pause): the start of the file and its end are asked for at once (a video's
-// index is at one of them), the rest only where ffmpeg looks, 4 blocks per call. So one video costs about 3-4 Drive calls
-// and 6-9 MB, whatever its size. The rc credentials stay in main: ffmpeg only knows the local URL.
+// index is at one of them), the rest only where ffmpeg looks, 2 blocks per call. So one video costs about 3-4 Drive calls
+// and 4-6 MB (v13.13; 13 MB in v13.12), whatever its size. The rc credentials stay in main: ffmpeg only knows the local URL.
 // Two runs per file, the second finding everything in the blocks the first read: one to learn the length (the frame is
-// taken at about 10 %), one to take the frame (a PNG on stdout, at most `maxPx` on the long side, never scaled up).
+// taken at about 10 %: the key frame there), one to take the frame (a PNG on stdout, at most `maxPx` on the long side,
+// never scaled up).
 import { spawn as nodeSpawn, type ChildProcessByStdio } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { createReadStream } from 'node:fs'
@@ -24,11 +25,15 @@ export const VIDEO_FFMPEG_SHA256 = '493e84486fe255ab55fa7e853dc2c78390a870f34ee1
 
 const MB = 1024 * 1024
 export const VIDEO_BLOCK = 1 * MB
-/** Blocks read at the start and at the end of the file as soon as it is asked for (its index is in one of them). */
-export const VIDEO_HEAD_BLOCKS = 4
-export const VIDEO_TAIL_BLOCKS = 2
+/**
+ * Blocks read at the start and at the end of the file as soon as it is asked for (its index is in one of them). v13.13:
+ * 2/1/2 instead of 4/2/4: ffmpeg asks for bounded ranges now (`-request_size`), so a block is read only where it really
+ * reads; what it used was 2.5-5 MB a file, and the line's ~20 MB/s was the limit at 13 MB a file.
+ */
+export const VIDEO_HEAD_BLOCKS = 2
+export const VIDEO_TAIL_BLOCKS = 1
 /** Blocks read in one call where ffmpeg looks beyond them. */
-export const VIDEO_SPAN_BLOCKS = 4
+export const VIDEO_SPAN_BLOCKS = 2
 /** More than this read for one thumbnail ends it (a file whose frame lies far in; the Windows way may still make it). */
 export const VIDEO_MAX_BYTES = 64 * MB
 /** The frame is taken this far into the video. */
@@ -256,14 +261,26 @@ export function parseProbe(text: string): { duration: number; hasVideo: boolean 
 export const frameAt = (duration: number): number => (duration > 0 && Number.isFinite(duration) ? Math.round(duration * VIDEO_FRAME_AT * 100) / 100 : 0)
 
 const COMMON = ['-hide_banner', '-nostdin', '-protocol_whitelist', 'http,tcp']
+/**
+ * v13.13: bounded range requests on one connection (without them ffmpeg asks for "the rest of the file" and the server,
+ * filling the socket ahead of it, read blocks nobody needed: 13 MB a file instead of 5), a short probe (a mkv with
+ * subtitles and FLAC read its 5 MB default) and one decoder thread.
+ */
+const QUICK = ['-multiple_requests', '1', '-request_size', '262144', '-probesize', '1000000', '-analyzeduration', '1000000', '-threads', '1']
 
-export const probeArgs = (url: string): string[] => [...COMMON, '-i', url]
+export const probeArgs = (url: string): string[] => [...COMMON, ...QUICK, '-i', url]
 
-/** One PNG on stdout: the frame at `at` seconds, 8 bit, square pixels, its long side at most `maxPx` (never scaled up). */
-export function frameArgs(url: string, at: number, maxPx: number): string[] {
+/**
+ * One PNG on stdout: the frame at `at` seconds, 8 bit, square pixels, its long side at most `maxPx` (never scaled up).
+ * Quick (v13.13): the key frame at or before `at` (`-noaccurate_seek`) with its own time (`-fps_mode passthrough`: else
+ * a key frame before 0 after the seek is dropped and ffmpeg decodes on to `at`: 3-4 s of CPU on a 1080p HEVC instead of
+ * 0.1). `quick: false` is the v13.12 run (the default probe, the exact frame), for a file the quick one could not do.
+ */
+export function frameArgs(url: string, at: number, maxPx: number, quick = true): string[] {
   const m = Math.max(16, Math.round(maxPx))
   return [
     ...COMMON,
+    ...(quick ? [...QUICK, '-noaccurate_seek'] : []),
     '-loglevel',
     'error',
     '-ss',
@@ -275,6 +292,7 @@ export function frameArgs(url: string, at: number, maxPx: number): string[] {
     '-dn',
     '-frames:v',
     '1',
+    ...(quick ? ['-fps_mode', 'passthrough'] : []),
     '-vf',
     `scale=iw*sar:ih,setsar=1,scale=w=min(iw\\,${m}):h=min(ih\\,${m}):force_original_aspect_ratio=decrease,format=rgb24`,
     '-f',
@@ -426,9 +444,12 @@ export function createVideoMaker(o: {
           return { ok: false, kind: 'novideo', why: 'no picture stream' }
         }
         const at = frameAt(info.duration)
+        const again = (r: RunOutcome): boolean => r.out.length < 100 && !r.timedOut && session.failure === null && !opt.signal.aborted && !bad()
         let frame = await run(frameArgs(served.url, at, opt.maxPx), opt.signal)
+        // The quick run could not (a stream the short probe did not learn): the full one, as v13.12 ran it.
+        if (again(frame)) frame = await run(frameArgs(served.url, at, opt.maxPx, false), opt.signal)
         // A video shorter than the frame's place gives nothing: its first picture then.
-        if (frame.out.length < 100 && at > 0 && session.failure === null && !opt.signal.aborted) frame = await run(frameArgs(served.url, 0, opt.maxPx), opt.signal)
+        if (again(frame) && at > 0) frame = await run(frameArgs(served.url, 0, opt.maxPx, false), opt.signal)
         if (frame.out.length < 100) return why(frame.timedOut ? 'error' : 'noframe', frame.timedOut ? 'ffmpeg took too long' : frame.err || probe.err)
         if (session.failure !== null) return why('noframe', '')
         return { ok: true, png: new Uint8Array(frame.out.buffer, frame.out.byteOffset, frame.out.byteLength) }
