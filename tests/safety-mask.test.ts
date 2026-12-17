@@ -174,7 +174,7 @@ describe('names with spaces (sandbox review FAIL 3)', () => {
 describe('rclone.log (the user asked for names)', () => {
   it('keeps names and dates, masks secrets, addresses and paths of this PC', () => {
     const ko = { keepNames: true }
-    expect(m('2026/12/10 05:00:00 INFO  : 사진/가족 여행/a.jpg: Copied (new)', ko)).toBe('2026/12/10 05:00:00 INFO  : 사진/가족 여행/a.jpg: Copied (new)')
+    expect(m('2026/12/10 05:00:00 INFO  : 문서/가족 여행/a.txt: Copied (new)', ko)).toBe('2026/12/10 05:00:00 INFO  : 문서/가족 여행/a.txt: Copied (new)')
     expect(m('2026/12/10 05:00:00 DEBUG : token = {"access_token":"ya29.x"}', ko)).toBe('2026/12/10 05:00:00 DEBUG : token = <숨김>')
     expect(m('2026/12/10 ERROR : open C:\\Users\\홍길동\\a.txt: denied', ko)).toBe('2026/12/10 ERROR : open <경로>')
   })

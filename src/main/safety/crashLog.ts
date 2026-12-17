@@ -2,6 +2,7 @@
 // (one line) and to crash.log (with the stack, bounded), and the app keeps running. Nothing here quits the app.
 import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
+import { hideImages } from './imageLog'
 
 /** crash.log is cut back to its last CRASH_LOG_KEEP bytes once it passes CRASH_LOG_MAX. */
 export const CRASH_LOG_MAX = 512 * 1024
@@ -38,7 +39,7 @@ export function isWindowGone(err: unknown): boolean {
 export function appendBounded(file: string, text: string, max = CRASH_LOG_MAX, keep = CRASH_LOG_KEEP): void {
   try {
     mkdirSync(path.dirname(file), { recursive: true })
-    appendFileSync(file, text)
+    appendFileSync(file, hideImages(text))
     if (statSync(file).size <= max) return
     const all = readFileSync(file)
     let tail = all.subarray(Math.max(0, all.length - keep))

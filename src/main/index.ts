@@ -42,6 +42,7 @@ import { healChoices } from './safety/selfHeal'
 import type { CheckFacts } from './safety/startCheck'
 import { diagnosticsText, RCLONE_LOG_LINES } from './safety/diagnostics'
 import { vocabFrom } from './safety/mask'
+import { hideImages, hideImagesInOldLogs } from './safety/imageLog'
 import type { CheckReport, DiskLevel, DiskState, HeldWork, SafetyAction } from '../shared/safety'
 import { RcloneDaemon } from './rclone/daemon'
 import { atMost, sleep } from './rclone/client'
@@ -469,7 +470,7 @@ const inboxDir = (): string => path.join(userData(), INBOX_DIR)
 /** App-side log next to rclone's. Never pass arguments here: they can hold passwords. */
 function appLog(line: string): void {
   try {
-    appendFileSync(path.join(userData(), 'logs', 'app.log'), `${new Date().toISOString()} ${line}\n`)
+    appendFileSync(path.join(userData(), 'logs', 'app.log'), `${new Date().toISOString()} ${hideImages(line)}\n`)
   } catch {
     /* logging must never break the app */
   }
@@ -4370,6 +4371,7 @@ async function boot(): Promise<void> {
   // Only processes older than this start are leftovers of a crash (a check of this run may already be live).
   const bootStartedAt = Date.now()
   mkdirSync(path.dirname(logPath()), { recursive: true })
+  hideImagesInOldLogs(path.dirname(logPath()))
   // v13.4: before anything reads the profile — the start marker and the safe-mode decision, a restore asked for in the
   // last run, the look at the state files and the self-heal of the harmless ones (safety/service.ts early()).
   try {

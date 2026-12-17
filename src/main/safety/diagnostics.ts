@@ -130,7 +130,7 @@ export function diagnosticsText(d: DiagnosticsInput): string {
   out.push('CloudVault 진단 파일')
   out.push(`만든 때: ${shortDate(d.at)}`)
   out.push('이 파일에는 비밀번호·토큰·이 PC의 경로·보관함의 파일과 폴더 이름을 넣지 않았습니다 (가린 곳은 <이름>, <경로> 처럼 보입니다).')
-  if (d.rcloneLog !== undefined) out.push('rclone 기록을 넣었습니다: 그 부분에는 보관함의 파일 이름이 들어 있습니다.')
+  if (d.rcloneLog !== undefined) out.push('rclone 기록을 넣었습니다: 그 부분에는 보관함의 파일 이름이 들어 있습니다 (사진 이름은 뺐습니다).')
 
   section('판')
   for (const [k, v] of d.versions) out.push(`${k}: ${maskText(v, { ...d.mask, keepNames: true })}`)

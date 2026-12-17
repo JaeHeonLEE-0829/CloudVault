@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import net from 'node:net'
 import path from 'node:path'
+import { appendBounded } from '../safety/crashLog'
 import { atMost, createClient, sleep, type RcCaller } from './client'
 
 export function findRclone(): string {
@@ -58,6 +59,8 @@ export function stderrForLog(tail: string, cut = false): string {
     .filter((line) => line.trim() !== '' && !/client_secret|token|pass/i.test(line))
     .join('\n')
 }
+
+const RCLONE_LOG_MAX = 20 * 1024 * 1024
 
 export type DaemonOptions = {
   rclonePath?: string
@@ -155,10 +158,6 @@ export class RcloneDaemon {
     // thumbnail can be read without the drive letter.
     const args = ['rcd', '--rc-addr', `127.0.0.1:${port}`, '--rc-serve', '--log-level', 'INFO']
     if (this.opts.configPath) args.push('--config', this.opts.configPath)
-    // Every copied file is one log line: 500k files would otherwise grow the log without bound.
-    if (this.opts.logFile) {
-      args.push('--log-file', this.opts.logFile, '--log-file-max-size', '20M', '--log-file-max-backups', '5')
-    }
     let child: ChildProcess
     try {
       child = spawn(this.rclonePath, args, {
@@ -199,12 +198,25 @@ export class RcloneDaemon {
     let tail = ''
     // The kept tail started inside a line (see stderrForLog).
     let cut = false
+    // v13.15: rclone's log comes through here instead of --log-file, so that no picture's name reaches the disk
+    // (appendBounded hides them). Whole lines only: a name cut in two would not be recognised. Every copied file is one
+    // line: the file is cut back at 20 MB.
+    let line = ''
+    const writeLog = (chunk: string): void => {
+      if (!this.opts.logFile) return
+      const all = line + chunk
+      const end = all.lastIndexOf('\n') + 1
+      line = all.slice(end)
+      if (all.slice(0, end).trim() !== '') appendBounded(this.opts.logFile, all.slice(0, end), RCLONE_LOG_MAX, RCLONE_LOG_MAX / 2)
+    }
     child.stderr?.setEncoding('utf8')
     child.stderr?.on('data', (chunk: string) => {
       const all = tail + chunk
       if (all.length > STDERR_KEEP) cut = true
       tail = all.slice(-STDERR_KEEP)
+      writeLog(chunk)
     })
+    child.stderr?.on('end', () => writeLog('\n'))
     child.stderr?.on('error', () => undefined)
     // Without a listener a failed spawn (the file is gone, no permission) would be an uncaught exception.
     const failed: { error: NodeJS.ErrnoException | null } = { error: null }

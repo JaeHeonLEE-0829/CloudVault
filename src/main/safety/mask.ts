@@ -21,7 +21,10 @@
 // above catches is the remaining risk, which is why the app's name-bearing lines are matched by template (2) and the
 // stores' names by value (1).
 //
-// `keepNames` (rclone.log, which the user ticked knowing it holds file names): only 3, 4, 6 and 7's PC paths.
+// `keepNames` (rclone.log, which the user ticked knowing it holds file names): only 3, 4, 6 and 7's PC paths, and the
+// names of pictures (imageLog.ts).
+
+import { hideImages } from './imageLog'
 
 export const NAME = '<이름>'
 export const PATH = '<경로>'
@@ -277,7 +280,7 @@ function mergePart(part: string, vocab: ReadonlySet<string> | undefined): string
 export function maskLine(line: string, o: MaskOptions = {}): string {
   // Words kept as they are (IPC channel names) are set aside first, so no rule touches them.
   const kept: string[] = []
-  let out = line
+  let out = o.keepNames ? hideImages(line) : line
   for (const k of o.keep ?? []) {
     if (!k || !out.includes(k)) continue
     out = out.split(k).join(`\u0000${kept.length}\u0000`)

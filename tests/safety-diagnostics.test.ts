@@ -74,10 +74,10 @@ describe('the text', () => {
   })
 
   it('rclone.log only when asked, with its names but without secrets or paths of this PC', () => {
-    const text = diagnosticsText({ ...base, rcloneLog: '2026/12/10 INFO : 사진/a.jpg: Copied\n2026/12/10 DEBUG : pass = hunter2\nopen C:\\Users\\pllop\\x' })
+    const text = diagnosticsText({ ...base, rcloneLog: '2026/12/10 INFO : 문서/a.txt: Copied\n2026/12/10 INFO : 가족/b.jpg: Copied\n2026/12/10 DEBUG : pass = hunter2\nopen C:\\Users\\pllop\\x' })
     expect(text).toContain('[rclone.log 마지막 200줄 (파일 이름 포함)]')
-    expect(text).toContain('사진/a.jpg: Copied')
-    expect(text).not.toMatch(/hunter2|pllop/)
+    expect(text).toContain('문서/a.txt: Copied')
+    expect(text).not.toMatch(/hunter2|pllop|가족|b\.jpg/)
   })
 
   it('a log tail keeps the last lines', () => {
