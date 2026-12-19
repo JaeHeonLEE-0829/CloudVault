@@ -4511,3 +4511,18 @@ body:has(> #root > .pw) {
 .vstatus .conn-state {
   font-size: 12px;
 }
+
+/* v13.17: more of the window to hold. The path loses its box in the title bar's row, so the row reads as a title bar with
+   the path written in it (all of its empty part drags the window), and the empty part of the command row drags it too. */
+.main:has(> .titlebar-strip + .pane) .vault > .vbar:first-child :is(.crumbs, .found-line) {
+  border-color: transparent;
+  background: transparent;
+}
+
+.vault > .vbar:first-child + .vbar {
+  -webkit-app-region: drag;
+}
+
+.vault > .vbar:first-child + .vbar > :not(.vfill) {
+  -webkit-app-region: no-drag;
+}
