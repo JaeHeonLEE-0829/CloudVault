@@ -19,7 +19,7 @@ import os from 'node:os'
 import path from 'node:path'
 import type { Readable } from 'node:stream'
 import type { ThumbItem } from '../../shared/types'
-import { extensionOf, ffmpegImage } from '../../shared/vaultNames'
+import { extensionOf, ffmpegImage, thumbKind } from '../../shared/vaultNames'
 
 /** ffmpeg n8.1.4 LGPL x64 (build/ffmpeg/README.txt). To update: the file, README.txt, scripts/fetch-ffmpeg.mjs and this together. */
 export const VIDEO_FFMPEG_SHA256 = '493e84486fe255ab55fa7e853dc2c78390a870f34ee1586e416ca6f6f54763ea'
@@ -429,7 +429,8 @@ export function createVideoMaker(o: {
       if (bad()) return { ok: false, kind: 'error', why: 'ffmpeg is not usable' }
       if (!(item.size > 0)) return { ok: false, kind: 'noframe', why: 'empty file' }
       const session = new RangeSession(item.path, item.size, o.read, opt.signal, opt.background === true)
-      const served = await proxy.add(session, ffmpegImage(item.path) ? extensionOf(item.path) : '')
+      const audio = thumbKind(item.path) === 'audio'
+      const served = await proxy.add(session, audio || ffmpegImage(item.path) ? extensionOf(item.path) : '')
       const why = (kind: 'noframe' | 'error', text: string): VideoMakeResult => {
         if (opt.signal.aborted) return { ok: false, kind: 'aborted', why: 'aborted' }
         // A failed read is the reason, whatever ffmpeg then said.
@@ -444,10 +445,11 @@ export function createVideoMaker(o: {
         const probe = await run(probeArgs(served.url), opt.signal)
         if (bad()) return why('error', probe.err)
         const info = parseProbe(probe.err)
-        if (session.failure === null && !opt.signal.aborted && !probe.timedOut && !info.hasVideo && info.duration > 0) {
+        if (session.failure === null && !opt.signal.aborted && !probe.timedOut && !info.hasVideo && info.duration > 0 && !(audio && /\(attached pic\)/.test(probe.err))) {
           return { ok: false, kind: 'novideo', why: 'no picture stream' }
         }
-        const at = frameAt(info.duration)
+        // v13.18: music's cover is its one picture, at the start whatever the length.
+        const at = audio ? 0 : frameAt(info.duration)
         const again = (r: RunOutcome): boolean => r.out.length < 100 && !r.timedOut && session.failure === null && !opt.signal.aborted && !bad()
         let frame = await run(frameArgs(served.url, at, opt.maxPx), opt.signal)
         // The quick run could not (a stream the short probe did not learn): the full one, as v13.12 ran it.

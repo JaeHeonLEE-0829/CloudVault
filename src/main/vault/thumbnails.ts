@@ -714,7 +714,8 @@ export class ThumbnailService {
    * ffmpeg decodes that is no bigger than the pictures read whole; the maker is usable and rclone serves ranges.
    */
   private videoReady(name: string, size: number): boolean {
-    const byFfmpeg = thumbKind(name) === 'video' || (ffmpegImage(name) && size <= DIRECT_MAX_BYTES)
+    const kind = thumbKind(name)
+    const byFfmpeg = kind === 'video' || kind === 'audio' || (ffmpegImage(name) && size <= DIRECT_MAX_BYTES)
     return byFfmpeg && this.deps.video?.ready() === true && this.deps.fetcher?.range !== undefined
   }
 
@@ -1678,7 +1679,8 @@ export class ThumbnailService {
         break
       default:
         // v13.16: a picture only ffmpeg decodes that it found no frame in has no thumbnail (Windows knows it no better).
-        if (res.kind === 'noframe' && ffmpegImage(r.job.name)) {
+        // v13.18: nor does music whose cover could not be read (Windows would read the whole file for it).
+        if (res.kind === 'noframe' && (ffmpegImage(r.job.name) || thumbKind(r.job.name) === 'audio')) {
           r.over = true
           this.endRun(r)
           if (!r.job.asks.every((a) => a.to === 'upload')) remember(this.none, fileKey(r.job.item), THUMB_NONE_MEMORY)

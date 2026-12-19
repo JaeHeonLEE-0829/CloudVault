@@ -416,6 +416,39 @@ describe.skipIf(!haveFfmpeg)('with the shipped ffmpeg', () => {
     expect(failed).toEqual([])
   }, 180_000)
 
+  // v13.18: music's cover (COVER_AUDIO_EXTENSIONS); music without one has no picture stream.
+  it('makes a thumbnail of the cover inside a music file, and none of music without a cover', async () => {
+    const run = (args: string[]): void => {
+      const r = spawnSync(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-y', ...args], { windowsHide: true })
+      if (r.status !== 0) throw new Error(`could not make the test music: ${r.stderr}`)
+    }
+    const cover = path.join(dir, 'cover.png')
+    run(['-f', 'lavfi', '-i', 'testsrc2=size=300x300:rate=1', '-frames:v', '1', cover])
+    const tone = ['-f', 'lavfi', '-i', 'sine=frequency=440:duration=40']
+    const withCover: Record<string, string[]> = {
+      mp3: ['-map', '0:a', '-map', '1:v', '-c:v', 'copy', '-id3v2_version', '3', '-disposition:v', 'attached_pic'],
+      flac: ['-map', '0:a', '-map', '1:v', '-c:v', 'copy', '-disposition:v', 'attached_pic'],
+      m4a: ['-map', '0:a', '-map', '1:v', '-c:a', 'aac', '-c:v', 'copy', '-disposition:v', 'attached_pic']
+    }
+    const failed: string[] = []
+    for (const [ext, extra] of Object.entries(withCover)) {
+      const file = path.join(dir, `song.${ext}`)
+      run([...tone, '-i', cover, ...extra, file])
+      const data = fs.readFileSync(file)
+      const m = maker(data, [])
+      const r = await m.make({ path: `v/song.${ext}`, size: data.length, modTime: '' }, { maxPx: 256, signal: live })
+      if (!r.ok || dims(r.png).join('x') !== '256x256') failed.push(`${ext}: ${r.ok ? dims(r.png).join('x') : r.why}`)
+      m.close()
+    }
+    expect(failed).toEqual([])
+    const bare = path.join(dir, 'bare.mp3')
+    run([...tone, bare])
+    const data = fs.readFileSync(bare)
+    const m = maker(data, [])
+    expect(await m.make({ path: 'v/bare.mp3', size: data.length, modTime: '' }, { maxPx: 256, signal: live })).toMatchObject({ ok: false, kind: 'novideo' })
+    m.close()
+  }, 120_000)
+
   it('a file that is no video ends as no frame, and an aborted make stops ffmpeg', async () => {
     const junk = Buffer.from('this is a text file, not a video. '.repeat(100000)).subarray(0, 3 * MB)
     const m = maker(junk, [])

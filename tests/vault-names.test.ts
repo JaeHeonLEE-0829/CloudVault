@@ -54,7 +54,9 @@ describe('vault names', () => {
     for (const [n, s] of [['a.webm', 0], ['a.webm', MOTION_MAX_BYTES + 1], ['a.mp4', 10], ['a.webp', 10]] as const) expect(motionKind(n, s)).toBeNull()
     // v13.16: what only ffmpeg decodes is a picture too; camera RAW has no thumbnail.
     for (const n of ['a.svg', 'a.PSD', 'a.tga']) expect(thumbKind(n)).toBe('image')
-    for (const n of ['a.cr2', 'a.pdf', 'a.mp3', 'a.ts', 'a']) expect(thumbKind(n)).toBeNull()
+    for (const n of ['a.cr2', 'a.pdf', 'a.mid', 'a.ts', 'a']) expect(thumbKind(n)).toBeNull()
+    // v13.18: music may carry its cover.
+    for (const n of ['a.mp3', 'a.FLAC', 'a.m4a', 'a.opus']) expect(thumbKind(n)).toBe('audio')
   })
 
   // What the drive shows for a character Windows forbids in a name: the private-use character U+F000 + its code.

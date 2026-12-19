@@ -25,6 +25,10 @@ export const VIDEO_EXTENSIONS: readonly string[] = [
   'mp4', 'm4v', 'mkv', 'avi', 'mov', 'wmv', 'webm', 'flv', 'mpg', 'mpeg', 'mpe', 'm2v', 'm2ts', 'mts', '3gp', '3g2', 'ogv', 'ogm', 'vob',
   'rm', 'rmvb', 'asf', 'divx', 'xvid', 'f4v', 'mxf'
 ]
+/** v13.18: music that may carry its cover (album art): ffmpeg reads that picture out, from ranged reads as for a video. */
+export const COVER_AUDIO_EXTENSIONS: readonly string[] = [
+  'mp3', 'm4a', 'm4b', 'flac', 'ogg', 'oga', 'opus', 'wma', 'aif', 'aiff', 'wav', 'ape', 'wv', 'dsf', 'tta', 'mka'
+]
 
 /** Lower-cased text after the last '.' ('' when there is none or it ends the name): 'a.JPG' → 'jpg', '.exe' → 'exe'. */
 export function extensionOf(name: string): string {
@@ -36,10 +40,11 @@ export function isExecutableName(name: string): boolean {
   return EXECUTABLE_EXTENSIONS.includes(extensionOf(name))
 }
 
-export function thumbKind(name: string): 'image' | 'video' | null {
+export function thumbKind(name: string): 'image' | 'video' | 'audio' | null {
   const ext = extensionOf(name)
   if (IMAGE_EXTENSIONS.includes(ext) || FFMPEG_IMAGE_EXTENSIONS.includes(ext)) return 'image'
   if (VIDEO_EXTENSIONS.includes(ext)) return 'video'
+  if (COVER_AUDIO_EXTENSIONS.includes(ext)) return 'audio'
   return null
 }
 
