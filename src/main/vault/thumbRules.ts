@@ -109,7 +109,7 @@ export function modSecond(modTime: string): string {
 export const fileKey = (item: ThumbItem): string => `${item.path}|${item.size}|${modSecond(item.modTime)}`
 
 /** The kinds Chromium decodes itself (checked against IMAGE_EXTENSIONS); the rest go the Windows way. */
-export const DIRECT_EXTENSIONS: readonly string[] = ['jpg', 'jpeg', 'jfif', 'png', 'gif', 'bmp', 'webp', 'avif'].filter((e) =>
+export const DIRECT_EXTENSIONS: readonly string[] = ['jpg', 'jpeg', 'jfif', 'jpe', 'jfi', 'pjpeg', 'pjp', 'png', 'apng', 'gif', 'bmp', 'webp', 'avif', 'ico', 'cur'].filter((e) =>
   IMAGE_EXTENSIONS.includes(e)
 )
 /** A file bigger than this is never read whole for a thumbnail. */
@@ -121,7 +121,14 @@ const MIME: Record<string, string> = {
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
   jfif: 'image/jpeg',
+  jpe: 'image/jpeg',
+  jfi: 'image/jpeg',
+  pjpeg: 'image/jpeg',
+  pjp: 'image/jpeg',
   png: 'image/png',
+  apng: 'image/apng',
+  ico: 'image/x-icon',
+  cur: 'image/x-icon',
   gif: 'image/gif',
   bmp: 'image/bmp',
   webp: 'image/webp',

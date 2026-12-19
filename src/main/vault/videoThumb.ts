@@ -19,6 +19,7 @@ import os from 'node:os'
 import path from 'node:path'
 import type { Readable } from 'node:stream'
 import type { ThumbItem } from '../../shared/types'
+import { extensionOf, ffmpegImage } from '../../shared/vaultNames'
 
 /** ffmpeg n8.1.4 LGPL x64 (build/ffmpeg/README.txt). To update: the file, README.txt, scripts/fetch-ffmpeg.mjs and this together. */
 export const VIDEO_FFMPEG_SHA256 = '493e84486fe255ab55fa7e853dc2c78390a870f34ee1586e416ca6f6f54763ea'
@@ -158,12 +159,15 @@ export class VideoProxy {
   private starting: Promise<number> | null = null
   private readonly sessions = new Map<string, RangeSession>()
 
-  /** The URL ffmpeg reads `session` from (the server is started with the first). */
-  async add(session: RangeSession): Promise<{ url: string; remove: () => void }> {
+  /**
+   * The URL ffmpeg reads `session` from (the server is started with the first). `ext` (v13.16) ends the URL as a file
+   * name would: a picture without a signature of its own (tga) is known to ffmpeg by that alone.
+   */
+  async add(session: RangeSession, ext = ''): Promise<{ url: string; remove: () => void }> {
     const port = await this.listen()
     const token = randomBytes(18).toString('hex')
     this.sessions.set(token, session)
-    return { url: `http://127.0.0.1:${port}/${token}`, remove: () => void this.sessions.delete(token) }
+    return { url: `http://127.0.0.1:${port}/${token}${ext === '' ? '' : `.${ext}`}`, remove: () => void this.sessions.delete(token) }
   }
 
   close(): void {
@@ -192,7 +196,7 @@ export class VideoProxy {
   }
 
   private async serve(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    const session = req.url ? this.sessions.get(req.url.slice(1)) : undefined
+    const session = req.url ? this.sessions.get(req.url.slice(1).split('.')[0]) : undefined
     if (!session || (req.method !== 'GET' && req.method !== 'HEAD')) {
       res.statusCode = 404
       return void res.end()
@@ -283,8 +287,8 @@ export function frameArgs(url: string, at: number, maxPx: number, quick = true):
     ...(quick ? [...QUICK, '-noaccurate_seek'] : []),
     '-loglevel',
     'error',
-    '-ss',
-    at.toFixed(2),
+    // No seek to the start: the image demuxer (a tga, v13.16) gives nothing after one.
+    ...(at > 0 ? ['-ss', at.toFixed(2)] : []),
     '-i',
     url,
     '-an',
@@ -425,7 +429,7 @@ export function createVideoMaker(o: {
       if (bad()) return { ok: false, kind: 'error', why: 'ffmpeg is not usable' }
       if (!(item.size > 0)) return { ok: false, kind: 'noframe', why: 'empty file' }
       const session = new RangeSession(item.path, item.size, o.read, opt.signal, opt.background === true)
-      const served = await proxy.add(session)
+      const served = await proxy.add(session, ffmpegImage(item.path) ? extensionOf(item.path) : '')
       const why = (kind: 'noframe' | 'error', text: string): VideoMakeResult => {
         if (opt.signal.aborted) return { ok: false, kind: 'aborted', why: 'aborted' }
         // A failed read is the reason, whatever ffmpeg then said.

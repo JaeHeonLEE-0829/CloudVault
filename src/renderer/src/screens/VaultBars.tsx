@@ -454,7 +454,8 @@ export function ListHeader({
 }
 
 /**
- * The line under the list: what the list holds or what is picked, then one line of hint (its full text is the tooltip).
+ * The line under the list: what the list holds or what is picked, and at its right end the drive's connection (v13.16:
+ * the hint is no longer written out; its full text is the tooltip of the line).
  * `live`: the text is the outcome of something the user just did (a drag that moved items) and is announced; `action`
  * is the button that goes with it ([되돌리기]).
  */
@@ -465,7 +466,8 @@ export function StatusLine({
   hintTitle,
   live,
   action,
-  extra
+  extra,
+  end
 }: {
   text: string
   busy?: boolean
@@ -473,22 +475,21 @@ export function StatusLine({
   hintTitle?: string
   live?: boolean
   action?: ReactNode
-  /** Something small after the text, before the hint (the thumbnail progress). */
+  /** Something small after the text (the thumbnail progress). */
   extra?: ReactNode
+  /** At the right end of the line (the drive's connection). */
+  end?: ReactNode
 }) {
   return (
-    <div className="vstatus">
+    <div className="vstatus" title={hintTitle ?? hint}>
       <span className="vstatus-text" role={live ? 'status' : undefined} title={live ? text : undefined}>
         {busy && <Spinner />}
         {text}
       </span>
       {action}
       {extra}
-      {hint !== undefined && (
-        <span className="vstatus-hint" title={hintTitle ?? hint}>
-          {hint}
-        </span>
-      )}
+      <span className="vfill" />
+      {end}
     </div>
   )
 }

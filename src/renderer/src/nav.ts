@@ -53,7 +53,7 @@ export const MIGRATION_SCREENS: Entry[] = [
 ]
 
 export const MIGRATION_GROUP = {
-  title: 'MEGA에서 옮겨 오기',
+  title: 'MEGA 가져오기',
   lead: 'MEGA에 있던 자료를 이 보관함으로 옮길 때만 쓰는 기능입니다.'
 } as const
 

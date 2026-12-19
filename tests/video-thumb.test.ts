@@ -245,7 +245,8 @@ describe('createVideoMaker (fake ffmpeg)', () => {
   it('a frame that is not there at that place is tried the full way, then at the start', async () => {
     const f = fakeSpawn((args) => {
       if (!args.includes('-frames:v')) return { err: PROBE_OK, code: 1 }
-      return args[args.indexOf('-ss') + 1] === '0.00' ? { out: PNG } : { code: 1 }
+      // The run at the start has no seek at all (v13.16).
+      return !args.includes('-ss') ? { out: PNG } : { code: 1 }
     })
     const m = createVideoMaker({ ffmpeg: 'ffmpeg.exe', read: readOk, spawn: f.spawn, verify: false })
     expect((await m.make(item, opt)).ok).toBe(true)
@@ -382,6 +383,38 @@ describe.skipIf(!haveFfmpeg)('with the shipped ffmpeg', () => {
       m.close()
     }
   }, 120_000)
+
+  // v13.16: pictures Chromium does not decode go the same way (FFMPEG_IMAGE_EXTENSIONS).
+  it('makes a thumbnail of the pictures only ffmpeg decodes', async () => {
+    const made = (ext: string): Buffer => {
+      const file = path.join(dir, `pic.${ext}`)
+      const r = spawnSync(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=1', '-frames:v', '1', file], { windowsHide: true })
+      if (r.status !== 0) throw new Error(`could not make the test ${ext}: ${r.stderr}`)
+      return fs.readFileSync(file)
+    }
+    // A PSD by hand (ffmpeg writes none): 8BPS header, three empty sections, raw RGB planes of 320x180.
+    const psdHead = Buffer.alloc(26)
+    psdHead.write('8BPS', 0, 'latin1')
+    psdHead.writeUInt16BE(1, 4)
+    psdHead.writeUInt16BE(3, 12)
+    psdHead.writeUInt32BE(180, 14)
+    psdHead.writeUInt32BE(320, 18)
+    psdHead.writeUInt16BE(8, 22)
+    psdHead.writeUInt16BE(3, 24)
+    const samples: Record<string, Buffer> = {
+      psd: Buffer.concat([psdHead, Buffer.alloc(12), Buffer.alloc(2), Buffer.alloc(3 * 320 * 180, 0x80)]),
+      svg: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="#369"/></svg>')
+    }
+    for (const ext of ['tga', 'exr', 'hdr', 'jp2', 'jxl', 'qoi', 'pcx', 'ppm', 'pgm', 'pbm']) samples[ext] = made(ext)
+    const failed: string[] = []
+    for (const [ext, data] of Object.entries(samples)) {
+      const m = maker(data, [])
+      const r = await m.make({ path: `v/pic.${ext}`, size: data.length, modTime: '' }, { maxPx: 256, signal: live })
+      if (!r.ok || dims(r.png)[0] !== 256) failed.push(`${ext}: ${r.ok ? dims(r.png).join('x') : r.why}`)
+      m.close()
+    }
+    expect(failed).toEqual([])
+  }, 180_000)
 
   it('a file that is no video ends as no frame, and an aborted make stops ffmpeg', async () => {
     const junk = Buffer.from('this is a text file, not a video. '.repeat(100000)).subarray(0, 3 * MB)

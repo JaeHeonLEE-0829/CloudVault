@@ -10,8 +10,21 @@ export const EXECUTABLE_EXTENSIONS: readonly string[] = [
   'chm', 'msc', 'diagcab'
 ]
 /** avif (v13.2): Chromium decodes it, so its thumbnail is made in the app (thumbRules.ts DIRECT_EXTENSIONS). */
-export const IMAGE_EXTENSIONS: readonly string[] = ['jpg', 'jpeg', 'jfif', 'png', 'gif', 'bmp', 'webp', 'avif', 'tif', 'tiff', 'heic']
-export const VIDEO_EXTENSIONS: readonly string[] = ['mp4', 'm4v', 'mkv', 'avi', 'mov', 'wmv', 'webm']
+export const IMAGE_EXTENSIONS: readonly string[] = [
+  'jpg', 'jpeg', 'jfif', 'jpe', 'jfi', 'pjpeg', 'pjp', 'png', 'apng', 'gif', 'bmp', 'webp', 'avif', 'ico', 'cur', 'tif', 'tiff', 'heic'
+]
+/**
+ * v13.16: pictures Chromium does not decode but the shipped ffmpeg does (checked against `ffmpeg -decoders` of n8.1.4):
+ * their thumbnail is made the way a video's is, from ranged reads. No camera RAW: ffmpeg has no decoder for those.
+ */
+export const FFMPEG_IMAGE_EXTENSIONS: readonly string[] = [
+  'psd', 'tga', 'dds', 'exr', 'hdr', 'jp2', 'j2k', 'jpf', 'jpx', 'jxl', 'svg', 'qoi', 'pcx', 'pbm', 'pgm', 'ppm'
+]
+/** v13.16: every container the shipped ffmpeg reads ('ts' is left out: the same letters name source text). */
+export const VIDEO_EXTENSIONS: readonly string[] = [
+  'mp4', 'm4v', 'mkv', 'avi', 'mov', 'wmv', 'webm', 'flv', 'mpg', 'mpeg', 'mpe', 'm2v', 'm2ts', 'mts', '3gp', '3g2', 'ogv', 'ogm', 'vob',
+  'rm', 'rmvb', 'asf', 'divx', 'xvid', 'f4v', 'mxf'
+]
 
 /** Lower-cased text after the last '.' ('' when there is none or it ends the name): 'a.JPG' → 'jpg', '.exe' → 'exe'. */
 export function extensionOf(name: string): string {
@@ -25,9 +38,28 @@ export function isExecutableName(name: string): boolean {
 
 export function thumbKind(name: string): 'image' | 'video' | null {
   const ext = extensionOf(name)
-  if (IMAGE_EXTENSIONS.includes(ext)) return 'image'
+  if (IMAGE_EXTENSIONS.includes(ext) || FFMPEG_IMAGE_EXTENSIONS.includes(ext)) return 'image'
   if (VIDEO_EXTENSIONS.includes(ext)) return 'video'
   return null
+}
+
+/** v13.16: the biggest file the hover preview plays (it is read whole, once, and looped from memory). */
+export const MOTION_MAX_BYTES = 64 * 1024 * 1024
+
+/**
+ * v13.16: how the hover preview shows a file moving: a webm in a <video> (looping, silent), a gif in an <img>; null for
+ * anything else, an empty file or one over MOTION_MAX_BYTES (those keep the still picture).
+ * shortcut: webm and gif only, upgrade when moving webp / apng or short mp4 clips are asked for.
+ */
+export function motionKind(name: string, size: number): 'video' | 'image' | null {
+  if (!(size > 0 && size <= MOTION_MAX_BYTES)) return null
+  const ext = extensionOf(name)
+  return ext === 'webm' ? 'video' : ext === 'gif' ? 'image' : null
+}
+
+/** A picture whose thumbnail only ffmpeg can make (FFMPEG_IMAGE_EXTENSIONS). */
+export function ffmpegImage(name: string): boolean {
+  return FFMPEG_IMAGE_EXTENSIONS.includes(extensionOf(name))
 }
 
 /**

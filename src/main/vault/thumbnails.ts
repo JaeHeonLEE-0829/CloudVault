@@ -16,7 +16,7 @@
 import type { Picture } from '../../shared/thumbContract'
 import type { ThumbBackgroundBatch, ThumbItem, ThumbOutcome, ThumbResult } from '../../shared/types'
 import { ICON_SIZE_PX, PREVIEW_BUCKETS } from '../../shared/uiPrefs'
-import { THUMB_LARGE_CSS, THUMB_SMALL_CSS, extensionOf, thumbKind } from '../../shared/vaultNames'
+import { THUMB_LARGE_CSS, THUMB_SMALL_CSS, extensionOf, ffmpegImage, thumbKind } from '../../shared/vaultNames'
 import type { ThumbRate } from '../transfer/perf'
 import type { Fetcher, FetchResult } from './thumbFetch'
 import { RefusalBackoff, TokenBucket } from './thumbRate'
@@ -702,14 +702,20 @@ export class ThumbnailService {
     if (thumbKind(name) === null) return 'none'
     if (this.deps.fetcher !== undefined && directKind(name, item.size)) return 'ok'
     // A video ffmpeg makes from ranged reads needs no drive letter.
-    if (this.videoReady(name)) return 'ok'
+    if (this.videoReady(name, item.size)) return 'ok'
+    // v13.16: a picture only ffmpeg decodes has no other way (Windows would read all of it and still show nothing).
+    if (ffmpegImage(name)) return 'none'
     if (this.deps.xPath(item.path) === null) return 'none'
     return this.deps.mounted() ? 'ok' : 'skip'
   }
 
-  /** Whether a video of this name can be made by ffmpeg from ranged reads (v13.12): the maker is usable and rclone serves ranges. */
-  private videoReady(name: string): boolean {
-    return thumbKind(name) === 'video' && this.deps.video?.ready() === true && this.deps.fetcher?.range !== undefined
+  /**
+   * Whether a file of this name can be made by ffmpeg from ranged reads (v13.12): a video, or (v13.16) a picture only
+   * ffmpeg decodes that is no bigger than the pictures read whole; the maker is usable and rclone serves ranges.
+   */
+  private videoReady(name: string, size: number): boolean {
+    const byFfmpeg = thumbKind(name) === 'video' || (ffmpegImage(name) && size <= DIRECT_MAX_BYTES)
+    return byFfmpeg && this.deps.video?.ready() === true && this.deps.fetcher?.range !== undefined
   }
 
   /** The answer memory holds for the rendition of `px` of `item`; undefined when only a read can tell. */
@@ -884,7 +890,7 @@ export class ThumbnailService {
 
   /** How a background job will be read: directly, or the Windows way (to the shell windows). */
   private readyKindOf(job: Job): ReadyKind {
-    if (!job.windowsOnly && this.videoReady(job.name)) return 'video'
+    if (!job.windowsOnly && this.videoReady(job.name, job.item.size)) return 'video'
     return !job.windowsOnly && this.deps.fetcher !== undefined && directKind(job.name, job.item.size) ? 'direct' : 'shell'
   }
 
@@ -1043,7 +1049,7 @@ export class ThumbnailService {
     const mounted = this.deps.mounted() && this.deps.xPath(job.item.path) !== null
     if (job.viaMount) return mounted ? 'mount-shell' : null
     if (!job.windowsOnly && this.deps.fetcher?.ready() && directKind(job.name, job.item.size)) return 'direct'
-    if (!job.windowsOnly && this.deps.fetcher?.ready() && this.videoReady(job.name)) return 'video'
+    if (!job.windowsOnly && this.deps.fetcher?.ready() && this.videoReady(job.name, job.item.size)) return 'video'
     return mounted ? 'windows' : null
   }
 
@@ -1671,6 +1677,14 @@ export class ThumbnailService {
         this.finish(r.job, null, 'none', Date.now() - r.startedAt)
         break
       default:
+        // v13.16: a picture only ffmpeg decodes that it found no frame in has no thumbnail (Windows knows it no better).
+        if (res.kind === 'noframe' && ffmpegImage(r.job.name)) {
+          r.over = true
+          this.endRun(r)
+          if (!r.job.asks.every((a) => a.to === 'upload')) remember(this.none, fileKey(r.job.item), THUMB_NONE_MEMORY)
+          this.finish(r.job, null, 'none', Date.now() - r.startedAt)
+          break
+        }
         // No frame could be taken (or ffmpeg would not run): the Windows way, which may know this one. A file ffmpeg
         // found no frame in is not tried by ffmpeg again this session.
         this.windowsWay(r, res.kind === 'noframe')

@@ -38,3 +38,5 @@ export function itemRange(rowRange: [number, number], columns: number, count: nu
 
 /** v13.10 B: the height of a group's header line in the large-icon view (in the list it is one row). */
 export const GROUP_HEAD_GRID_PX = 36
+/** v13.16: a group's header line in the list is this much taller than a row, so that it stands apart from the rows above it. */
+export const GROUP_HEAD_LIST_EXTRA_PX = 10

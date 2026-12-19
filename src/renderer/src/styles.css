@@ -280,11 +280,6 @@ input {
   line-height: 1.2;
 }
 
-.brand-sub {
-  font-size: 12px;
-  color: var(--muted);
-}
-
 .nav {
   display: flex;
   flex-direction: column;
@@ -331,26 +326,12 @@ input {
   box-shadow: var(--shadow), inset 0 0 0 1px var(--border);
 }
 
-.nav-text {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-
 .nav-label {
   font-weight: 600;
 }
 
 .nav-item.is-active .nav-label {
   color: var(--accent-text);
-}
-
-.nav-hint {
-  font-size: 12px;
-  color: var(--muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .nav-note {
@@ -411,21 +392,9 @@ input {
   padding-left: 12px;
 }
 
-.nav-group-lead {
-  margin: 0 0 2px;
-  padding: 0 10px;
-  font-size: 12px;
-  color: var(--muted);
-}
-
 .sidebar-foot {
   padding: 12px 8px 0;
   border-top: 1px solid var(--border);
-}
-
-.sidebar-foot-hint {
-  font-size: 12px;
-  color: var(--muted);
 }
 
 .main {
@@ -2991,13 +2960,6 @@ button.browser-name:hover > span:last-child {
   display: none;
 }
 
-.vstatus-hint {
-  flex: 1 1 0;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 /* While files are dragged over the window: the whole frame is covered and says where they would go. */
 .drop-overlay {
   position: absolute;
@@ -3690,6 +3652,17 @@ body:has(> #root > .pw) {
   max-height: 256px;
 }
 
+/* v13.16: the moving file itself (a webm or gif) over the still picture, in the same box. */
+.browser-preview .browser-preview-motion {
+  position: absolute;
+  inset: 4px;
+  width: calc(100% - 8px);
+  height: calc(100% - 8px);
+  max-width: none;
+  max-height: none;
+  object-fit: contain;
+}
+
 /* The `1 / 4` mark of a folder's preview (the box is fixed, so it sits on the picture's corner). */
 .browser-preview-mark {
   position: absolute;
@@ -4281,4 +4254,260 @@ body:has(> #root > .pw) {
 .browser-body.is-rect-selecting * {
   user-select: none;
   cursor: default;
+}
+
+/* ------------------------------------------------------------------ v13.16: one title bar, a slim menu, quiet bars */
+
+/* The main window has no title bar of its own (index.ts: titleBarStyle 'hidden' with Windows' own controls laid over the
+   top right corner). --titlebar-h is the height of that corner's row and --wc-w the width the controls take; both are 0
+   in the other windows, which keep their title bar. */
+:root {
+  --titlebar-h: env(titlebar-area-height, 0px);
+  --wc-w: calc(100vw - env(titlebar-area-width, 100vw));
+}
+
+/* The strip that stands for the title bar (it drags the window) on every screen... */
+.titlebar-strip {
+  flex: none;
+  height: var(--titlebar-h);
+  -webkit-app-region: drag;
+}
+
+/* ...but the vault's: with nothing above it (no banner between the strip and the panes), its path row is the title bar. */
+.main:has(> .titlebar-strip + .pane):has(> .pane-fill:not([hidden]) .vault:not([hidden]) > .vbar:first-child) > .titlebar-strip {
+  display: none;
+}
+
+.main:has(> .titlebar-strip + .pane) .vault {
+  padding-top: 0;
+}
+
+.main:has(> .titlebar-strip + .pane) .vault > .vbar:first-child {
+  height: max(40px, var(--titlebar-h));
+  padding-right: var(--wc-w);
+  -webkit-app-region: drag;
+}
+
+/* What is pressed or typed in does not drag the window. */
+.vault > .vbar:first-child :is(button, input, label, .search-wrap) {
+  -webkit-app-region: no-drag;
+}
+
+/* The side menu: the brand in the title bar's row, then one icon and one line per entry (34 px). */
+.app {
+  grid-template-columns: 208px minmax(0, 1fr);
+}
+
+.sidebar {
+  gap: 8px;
+  padding: 0 8px 12px;
+}
+
+.brand {
+  flex: none;
+  gap: 8px;
+  height: max(40px, var(--titlebar-h));
+  padding: 0 10px;
+  -webkit-app-region: drag;
+}
+
+.brand-mark {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+}
+
+.brand-name {
+  font-size: 13.5px;
+  font-weight: 650;
+}
+
+.nav {
+  gap: 2px;
+}
+
+.nav-item {
+  justify-content: flex-start;
+  gap: 10px;
+  flex: none;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 6px;
+}
+
+.nav-item > .icon {
+  flex: none;
+  color: var(--muted);
+}
+
+.nav-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 13.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.nav-with-children {
+  gap: 2px;
+}
+
+.nav-item.nav-child {
+  height: 30px;
+  padding: 0 10px 0 26px;
+}
+
+.nav-item.is-active {
+  background: var(--press);
+  box-shadow: none;
+}
+
+.nav-item.is-active .nav-label {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.nav-item.is-active > .icon {
+  color: var(--accent-text);
+}
+
+.nav-group-head {
+  flex: none;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 6px;
+  color: var(--muted);
+}
+
+.nav-group-head .nav-label {
+  font-size: 12.5px;
+}
+
+.nav-group {
+  gap: 2px;
+  padding-left: 0;
+}
+
+.nav-group .nav-item {
+  padding-left: 26px;
+}
+
+.sidebar-foot {
+  padding: 8px 0 0;
+}
+
+.sidebar-foot .nav-item:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+/* The bars of the vault: the filled [올리기] is the one button that stands out; every other one is bare until the mouse
+   is on it, and thin lines alone part the groups. */
+.vbar .btn:not(.btn-primary),
+.vstatus .btn {
+  border-color: transparent;
+  background: transparent;
+}
+
+.vbar .btn:not(.btn-primary):hover:not(:disabled),
+.vstatus .btn:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--hover);
+}
+
+.vbar .btn:not(.btn-primary):active:not(:disabled),
+.vstatus .btn:active:not(:disabled) {
+  border-color: transparent;
+  background: var(--press);
+}
+
+.vbar .btn-danger:hover:not(:disabled),
+.vbar .btn-danger:active:not(:disabled) {
+  background: var(--danger-bg);
+}
+
+.vbar .vgroup {
+  gap: 4px;
+}
+
+.vsep {
+  background: var(--border);
+}
+
+.vbar .seg {
+  gap: 2px;
+  border: 0;
+  background: none;
+  overflow: visible;
+}
+
+.vbar .seg-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-small);
+}
+
+.vbar .seg-btn + .seg-btn {
+  border-left: 0;
+}
+
+.vbar .seg-btn:hover:not(.is-on) {
+  background: var(--hover);
+}
+
+/* A tile rests on a faint card; the mouse and the selection light it up. (A shadow, not a border: the tile's box is
+   reckoned to the pixel in gridLayout.ts.) */
+.grid-tile {
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--surface-2) 70%, transparent);
+  transition:
+    background-color 0.1s ease,
+    box-shadow 0.1s ease;
+}
+
+.grid-tile:hover {
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.grid-tile.is-selected,
+.grid-tile.is-selected:hover {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+/* The folder icon in two tones: its back darker than its front, and a line of light along the front's top edge. */
+.icon-folder .folder-back {
+  fill: color-mix(in srgb, currentColor 70%, #000000);
+}
+
+.icon-folder .folder-light {
+  stroke: rgba(255, 255, 255, 0.55);
+  stroke-width: 0.45;
+  stroke-linecap: round;
+}
+
+.grid-tile-art > .icon-folder {
+  filter: drop-shadow(0 2px 3px rgba(0, 0, 0, 0.22));
+}
+
+/* A group's header in the list stands apart from the rows above it (its line is taller by GROUP_HEAD_LIST_EXTRA_PX). */
+.group-head:not(.is-tiles) {
+  align-items: flex-end;
+  padding-bottom: 2px;
+}
+
+/* The status line: what the list holds, and the drive's connection at its right end. */
+.vstatus .conn-line {
+  gap: 4px;
+}
+
+.vstatus .btn-small {
+  min-height: 22px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.vstatus .conn-state {
+  font-size: 12px;
 }

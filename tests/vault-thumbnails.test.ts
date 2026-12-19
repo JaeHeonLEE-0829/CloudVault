@@ -22,7 +22,7 @@ import {
   type ThumbDisk
 } from '../src/main/vault/thumbnails'
 import type { ThumbStoreKey } from '../src/main/vault/thumbStore'
-import { modSecond } from '../src/main/vault/thumbRules'
+import { DIRECT_MAX_BYTES, modSecond } from '../src/main/vault/thumbRules'
 import type { Picture } from '../src/shared/thumbContract'
 import type { ThumbBackgroundBatch, ThumbItem, ThumbResult } from '../src/shared/types'
 
@@ -1271,6 +1271,16 @@ describe('v13.12: videos made by ffmpeg from ranged reads', () => {
     r.decodes[0].resolve(pics('a', r.decodes[0].sizes))
     await flush()
     expect(r.made.map((m) => [m.path, m.outcome])).toEqual([['f/a.mp4', 'made']])
+    expect(r.shells).toEqual([])
+  })
+
+  it('v13.16: a picture only ffmpeg decodes goes to the maker too; one it finds no frame in, or a huge one, has none (never Windows)', async () => {
+    const r = videoSetup()
+    r.svc.want('f', 1, [item('f/a.psd'), { ...item('f/big.psd'), size: DIRECT_MAX_BYTES + 1 }])
+    expect(r.makes.map((m) => m.item.path)).toEqual(['f/a.psd'])
+    r.makes[0].resolve({ ok: false, kind: 'noframe', why: '' })
+    await flush()
+    expect(r.made.map((m) => [m.path, m.outcome])).toEqual([['f/a.psd', 'none']])
     expect(r.shells).toEqual([])
   })
 

@@ -126,7 +126,7 @@ describe('the modified time to the whole second (store key)', () => {
 
 describe('what is read directly (T1)', () => {
   it('the kinds Chromium decodes, each of them a thumbnail kind', () => {
-    expect([...DIRECT_EXTENSIONS].sort()).toEqual(['avif', 'bmp', 'gif', 'jfif', 'jpeg', 'jpg', 'png', 'webp'])
+    expect([...DIRECT_EXTENSIONS].sort()).toEqual(['apng', 'avif', 'bmp', 'cur', 'gif', 'ico', 'jfi', 'jfif', 'jpe', 'jpeg', 'jpg', 'pjp', 'pjpeg', 'png', 'webp'])
     for (const e of DIRECT_EXTENSIONS) expect(IMAGE_EXTENSIONS).toContain(e)
   })
 

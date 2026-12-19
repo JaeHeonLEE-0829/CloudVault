@@ -1,6 +1,6 @@
 // What kind of file a name stands for, by its extension: the icon a list shows for it (v13 A4). `thumbKind`
 // (vaultNames.ts) still decides which files get a thumbnail; every extension it knows has the same kind here.
-import { EXECUTABLE_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, extensionOf } from './vaultNames'
+import { EXECUTABLE_EXTENSIONS, FFMPEG_IMAGE_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, extensionOf } from './vaultNames'
 
 export type FileKind = 'image' | 'video' | 'audio' | 'text' | 'document' | 'archive' | 'app' | 'unknown'
 /** A file's kind, or a folder. */
@@ -13,13 +13,20 @@ export type EntryKind = FileKind | 'folder'
  */
 export const KIND_EXTENSIONS: Readonly<Record<Exclude<FileKind, 'unknown'>, readonly string[]>> = {
   // Programs, installers, scripts and shortcuts Windows runs (the ones the app never opens), and their kin.
-  app: [...EXECUTABLE_EXTENSIONS, 'apk', 'dll', 'sys', 'deb', 'rpm', 'app', 'ipa'],
+  app: [...EXECUTABLE_EXTENSIONS, 'apk', 'dll', 'sys', 'deb', 'rpm', 'app', 'ipa', 'pkg'],
+  // v13.16: as wide as the iOS app's lists. The first two lists get a thumbnail; the rest (camera RAW, editors' own
+  // files) only the icon.
   image: [
     ...IMAGE_EXTENSIONS,
-    'heif', 'svg', 'ico', 'psd', 'ai', 'raw', 'cr2', 'cr3', 'nef', 'arw', 'dng', 'orf', 'rw2', 'tga', 'dds', 'exr', 'hdr', 'clip', 'kra', 'xcf'
+    ...FFMPEG_IMAGE_EXTENSIONS,
+    'heif', 'heics', 'icns', 'ai', 'raw', 'cr2', 'cr3', 'nef', 'nrw', 'arw', 'srf', 'sr2', 'dng', 'orf', 'rw2', 'raf', 'pef', 'srw', 'erf',
+    'clip', 'kra', 'xcf'
   ],
-  video: [...VIDEO_EXTENSIONS, 'flv', 'mpg', 'mpeg', 'm2ts', 'mts', '3gp', 'ogv', 'vob', 'rm', 'rmvb', 'asf', 'divx', 'f4v'],
-  audio: ['mp3', 'wav', 'flac', 'aac', 'm4a', 'ogg', 'oga', 'opus', 'wma', 'aiff', 'aif', 'ape', 'mid', 'midi', 'amr', 'mka', 'cue'],
+  video: [...VIDEO_EXTENSIONS],
+  audio: [
+    'mp3', 'wav', 'flac', 'aac', 'm4a', 'm4b', 'ogg', 'oga', 'opus', 'spx', 'wma', 'aiff', 'aif', 'caf', 'ape', 'mid', 'midi', 'amr', 'mka',
+    'wv', 'tta', 'ac3', 'dts', 'mp2', 'mpc', 'ra', 'au', 'cue'
+  ],
   document: [
     'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'hwp', 'hwpx', 'odt', 'ods', 'odp', 'rtf', 'epub', 'mobi', 'azw3', 'djvu', 'xps',
     'pages', 'numbers', 'one', 'pub', 'vsd', 'vsdx'

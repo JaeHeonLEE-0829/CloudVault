@@ -125,9 +125,9 @@ import { ThumbnailService, previewCssOk, tileCssOk } from './vault/thumbnails'
 import { UploadMaker } from './vault/thumbUpload'
 import { ThumbStore } from './vault/thumbStore'
 import { createServeFetcher, readThumbSource } from './vault/thumbFetch'
-import { createVideoMaker, ffmpegPath, type VideoMaker } from './vault/videoThumb'
+import { RangeSession, VideoProxy, createVideoMaker, ffmpegPath, type VideoMaker } from './vault/videoThumb'
 import { createThumbDecoder, createThumbWorkers } from './thumbWorkers'
-import { xPathOf } from '../shared/vaultNames'
+import { extensionOf, motionKind, xPathOf } from '../shared/vaultNames'
 import {
   cacheDirs,
   QuarantineError,
@@ -269,6 +269,15 @@ let thumbWorkers: ReturnType<typeof createThumbWorkers> | undefined
 let thumbDecoder: ReturnType<typeof createThumbDecoder> | undefined
 let thumbFetcher: ReturnType<typeof createServeFetcher> | undefined
 let thumbVideo: VideoMaker | undefined
+// v13.16: the one moving file the hover preview plays (a webm or gif), served to the window from 127.0.0.1 as ffmpeg's are.
+const motionProxy = new VideoProxy()
+let motion: { stop: () => void } | null = null
+let motionSeq = 0
+function dropMotion(): void {
+  motionSeq++
+  motion?.stop()
+  motion = null
+}
 let thumbs: ThumbnailService | undefined
 /** v13.2 T4: thumbnails of files just uploaded. */
 let uploadMaker: UploadMaker | undefined
@@ -555,6 +564,7 @@ function growPlace(
 function applyUiPrefs(): void {
   const p = uiPrefs()
   nativeTheme.themeSource = p.theme
+  applyTitleBar()
   const open: [BrowserWindow | undefined, { minWidth: number; minHeight: number }][] = [
     [win, MAIN_WINDOW],
     [transferWin, TRANSFER_WINDOW],
@@ -633,6 +643,8 @@ const QUIET_CHANNELS: readonly string[] = [
   'vault:largeThumbnail',
   'vault:previewStored',
   'vault:dropPreview',
+  'vault:motionUrl',
+  'vault:dropMotion',
   'vault:unmountCheck',
   // v13.6: read by both windows whenever the transfer list is shown.
   'vault:jobs',
@@ -2761,6 +2773,38 @@ function registerIpc(): void {
     return thumbs.previewStored(a.scale, { path: a.item.path, size: a.item.size, modTime: a.item.modTime }, a.css)
   })
   handle('vault:dropPreview', () => thumbs?.dropPreview())
+  handle('vault:motionUrl', async (a) => {
+    dropMotion()
+    const item = a?.item
+    if (!thumbs || !thumbItemOk(item)) return null
+    const kind = motionKind(lastPiece(item.path), item.size)
+    if (kind === null) return null
+    const seq = motionSeq
+    const abort = new AbortController()
+    // The whole file may be read (it is at most MOTION_MAX_BYTES), under the thumbnails' token bucket and refusal pause.
+    const session = new RangeSession(
+      item.path,
+      item.size,
+      (p, start, end, signal) => thumbs?.readRange(p, start, end, signal) ?? Promise.resolve({ ok: false, refused: false, why: 'not ready' }),
+      abort.signal,
+      false,
+      item.size + 1
+    )
+    const served = await motionProxy.add(session, extensionOf(item.path))
+    const stop = (): void => {
+      abort.abort()
+      served.remove()
+      session.dispose()
+    }
+    // The pointer left (or another file was asked for) while the server started.
+    if (seq !== motionSeq) {
+      stop()
+      return null
+    }
+    motion = { stop }
+    return { url: served.url, kind }
+  })
+  handle('vault:dropMotion', () => dropMotion())
   handle('thumbs:usage', async () => (await thumbStore?.stats()) ?? { count: 0, bytes: 0 })
   handle('thumbs:clear', async () => (await thumbStore?.clear()) ?? { count: 0, bytes: 0 })
   handle('vault:menu', (a) => {
@@ -3745,6 +3789,21 @@ function delayShutdownWhileBusy(w: BrowserWindow): void {
   })
 }
 
+/** v13.16: the main window has no title bar of its own: the page's top row is it, with Windows' own controls over its right end. */
+const TITLEBAR_PX = 40
+function titleBarOverlay(): { color: string; symbolColor: string; height: number } {
+  // Transparent: the page shows through. The height follows the zoom, as the row under it does.
+  return { color: '#00000000', symbolColor: nativeTheme.shouldUseDarkColors ? '#e5e8ee' : '#1b2230', height: Math.round((TITLEBAR_PX * uiPrefs().zoom) / 100) }
+}
+function applyTitleBar(): void {
+  try {
+    if (win && !win.isDestroyed()) win.setTitleBarOverlay(titleBarOverlay())
+  } catch {
+    /* the controls keep their last look */
+  }
+}
+nativeTheme.on('updated', applyTitleBar)
+
 function createWindow(show: boolean): void {
   const work = screen.getPrimaryDisplay().workArea
   const min = zoomedMin(MAIN_WINDOW, uiPrefs().zoom, work)
@@ -3757,6 +3816,8 @@ function createWindow(show: boolean): void {
     icon: appIcon,
     title: 'CloudVault',
     autoHideMenuBar: true,
+    titleBarStyle: 'hidden',
+    titleBarOverlay: titleBarOverlay(),
     webPreferences: webPreferences()
   })
   win.on('close', (e) => {
@@ -4277,6 +4338,8 @@ async function shutdown(): Promise<void> {
   thumbWorkers?.closeAll()
   thumbDecoder?.closeAll()
   thumbVideo?.close()
+  dropMotion()
+  motionProxy.close()
   thumbFetcher?.close()
   // The picker windows and their requests are not work under way: they simply go (spec 7).
   try {

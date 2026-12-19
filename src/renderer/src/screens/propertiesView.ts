@@ -4,7 +4,7 @@
 import { childFolders, folderTrail, itemsIn, type Favorites } from '../../../shared/favorites'
 import { KIND_LABEL, type FileKind } from '../../../shared/fileKinds'
 import { formatBytes } from '../../../shared/formatBytes'
-import { thumbKind, xPathOf, xRootOf } from '../../../shared/vaultNames'
+import { ffmpegImage, thumbKind, xPathOf, xRootOf } from '../../../shared/vaultNames'
 import type { IndexStatus, PropertiesTotals, PropertiesView, ThumbItem } from '../../../shared/types'
 import { formatCount, formatDateTime } from '../format'
 import { typeLabel } from './sortView'
@@ -184,7 +184,7 @@ export function mainAsk(s: PropsSubject, f: Favorites): string[] | null {
 export function pictureAsk(s: PropsSubject): ThumbItem | null {
   if (s.kind !== 'item') return null
   const e = s.entry
-  if (e.isDir || !e.known || e.modTime === '' || thumbKind(e.name) !== 'image') return null
+  if (e.isDir || !e.known || e.modTime === '' || thumbKind(e.name) !== 'image' || ffmpegImage(e.name)) return null
   return { path: e.path, size: e.size, modTime: e.modTime }
 }
 

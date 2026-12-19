@@ -989,6 +989,12 @@ export type Api = {
   'vault:previewStored': [{ scale: number; item: ThumbItem; css?: number }, { url: string | null; sharp: boolean }]
   /** v13.3 P1: the pointer left the item: a sharp preview request that has not started is dropped. */
   'vault:dropPreview': [void, void]
+  /**
+   * v13.16: a local URL the hover preview plays one moving file from (a webm or gif, motionKind); null when it is none or
+   * can not be read. One at a time: the next call, or 'vault:dropMotion' (the pointer left), ends it.
+   */
+  'vault:motionUrl': [{ item: ThumbItem }, { url: string; kind: 'video' | 'image' } | null]
+  'vault:dropMotion': [void, void]
   /** The thumbnails kept on this PC (the thumbs folder): how many, and their size in bytes. */
   'thumbs:usage': [void, ThumbUsage]
   /** Removes them all; resolves to what is left (nothing). Throws when a file can not be removed. */

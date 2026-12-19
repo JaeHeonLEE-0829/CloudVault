@@ -4,7 +4,8 @@ import type { SafetyState } from '../../shared/safety'
 import { call, subscribe } from './api'
 import { errorMessage, useAction } from './useAction'
 import { useLive } from './useLive'
-import { Button, ChevronIcon, ErrorText, cx, useNoDropNavigation } from './ui'
+import { ChevronIcon, ErrorText, cx, useNoDropNavigation } from './ui'
+import { Icon, type IconName } from './icons'
 import { SubscriptionBanner } from './subscription'
 import SetupScreen from './screens/SetupScreen'
 import MegaScreen from './screens/MegaScreen'
@@ -37,6 +38,10 @@ import {
 } from './nav'
 
 const SCREENS = [...MAIN_SCREENS, ...MIGRATION_SCREENS]
+/** v13.16: one icon and one line per entry of the side menu; what each is for is its tooltip. */
+const NAV_ICON: Record<ScreenId, IconName> = { vault: 'folder', transfers: 'sort', setup: 'link', settings: 'settings', mega: 'user', migration: 'move', verify: 'check' }
+const VAULT_CHILD_ICON: Record<Exclude<VaultView, 'files'>, IconName> = { favorites: 'star', bin: 'trash' }
+const LOG_HINT = '문제가 생기면 이 기록을 확인하세요.'
 const GROUP_KEY = 'cloudvault.migrationGroupOpen'
 
 /** What the user last chose for the migration group ('1' open, '0' folded); null when never chosen. */
@@ -211,6 +216,7 @@ export default function App() {
         type="button"
         className={cx('nav-item', marked && 'is-active')}
         aria-current={marked ? 'page' : undefined}
+        title={s.hint}
         onClick={() => {
           if (s.id === 'vault') openVault('files')
           else {
@@ -219,10 +225,8 @@ export default function App() {
           }
         }}
       >
-        <span className="nav-text">
-          <span className="nav-label">{s.label}</span>
-          <span className="nav-hint">{s.hint}</span>
-        </span>
+        <Icon name={NAV_ICON[s.id]} />
+        <span className="nav-label">{s.label}</span>
         {note && <span className={cx('nav-note', `tone-${note.tone}`)}>{note.text}</span>}
       </button>
     )
@@ -239,6 +243,7 @@ export default function App() {
             title={SETTINGS_CHILD.hint}
             onClick={openTroubleshoot}
           >
+            <Icon name="help" />
             <span className="nav-label">{SETTINGS_CHILD.label}</span>
             {note && <span className={cx('nav-note', `tone-${note.tone}`)}>{note.text}</span>}
           </button>
@@ -261,6 +266,7 @@ export default function App() {
               title={c.hint}
               onClick={() => openVault(c.view)}
             >
+              <Icon name={VAULT_CHILD_ICON[c.view]} />
               <span className="nav-label">{c.label}</span>
             </button>
           )
@@ -272,12 +278,9 @@ export default function App() {
   return (
     <div className="app">
       <aside className="sidebar">
-        <div className="brand">
+        <div className="brand" title="암호화 보관함">
           <span className="brand-mark" aria-hidden="true" />
-          <div>
-            <div className="brand-name">CloudVault</div>
-            <div className="brand-sub">암호화 보관함</div>
-          </div>
+          <div className="brand-name">CloudVault</div>
         </div>
 
         <nav className="nav" aria-label="화면 이동">
@@ -290,7 +293,7 @@ export default function App() {
             aria-expanded={groupOpen}
             aria-controls={head.controls}
             aria-disabled={head.locked || undefined}
-            title={head.title}
+            title={head.title ?? `${MIGRATION_GROUP.lead}${finishedOn ? ` ${finishedOn} 에 끝났습니다.` : ''}`}
             onClick={toggleGroup}
           >
             <ChevronIcon open={groupOpen} />
@@ -299,25 +302,24 @@ export default function App() {
           </button>
           {groupOpen && (
             <div id={MIGRATION_GROUP_ID} className="nav-group">
-              <p className="nav-group-lead">
-                {MIGRATION_GROUP.lead}
-                {finishedOn && ` ${finishedOn} 에 끝났습니다.`}
-              </p>
               {MIGRATION_SCREENS.map(navItem)}
             </div>
           )}
         </nav>
 
         <div className="sidebar-foot">
-          <Button variant="link" busy={openLog.busy} onClick={() => void openLog.run()}>
-            로그 열기
-          </Button>
-          <p className="sidebar-foot-hint">문제가 생기면 이 기록을 확인하세요.</p>
+          <button type="button" className="nav-item" title={LOG_HINT} disabled={openLog.busy} onClick={() => void openLog.run()}>
+            <Icon name="log" />
+            <span className="nav-label">로그 열기</span>
+          </button>
           <ErrorText>{openLog.error}</ErrorText>
         </div>
       </aside>
 
       <main className="main">
+        {/* v13.16: the window has no title bar of its own. This strip is it (it drags the window) on every screen but the
+            vault's, whose path row takes its place (styles.css). */}
+        <div className="titlebar-strip" aria-hidden="true" />
         <SafetyBanner
           safety={safety}
           onScreen={screen === 'settings' && settingsPart === 'troubleshoot'}

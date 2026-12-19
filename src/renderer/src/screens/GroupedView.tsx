@@ -5,7 +5,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperti
 import type { DirEntry } from '../../../shared/types'
 import { formatCount } from '../format'
 import { ChevronIcon, VirtualList, cx } from '../ui'
-import { GRID_PAD_X, GRID_PAD_Y, GROUP_HEAD_GRID_PX, TILE_GAP, TILE_PAD, gridColumns, tileBox } from './gridLayout'
+import { GRID_PAD_X, GRID_PAD_Y, GROUP_HEAD_GRID_PX, GROUP_HEAD_LIST_EXTRA_PX, TILE_GAP, TILE_PAD, gridColumns, tileBox } from './gridLayout'
 import { headTitle, itemsInLines, type Group, type GroupLayout, type HeadLine, type Line } from './groupView'
 
 export type LayoutOf = (groups: readonly Group<DirEntry>[], folded: ReadonlySet<string>, p: { columns: number; headPx: number; linePx: number }) => GroupLayout<DirEntry>
@@ -83,7 +83,7 @@ export function GroupedView({
 
   // The screen's own layout function (review S3): the same numbers give the very same layout to the screen's selection,
   // keys and scrolling, made once per change.
-  const layout = layoutOf(groups, folded, { columns, headPx: tiles ? GROUP_HEAD_GRID_PX : rowHeight, linePx: tiles ? box.height : rowHeight })
+  const layout = layoutOf(groups, folded, { columns, headPx: tiles ? GROUP_HEAD_GRID_PX : rowHeight + GROUP_HEAD_LIST_EXTRA_PX, linePx: tiles ? box.height : rowHeight })
   // The lines in view become the items in view; folding or a new column count changes that without a scroll.
   const [lineRange, setLineRange] = useState<[number, number]>([0, 0])
   useEffect(() => {

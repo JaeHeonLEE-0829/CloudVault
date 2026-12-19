@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   EXECUTABLE_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, THUMB_SMALL_CSS, THUMB_LARGE_CSS,
-  extensionOf, fromXName, fromXPath, isExecutableName, showsOnX, thumbKind, toXName, xPathOf, xRootOf
+  MOTION_MAX_BYTES, extensionOf, motionKind, fromXName, fromXPath, isExecutableName, showsOnX, thumbKind, toXName, xPathOf, xRootOf
 } from '../src/shared/vaultNames'
 
 describe('vault names', () => {
@@ -48,7 +48,13 @@ describe('vault names', () => {
       expect(thumbKind(`a.${e}`)).toBe('video')
       expect(thumbKind(`A.${e.toUpperCase()}`)).toBe('video')
     }
-    for (const n of ['a.svg', 'a.pdf', 'a.mp3', 'a']) expect(thumbKind(n)).toBeNull()
+    // v13.16: the hover preview plays a webm or a gif of up to MOTION_MAX_BYTES.
+    expect(motionKind('a.WEBM', 10)).toBe('video')
+    expect(motionKind('a.gif', MOTION_MAX_BYTES)).toBe('image')
+    for (const [n, s] of [['a.webm', 0], ['a.webm', MOTION_MAX_BYTES + 1], ['a.mp4', 10], ['a.webp', 10]] as const) expect(motionKind(n, s)).toBeNull()
+    // v13.16: what only ffmpeg decodes is a picture too; camera RAW has no thumbnail.
+    for (const n of ['a.svg', 'a.PSD', 'a.tga']) expect(thumbKind(n)).toBe('image')
+    for (const n of ['a.cr2', 'a.pdf', 'a.mp3', 'a.ts', 'a']) expect(thumbKind(n)).toBeNull()
   })
 
   // What the drive shows for a character Windows forbids in a name: the private-use character U+F000 + its code.

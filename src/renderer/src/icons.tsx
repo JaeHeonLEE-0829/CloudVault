@@ -31,6 +31,12 @@ export type IconName =
   | 'group'
   | 'folder'
   | 'history'
+  | 'settings'
+  | 'link'
+  | 'check'
+  | 'help'
+  | 'user'
+  | 'log'
 
 const FOLDER = 'M1.75 4.5a1 1 0 0 1 1-1h3.3l1.5 1.75h5.7a1 1 0 0 1 1 1v5.75a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1z'
 const TRAY = 'M2.5 10.25v2.25a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-2.25'
@@ -145,6 +151,36 @@ const SHAPES: Record<IconName, ReactNode> = {
       <path d="M8 5.5V8l1.75 1.25" />
     </>
   ),
+  // v13.16: the side menu's icons. Two sliders: the settings.
+  settings: (
+    <>
+      <path d="M2.5 4.75h5.25M11.25 4.75h2.25M2.5 11.25h2.25M8.25 11.25h5.25" />
+      <circle cx="9.5" cy="4.75" r="1.75" />
+      <circle cx="6.5" cy="11.25" r="1.75" />
+    </>
+  ),
+  // Two links of a chain: the connection setup.
+  link: <path d="M6.75 9.25l2.5-2.5M7.3 4.8l1.1-1.1a2.6 2.6 0 0 1 3.7 3.7l-1.1 1.1M8.7 11.2l-1.1 1.1a2.6 2.6 0 0 1-3.7-3.7l1.1-1.1" />,
+  check: (
+    <>
+      <circle cx="8" cy="8" r="5.75" />
+      <path d="M5.4 8.2l1.8 1.8 3.4-3.7" />
+    </>
+  ),
+  help: (
+    <>
+      <circle cx="8" cy="8" r="5.75" />
+      <path d="M6.4 6.4a1.65 1.65 0 1 1 2.4 1.5c-.5.3-.8.6-.8 1.2M8 11.3h.01" />
+    </>
+  ),
+  user: (
+    <>
+      <circle cx="8" cy="5.5" r="2.5" />
+      <path d="M3 13.25c.6-2.2 2.6-3.4 5-3.4s4.4 1.2 5 3.4" />
+    </>
+  ),
+  // A page with lines: the log.
+  log: <path d="M4 2.25h8a1 1 0 0 1 1 1v9.5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-9.5a1 1 0 0 1 1-1zM5.75 5.5h4.5M5.75 8h4.5M5.75 10.5h2.5" />,
   // A box with a lid: an archive.
   archive: (
     <>
@@ -241,7 +277,10 @@ export function KindIcon({ kind }: { kind: EntryKind }) {
   if (kind === 'folder') {
     return (
       <svg className="icon icon-folder" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
-        <path d="M1.5 4.2c0-.7.5-1.2 1.2-1.2h3l1.4 1.5h6.2c.7 0 1.2.5 1.2 1.2v6.1c0 .7-.5 1.2-1.2 1.2H2.7c-.7 0-1.2-.5-1.2-1.2V4.2z" fill="currentColor" />
+        {/* v13.16: two tones and a line of light along the front's top edge, so that a large one is not a flat patch. */}
+        <path className="folder-back" d="M1.5 4.2c0-.7.5-1.2 1.2-1.2h3l1.4 1.5h6.2c.7 0 1.2.5 1.2 1.2V8H1.5z" fill="currentColor" />
+        <path d="M1.5 6.7c0-.5.4-.9.9-.9h11.2c.5 0 .9.4.9.9v4.6c0 .7-.5 1.2-1.2 1.2H2.7c-.7 0-1.2-.5-1.2-1.2z" fill="currentColor" />
+        <path className="folder-light" d="M2.3 6.25h11.4" fill="none" />
       </svg>
     )
   }

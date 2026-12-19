@@ -16,6 +16,7 @@ import type {
 } from '../../../shared/types'
 import { FAV_LOCAL_NOTE, registeredPaths, type Favorites } from '../../../shared/favorites'
 import { call, pathForFile, subscribe } from '../api'
+import { motionKind } from '../../../shared/vaultNames'
 import { formatBytes, formatCount, formatDateTime } from '../format'
 import { errorMessage, useAction } from '../useAction'
 import { ExtractDialog } from './ExtractDialog'
@@ -95,7 +96,7 @@ import type { VaultView } from '../nav'
 import { setUiPrefs, useUiPrefs } from '../uiPrefs'
 import { BrowserGrid, GridTile } from './BrowserGrid'
 import { GroupedView } from './GroupedView'
-import { GRID_PAD_X, GRID_PAD_Y, GROUP_HEAD_GRID_PX, TILE_GAP, tileBox } from './gridLayout'
+import { GRID_PAD_X, GRID_PAD_Y, GROUP_HEAD_GRID_PX, GROUP_HEAD_LIST_EXTRA_PX, TILE_GAP, tileBox } from './gridLayout'
 import {
   GROUP_BUTTON,
   groupEntries,
@@ -1325,6 +1326,29 @@ function Browser({
     hoverer.enter(items, { x: h.x, y: h.y })
   }
   const folderPreviewOn = preview?.folder !== undefined
+  // v13.16: while the preview of one moving file (a webm or gif) shows, the file itself plays over the still picture.
+  const [motion, setMotion] = useState<{ url: string; kind: 'video' | 'image' } | null>(null)
+  const shownEntry = preview !== null && !folderPreviewOn ? hover.current.entry : null
+  const playing = shownEntry !== null && !shownEntry.isDir && motionKind(shownEntry.name, shownEntry.size) !== null ? shownEntry : null
+  const playingRef = useRef(playing)
+  playingRef.current = playing
+  const playingPath = playing?.path ?? null
+  useEffect(() => {
+    const e = playingRef.current
+    if (playingPath === null || e === null) return
+    let live = true
+    void call('vault:motionUrl', { item: { path: e.path, size: e.size, modTime: e.modTime } }).then(
+      (m) => {
+        if (live) setMotion(m)
+      },
+      () => undefined
+    )
+    return () => {
+      live = false
+      setMotion(null)
+      void call('vault:dropMotion').catch(() => undefined)
+    }
+  }, [playingPath])
   // While a folder's preview shows, the wheel over the window steps through its pictures instead of scrolling the list.
   // A native listener: React's wheel handlers are passive and could not stop the scrolling.
   useEffect(() => {
@@ -1883,7 +1907,7 @@ function Browser({
       ? null
       : layoutOf(groups, folded, {
           columns: iconView ? columnsRef.current : 1,
-          headPx: iconView ? GROUP_HEAD_GRID_PX : rowHeight,
+          headPx: iconView ? GROUP_HEAD_GRID_PX : rowHeight + GROUP_HEAD_LIST_EXTRA_PX,
           linePx: iconView ? tileBox(ICON_SIZE_PX[ui.iconSize]).height : rowHeight
         })
   const rect = useRectSelect(listBox, rectEl, () => ({
@@ -2783,7 +2807,9 @@ function Browser({
               aria-haspopup="menu"
               onClick={(e) => void openGroupMenu(e.currentTarget)}
             />
+            <BarSep />
             <ViewSwitch view={ui.view} onChange={(view) => void saveView.run(view)} />
+            <BarSep />
             <IconButton
               icon="refresh"
               label="새로 고침"
@@ -2804,8 +2830,6 @@ function Browser({
               />
             )}
           </div>
-          <BarSep />
-          {connection.line}
         </div>
         {connection.problem}
 
@@ -3047,6 +3071,7 @@ function Browser({
             hint={fav ? FAV_LOCAL_NOTE : UPLOAD_HINT_SHORT}
             hintTitle={fav ? FAV_LOCAL_NOTE : uploadHintText(folderLabel(path))}
             extra={<ThumbProgressLine progress={progress} pausedUntil={pausedUntil} />}
+            end={connection.line}
           />
 
           {/* While files are dragged over the window: the whole list area lights up and says where they would go. */}
@@ -3069,6 +3094,12 @@ function Browser({
               draggable={false}
               style={{ width: preview.width, height: preview.height, maxWidth: 'none', maxHeight: 'none' }}
             />
+            {motion !== null &&
+              (motion.kind === 'video' ? (
+                <video className="browser-preview-motion" src={motion.url} autoPlay loop muted playsInline />
+              ) : (
+                <img className="browser-preview-motion" src={motion.url} alt="" draggable={false} />
+              ))}
             {preview.folder !== undefined && folderPreviewMark(preview.folder.index, preview.folder.count) !== null && (
               <span className="browser-preview-mark">{folderPreviewMark(preview.folder.index, preview.folder.count)}</span>
             )}

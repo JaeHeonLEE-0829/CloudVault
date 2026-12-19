@@ -1,8 +1,8 @@
 # HANDOFF — 개발 중 얻은 노하우 (누적)
 
 ## 저장소 / 배포 메모
-- 실제 git 이력은 `%APPDATA%\cloudvault\source-history.git` (core.worktree = `D:/CloudVault`) 입니다. `D:\CloudVault\.git` 은 커밋이 없는 빈 저장소이므로 커밋·푸시는 아래처럼 합니다.
-  `git --git-dir=%APPDATA%\cloudvault\source-history.git --work-tree=D:\CloudVault <명령>` (버전별 브랜치 + `main` 은 최신과 동일, origin = GitHub `CloudVault`).
+- 실제 git 이력은 2026-12-18부터 `D:\CloudVault\.git` 에 있습니다(예전 `%APPDATA%\cloudvault\source-history.git` 을 그대로 옮김). 이 폴더에서 보통의 `git` 명령을 쓰면 됩니다.
+  (버전별 브랜치 + `main` 은 최신과 동일, origin = GitHub `CloudVault`.)
 - 설치본 빌드: `node scripts/release.mjs <버전>` → `C:\Users\pllop\dev\cloudvault-dist\<버전>\CloudVault Setup 0.1.0.exe`. 설치는 앱을 종료한 뒤 `/S` (조용한 설치).
 - vitest 전체는 약 4분. PowerShell 에서 테스트 코드를 here-string(`@"…"@`)로 쓰면 `${…}` 가 치환되어 깨지므로 작은따옴표 here-string 이나 edit 도구를 쓸 것.
 
@@ -21,7 +21,7 @@
 - **ffmpeg.exe(128MB)는 git 에 없다**(GitHub 100MB 제한). `node scripts/fetch-ffmpeg.mjs` 가 `build/ffmpeg/` 에 채운다(고정 zip: `C:\Users\pllop\dev\ffmpeg-pinned\`, 없으면 다운로드, SHA-256 검증). `release.mjs` 가 빌드 전에 자동 실행. 새 PC/클론에서는 이 스크립트를 먼저 실행해야 `tests/video-thumb.test.ts` 의 실제 ffmpeg 시험이 돈다(없으면 건너뜀).
 - 블록 읽기 함정: 읽기 확장을 매 블록마다 한 칸씩 밀면 호출이 2배가 된다(7.7→3.7). 비어 있는 블록에서만 4블록을 한 번에 읽는다. 순회 중 바뀌는 변수를 클로저로 잡으면(`a`) 엉뚱한 구간이 잘린다.
 - 동시 16개 이상은 이득 없음(4코어 CPU 포화). 8개 동시 + below-normal 우선순위. `-skip_frame nokey`, 작은 probesize, 더 큰 블록은 효과 없음(측정).
-- 이 PC 의 `D:\CloudVault\.git` 은 빈 저장소다. 커밋·푸시는 `%APPDATA%\cloudvault\source-history.git`(core.worktree=D:/CloudVault) 로: `git --git-dir=... --work-tree=D:\CloudVault ...`.
+- 2026-12-18부터 git 이력은 `D:\CloudVault\.git` 에 있다(`%APPDATA%\cloudvault\source-history.git` 은 없어졌다). 커밋·푸시는 이 폴더에서 보통의 `git` 으로 한다.
 - PowerShell: 소스 파일의 CRLF/LF 가 섞여 있다(tests/vault-thumbnails.test.ts 는 CRLF, src 는 LF). 여러 줄 치환은 edit 도구를 쓸 것. 큰따옴표 here-string 은 `${…}`·백틱을 먹는다.
 
 ## 동영상 썸네일 v13.13 (1.85배)
@@ -38,3 +38,11 @@
 - `rclone.log`는 이제 `--log-file`이 아니라 앱이 rclone의 stderr를 받아 쓴다(20MB에서 뒤쪽 10MB만 남김). `--log-file`을 되살리면 이름이 그대로 디스크에 적힌다.
 - 예전 로그는 첫 실행 때 한 번 정리하고 `logs/.images-hidden`을 남긴다.
 - 전송 목록, 휴지통, 최근 검색 같은 기능용 목록은 대상이 아니다.
+
+## v13.16: 확장자 넓히기 · 움짤 webm · 화면 다듬기
+- **썸네일 대상**: `src/shared/vaultNames.ts`의 `IMAGE_EXTENSIONS`(Chromium이 직접 디코딩), `FFMPEG_IMAGE_EXTENSIONS`(psd·tga·dds·exr·hdr·jp2·jxl·svg·qoi·pcx·pbm 등: 동영상과 같은 ffmpeg 경로, 48MB 이하만), `VIDEO_EXTENSIONS`(flv·mpg·3gp·rm·mxf 등 추가). 카메라 RAW(cr2·nef…)는 ffmpeg에 디코더가 없어 아이콘만 나온다.
+- **함정 2개**: ① tga는 파일 서명이 없어 ffmpeg가 URL 끝의 확장자로만 알아본다 → 프록시 URL에 `.<확장자>`를 붙인다(`VideoProxy.add(session, ext)`). ② image2 디먹서는 `-ss 0.00` 뒤에 아무 프레임도 내지 않는다 → 시작 위치(0)일 때는 `-ss`를 아예 주지 않는다.
+- **움짤**: 호버 미리보기에서 webm은 `<video loop muted>`, gif는 `<img>`로 원본을 재생한다(`motionKind`, 64MB 이하). 주 프로세스의 `vault:motionUrl`이 127.0.0.1 주소를 주고(한 번에 하나), 포인터가 떠나면 `vault:dropMotion`. CSP에 `media-src http://127.0.0.1:*`가 필요하다.
+- **타이틀바**: 주 창은 `titleBarStyle: 'hidden'` + `titleBarOverlay`(투명, 높이 40×배율). 보관함 화면은 경로 줄이 타이틀바가 되고(`-webkit-app-region: drag`, 오른쪽은 `--wc-w`만큼 비움), 다른 화면과 배너가 떠 있을 때는 `.titlebar-strip`이 그 자리를 맡는다. 드래그 영역 안에 새 버튼을 넣으면 `no-drag` 규칙(styles.css 끝)에 걸리는지 확인할 것.
+- **화면 확인 방법**: 풀어 놓은 빌드가 없어도 된다. `npx electron-vite build` 뒤 `node_modules/electron/dist/electron.exe . --user-data-dir=<시험 프로필> --remote-debugging-port=19333` + `RCLONE_CONFIG`·`RCLONE_CACHE_DIR`·`CLOUDVAULT_RCLONE` 환경 변수. `app.quit()`만으로는 끝나지 않으니(트레이에 남음) 연결을 해제한 뒤 프로세스를 끝낸다.
+- **테스트**: `tests/transfer-queue.test.ts`의 파일 잠금 계열 6개는 2026-12-19 현재 v13.15 코드에서도 실패한다(이번 변경과 무관, D: 디스크를 바꾼 뒤부터로 보임). 원인은 아직 보지 않았다.
