@@ -925,6 +925,11 @@ export type Api = {
   'vault:deleteCheck': [{ items: VaultItem[] }, { trash: boolean }]
   /** Schedules the delete of every item (all or none); returns what is pending. */
   'vault:deleteMany': [{ items: VaultItem[] }, PendingDelete[]]
+  /**
+   * v13.19: makes a lightweight copy (480p / 720p H.264 MP4) of one vault video. The original is read in memory and
+   * the copy is streamed encrypted into the vault beside it; answers when the copy is there.
+   */
+  'vault:liteCopy': [{ path: string; quality: '480p' | '720p' }, { companionPath: string; bytes: number }]
   /** `undone` false: it was already being sent, or is not there. */
   'vault:undoDelete': [{ id: string }, { undone: boolean; pending: PendingDelete[] }]
   'vault:undoDeletes': [{ ids: string[] }, { undone: string[]; pending: PendingDelete[] }]

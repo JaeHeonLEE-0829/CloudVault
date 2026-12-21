@@ -1,5 +1,6 @@
 // Which context-menu items and keys apply in the vault list (pure; the main process shows the menu).
 import { isExecutableName } from '../../../shared/vaultNames'
+import { LITE_QUALITIES, canMakeLiteCopy } from '../../../shared/liteCopy'
 import type { MenuChoice } from '../../../shared/types'
 import { extractMenu } from '../../../shared/archiveNames'
 import { menuLabel } from './extractView'
@@ -26,6 +27,8 @@ export type MenuAction =
   | 'properties'
   // v13.7: extract the picked archives.
   | 'extract'
+  // v13.19: a lightweight copy of a video (480p / 720p).
+  | 'liteCopy'
   // v13.11: a search result: its folder, with it selected there.
   | 'locate'
 export type MenuEntry = { id: MenuAction; label: string; enabled: boolean }
@@ -41,6 +44,26 @@ export const PROPERTIES = '속성'
 export const PROPERTIES_HERE = '이 폴더의 속성'
 /** v13.11: the first line of the menu over search results. */
 export const LOCATE = '보관함 위치로 이동'
+/** v13.19: the submenu of a single video that makes a lightweight copy. */
+export const LITE_COPY = '경량 사본 만들기'
+export const LITE_COPY_QUALITY: Record<string, string> = { '480p': '480p — 가볍게', '720p': '720p — 더 선명하게' }
+
+/** v13.19: one video picked: the qualities whose copy name fits rclone crypt's name limit. */
+function liteCopyLines(picked: readonly { name: string; isDir: boolean; size?: number }[]): MenuChoice[] {
+  if (picked.length !== 1) return []
+  const one = picked[0]
+  const size = typeof one.size === 'number' ? one.size : 0
+  const options = LITE_QUALITIES.filter((q) => canMakeLiteCopy(one.name, one.isDir, size, q))
+  if (options.length === 0) return []
+  return [
+    {
+      id: 'liteCopy',
+      label: LITE_COPY,
+      enabled: true,
+      submenu: options.map((q) => ({ id: `liteCopy:${q}`, label: LITE_COPY_QUALITY[q] ?? q, enabled: true }))
+    }
+  ]
+}
 
 /** v13.7: the line `압축 풀기…` above `속성` when every picked item is an archive; disabled (with the reason in its label) when it can not be extracted as picked. */
 function extractLines(picked: readonly { name: string; isDir: boolean; path?: string }[]): MenuChoice[] {
@@ -97,9 +120,9 @@ function favLines(ctx: MenuContext): MenuChoice[] {
  * spec 4: over the picked rows (one or several), or over empty space (null). With `ctx` (v13): the lines to show an
  * item in Explorer, to open where it was downloaded to, and for the favourites.
  */
-export function menuFor(picked: readonly { name: string; isDir: boolean; path?: string }[] | null): MenuEntry[]
-export function menuFor(picked: readonly { name: string; isDir: boolean; path?: string }[] | null, ctx: MenuContext): MenuChoice[]
-export function menuFor(picked: readonly { name: string; isDir: boolean; path?: string }[] | null, ctx?: MenuContext): MenuChoice[] {
+export function menuFor(picked: readonly { name: string; isDir: boolean; path?: string; size?: number }[] | null): MenuEntry[]
+export function menuFor(picked: readonly { name: string; isDir: boolean; path?: string; size?: number }[] | null, ctx: MenuContext): MenuChoice[]
+export function menuFor(picked: readonly { name: string; isDir: boolean; path?: string; size?: number }[] | null, ctx?: MenuContext): MenuChoice[] {
   if (ctx !== undefined) {
     if (picked === null || picked.length === 0) {
       return [...menuFor(null), LINE, entry('revealFolder', REVEAL_FOLDER, ctx.mounted), LINE, entry('properties', PROPERTIES_HERE)]
@@ -113,6 +136,7 @@ export function menuFor(picked: readonly { name: string; isDir: boolean; path?: 
       ...locate,
       open,
       download,
+      ...liteCopyLines(picked),
       LINE,
       entry('reveal', REVEAL, ctx.mounted),
       entry('received', RECEIVED, ctx.received),
