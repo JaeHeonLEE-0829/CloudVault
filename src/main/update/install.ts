@@ -22,7 +22,7 @@
 //     설치 종료 코드·exe 존재·다시 띄운 PID/시도). PowerShell 의 `$ErrorActionPreference = 'SilentlyContinue'` 가
 //     오류를 숨기지 않도록 각 단계가 결과를 스스로 기록한다.
 import { spawn } from 'node:child_process'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { UPDATE_EXIT_WAIT_MS } from '../../shared/update'
 
@@ -173,17 +173,40 @@ export function writePending(file: string, info: { version: string; installer: s
   writeFileSync(file, JSON.stringify(info), 'utf8')
 }
 
-/** 앱이 곧 끝난다고 보고 도우미를 띄운다. 띄웠으면 true. 무엇도 던지지 않는다. */
+/**
+ * v13.25: 도우미를 띄울 PowerShell 의 경로. PATH 가 어떤 이유로 맺혀 있어도 Windows PowerShell 은 언제나
+ * `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` 에 있으므로 그 절대 경로를 먼저 쓴다(없을 때만
+ * PATH 의 `powershell.exe`). PATH 를 못 찾아 spawn 이 실패하면 도우미가 영영 시작되지 않아 install.log 도
+ * 만들어지지 않는다.
+ */
+export function psExecutableOf(
+  env: { SystemRoot?: string; windir?: string } = process.env as { SystemRoot?: string; windir?: string },
+  exists: (p: string) => boolean = existsSync
+): string {
+  const root = env.SystemRoot || env.windir || ''
+  if (root !== '') {
+    const full = path.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    if (exists(full)) return full
+  }
+  return 'powershell.exe'
+}
+
+/**
+ * 앱이 곧 끝난다고 보고 도우미를 띄운다. 띄웠으면 true. 무엇도 던지지 않는다.
+ * v13.25: spawn 이 비동기로 실패해도(오류 이벤트) 이벤트 없는 자식이 예외를 내지 않게 하고, 프로세스가 실제로
+ * 만들어진 경우(pid)에만 true 를 돌려준다 — 실패를 감추고 '넘김'을 기록하지 않도록.
+ */
 export function spawnInstaller(p: InstallPlan & { version: string }): boolean {
   try {
     writePending(p.pendingFile, { version: p.version, installer: path.basename(p.installer), at: Date.now() })
     const child = spawn(
-      'powershell.exe',
+      psExecutableOf(),
       ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encodePs(installScript(p))],
       { detached: true, stdio: 'ignore', windowsHide: true }
     )
+    child.on('error', () => undefined)
     child.unref()
-    return true
+    return typeof child.pid === 'number' && child.pid > 0
   } catch {
     return false
   }

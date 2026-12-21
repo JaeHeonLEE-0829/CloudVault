@@ -26,6 +26,7 @@ import { maySave, readSettings, writeSettings } from './settingsFile'
 import { Updater, pendingInstalled, updaterDirOf } from './update/updater'
 import { UPDATE_TOKEN_FILE, UpdateTokenStore } from './update/token'
 import { spawnInstaller } from './update/install'
+import { attemptSync, failureText, runSteps, type QuitStep, type ShutdownLog } from './shutdown'
 import { UPDATE_TEXT, type UpdateFetchResponse } from '../shared/update'
 import { appendBounded, crashEntry, errorLine, isWindowGone, type CrashKind } from './safety/crashLog'
 import { guardWindow, type WindowKind } from './safety/windowGuard'
@@ -777,7 +778,9 @@ function handle<K extends keyof Api>(
       if (!quiet) appLog(`${channel} 완료 (${Date.now() - started}ms${extra()})`)
       return { ok: true, value }
     } catch (e: any) {
-      const error = String(e?.message ?? e)
+      // v13.25: failureText 는 message 가 빈 오류에도 이유를 남긴다(v13.23 의 `update:install 실패 (6289ms)` 처럼
+      // 이유 없이 끝나지 않게) — 비밀번호·토큰은 SECRET_CHANNELS 와 failureText 가 거른다.
+      const error = failureText(e)
       appLog(`${channel} 실패 (${Date.now() - started}ms${extra()})${SECRET_CHANNELS.includes(channel) ? '' : `: ${error}`}`)
       return { ok: false, error }
     }
@@ -4676,14 +4679,21 @@ async function installUpdateAndRestart(): Promise<void> {
         return
       }
     }
-  } catch (e: any) {
-    appLog(`업데이트 설치 전 확인 실패: ${String(e?.message ?? e)}`)
+  } catch (e) {
+    appLog(`업데이트 설치 전 확인 실패: ${failureText(e)}`)
     pendingDeletes.release()
     return
   }
   updateInstall = { file, relaunch: true }
-  updater.markInstalling()
-  appLog(`업데이트 설치: ${updater.state().latest?.tag ?? '새 버전'} — 앱을 끝낸 뒤 설치하고 다시 시작`)
+  // v13.25: 어느 한 줄이 던져도 shutdown()(도우미 넘기기·앱 끝내기)까지는 반드시 간다.
+  attemptSync('update.markInstalling', () => {
+    updater!.markInstalling()
+  }, appLog)
+  let tag = '새 버전'
+  attemptSync('update.latestTag', () => {
+    tag = updater?.state().latest?.tag ?? '새 버전'
+  }, appLog)
+  appLog(`업데이트 설치: ${tag} — 앱을 끝낸 뒤 설치하고 다시 시작`)
   await shutdown()
 }
 
@@ -4706,94 +4716,167 @@ const SHUTDOWN_STEP_MS = 5000
 /** v13.9 review M4: how long quitting waits for a running cache action to reach its safe point. */
 const CACHE_QUIT_WAIT_MS = 60_000
 
-async function shutdown(): Promise<void> {
-  warm.reset()
-  thumbs?.dropAll()
-  thumbWorkers?.closeAll()
-  thumbDecoder?.closeAll()
-  thumbVideo?.close()
-  liteBatch?.stop()
-  liteCleanup?.stop()
-  liteCopyService?.close()
-  dropMotion()
-  motionProxy.close()
-  thumbFetcher?.close()
-  // The picker windows and their requests are not work under way: they simply go (spec 7).
+/**
+ * v13.25: app.exit(0) 이 끝내지 못했거나 던졌을 때, 이만큼 기다려도 프로세스가 살아 있으면 강제로 끝낸다.
+ * 설치 도우미는 이 PID 가 사라지기를 기다리므로, 앱이 살아남으면 설치가 시작되지 않는다.
+ */
+const EXIT_WATCHDOG_MS = 8000
+
+/** 프로세스를 곧바로 끝낸다(Electron 의 process.exit 은 app.exit 으로 바뀌어 있어 정말로 끝내는 쪽을 쓴다). */
+function forceExit(code: number): boolean {
   try {
-    for (const id of [...pickers.keys()]) closePicker(id)
+    const really = (process as unknown as { reallyExit?: (c: number) => void }).reallyExit
+    if (typeof really === 'function') {
+      really.call(process, code)
+      return true
+    }
   } catch {
-    /* they go with the app */
+    /* 아래 */
   }
-  requests.dropAll()
-  // Quitting drops the deletes not sent yet: they are never sent (spec 5.5).
-  pendingDeletes.cancelAll()
+  try {
+    // reallyExit 이 없는 실행기에서도 이 프로세스만은 확실히 끝낸다.
+    process.kill(process.pid, 'SIGKILL')
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * v13.25: 모든 정리 단계를 격리한다. v13.23 에서 [지금 다시 시작해 업데이트] 가 `update:install 실패` 만 남기고
+ * install.log 조차 만들지 못한 것은, 이 함수의 어느 정리 단계가 던진 예외가 여기서 전체를 끝내
+ * spawnInstaller() 와 app.exit(0) 에 이르지 못했기 때문이다. 이제 어느 단계가 동기로 던지든, 비동기로 거부하든,
+ * 제때 끝나지 않든 실패를 한 줄 기록하고 다음 단계로 간다 — 그리고 마지막의 도우미 넘기기와 앱 끝내기까지
+ * 반드시 도달한다.
+ */
+async function shutdown(): Promise<void> {
+  const log: ShutdownLog = (line) => appLog(line)
+  const steps: QuitStep[] = [
+    { name: 'warm.reset', run: () => warm.reset() },
+    { name: 'thumbs.dropAll', run: () => thumbs?.dropAll() },
+    { name: 'thumbWorkers.closeAll', run: () => thumbWorkers?.closeAll() },
+    { name: 'thumbDecoder.closeAll', run: () => thumbDecoder?.closeAll() },
+    { name: 'thumbVideo.close', run: () => thumbVideo?.close() },
+    { name: 'liteBatch.stop', run: () => liteBatch?.stop() },
+    { name: 'liteCleanup.stop', run: () => liteCleanup?.stop() },
+    { name: 'liteCopyService.close', run: () => liteCopyService?.close() },
+    { name: 'dropMotion', run: () => dropMotion() },
+    { name: 'motionProxy.close', run: () => motionProxy.close() },
+    { name: 'thumbFetcher.close', run: () => thumbFetcher?.close() },
+    // The picker windows and their requests are not work under way: they simply go (spec 7).
+    { name: 'pickers.close', run: () => { for (const id of [...pickers.keys()]) closePicker(id) } },
+    { name: 'requests.dropAll', run: () => requests.dropAll() },
+    // Quitting drops the deletes not sent yet: they are never sent (spec 5.5).
+    { name: 'pendingDeletes.cancelAll', run: () => pendingDeletes.cancelAll() }
+  ]
+  // Everything below can wait on the outside (rclone, a running job): each gets its own limit and never stops the next.
   quitting = true
   // v13.9 review M4: a cache action ends at a safe point once quitting is set (it starts and mounts nothing more, removes
   // nothing more); rclone is stopped below only after it has ended — 1 minute at most.
   if (cacheRun) {
     appLog('종료: 재생 캐시 작업이 멈추기를 기다림')
-    await atMost(cacheRun, CACHE_QUIT_WAIT_MS)
+    steps.push({ name: 'cacheRun', run: () => cacheRun, ms: CACHE_QUIT_WAIT_MS })
   }
   // v13.7: an archive job ends where it is (7-Zip ended, the download's job stopped); the next start says it was cut.
-  await atMost(extractJobs?.shutdown(), SHUTDOWN_STEP_MS)
+  steps.push({ name: 'extractJobs.shutdown', run: () => extractJobs?.shutdown(), ms: SHUTDOWN_STEP_MS })
   // No reminder of an unanswered question is given any more (it never throws).
-  attention?.stop()
-  try {
-    // Writes how many X: files are left, for the next start.
-    xdrive?.stop()
-  } catch {
-    /* the count written at the last change stands */
-  }
+  steps.push({ name: 'attention.stop', run: () => attention?.stop() })
+  // Writes how many X: files are left, for the next start.
+  steps.push({ name: 'xdrive.stop', run: () => xdrive?.stop() })
   // A run of the bin takes no further item; the ones under way get 5 s to end. A reading of it is ended.
-  binListStop?.abort()
-  await Promise.race([bin?.stop(), sleep(5000)]).catch(() => undefined)
+  steps.push({ name: 'binListStop.abort', run: () => binListStop?.abort() })
+  steps.push({ name: 'bin.stop', run: () => bin?.stop(), ms: 5000 })
   // A delete already being sent ends (and is logged) before rclone is stopped; like the transfer queue, 5 s at most.
-  await Promise.race([pendingDeletes.idle(), sleep(5000)]).catch(() => undefined)
+  steps.push({ name: 'pendingDeletes.idle', run: () => pendingDeletes.idle(), ms: 5000 })
   // A build of the name index is stopped (its list job too) and a changed index is saved: 3 s at most. After the deletes
   // above, so that a delete that ends meanwhile is in the saved index.
-  await Promise.race([indexService?.stop(), sleep(3000)]).catch(() => undefined)
+  steps.push({ name: 'indexService.stop', run: () => indexService?.stop(), ms: 3000 })
   // Pausing the migration waits on rc calls, which have no time limit: 5 s at most, then the next step. v13.4 review S4:
   // a migration our hold kept back, or one that only waits for its quota when we restart the app, keeps its saved
   // phase (pausing a queue that is not looping saves 'paused', and it would not resume by itself any more).
-  if (queue && pauseMigrationAtQuit({ phase: queue.state.phase, held: migrationHeld, ourRestart: relaunchArgs !== null })) {
-    await atMost(queue.pause(), SHUTDOWN_STEP_MS)
-  }
+  let pauseMigration = false
+  attemptSync(
+    'migration.pauseCheck',
+    () => {
+      pauseMigration = !!queue && pauseMigrationAtQuit({ phase: queue.state.phase, held: migrationHeld, ourRestart: relaunchArgs !== null })
+    },
+    log
+  )
+  if (pauseMigration) steps.push({ name: 'queue.pause', run: () => queue.pause(), ms: SHUTDOWN_STEP_MS })
   // An rc call has no time limit, and one the transfer queue waits on must not keep the app from closing.
-  await Promise.race([transferQueue?.stop(), sleep(5000)]).catch(() => undefined)
+  steps.push({ name: 'transferQueue.stop', run: () => transferQueue?.stop(), ms: 5000 })
   // Downloads queued in MEGA's client would otherwise keep filling the staging folder after we are gone.
-  if (settings.fastMode) await megacmd.cancelAll().catch(() => undefined)
+  if (settings.fastMode) steps.push({ name: 'megacmd.cancelAll', run: () => megacmd.cancelAll() })
   // A hung rclone answers neither this nor core/quit: each waits 5 s at most, and daemon.stop() kills what is left.
-  await atMost(daemon?.rc?.('mount/unmountall'), SHUTDOWN_STEP_MS)
+  steps.push({ name: 'daemon.unmountAll', run: () => daemon?.rc?.('mount/unmountall'), ms: SHUTDOWN_STEP_MS })
   // final: nothing started after this (a recovery or a cache action still under way) launches rclone again.
-  await daemon?.stop({ final: true }).catch(() => undefined)
-  diskGuard?.stop()
+  steps.push({ name: 'daemon.stop', run: () => daemon?.stop({ final: true }) })
+  steps.push({ name: 'diskGuard.stop', run: () => diskGuard?.stop() })
   // v13.4 S2: a clean quit (the start marker of this run is cleared; a restart the user asked for is one too).
-  safety?.marker.ended()
-  // v13.20: a ready update is installed after this process has ended — a helper waits for it, runs the installer
+  steps.push({ name: 'safety.marker.ended', run: () => safety?.marker.ended() })
+
+  await runSteps(steps, log)
+
+  // ---- v13.20: a ready update is installed after this process has ended — a helper waits for it, runs the installer
   // silently (in place; user data stays) and starts the app again when the restart was asked for now. A restart for
-  // another reason (safe mode, a restore) keeps the ready file for the next quit instead.
+  // another reason (safe mode, a restore) keeps the ready file for the next quit instead. This last part runs whatever
+  // happened above, and each call in it is isolated too.
   let installing: { file: string; relaunch: boolean } | null = updateInstall
   updateInstall = null
-  if (installing === null && relaunchArgs === null && updater?.readyToInstallOnQuit() === true) {
-    const file = updater.installerPath()
-    if (file !== null) installing = { file, relaunch: false }
-  }
+  attemptSync(
+    'update.chooseInstaller',
+    () => {
+      if (installing === null && relaunchArgs === null && updater?.readyToInstallOnQuit() === true) {
+        const file = updater.installerPath()
+        if (file !== null) installing = { file, relaunch: false }
+      }
+    },
+    log
+  )
   // v13.23: 도우미는 `%LOCALAPPDATA%\cloudvault-updater\install.log` 에 비밀 없는 진행 기록을 남긴다(같은 폴더의
   // pending·다운로드 파일 옆). '지금 다시 시작해 업데이트' 는 relaunch: true — 설치가 끝나면 앱을 다시 띄운다.
-  const spawned =
-    installing !== null &&
-    spawnInstaller({
-      pid: process.pid,
-      installer: installing.file,
-      pendingFile: path.join(updaterDir(), 'pending'),
-      logFile: path.join(updaterDir(), 'install.log'),
-      exePath: process.execPath,
-      relaunch: installing.relaunch,
-      version: updater?.state().latest?.tag ?? ''
-    })
+  let spawned = false
+  if (installing !== null) {
+    const plan: { file: string; relaunch: boolean } = installing
+    attemptSync(
+      'update.spawnInstaller',
+      () => {
+        spawned = spawnInstaller({
+          pid: process.pid,
+          installer: plan.file,
+          pendingFile: path.join(updaterDir(), 'pending'),
+          logFile: path.join(updaterDir(), 'install.log'),
+          exePath: process.execPath,
+          relaunch: plan.relaunch,
+          version: updater?.state().latest?.tag ?? ''
+        })
+      },
+      log
+    )
+  }
   if (spawned) appLog(`업데이트: 앱이 끝난 뒤 ${installing?.relaunch ? '설치하고 다시 시작' : '설치'}하도록 넘김`)
-  else if (relaunchArgs !== null) app.relaunch({ args: relaunchArgv(process.argv, app.isPackaged, relaunchArgs) })
-  app.exit(0)
+  else if (relaunchArgs !== null) {
+    const args = relaunchArgs
+    attemptSync('app.relaunch', () => app.relaunch({ args: relaunchArgv(process.argv, app.isPackaged, args) }), log)
+  }
+
+  // v13.25: ending the process is the last, guarded step. app.exit(0) 은 Electron 을 정상적으로 닫는 길이라 이 함수가
+  // 돌아온 뒤에도 잠시 살아 있는데, 그것이 던지거나 끝내지 못하면 앱이 살아남아 도우미가 영영 기다린다. 그때를 위한
+  // 마지막 수단으로 강제 종료와 지킴 타이머를 둔다.
+  let exitCalled = false
+  attemptSync(
+    'app.exit',
+    () => {
+      app.exit(0)
+      exitCalled = true
+    },
+    log
+  )
+  if (!exitCalled && forceExit(0)) return
+  const watchdog = setTimeout(() => {
+    forceExit(0)
+  }, EXIT_WATCHDOG_MS)
+  watchdog.unref?.()
 }
 
 /** v13.4: set when the user asked for a restart (safe / normal mode, a restore): shutdown() starts the app again. */
