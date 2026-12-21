@@ -14,7 +14,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { busyFolders, insideDist, planPrune, pruneBlocked, validName } from './releasePlan.mjs'
+import { busyFolders, insideDist, planPrune, pruneBlocked, semverOf, validName } from './releasePlan.mjs'
 
 const DIST = 'C:\\Users\\pllop\\dev\\cloudvault-dist'
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -43,6 +43,9 @@ for (let i = 0; i < args.length; i++) {
   else fail(`one version only (got ${version} and ${a})`)
 }
 if (!validName(version)) fail('usage: node scripts/release.mjs <version> [--dir] [--keep <name>]... [--dry-run]')
+// v13.20: the installer and the packaged package.json carry this version (app.getVersion()), which the auto-updater
+// compares with the GitHub release tag (v13.19 ↔ 13.19.0). A name without a version (e.g. a test build `probe`) keeps 0.1.0.
+const semver = semverOf(version)
 
 const out = path.join(DIST, version)
 if (!insideDist(DIST, out)) fail('the output folder is not inside cloudvault-dist')
@@ -117,7 +120,13 @@ if (!dryRun && fs.existsSync(out) && fs.readdirSync(out).length > 0) fail(`${out
 run('node', ['scripts/fetch-ffmpeg.mjs'])
 run('node', ['scripts/build-shell.mjs'])
 run('npx', ['electron-vite', 'build'])
-run('npx', ['electron-builder', '--win', dirTarget ? 'dir' : 'nsis', `--config.directories.output=${out.replace(/\\/g, '/')}`])
+run('npx', [
+  'electron-builder',
+  '--win',
+  dirTarget ? 'dir' : 'nsis',
+  `--config.directories.output=${out.replace(/\\/g, '/')}`,
+  ...(semver === null ? [] : [`--config.extraMetadata.version=${semver}`])
+])
 
 if (!dryRun) {
   const asar = path.join(out, 'win-unpacked', 'resources', 'app.asar')

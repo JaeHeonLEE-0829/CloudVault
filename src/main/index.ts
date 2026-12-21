@@ -23,6 +23,10 @@ import os from 'node:os'
 import path from 'node:path'
 import { SafetyService } from './safety/service'
 import { maySave, readSettings, writeSettings } from './settingsFile'
+import { Updater, updaterDirOf } from './update/updater'
+import { UPDATE_TOKEN_FILE, UpdateTokenStore } from './update/token'
+import { spawnInstaller } from './update/install'
+import { UPDATE_TEXT, type UpdateFetchResponse } from '../shared/update'
 import { appendBounded, crashEntry, errorLine, isWindowGone, type CrashKind } from './safety/crashLog'
 import { guardWindow, type WindowKind } from './safety/windowGuard'
 import { CRITICAL_BYTES, DiskGuard, driveOf, noRoomText } from './safety/diskGuard'
@@ -312,6 +316,12 @@ let lastNotifiedDay = ''
 const megacmd = new MegaCmd()
 let fastProblem: string | undefined
 
+/** v13.20: 자동 업데이트 (GitHub Releases). boot() 에서 만든다. */
+let updater: Updater | undefined
+/** v13.20: 저장된 GitHub 토큰(DPAPI 암호화). 값은 이 프로세스 밖으로 나가지 않는다. */
+let updateTokens: UpdateTokenStore | undefined
+/** v13.20: 사용자가 '지금 다시 시작해 업데이트'를 눌렀을 때. shutdown() 이 앱을 끝낸 뒤 설치 파일을 넘긴다. */
+let updateInstall: { file: string; relaunch: boolean } | null = null
 /** v13.4: the safety nets (src/main/safety), made first thing in boot(). */
 let safety: SafetyService | undefined
 /** The main window exists: from here on an unexpected error no longer ends the start (S2). */
@@ -475,6 +485,10 @@ async function refreshSubscription(): Promise<SubscriptionState> {
 }
 
 const userData = (): string => app.getPath('userData')
+/** v13.20: 내려받은 업데이트를 두는 폴더. 시작 점검이 `pending` 을 보는 자리와 같다. */
+function updaterDir(): string {
+  return updaterDirOf(process.env.LOCALAPPDATA, userData())
+}
 const settingsPath = (): string => path.join(userData(), 'settings.json')
 const logPath = (): string => path.join(userData(), 'logs', 'rclone.log')
 /** Where the Explorer handler leaves the list files of this profile's right-click requests (spec 4). */
@@ -605,7 +619,8 @@ function send<K extends keyof Events>(event: K, payload: Events[K]): void {
     event === 'vault:changed' ||
     event === 'downloads:changed' ||
     event === 'favorites:changed' ||
-    event === 'safety:changed'
+    event === 'safety:changed' ||
+    event === 'update:changed'
       ? [win]
       : event === 'upload:changed'
         ? [pickers.get((payload as Events['upload:changed']).id)?.win]
@@ -625,6 +640,8 @@ const SECRET_CHANNELS: readonly string[] = [
   'archive:passwords',
   'archive:passwordAdd',
   'archive:passwordRemove',
+  // v13.20: the GitHub token for update checks goes by value; nothing about it is logged.
+  'update:setToken',
   // v13.10 C: the recent searches carry query text.
   'recent:list',
   'recent:add',
@@ -3499,6 +3516,40 @@ function registerCacheIpc(): void {
   })
 }
 
+/** v13.20: 자동 업데이트의 채널. 토큰 값은 들어오기만 하고 돌아가지 않는다(있다/없다만). */
+function registerUpdateIpc(): void {
+  handle('update:get', () => updater!.state())
+  handle('update:check', () => updater!.check({ manual: true }))
+  handle('update:download', () => {
+    // 시작만 하고 바로 답한다: 진행률은 'update:changed' 로 간다.
+    void updater!.download()
+    return updater!.state()
+  })
+  handle('update:setAuto', (a) => {
+    settings.autoUpdate = a?.on !== false
+    saveSettings({ byUser: true })
+    appLog(`업데이트: 자동 업데이트 ${settings.autoUpdate ? '켬' : '끔'}`)
+    return updater!.setAutoUpdate(settings.autoUpdate)
+  })
+  handle('update:setToken', (a) => {
+    updateTokens!.set(a?.token)
+    appLog('업데이트: GitHub 토큰 저장함')
+    const wasAuth = updater!.state().phase === 'auth'
+    updater!.refresh()
+    if (wasAuth || updater!.state().autoUpdate) void updater!.check({ manual: true })
+    return updater!.state()
+  })
+  handle('update:clearToken', () => {
+    updateTokens!.clear()
+    appLog('업데이트: GitHub 토큰 지움')
+    return updater!.refresh()
+  })
+  handle('update:install', async () => {
+    await installUpdateAndRestart()
+    return updater!.state()
+  })
+}
+
 function registerSafetyIpc(): void {
   handle('safety:state', () =>
     safety
@@ -4458,6 +4509,46 @@ async function askToQuit(): Promise<void> {
   await shutdown()
 }
 
+/**
+ * v13.20: [지금 다시 시작해 업데이트]. 진행 중인 일이 있으면 먼저 묻고(‘그래도 끄기’와 같은 뜻: 답하지 않으면 취소),
+ * 확인된 때에만 앱을 끈다 — shutdown() 이 앱이 끝난 뒤 도우미에게 설치 파일을 넘긴다. 앱을 실제로 끝내면
+ * 이 함수는 돌아오지 않는다(프로세스가 끝난다).
+ */
+async function installUpdateAndRestart(): Promise<void> {
+  const file = updater?.installerPath() ?? null
+  if (updater === undefined || file === null) throw new Error(UPDATE_TEXT.notReady)
+  if (!app.isPackaged) throw new Error(UPDATE_TEXT.packagedOnly)
+  pendingDeletes.hold()
+  try {
+    await lookAtDriveNow()
+    const w = work()
+    if (isBusy(w)) {
+      const r = await dialog.showMessageBox({
+        type: 'warning',
+        title: 'CloudVault 업데이트',
+        message: '아직 진행 중인 일이 있습니다.',
+        detail: `업데이트를 설치하려면 앱을 껐다 켜야 합니다. 진행 중인 일은 끊길 수 있습니다.\n${quitLines(w, driveLetter(settings.mountPoint)).join('\n')}`,
+        buttons: ['지금 다시 시작', '취소'],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true
+      })
+      if (r.response !== 0) {
+        pendingDeletes.release()
+        return
+      }
+    }
+  } catch (e: any) {
+    appLog(`업데이트 설치 전 확인 실패: ${String(e?.message ?? e)}`)
+    pendingDeletes.release()
+    return
+  }
+  updateInstall = { file, relaunch: true }
+  updater.markInstalling()
+  appLog(`업데이트 설치: ${updater.state().latest?.tag ?? '새 버전'} — 앱을 끝낸 뒤 설치하고 다시 시작`)
+  await shutdown()
+}
+
 /** How long a failed speed-limit apply waits before its one more try. */
 const LIMIT_RETRY_MS = 5000
 
@@ -4538,7 +4629,27 @@ async function shutdown(): Promise<void> {
   diskGuard?.stop()
   // v13.4 S2: a clean quit (the start marker of this run is cleared; a restart the user asked for is one too).
   safety?.marker.ended()
-  if (relaunchArgs !== null) app.relaunch({ args: relaunchArgv(process.argv, app.isPackaged, relaunchArgs) })
+  // v13.20: a ready update is installed after this process has ended — a helper waits for it, runs the installer
+  // silently (in place; user data stays) and starts the app again when the restart was asked for now. A restart for
+  // another reason (safe mode, a restore) keeps the ready file for the next quit instead.
+  let installing: { file: string; relaunch: boolean } | null = updateInstall
+  updateInstall = null
+  if (installing === null && relaunchArgs === null && updater?.readyToInstallOnQuit() === true) {
+    const file = updater.installerPath()
+    if (file !== null) installing = { file, relaunch: false }
+  }
+  const spawned =
+    installing !== null &&
+    spawnInstaller({
+      pid: process.pid,
+      installer: installing.file,
+      pendingFile: path.join(updaterDir(), 'pending'),
+      exePath: process.execPath,
+      relaunch: installing.relaunch,
+      version: updater?.state().latest?.tag ?? ''
+    })
+  if (spawned) appLog(`업데이트: 앱이 끝난 뒤 ${installing?.relaunch ? '설치하고 다시 시작' : '설치'}하도록 넘김`)
+  else if (relaunchArgs !== null) app.relaunch({ args: relaunchArgv(process.argv, app.isPackaged, relaunchArgs) })
   app.exit(0)
 }
 
@@ -5040,6 +5151,29 @@ async function boot(): Promise<void> {
     appLog(`압축 풀기 준비 실패: ${errorLine(e)}`)
   }
 
+  // v13.20: the updater over GitHub Releases. The repository is private: with no token GitHub answers 404 and the
+  // state says a token is needed; the token stays encrypted in this profile and never crosses IPC.
+  updateTokens = new UpdateTokenStore({ file: path.join(userData(), UPDATE_TOKEN_FILE), safe: safeStorage })
+  updater = new Updater({
+    currentVersion: app.getVersion(),
+    dir: updaterDir(),
+    token: () => updateTokens?.get() ?? null,
+    autoUpdate: () => settings.autoUpdate !== false,
+    // 개발용 실행(패키지 안 된 Electron)에서는 주기 확인·자동 내려받기를 하지 않는다(앱 버전이 0.1.0 이라 늘 새 판으로 보인다).
+    canAuto: () => app.isPackaged,
+    fetch: (url, init) => fetch(url, init) as unknown as Promise<UpdateFetchResponse>,
+    log: appLog,
+    onChange: (s) => send('update:changed', s),
+    notifyReady: (release) =>
+      toast(
+        () => ({
+          title: `CloudVault ${release.tag} 준비됨`,
+          body: '앱을 끌 때 새 버전으로 설치됩니다. 설정 > 업데이트에서 지금 다시 시작할 수 있습니다.'
+        }),
+        'settings'
+      )
+  })
+  registerUpdateIpc()
   registerIpc()
   registerSafetyIpc()
   registerCacheIpc()
@@ -5146,6 +5280,8 @@ async function boot(): Promise<void> {
   diskGuard.start()
   void runCheck(false).catch((e: unknown) => appLog(`시작 점검 실패: ${errorLine(e)}`))
   setTimeout(() => safety?.marker.healthy(), HEALTHY_MS).unref?.()
+  // v13.20: 자동 업데이트 — 앱을 켠 뒤 15초, 그 뒤 6시간마다(설정이 켜져 있을 때만).
+  updater?.start()
 }
 
 /** v13.4 S5: the disk's level changed: the thumbnail store and the background work follow, the window is told. */

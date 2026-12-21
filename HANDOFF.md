@@ -46,3 +46,9 @@
 - **타이틀바**: 주 창은 `titleBarStyle: 'hidden'` + `titleBarOverlay`(투명, 높이 40×배율). 보관함 화면은 경로 줄이 타이틀바가 되고(`-webkit-app-region: drag`, 오른쪽은 `--wc-w`만큼 비움), 다른 화면과 배너가 떠 있을 때는 `.titlebar-strip`이 그 자리를 맡는다. 드래그 영역 안에 새 버튼을 넣으면 `no-drag` 규칙(styles.css 끝)에 걸리는지 확인할 것.
 - **화면 확인 방법**: 풀어 놓은 빌드가 없어도 된다. `npx electron-vite build` 뒤 `node_modules/electron/dist/electron.exe . --user-data-dir=<시험 프로필> --remote-debugging-port=19333` + `RCLONE_CONFIG`·`RCLONE_CACHE_DIR`·`CLOUDVAULT_RCLONE` 환경 변수. `app.quit()`만으로는 끝나지 않으니(트레이에 남음) 연결을 해제한 뒤 프로세스를 끝낸다.
 - **테스트**: `tests/transfer-queue.test.ts`의 파일 잠금 계열 6개는 2026-12-19 현재 v13.15 코드에서도 실패한다(이번 변경과 무관, D: 디스크를 바꾼 뒤부터로 보임). 원인은 아직 보지 않았다.
+
+## 자동 업데이트 (v13.20)
+- 저장소가 PRIVATE 이라 토큰 없이는 GitHub API·릴리즈 자산이 404 다. 앱은 설정에서 넣은 GitHub 토큰(CloudVault Contents: Read)을 Electron safeStorage(DPAPI)로 암호화해 `<profile>\update-token.json` 에 저장한다. 공개 저장소로 바꾸면 토큰 없이도 동작한다.
+- release.mjs 가 `--config.extraMetadata.version=<semver>` (v13.19 → 13.19.0) 을 넘겨 `app.getVersion()` 이 릴리즈 버전이 된다(소스 package.json 은 0.1.0 그대로). 설치 파일 이름도 `CloudVault Setup 13.19.0.exe` 가 된다.
+- 다운로드는 `%LOCALAPPDATA%\cloudvault-updater\downloads\`, 설치는 앱 종료 후 PowerShell 도우미가 `/S` 로 조용히, 재시작은 [지금 다시 시작해 업데이트]를 눌렀을 때만. `pending` 표시는 시작 점검이 이미 보는 파일이다.
+- 설계·릴리즈 절차: `docs/superpowers/specs/2026-12-21-v13.20-auto-update-design.md`
