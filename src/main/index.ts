@@ -129,8 +129,9 @@ import { ThumbnailService, previewCssOk, tileCssOk } from './vault/thumbnails'
 import { UploadMaker } from './vault/thumbUpload'
 import { ThumbStore } from './vault/thumbStore'
 import { createServeFetcher, readThumbSource } from './vault/thumbFetch'
-import { LiteCopyService, moveCompanionsAfterMove, removeCompanionsAfterDelete, staleCompanionNames, type CompanionOps, type LiteFolderEntry } from './vault/liteCopy'
-import { shownInVault } from '../shared/liteCopy'
+import { LITE_TEXT, LiteCopyService, moveCompanionsAfterMove, removeCompanionsAfterDelete, staleCompanionNames, type CompanionOps, type LiteFolderEntry } from './vault/liteCopy'
+import { LiteBatchRunner, listVaultForLite } from './vault/liteBatch'
+import { IDLE_LITE_BATCH, shownInVault, type LiteBatchScope, type LiteQuality } from '../shared/liteCopy'
 import { RangeSession, VideoProxy, createVideoMaker, ffmpegPath, type VideoMaker } from './vault/videoThumb'
 import { createThumbDecoder, createThumbWorkers } from './thumbWorkers'
 import { extensionOf, motionKind, xPathOf } from '../shared/vaultNames'
@@ -277,6 +278,8 @@ let thumbDecoder: ReturnType<typeof createThumbDecoder> | undefined
 let thumbFetcher: ReturnType<typeof createServeFetcher> | undefined
 let thumbVideo: VideoMaker | undefined
 let liteCopyService: LiteCopyService | undefined
+/** v13.20: 설정 › 영상 경량 사본: the batch over the vault (scan, skip existing copies, convert one by one). */
+let liteBatch: LiteBatchRunner | undefined
 // v13.16: the one moving file the hover preview plays (a webm or gif), served to the window from 127.0.0.1 as ffmpeg's are.
 const motionProxy = new VideoProxy()
 let motion: { stop: () => void } | null = null
@@ -620,7 +623,8 @@ function send<K extends keyof Events>(event: K, payload: Events[K]): void {
     event === 'downloads:changed' ||
     event === 'favorites:changed' ||
     event === 'safety:changed' ||
-    event === 'update:changed'
+    event === 'update:changed' ||
+    event === 'lite:batch'
       ? [win]
       : event === 'upload:changed'
         ? [pickers.get((payload as Events['upload:changed']).id)?.win]
@@ -667,6 +671,8 @@ const QUIET_CHANNELS: readonly string[] = [
   'vault:motionUrl',
   'vault:dropMotion',
   'vault:unmountCheck',
+  // v13.20: the settings card reads the batch state whenever it is shown.
+  'lite:batchGet',
   // v13.6: read by both windows whenever the transfer list is shown.
   'vault:jobs',
   // v13.7: the same for the archive jobs.
@@ -2281,6 +2287,29 @@ function registerIpc(): void {
     await forgetFolder(parentOf(a.path)).catch(() => undefined)
     return { companionPath: r.companionPath, bytes: r.bytes }
   })
+  // v13.20: 설정 › 영상 경량 사본. The batch runs in the background; 'lite:batch' tells how far it is and the window's
+  // [중지] stops it. Every video is converted by the same LiteCopyService as the right-click menu's copy.
+  handle('lite:batchGet', () => liteBatch?.current ?? { ...IDLE_LITE_BATCH, failures: [] })
+  handle('lite:batchStart', async (a) => {
+    if (quitting) throw new Error(QUITTING)
+    if (!liteBatch) throw new Error(PREPARING)
+    if (!liteCopyService) throw new Error(PREPARING)
+    const quality: LiteQuality | null = a?.quality === '720p' ? '720p' : a?.quality === '480p' ? '480p' : null
+    if (quality === null) throw new Error('경량 사본 화질이 올바르지 않습니다.')
+    const raw = a?.scope as { kind?: unknown; path?: unknown } | null | undefined
+    let scope: LiteBatchScope
+    if (raw?.kind === 'all') scope = { kind: 'all' }
+    else if (raw?.kind === 'folder' && typeof raw.path === 'string' && raw.path !== '' && isVaultPath(raw.path)) {
+      scope = { kind: 'folder', path: raw.path }
+    } else throw new Error(BAD_VAULT_PATH)
+    if (liteBatch.active) throw new Error(LITE_TEXT.busy)
+    const why = await liteCopyService.unavailable()
+    if (why !== null) throw new Error(why)
+    const st = liteBatch.start({ scope, quality })
+    appLog(`경량 사본 일괄 시작: ${scope.kind === 'folder' ? '한 폴더' : '보관함 전체'} ${quality}`)
+    return st
+  })
+  handle('lite:batchStop', () => liteBatch?.stop() ?? { ...IDLE_LITE_BATCH, failures: [] })
   handle('vault:delete', (a) => {
     if (vaultChanging) throw new Error(MOVE_TEXT.running)
     const why = refusal(a?.path, deleteContext()) ?? extractTouchRefusal([a?.path])
@@ -4574,6 +4603,7 @@ async function shutdown(): Promise<void> {
   thumbWorkers?.closeAll()
   thumbDecoder?.closeAll()
   thumbVideo?.close()
+  liteBatch?.stop()
   liteCopyService?.close()
   dropMotion()
   motionProxy.close()
@@ -4841,6 +4871,16 @@ async function boot(): Promise<void> {
     rcBase: () => daemon.serveBase(),
     ffmpeg: existsSync(ffmpegExe) ? ffmpegExe : null,
     log: appLog
+  })
+  liteBatch = new LiteBatchRunner({
+    list: (scope) => listVaultForLite(daemon.rc, settings.vaultRemote, scope),
+    copy: async (o) => {
+      const r = await liteCopyService!.start(o)
+      appLog(`경량 사본 완료: ${r.quality} ${r.bytes} bytes ${r.ms} ms`)
+      await forgetFolder(parentOf(r.sourcePath)).catch(() => undefined)
+      return r
+    },
+    onState: (s) => send('lite:batch', s)
   })
   // Counted and pruned once now (the PNG files of v13.1 removed), in the background: the first thumbnails wait for neither.
   thumbStore = new ThumbStore(path.join(userData(), 'thumbs'), { maxBytes: thumbStoreBytes(uiPrefs().thumbStoreGB) })

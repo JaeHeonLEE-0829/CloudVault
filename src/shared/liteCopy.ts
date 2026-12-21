@@ -218,3 +218,104 @@ export function renameCompanionPairs(
 export function shownInVault<T extends { name: string }>(entries: readonly T[]): T[] {
   return entries.filter((e) => !isCompanionName(e.name))
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// v13.20: a batch over the vault (설정 › 영상 경량 사본): the whole vault or one folder, one quality at a time.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** Which videos a batch covers: the whole vault, or one vault folder (its sub-folders included). */
+export type LiteBatchScope = { kind: 'all' } | { kind: 'folder'; path: string }
+
+export type LiteBatchPhase = 'idle' | 'scanning' | 'running' | 'stopping' | 'done' | 'cancelled' | 'failed'
+
+export type LiteBatchFailure = { path: string; reason: string }
+
+/** How a batch stands. Kept by main; the settings card shows it and the event 'lite:batch' pushes every change. */
+export type LiteBatchState = {
+  phase: LiteBatchPhase
+  /** What the run covers (null before the first run). */
+  scope: LiteBatchScope | null
+  quality: LiteQuality | null
+  /** Videos found for the run: the ones still to convert plus the ones skipped. */
+  total: number
+  /** Videos whose copy was made. */
+  done: number
+  /** Videos skipped: a valid copy already exists, or no copy name fits. */
+  skipped: number
+  /** Videos whose copy failed. */
+  failed: number
+  /** Videos handled so far (done + skipped + failed). */
+  handled: number
+  /** Vault path of the video being converted right now, else null. */
+  current: string | null
+  /** Bytes of the encrypted copy streamed for the video being converted. */
+  currentBytes: number
+  /** Why the run itself could not go on (phase 'failed'). */
+  error: string | null
+  /** The most recent single-video failures (newest last). */
+  failures: LiteBatchFailure[]
+  startedAt: number | null
+  endedAt: number | null
+}
+
+/** No batch has run yet (the card's first look, before anything started). */
+export const IDLE_LITE_BATCH: LiteBatchState = {
+  phase: 'idle',
+  scope: null,
+  quality: null,
+  total: 0,
+  done: 0,
+  skipped: 0,
+  failed: 0,
+  handled: 0,
+  current: null,
+  currentBytes: 0,
+  error: null,
+  failures: [],
+  startedAt: null,
+  endedAt: null
+}
+
+/** One entry of a vault listing as a batch scan sees it (paths relative to the vault's top). */
+export type LiteScanEntry = { name: string; path: string; isDir: boolean; size: number; modTimeMs?: number }
+
+export type LiteScanPlan = {
+  /** Videos still without a valid copy, in path order. */
+  todo: { path: string; name: string; size: number }[]
+  /** Video paths skipped: a valid copy already exists, or the name can not hold a copy name. */
+  skip: string[]
+}
+
+/**
+ * From one listing of the vault (or of one folder inside it), the videos a batch at `quality` still has to convert
+ * and the ones it skips. A copy counts as existing only when it is `current` for its original (same size, and not older
+ * than the original's last change); copies are themselves never taken for videos.
+ */
+export function planLiteBatch(entries: readonly LiteScanEntry[], quality: LiteQuality): LiteScanPlan {
+  const byPath = new Map<string, LiteScanEntry>()
+  for (const e of entries) if (!e.isDir) byPath.set(e.path, e)
+  const videos = entries
+    .filter((e) => !e.isDir && thumbKind(e.name) === 'video' && !isCompanionName(e.name) && !e.name.includes(LITE_TAG))
+    .sort((a, b) => a.path.localeCompare(b.path, 'ko', { numeric: true }))
+  const todo: LiteScanPlan['todo'] = []
+  const skip: string[] = []
+  for (const s of videos) {
+    if (!(Number.isFinite(s.size) && s.size > 0) || !companionNameFits(companionName(s.name, quality, s.size))) {
+      skip.push(s.path)
+      continue
+    }
+    const i = s.path.lastIndexOf('/')
+    const dir = i < 0 ? '' : s.path.slice(0, i)
+    const cName = companionName(s.name, quality, s.size)
+    const copy = byPath.get(dir === '' ? cName : `${dir}/${cName}`)
+    if (
+      copy &&
+      companionStanding({ name: copy.name, modTimeMs: copy.modTimeMs }, { size: s.size, modTimeMs: s.modTimeMs }) === 'current'
+    ) {
+      skip.push(s.path)
+      continue
+    }
+    todo.push({ path: s.path, name: s.name, size: s.size })
+  }
+  return { todo, skip }
+}

@@ -52,3 +52,10 @@
 - release.mjs 가 `--config.extraMetadata.version=<semver>` (v13.19 → 13.19.0) 을 넘겨 `app.getVersion()` 이 릴리즈 버전이 된다(소스 package.json 은 0.1.0 그대로). 설치 파일 이름도 `CloudVault Setup 13.19.0.exe` 가 된다.
 - 다운로드는 `%LOCALAPPDATA%\cloudvault-updater\downloads\`, 설치는 앱 종료 후 PowerShell 도우미가 `/S` 로 조용히, 재시작은 [지금 다시 시작해 업데이트]를 눌렀을 때만. `pending` 표시는 시작 점검이 이미 보는 파일이다.
 - 설계·릴리즈 절차: `docs/superpowers/specs/2026-12-21-v13.20-auto-update-design.md`
+
+## 경량 사본 부분 파일 오류 고침과 설정 탭 일괄 생성 (v13.20)
+- **증상**: `경량 사본을 만들지 못했습니다: … stream 0, offset 0x20: partial file … Cannot determine format of input 0:0 after EOF`.
+- **원인**: ffmpeg 의 HTTP 클라이언트는 탐색(예: moov 가 파일 끝에 있는 MP4)할 때마다 새 연결로 다른 `Range` 요청을 보내고, 읽던 이전 연결은 **다 내려받기 전에 스스로 닫는다**. `LiteInputProxy` 가 그 정상적인 클라이언트 종료로 `up.destroy()` 하면 생기는 upstream `error/aborted` 를 세션 실패(`s.failure='read'`)로 굳혀 두어, 다음 `Range` 요청이 502 를 받았다. 2초짜리 작은 영상은 한 연결의 버퍼 안에서 다 읽혀 탐색을 하지 않아 테스트가 놓쳤다.
+- **고침**(`src/main/vault/liteCopy.ts` `LiteInputProxy`): 요청마다 `clientGone` 을 두고 `res.on('close')` 가 본문 끝 전에 오면(클라이언트가 떠남) upstream 을 버리되 세션 실패로 적지 않는다. 416(파일 끝을 넘는 `Range`)은 502 로 바꾸지 않고 `Content-Range: bytes */<size>` 와 함께 그대로 넘기며 세션을 살려 둔다. 진짜 upstream 이 끊긴 경우는 그대로 실패다.
+- **재현·검증**: `CLOUDVAULT_RCLONE_TEST=<rclone 바이너리> npx vitest run tests/lite-copy-rclone.test.ts` — 15초 1280×720(약 14MB, moov 끝)으로 키워 ffmpeg 가 탐색하게 했다. 고치기 전 코드로 `stream 1, offset 0x30: partial file` 와 `HTTP error 502` 가 그대로 재현됐다. 단위 회귀는 `tests/lite-copy.test.ts` 의 LiteInputProxy 시험들(클라이언트 중도 종료 → 다음 Range 206, 416 통과, 진짜 upstream 단절은 실패).
+- **설정 탭 일괄 생성**: `src/main/vault/liteBatch.ts`(`listVaultForLite`, `LiteBatchRunner`) + `src/renderer/src/screens/LiteCopyCard.tsx`/`liteCopyView.ts`. 범위(보관함 전체/폴더별 선택, 폴더는 이동 창과 같은 `FolderTreeView`), 화질(480p/720p), 한 파일씩 `LiteCopyService.start` 재사용, 유효한 사본이 있으면 `planLiteBatch` 가 건너뜀, 진행률·현재 파일·완료/건너뜀/실패·중지, 이벤트 `lite:batch`, IPC `lite:batchGet/Start/Stop`.

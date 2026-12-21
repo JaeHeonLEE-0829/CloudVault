@@ -210,6 +210,12 @@ export class LiteInputProxy {
     s.requests++
     const headers: Record<string, string> = { Authorization: s.serve.auth }
     if (range !== undefined) headers.Range = range
+    // ffmpeg treats every HTTP connection as disposable: to seek (e.g. to the `moov` atom at the end of an MP4) it
+    // opens a new connection with another Range and closes the previous one, which may still be mid-download. That
+    // client-side close is normal, not an upstream failure — the upstream request it cancels is ours to drop, and
+    // the errors that dropping raises must NOT poison the session (v13.19 did, so the next Range request got 502
+    // and ffmpeg failed with `stream 0, offset 0x20: partial file`).
+    let clientGone = false
     const up = http.request(`${s.serve.url}${servePath(s.fs, s.vaultPath)}`, { method: req.method, headers }, (ur) => {
       if (s.aborted) {
         ur.resume()
@@ -217,9 +223,20 @@ export class LiteInputProxy {
         return
       }
       const status = ur.statusCode ?? 0
+      if (status === 416) {
+        // A range starting at or past the end of the file: an answer about the range, not a broken file.
+        // Passed on as it is (with `Content-Range: bytes */<size>`) and the session stays usable.
+        const crr = ur.headers['content-range']
+        ur.resume()
+        const o: Record<string, string | number> = { 'Accept-Ranges': 'bytes' }
+        if (typeof crr === 'string') o['Content-Range'] = crr
+        res.writeHead(416, o)
+        res.end()
+        return
+      }
       if (status !== 200 && status !== 206) {
         ur.resume()
-        s.failure ??= status === 403 || status === 429 ? 'refused' : 'read'
+        if (!clientGone) s.failure ??= status === 403 || status === 429 ? 'refused' : 'read'
         res.statusCode = status === 404 ? 404 : 502
         void res.end()
         return
@@ -258,23 +275,31 @@ export class LiteInputProxy {
       ur.on('data', (c: Buffer) => {
         s.bytes += c.length
       })
+      // An upstream error only matters while the client is still waiting for this response; once ffmpeg closed
+      // its connection (clientGone) the abort it caused says nothing about the file or the rest of the session.
       ur.on('error', () => {
+        if (clientGone) return
         s.failure ??= 'read'
         res.destroy()
       })
       ur.on('aborted', () => {
+        if (clientGone) return
         s.failure ??= 'read'
         res.destroy()
       })
       ur.pipe(res)
     })
     up.on('error', () => {
+      if (clientGone) return
       s.failure ??= 'read'
       if (!res.headersSent) res.statusCode = 502
       res.destroy()
     })
     res.on('close', () => {
-      if (!res.writableEnded) up.destroy()
+      if (!res.writableEnded) {
+        clientGone = true
+        up.destroy()
+      }
     })
     up.end()
   }
@@ -504,6 +529,18 @@ export class LiteCopyService {
   /** Jobs waiting or running. */
   get busy(): number {
     return this.queued
+  }
+
+  /**
+   * Why no copy can be made right now (closing, rclone away, no ffmpeg, no H.264 encoder), or null when one can.
+   * A batch asks this once before it starts, so that it does not fail on every video one by one.
+   */
+  async unavailable(): Promise<string | null> {
+    if (this.closed) return LITE_TEXT.failed('closed')
+    if (this.deps.rcBase() === null) return LITE_TEXT.notReady
+    if (!(await this.checkFfmpeg())) return LITE_TEXT.noFfmpeg
+    if ((await this.pickEncoder()) === null) return LITE_TEXT.noEncoder
+    return null
   }
 
   close(): void {

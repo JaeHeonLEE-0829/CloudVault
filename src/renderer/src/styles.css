@@ -4526,3 +4526,30 @@ body:has(> #root > .pw) {
 .vault > .vbar:first-child + .vbar > :not(.vfill) {
   -webkit-app-region: no-drag;
 }
+
+/* v13.20: 설정 › 영상 경량 사본: the bar, the line under it, and the few failures. */
+.lite-batch-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.lite-batch-status {
+  margin: 0;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.lite-batch-progress p,
+.lite-batch-failures p {
+  margin: 0;
+}
+
+.lite-batch-failures {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 8px;
+  overflow-wrap: anywhere;
+}

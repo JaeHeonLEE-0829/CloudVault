@@ -5,6 +5,7 @@ import type { BinDeleteResult, BinListing, BinProgress, BinRestoreResult, BinRun
 import type { BackupSetView, CheckReport, HeldWork, SafetyAction, SafetyState } from './safety'
 import type { FileKind } from './fileKinds'
 import type { UpdateState } from './update'
+import type { LiteBatchScope, LiteBatchState } from './liteCopy'
 
 export type RemoteInfo = { name: string; type: string }
 
@@ -933,6 +934,13 @@ export type Api = {
    * the copy is streamed encrypted into the vault beside it; answers when the copy is there.
    */
   'vault:liteCopy': [{ path: string; quality: '480p' | '720p' }, { companionPath: string; bytes: number }]
+  // ---- v13.20 lite copy batch (main: src/main/vault/liteBatch.ts) ----
+  /** 설정 › 영상 경량 사본: the batch running or the last one ended (IDLE_LITE_BATCH before the first). 'lite:batch' pushes changes. */
+  'lite:batchGet': [void, LiteBatchState]
+  /** [경량 사본 만들기]: starts a batch over the scope; throws the sentence when one is already under way or copying is not possible now. */
+  'lite:batchStart': [{ scope: LiteBatchScope; quality: '480p' | '720p' }, LiteBatchState]
+  /** [중지]: cancels the video being converted and starts no further one. Resolves to the state as it is then. */
+  'lite:batchStop': [void, LiteBatchState]
   /** `undone` false: it was already being sent, or is not there. */
   'vault:undoDelete': [{ id: string }, { undone: boolean; pending: PendingDelete[] }]
   'vault:undoDeletes': [{ ids: string[] }, { undone: string[]; pending: PendingDelete[] }]
@@ -1194,4 +1202,6 @@ export type Events = {
   'safety:changed': SafetyState
   /** v13.20: 자동 업데이트의 상태가 바뀌었다(확인 결과, 내려받기 진행률, 준비 완료). Only to the main window. */
   'update:changed': UpdateState
+  /** v13.20: the lightweight copy batch changed (scanning, each video, progress, end). Only to the main window. */
+  'lite:batch': LiteBatchState
 }

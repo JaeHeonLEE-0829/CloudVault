@@ -1,0 +1,93 @@
+// v13.20: what the lightweight copy card (설정 › 영상 경량 사본) says. Pure, so it can be tested without a window;
+// LiteCopyCard.tsx draws it.
+import { formatBytes } from '../../../shared/formatBytes'
+import type { LiteBatchState, LiteQuality } from '../../../shared/liteCopy'
+import { middlePath } from './cacheView'
+import type { ChoiceItem } from './settingsView'
+
+export const LITE_CARD_TITLE = '영상 경량 사본'
+export const LITE_CARD_HELP =
+  '보관함의 동영상을 480p 또는 720p H.264 MP4 로 다시 만들어 원본 옆에 암호화해 둡니다. 변환하는 동안 원본과 사본은 이 PC 에 파일로 남지 않습니다. 이미 사본이 있는 영상은 건너뜁니다.'
+
+export type LiteScopeChoice = 'all' | 'folder'
+export const LITE_SCOPE_LABEL = '대상 범위'
+export const LITE_SCOPE_CHOICES: readonly ChoiceItem<LiteScopeChoice>[] = [
+  { value: 'all', label: '보관함 전체' },
+  { value: 'folder', label: '폴더별 선택' }
+]
+export const LITE_QUALITY_LABEL = '화질'
+export const LITE_QUALITY_CHOICES: readonly ChoiceItem<LiteQuality>[] = [
+  { value: '480p', label: '480p — 가볍게' },
+  { value: '720p', label: '720p — 더 선명하게' }
+]
+
+export const LITE_FOLDER_LABEL = '폴더'
+export const LITE_FOLDER_PICK_BUTTON = '폴더 고르기'
+export const LITE_FOLDER_PICK_TITLE = '경량 사본을 만들 폴더 고르기'
+export const LITE_FOLDER_PICK_OK = '이 폴더로 정하기'
+export const LITE_FOLDER_PICKED = '고른 폴더:'
+export const LITE_FOLDER_NONE = '고른 폴더가 없습니다'
+export const LITE_FOLDER_ROOT = '보관함 맨 위 (전체)'
+/** Shown beside [폴더 고르기] when 폴더별 선택 is chosen but no folder was picked yet. */
+export const LITE_FOLDER_NEEDED = '사본을 만들 폴더를 먼저 고르세요.'
+
+export const LITE_START_BUTTON = '경량 사본 만들기'
+export const LITE_STOP_BUTTON = '중지'
+export const LITE_RUNNING_NOTE = '영상에 따라 몇 분 걸릴 수 있습니다. 설정 화면을 옮겨도 작업은 계속됩니다.'
+export const LITE_FAILURES_TITLE = '사본을 만들지 못한 영상'
+
+/** The folder line: the picked folder (shortened in the middle when long), or what to pick. `null`: not picked yet. */
+export function liteFolderLine(path: string | null): string {
+  if (path === null) return LITE_FOLDER_NONE
+  return path === '' ? LITE_FOLDER_ROOT : middlePath(path)
+}
+
+/** True while the batch scans, converts or stops. */
+export function liteBatchActive(s: LiteBatchState | null): boolean {
+  return s !== null && (s.phase === 'scanning' || s.phase === 'running' || s.phase === 'stopping')
+}
+
+/** 0..100: the share of the videos handled (done, skipped and failed count). */
+export function liteBatchPercent(s: LiteBatchState): number {
+  if (!(s.total > 0)) return 0
+  return Math.min(100, Math.max(0, Math.floor((s.handled / s.total) * 100)))
+}
+
+export function liteBatchCounts(s: LiteBatchState): string {
+  return `완료 ${s.done} · 건너뜀 ${s.skipped} · 실패 ${s.failed}`
+}
+
+/** The line under the bar (or beside the button when nothing runs now). */
+export function liteBatchStatusLine(s: LiteBatchState): string {
+  switch (s.phase) {
+    case 'scanning':
+      return '보관함에서 영상을 찾는 중…'
+    case 'running':
+      return `${s.handled} / ${s.total} (${liteBatchPercent(s)}%) · ${liteBatchCounts(s)}`
+    case 'stopping':
+      return `멈추는 중… ${s.handled} / ${s.total} · ${liteBatchCounts(s)}`
+    case 'done':
+      return s.total === 0 ? '경량 사본을 만들 영상이 없습니다.' : `마쳤습니다. ${liteBatchCounts(s)}`
+    case 'cancelled':
+      return `중지했습니다. ${liteBatchCounts(s)}`
+    case 'failed':
+      return `시작하지 못했습니다${s.error ? `: ${s.error}` : '.'}`
+    default:
+      return ''
+  }
+}
+
+const baseName = (p: string): string => p.slice(p.lastIndexOf('/') + 1)
+
+/** The video being converted right now, with the bytes of its copy streamed so far; '' when none is. */
+export function liteBatchCurrentLine(s: LiteBatchState): string {
+  if (s.phase === 'stopping') return '변환을 멈추는 중…'
+  if (s.phase !== 'running' || s.current === null) return ''
+  const name = baseName(s.current)
+  return s.currentBytes > 0 ? `지금 변환 중: ${name} · ${formatBytes(s.currentBytes)}` : `지금 변환 중: ${name}`
+}
+
+/** The last few single-video failures as lines for the card (newest last). */
+export function liteBatchFailureLines(s: LiteBatchState): string[] {
+  return s.failures.slice(-3).map((f) => `${baseName(f.path)} — ${f.reason}`)
+}

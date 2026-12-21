@@ -137,7 +137,15 @@ describe('ffmpeg arguments', () => {
 
 type Uploaded = { dir: string; name: string; bytes: Buffer }
 
-function makeFakeRc(o: { serveFs: string; files: Map<string, Buffer>; serveOverride?: (p: string) => Buffer | null }) {
+function makeFakeRc(o: {
+  serveFs: string
+  files: Map<string, Buffer>
+  serveOverride?: (p: string) => Buffer | null
+  /** A download that trickles (a chunk every `streamMs`), so a client can walk away while it is still under way. */
+  streamMs?: number
+  /** The upstream connection goes mid-body for these paths (headers and a few bytes, then a reset). */
+  serveCut?: (p: string) => boolean
+}) {
   const auth = 'Basic ' + Buffer.from('cv:secret').toString('base64')
   const uploads: Uploaded[] = []
   const aborted: string[] = []
@@ -175,6 +183,25 @@ function makeFakeRc(o: { serveFs: string; files: Map<string, Buffer>; serveOverr
         ...(range ? { 'Content-Range': `bytes ${a}-${b}/${bytes.length}` } : {})
       })
       if (req.method === 'HEAD') return void res.end()
+      if (o.serveCut?.(vaultPath)) {
+        res.write(slice.subarray(0, Math.min(64, slice.length)))
+        setTimeout(() => req.socket.destroy(), 5)
+        return
+      }
+      if (o.streamMs !== undefined) {
+        let off = 0
+        let timer: NodeJS.Timeout | undefined
+        res.on('close', () => clearTimeout(timer))
+        const tick = (): void => {
+          if (res.destroyed) return
+          const end = Math.min(slice.length, off + 64 * 1024)
+          res.write(slice.subarray(off, end))
+          off = end
+          if (off >= slice.length) res.end()
+          else timer = setTimeout(tick, o.streamMs)
+        }
+        return void tick()
+      }
       return void res.end(slice)
     }
     if (req.method === 'POST' && u.pathname === '/operations/uploadfile') {
@@ -325,6 +352,87 @@ describe('LiteInputProxy', () => {
       expect(await r.text()).toBe('2345')
       expect(r.headers.get('content-range')).toBe('bytes 2-5/10')
       expect(served.session.failure).toBeNull()
+      served.remove()
+    } finally {
+      proxy.close()
+      await fake.close()
+    }
+  })
+
+  // v13.20: the v13.19 failure (`stream 0, offset 0x20: partial file`). ffmpeg opens a new connection with another Range
+  // for every seek and closes the old one while it is still downloading (e.g. after reading the first boxes of an MP4
+  // whose moov atom is at the end). That client-side close is not a failure of the source: the session must stay
+  // good for the next Range request (v13.19 marked it 'read' and answered 502).
+  it('keeps the session usable after the client walks away from a download (ffmpeg seek)', async () => {
+    const size = 3 * 1024 * 1024
+    const body = Buffer.alloc(size)
+    for (let i = 0; i < size; i++) body[i] = i % 251
+    const files = new Map<string, Buffer>([['d/v.mp4', body]])
+    const fake = await makeFakeRc({ serveFs: 'gcrypt', files, streamMs: 2 })
+    const proxy = new LiteInputProxy()
+    try {
+      const served = await proxy.add({ serve: { url: fake.url, auth: fake.auth }, fs: 'gcrypt:', vaultPath: 'd/v.mp4', size })
+      // First Range (as ffmpeg's probe): read a little, then close the connection mid-body.
+      await new Promise<void>((resolve) => {
+        const first = http.get(served.url, { headers: { Range: 'bytes=0-' } }, (res) => {
+          res.once('data', () => {
+            first.destroy()
+            resolve()
+          })
+        })
+        first.on('error', () => undefined)
+      })
+      await new Promise((r) => setTimeout(r, 120))
+      expect(served.session.failure).toBeNull()
+      // Next Range (the seek): still served, not 502.
+      const r = await fetch(served.url, { headers: { Range: `bytes=${size - 1000}-` } })
+      expect(r.status).toBe(206)
+      expect(r.headers.get('content-range')).toBe(`bytes ${size - 1000}-${size - 1}/${size}`)
+      const got = Buffer.from(await r.arrayBuffer())
+      expect(got.length).toBe(1000)
+      expect(got.equals(body.subarray(size - 1000))).toBe(true)
+      expect(served.session.failure).toBeNull()
+      expect(served.session.requests).toBe(2)
+      served.remove()
+    } finally {
+      proxy.close()
+      await fake.close()
+    }
+  })
+
+  it('passes a 416 for a range past the end through and stays usable', async () => {
+    const files = new Map<string, Buffer>([['d/v.mp4', Buffer.from('0123456789')]])
+    const fake = await makeFakeRc({ serveFs: 'gcrypt', files })
+    const proxy = new LiteInputProxy()
+    try {
+      const served = await proxy.add({ serve: { url: fake.url, auth: fake.auth }, fs: 'gcrypt:', vaultPath: 'd/v.mp4', size: 10 })
+      const past = await fetch(served.url, { headers: { Range: 'bytes=10-' } })
+      expect(past.status).toBe(416)
+      expect(past.headers.get('content-range')).toBe('bytes */10')
+      expect(served.session.failure).toBeNull()
+      const ok = await fetch(served.url, { headers: { Range: 'bytes=2-5' } })
+      expect(ok.status).toBe(206)
+      expect(await ok.text()).toBe('2345')
+      served.remove()
+    } finally {
+      proxy.close()
+      await fake.close()
+    }
+  })
+
+  it('a source that breaks while the client is waiting still fails the session', async () => {
+    const files = new Map<string, Buffer>([['d/v.mp4', Buffer.alloc(1024 * 1024, 7)]])
+    const fake = await makeFakeRc({ serveFs: 'gcrypt', files, serveCut: () => true })
+    const proxy = new LiteInputProxy()
+    try {
+      const served = await proxy.add({ serve: { url: fake.url, auth: fake.auth }, fs: 'gcrypt:', vaultPath: 'd/v.mp4', size: 1024 * 1024 })
+      await expect(
+        fetch(served.url, { headers: { Range: 'bytes=0-' } }).then((r) => r.arrayBuffer())
+      ).rejects.toThrow()
+      await new Promise((r) => setTimeout(r, 60))
+      expect(served.session.failure).toBe('read')
+      const again = await fetch(served.url, { headers: { Range: 'bytes=0-3' } })
+      expect(again.status).toBe(502)
       served.remove()
     } finally {
       proxy.close()

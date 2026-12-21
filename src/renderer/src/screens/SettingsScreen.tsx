@@ -12,6 +12,7 @@ import { AutoShowCheck, LimitField } from './TransfersScreen'
 import DriveSettings from './DriveSettings'
 import UsageCard from './UsageCard'
 import PlaybackCacheCard from './PlaybackCacheCard'
+import LiteCopyCard from './LiteCopyCard'
 import { ArchivePasswordsCard, ToolsCard } from './ArchivePasswordsCard'
 import UpdateCard from './UpdateCard'
 import {
@@ -217,6 +218,8 @@ export default function SettingsScreen({ transfers, active, status, subscription
       </section>
 
       {hasVault && <PlaybackCacheCard active={active} />}
+
+      {hasVault && <LiteCopyCard active={active} />}
 
       <section className="card">
         <h2>내려받기</h2>
