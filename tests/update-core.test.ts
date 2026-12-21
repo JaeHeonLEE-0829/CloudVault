@@ -21,7 +21,16 @@ import {
   safeAssetName
 } from '../src/shared/update'
 import { updaterDirOf } from '../src/main/update/updater'
-import { encodePs, installScript, psQuote, writePending } from '../src/main/update/install'
+import {
+  UPDATE_RELAUNCH_TRIES,
+  UPDATE_STRAY_WAIT_MS,
+  encodePs,
+  installLogOf,
+  installScript,
+  processNameOf,
+  psQuote,
+  writePending
+} from '../src/main/update/install'
 import { semverOf } from '../scripts/releasePlan.mjs'
 
 describe('versions', () => {
@@ -190,27 +199,94 @@ describe('install helper', () => {
     expect(psQuote(`C:\\Users\\o'brien\\setup.exe`)).toBe(`'C:\\Users\\o''brien\\setup.exe'`)
   })
 
-  it('writes a script that waits for the app, installs silently and clears pending on success', () => {
-    const plan = {
-      pid: 4321,
-      installer: `C:\\Users\\o'neil\\AppData\\Local\\cloudvault-updater\\downloads\\CloudVault-Setup-v13.19.exe`,
-      pendingFile: 'C:\\Users\\o\\AppData\\Local\\cloudvault-updater\\pending',
-      exePath: 'C:\\Users\\o\\AppData\\Local\\Programs\\CloudVault\\CloudVault.exe',
-      relaunch: false,
-      waitMs: 60000
-    }
+  const plan = {
+    pid: 4321,
+    installer: `C:\\Users\\o'neil\\AppData\\Local\\cloudvault-updater\\downloads\\CloudVault Setup 13.23.0.exe`,
+    pendingFile: 'C:\\Users\\o\\AppData\\Local\\cloudvault-updater\\pending',
+    logFile: 'C:\\Users\\o\\AppData\\Local\\cloudvault-updater\\install.log',
+    exePath: 'C:\\Users\\o\\AppData\\Local\\Programs\\CloudVault\\CloudVault.exe',
+    relaunch: false,
+    waitMs: 60000
+  }
+
+  it('waits for the app: the main pid, then any CloudVault.exe left (Electron children), then stops stragglers', () => {
     const s = installScript(plan)
     expect(s).toContain('Get-Process -Id 4321')
     expect(s).toContain('WaitForExit(60000)')
-    expect(s).toContain(`-FilePath 'C:\\Users\\o''neil\\AppData\\Local\\cloudvault-updater\\downloads\\CloudVault-Setup-v13.19.exe'`)
-    expect(s).toContain(`-ArgumentList '/S'`)
-    expect(s).toContain('-PassThru -Wait')
-    expect(s).toContain(`if ($cv -and $cv.ExitCode -eq 0) {`)
-    expect(s).toContain(`Remove-Item -LiteralPath 'C:\\Users\\o\\AppData\\Local\\cloudvault-updater\\pending' -Force`)
-    expect(s).not.toContain('Start-Process -FilePath \'C:\\Users\\o\\AppData\\Local\\Programs')
+    expect(s).toContain(`Get-Process -Name 'CloudVault' -ErrorAction SilentlyContinue`)
+    expect(s).toContain(`AddMilliseconds(${UPDATE_STRAY_WAIT_MS})`)
+    // a straggler is stopped only by its own exe path (a dev copy elsewhere is never touched)
+    expect(s).toContain('Stop-Process -Id $cvP.Id -Force')
+    expect(s).toContain('$cvP.Path -eq $cvExe')
+    // the wait comes before the installer starts
+    expect(s.indexOf('app-processes-left')).toBeLessThan(s.indexOf('ProcessStartInfo'))
+  })
 
-    const relaunch = installScript({ ...plan, relaunch: true })
-    expect(relaunch).toContain(`Start-Process -FilePath 'C:\\Users\\o\\AppData\\Local\\Programs\\CloudVault\\CloudVault.exe'`)
+  it('v13.23: runs the installer with .NET Process so the exit code is real (Start-Process -Wait gave $null in PS 5.1)', () => {
+    const s = installScript(plan)
+    // the old `Start-Process ... -PassThru -Wait` plus `.ExitCode -eq 0` check is gone: $null -eq 0 was false and skipped the success branch
+    expect(s).not.toContain('Start-Process -FilePath')
+    expect(s).not.toContain('$cv.ExitCode')
+    expect(s).toContain('New-Object System.Diagnostics.ProcessStartInfo')
+    expect(s).toContain(`$cvPsi.FileName = 'C:\\Users\\o''neil\\AppData\\Local\\cloudvault-updater\\downloads\\CloudVault Setup 13.23.0.exe'`)
+    expect(s).toContain(`$cvPsi.Arguments = '/S --updated'`)
+    expect(s).toContain(`$cvPsi.WorkingDirectory = 'C:\\Users\\o''neil\\AppData\\Local\\cloudvault-updater\\downloads'`)
+    expect(s).toContain('$cvPsi.UseShellExecute = $false')
+    expect(s).toContain('[void]$cvInst.WaitForExit(); $cvCode = $cvInst.ExitCode')
+    expect(s).toContain('if ($cvCode -eq 0) {')
+  })
+
+  it('clears pending and waits for the installed exe only when the installer exited 0', () => {
+    const s = installScript(plan)
+    expect(s).toContain(`Remove-Item -LiteralPath 'C:\\Users\\o\\AppData\\Local\\cloudvault-updater\\pending' -Force`)
+    expect(s).toContain('Test-Path -LiteralPath $cvExe -PathType Leaf')
+    const ok = s.indexOf('if ($cvCode -eq 0) {')
+    expect(ok).toBeGreaterThan(-1)
+    expect(ok).toBeLessThan(s.indexOf('Remove-Item -LiteralPath'))
+    expect(s.indexOf('Remove-Item -LiteralPath')).toBeLessThan(s.indexOf('Test-Path -LiteralPath $cvExe'))
+    // nothing outside the exit-0 branch may clear pending: the next start check reports a leftover file
+    expect(s.match(/Remove-Item -LiteralPath/g)?.length).toBe(1)
+  })
+
+  it('does not restart the app when the user only quit it (relaunch: false)', () => {
+    const s = installScript(plan)
+    expect(s).not.toContain('Start-Process -FilePath $cvExe')
+    expect(s).not.toContain('relaunched pid=')
+    expect(s).toContain('exe-present=')
+  })
+
+  it('restarts after [지금 다시 시작해 업데이트]: install dir as cwd, liveness check, retries, single-instance tolerance', () => {
+    const s = installScript({ ...plan, relaunch: true })
+    expect(s).toContain(`Start-Process -FilePath $cvExe -WorkingDirectory 'C:\\Users\\o\\AppData\\Local\\Programs\\CloudVault' -PassThru`)
+    expect(s).toContain(`for ($cvTry = 1; $cvTry -le ${UPDATE_RELAUNCH_TRIES}; $cvTry++) {`)
+    expect(s).toMatch(/Start-Sleep -Milliseconds 1800/)
+    expect(s).toContain('Get-Process -Id $cvApp.Id')
+    // a second instance that loses the single-instance lock exits; an already running instance counts as success
+    expect(s).toContain('running pid=')
+    expect(s).toContain("Write-CvLog 'relaunch-failed'")
+    // relaunch happens after a successful install (exe check), and the log closes after the relaunch block
+    expect(s.indexOf('Start-Process -FilePath $cvExe')).toBeGreaterThan(s.indexOf('exe-present='))
+    expect(s.lastIndexOf("Write-CvLog 'done'")).toBeGreaterThan(s.indexOf('relaunch-failed'))
+  })
+
+  it('writes a status log without secrets; the path can be given or defaults to install.log next to pending', () => {
+    const s = installScript(plan)
+    expect(s).toContain(`$cvLog = 'C:\\Users\\o\\AppData\\Local\\cloudvault-updater\\install.log'`)
+    expect(s).toContain('Add-Content -LiteralPath $cvLog')
+    expect(s).toContain("Write-CvLog 'start pid=4321 relaunch=false waitMs=60000'")
+    expect(installLogOf({ pendingFile: plan.pendingFile })).toBe('C:\\Users\\o\\AppData\\Local\\cloudvault-updater\\install.log')
+    expect(installLogOf({ pendingFile: plan.pendingFile, logFile: 'D:\\x.log' })).toBe('D:\\x.log')
+    const { logFile: _omitted, ...withoutLog } = plan
+    const def = installScript(withoutLog)
+    expect(def).toContain(`$cvLog = 'C:\\Users\\o\\AppData\\Local\\cloudvault-updater\\install.log'`)
+    for (const line of s.split('\n').filter((l) => l.includes('Write-CvLog'))) {
+      expect(line).not.toMatch(/token|ghp_|github_pat_|password|secret/i)
+    }
+  })
+
+  it('names the app process from the exe path (Electron children carry the same name)', () => {
+    expect(processNameOf('C:\\Users\\o\\AppData\\Local\\Programs\\CloudVault\\CloudVault.exe')).toBe('CloudVault')
+    expect(processNameOf('C:\\Apps\\Foo.EXE')).toBe('Foo')
   })
 
   it('encodes the script for -EncodedCommand (UTF-16LE base64)', () => {

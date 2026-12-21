@@ -4740,12 +4740,15 @@ async function shutdown(): Promise<void> {
     const file = updater.installerPath()
     if (file !== null) installing = { file, relaunch: false }
   }
+  // v13.23: 도우미는 `%LOCALAPPDATA%\cloudvault-updater\install.log` 에 비밀 없는 진행 기록을 남긴다(같은 폴더의
+  // pending·다운로드 파일 옆). '지금 다시 시작해 업데이트' 는 relaunch: true — 설치가 끝나면 앱을 다시 띄운다.
   const spawned =
     installing !== null &&
     spawnInstaller({
       pid: process.pid,
       installer: installing.file,
       pendingFile: path.join(updaterDir(), 'pending'),
+      logFile: path.join(updaterDir(), 'install.log'),
       exePath: process.execPath,
       relaunch: installing.relaunch,
       version: updater?.state().latest?.tag ?? ''

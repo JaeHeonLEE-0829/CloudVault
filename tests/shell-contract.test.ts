@@ -137,6 +137,41 @@ describe('shell contract', () => {
     expect(nsh).not.toContain('/REBOOTOK')
   })
 
+  it('v13.23: the running-app check counts a single match in Windows PowerShell 5.1 (electron-builder #10454)', () => {
+    const body = macroBody('customCheckAppRunning')
+    // every CIM pipeline that reads .Count must be wrapped in @(...): one CimInstance has no .Count in PS 5.1
+    const counts = [...body.matchAll(/Get-CimInstance[^\n]*?\)\.Count/g)].map((m) => m[0])
+    expect(counts.length).toBeGreaterThanOrEqual(1)
+    for (const line of body.split('\n')) {
+      if (!line.includes('Get-CimInstance') || !line.includes('.Count')) continue
+      expect(line).toContain('@(Get-CimInstance')
+      expect(line).toContain('}).Count')
+    }
+    expect(body).toContain('Stop-Process -Id $$_.ProcessId -Force')
+    expect(body).toMatch(/If|if/)
+    expect(body).not.toContain('$(appRunning)')
+  })
+
+  it('v13.23: a non-zero old-uninstaller code does not abort a silent update that already removed the old app', () => {
+    const body = macroBody('cvOldUninstallCheck')
+    expect(body).toContain('${FileExists} "$INSTDIR\\CloudVault.exe"')
+    expect(body).toContain("ExecWait '\"$PLUGINSDIR\\old-uninstaller.exe\" /S /KEEP_APP_DATA $0 _?=$INSTDIR' $R0")
+    expect(body).toContain('Stop-Process -Id $$_.ProcessId -Force')
+    expect(nsh).toContain('!macro customUnInstallCheck')
+    expect(nsh).toContain('!macro customUnInstallCheckCurrentUser')
+    // a silent failure must not leave a message box waiting (it would hold the single-installer mutex)
+    const silentQuit = /\$\{if\} \$\{Silent\}\s+Quit\s+\$\{endif\}\s+MessageBox/g
+    expect((body.match(silentQuit) ?? []).length).toBe(1)
+  })
+
+  it('v13.23: only a silent install replacing an old install without --updated starts the app itself', () => {
+    const init = macroBody('customInit')
+    expect(init).toContain('IfFileExists "$INSTDIR\\CloudVault.exe"')
+    const install = macroBody('customInstall')
+    const block = /\$\{if\} \$\{Silent\}\s+\$\{andIfNot\} \$\{isUpdated\}\s+\$\{andIf\} \$CvHadOldInstall == "1"\s+ExecShell "open" "\$INSTDIR\\CloudVault\.exe" SW_SHOWNORMAL\s+\$\{endIf\}/.exec(install)
+    expect(block).not.toBeNull()
+  })
+
   it('the C# handler carries the same contract', () => {
     const bare = (clsid: string): string => clsid.replace(/[{}]/g, '')
     expect(cs.toLowerCase()).toContain(bare(HANDLER_CLSID).toLowerCase())
@@ -185,15 +220,22 @@ describe.skipIf(nsis === undefined)('installer.nsh compiles with makensis', () =
   const passA = [
     ...header,
     'Var isForceCurrentInstall',
+    'Var PowerShellPath',
     'Name "A"',
     `OutFile "${path.join(tmp, 'a.exe')}"`,
+    'Function .onInit',
+    '  StrCpy $PowerShellPath "$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe"',
+    '  !insertmacro customInit',
+    'FunctionEnd',
     'Section "install"',
     '  !insertmacro customInstallMode',
+    '  !insertmacro customCheckAppRunning',
     '  !insertmacro customInstall',
     'SectionEnd'
   ]
   const passB = [
     ...header,
+    'Var PowerShellPath',
     'Name "B"',
     `OutFile "${path.join(tmp, 'b.exe')}"`,
     'SilentInstall silent',
@@ -201,10 +243,19 @@ describe.skipIf(nsis === undefined)('installer.nsh compiles with makensis', () =
     `  WriteUninstaller "${path.join(tmp, 'un.exe')}"`,
     '  Quit',
     'FunctionEnd',
+    'Function un.checkAppRunning',
+    '  StrCpy $PowerShellPath "$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe"',
+    '  !insertmacro customCheckAppRunning',
+    'FunctionEnd',
+    'Function un.checkUninstallResult',
+    '  !insertmacro customUnInstallCheck',
+    'FunctionEnd',
     'Section "install"',
     'SectionEnd',
     'Section "un.install"',
     '  !insertmacro customUnInstall',
+    '  Call un.checkAppRunning',
+    '  Call un.checkUninstallResult',
     'SectionEnd'
   ]
   function compile(name: string, lines: string[], uninstallerPass: boolean): void {
