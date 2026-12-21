@@ -3781,9 +3781,15 @@ body:has(> #root > .pw) {
 
 .set-row {
   display: grid;
-  grid-template-columns: minmax(150px, 220px) 1fr;
+  /* v13.22: the control column may shrink below its content (minmax(0, 1fr)), so a long line wraps
+     inside the card instead of widening the card past the window. */
+  grid-template-columns: minmax(150px, 220px) minmax(0, 1fr);
   align-items: center;
   gap: 8px 16px;
+}
+
+.set-control {
+  min-width: 0;
 }
 
 .set-label {
@@ -3799,10 +3805,28 @@ body:has(> #root > .pw) {
 }
 
 .set-path {
+  display: inline-block;
+  max-width: 100%;
   min-width: 0;
+  vertical-align: bottom;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* v13.22: a status sentence in a settings row/card (not a path): it wraps inside the card at any window width
+   or zoom, breaking between Korean words and anywhere a long token (URL, error) needs it. */
+.set-text {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: keep-all;
+  line-height: 1.5;
+}
+
+.row > .set-text {
+  flex: 1 1 220px;
 }
 
 /* large-icon view: tiles in rows of the virtual list. A tile has 8 px inside on every side; 4 px lie between two tiles
@@ -3880,6 +3904,10 @@ body:has(> #root > .pw) {
 }
 
 .set-control .set-path {
+  margin-right: 10px;
+}
+
+.set-control > .set-text {
   margin-right: 10px;
 }
 

@@ -236,9 +236,12 @@ export function shownInVault<T extends { name: string }>(entries: readonly T[]):
 /** Which videos a batch covers: the whole vault, or one vault folder (its sub-folders included). */
 export type LiteBatchScope = { kind: 'all' } | { kind: 'folder'; path: string }
 
-export type LiteBatchPhase = 'idle' | 'scanning' | 'running' | 'stopping' | 'done' | 'cancelled' | 'failed'
+export type LiteBatchPhase = 'idle' | 'scanning' | 'running' | 'pausing' | 'paused' | 'stopping' | 'done' | 'cancelled' | 'failed'
 
 export type LiteBatchFailure = { path: string; reason: string }
+
+/** v13.22: one video being converted right now (a batch converts up to its concurrency at once). */
+export type LiteActiveCopy = { path: string; bytes: number }
 
 /** How a batch stands. Kept by main; the settings card shows it and the event 'lite:batch' pushes every change. */
 export type LiteBatchState = {
@@ -256,10 +259,12 @@ export type LiteBatchState = {
   failed: number
   /** Videos handled so far (done + skipped + failed). */
   handled: number
-  /** Vault path of the video being converted right now, else null. */
+  /** Vault path of the video being converted right now (the first of `active`), else null. */
   current: string | null
-  /** Bytes of the encrypted copy streamed for the video being converted. */
+  /** Bytes of the encrypted copy streamed for the video being converted (`current`). */
   currentBytes: number
+  /** v13.22: every video being converted right now, with the bytes streamed for each (empty when none). */
+  active?: LiteActiveCopy[]
   /** Why the run itself could not go on (phase 'failed'). */
   error: string | null
   /** The most recent single-video failures (newest last). */
@@ -280,6 +285,7 @@ export const IDLE_LITE_BATCH: LiteBatchState = {
   handled: 0,
   current: null,
   currentBytes: 0,
+  active: [],
   error: null,
   failures: [],
   startedAt: null,
@@ -334,7 +340,7 @@ export function planLiteBatch(entries: readonly LiteScanEntry[], quality: LiteQu
 // v13.21: cleaning up the lightweight copies in a scope (설정 › 영상 경량 사본 › 경량 사본 정리).
 // ---------------------------------------------------------------------------------------------------------------------
 
-export type LiteCleanupPhase = 'idle' | 'scanning' | 'running' | 'stopping' | 'done' | 'cancelled' | 'failed'
+export type LiteCleanupPhase = 'idle' | 'scanning' | 'running' | 'pausing' | 'paused' | 'stopping' | 'done' | 'cancelled' | 'failed'
 
 export type LiteCleanupFailure = { path: string; reason: string }
 

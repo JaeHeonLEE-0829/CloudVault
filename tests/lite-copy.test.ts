@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process'
+import { spawn as nodeSpawn, spawnSync } from 'node:child_process'
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
@@ -25,16 +25,26 @@ import {
   LiteCopyService,
   LiteInputProxy,
   LITE_CLEAN_TEXT,
+  LITE_COPY_CONCURRENCY,
+  LITE_PROXY_AHEAD,
+  LITE_PROXY_BLOCK,
+  LITE_PROXY_MAX_BLOCKS,
   chooseEncoder,
   encodeArgs,
+  encoderCandidates,
+  isHardwareEncoder,
   linkedCompanionPaths,
   moveCompanionsAfterMove,
+  parseRangeHeader,
+  probeArgs,
   removeCompanionsAfterDelete,
   removeLinkedCompanions,
   scaleFilter,
   uploadStream,
+  videoEncoderArgs,
   type CompanionOps,
-  type LiteFolderEntry
+  type LiteFolderEntry,
+  type SpawnLike
 } from '../src/main/vault/liteCopy'
 import { servePath } from '../src/main/vault/thumbRules'
 
@@ -111,11 +121,25 @@ describe('shared lite copy names', () => {
 })
 
 describe('ffmpeg arguments', () => {
-  it('picks libx264 first, then libopenh264, else nothing', () => {
+  it('picks a GPU encoder first (nvenc → qsv → amf), then libx264, then libopenh264, else nothing', () => {
     const table = ' V....D libx264              libx264 H.264\n V....D libopenh264          OpenH264 H.264\n'
     expect(chooseEncoder(table)).toBe('libx264')
     expect(chooseEncoder(' V....D libopenh264          OpenH264 H.264\n')).toBe('libopenh264')
     expect(chooseEncoder(' V....D mpeg4                MPEG-4 part 2\n')).toBeNull()
+    const all =
+      ' V....D h264_amf             AMD AMF H.264\n V..... h264_qsv             QSV H.264\n V....D h264_nvenc           NVENC H.264\n V....D libx264              libx264 H.264\n V....D libopenh264          OpenH264 H.264\n'
+    expect(chooseEncoder(all)).toBe('h264_nvenc')
+    expect(encoderCandidates(all)).toEqual(['h264_nvenc', 'h264_qsv', 'h264_amf', 'libx264', 'libopenh264'])
+    expect(encoderCandidates(' V..... h264_qsv             QSV H.264\n V....D h264_amf             AMD AMF H.264\n')).toEqual([
+      'h264_qsv',
+      'h264_amf'
+    ])
+    expect(chooseEncoder(' V..... h264_qsv             QSV H.264\n V....D h264_amf             AMD AMF H.264\n')).toBe('h264_qsv')
+    expect(isHardwareEncoder('h264_nvenc')).toBe(true)
+    expect(isHardwareEncoder('h264_qsv')).toBe(true)
+    expect(isHardwareEncoder('h264_amf')).toBe(true)
+    expect(isHardwareEncoder('libx264')).toBe(false)
+    expect(isHardwareEncoder('libopenh264')).toBe(false)
   })
 
   it('builds a fragmented MP4 that goes to stdout with metadata dropped', () => {
@@ -125,6 +149,7 @@ describe('ffmpeg arguments', () => {
     expect(a[a.indexOf('-map_metadata') + 1]).toBe('-1')
     expect(a).toContain('libopenh264')
     expect(a).toContain('bitrate')
+    expect(a).toContain('-threads')
     expect(a[a.indexOf('-b:a') + 1]).toBe('128k')
     expect(scaleFilter('720p')).toContain('min(1280\\,iw)')
     expect(scaleFilter('480p')).toContain('min(854\\,iw)')
@@ -132,6 +157,34 @@ describe('ffmpeg arguments', () => {
     const b = encodeArgs({ url: 'http://127.0.0.1:1/tok', quality: '480p', encoder: 'libx264' })
     expect(b).toContain('libx264')
     expect(b).toContain('veryfast')
+    expect(b).toContain('-threads')
+    expect(b[b.indexOf('-threads') + 1]).toBe('0')
+    for (const enc of ['h264_nvenc', 'h264_qsv', 'h264_amf'] as const) {
+      const args = encodeArgs({ url: 'http://127.0.0.1:1/tok', quality: '720p', encoder: enc })
+      expect(args).toContain(enc)
+      expect(args).toContain('1800k')
+      expect(args).toContain('main')
+      expect(args[args.length - 1]).toBe('pipe:1')
+      expect(args).not.toContain('libx264')
+    }
+    expect(videoEncoderArgs('h264_nvenc', '480p')).toEqual(
+      expect.arrayContaining(['-c:v', 'h264_nvenc', '-preset', 'p4'])
+    )
+  })
+
+  it('probes an encoder with one tiny synthetic frame to nowhere (v13.22)', () => {
+    for (const enc of ['h264_nvenc', 'h264_qsv', 'h264_amf', 'libx264', 'libopenh264'] as const) {
+      const args = probeArgs(enc)
+      expect(args).toContain(enc)
+      expect(args).toContain('lavfi')
+      expect(args[args.length - 1]).toBe('-')
+      expect(args[args.indexOf('-f') + 1]).toBe('lavfi')
+      expect(args).toContain('null')
+      expect(args).toContain('-frames:v')
+      // no input URL, no output file: nothing read from the vault and nothing written to disk
+      expect(args.join(' ')).not.toContain('http')
+      expect(args.some((x) => x.endsWith('.mp4'))).toBe(false)
+    }
   })
 })
 
@@ -443,6 +496,94 @@ describe('LiteInputProxy', () => {
       await fake.close()
     }
   })
+
+  it('parses Range headers, including suffix ranges and past-the-end ranges (v13.22)', () => {
+    expect(parseRangeHeader(undefined, 100)).toBeNull()
+    expect(parseRangeHeader('bytes=10-19', 100)).toEqual({ start: 10, end: 19 })
+    expect(parseRangeHeader('bytes=90-', 100)).toEqual({ start: 90, end: 99 })
+    expect(parseRangeHeader('bytes=-10', 100)).toEqual({ start: 90, end: 99 })
+    expect(parseRangeHeader('bytes=100-', 100)).toBe('invalid')
+    expect(parseRangeHeader('bytes=20-10', 100)).toBe('invalid')
+    expect(parseRangeHeader('items=0-1', 100)).toBe('invalid')
+  })
+
+  it('reads in bounded blocks, serves a range across a block boundary and answers a seek from the blocks kept (v13.22)', async () => {
+    const size = 5 * LITE_PROXY_BLOCK + 123
+    const body = Buffer.allocUnsafe(size)
+    for (let i = 0; i < size; i++) body[i] = i % 251
+    const files = new Map<string, Buffer>([['d/big.mp4', body]])
+    const fake = await makeFakeRc({ serveFs: 'gcrypt', files })
+    const proxy = new LiteInputProxy()
+    try {
+      const served = await proxy.add({ serve: { url: fake.url, auth: fake.auth }, fs: 'gcrypt:', vaultPath: 'd/big.mp4', size })
+      // HEAD is answered from the listed size without touching rclone
+      const head = await fetch(served.url, { method: 'HEAD' })
+      expect(head.status).toBe(200)
+      expect(head.headers.get('content-length')).toBe(String(size))
+      expect(served.session.bytes).toBe(0)
+      // a range across the first block boundary comes back byte for byte
+      const start = LITE_PROXY_BLOCK - 10
+      const end = LITE_PROXY_BLOCK + 9
+      const part = await fetch(served.url, { headers: { Range: `bytes=${start}-${end}` } })
+      expect(part.status).toBe(206)
+      expect(part.headers.get('content-range')).toBe(`bytes ${start}-${end}/${size}`)
+      expect(Buffer.from(await part.arrayBuffer()).equals(body.subarray(start, end + 1))).toBe(true)
+      // the whole file, with read-ahead blocks (LITE_PROXY_AHEAD) in one rclone range per run: each byte read once
+      expect(LITE_PROXY_AHEAD).toBeGreaterThanOrEqual(1)
+      const whole = await fetch(served.url, { headers: { Range: 'bytes=0-' } })
+      expect(whole.status).toBe(206)
+      expect(Buffer.from(await whole.arrayBuffer()).equals(body)).toBe(true)
+      expect(served.session.failure).toBeNull()
+      expect(served.session.bytes).toBe(size)
+      // the blocks are still in memory: a seek back to the start and a suffix range at the end read nothing new
+      const bytesAfterWhole = served.session.bytes
+      const again = await fetch(served.url, { headers: { Range: 'bytes=0-99' } })
+      expect((await again.arrayBuffer()).byteLength).toBe(100)
+      expect(served.session.bytes).toBe(bytesAfterWhole)
+      const tail = await fetch(served.url, { headers: { Range: 'bytes=-50' } })
+      expect(tail.status).toBe(206)
+      expect(tail.headers.get('content-range')).toBe(`bytes ${size - 50}-${size - 1}/${size}`)
+      expect(Buffer.from(await tail.arrayBuffer()).equals(body.subarray(size - 50))).toBe(true)
+      expect(served.session.bytes).toBe(bytesAfterWhole)
+      served.remove()
+    } finally {
+      proxy.close()
+      await fake.close()
+    }
+  }, 30_000)
+
+  it('keeps memory bounded: the least recently read blocks fall out and are read again only when asked (v13.22)', async () => {
+    const blocks = LITE_PROXY_MAX_BLOCKS + 3
+    const size = blocks * LITE_PROXY_BLOCK - 7
+    const body = Buffer.alloc(size, 0x5a)
+    const files = new Map<string, Buffer>([['d/long.mp4', body]])
+    const fake = await makeFakeRc({ serveFs: 'gcrypt', files })
+    const proxy = new LiteInputProxy()
+    try {
+      const served = await proxy.add({ serve: { url: fake.url, auth: fake.auth }, fs: 'gcrypt:', vaultPath: 'd/long.mp4', size })
+      const whole = await fetch(served.url, { headers: { Range: 'bytes=0-' } })
+      expect(whole.status).toBe(206)
+      expect((await whole.arrayBuffer()).byteLength).toBe(size)
+      const afterWhole = served.session.bytes
+      expect(afterWhole).toBeGreaterThanOrEqual(size)
+      // the first block was evicted: asking for it reads it again
+      const early = await fetch(served.url, { headers: { Range: 'bytes=0-9' } })
+      expect(early.status).toBe(206)
+      expect((await early.arrayBuffer()).byteLength).toBe(10)
+      expect(served.session.bytes).toBeGreaterThan(afterWhole)
+      // let the read-ahead blocks of that refetch finish arriving, then the tail block is still held (no new read)
+      await new Promise((r) => setTimeout(r, 150))
+      const afterEarly = served.session.bytes
+      const tail = await fetch(served.url, { headers: { Range: `bytes=${size - 10}-` } })
+      expect(tail.status).toBe(206)
+      expect((await tail.arrayBuffer()).byteLength).toBe(10)
+      expect(served.session.bytes).toBe(afterEarly)
+      served.remove()
+    } finally {
+      proxy.close()
+      await fake.close()
+    }
+  }, 30_000)
 })
 
 const topLevelBoxes = (b: Buffer): { type: string; at: number }[] => {
@@ -610,6 +751,159 @@ describe.skipIf(FFMPEG === null)('LiteCopyService with real ffmpeg', () => {
       await expect(service.start({ path: '가족/사진.jpg', quality: '480p' })).rejects.toThrow('동영상 파일만')
       await expect(service.start({ path: '가족/없음.mp4', quality: '480p' })).rejects.toThrow(LITE_TEXT.missing)
       expect(fake.uploads).toHaveLength(0)
+    } finally {
+      service.close()
+      await fake.close()
+    }
+  }, 60_000)
+
+  const realSpawn: SpawnLike = (cmd, args, o) => nodeSpawn(cmd, [...args], { ...o, stdio: ['ignore', 'pipe', 'pipe'] }) as never
+
+  it('probes encoders and uses a working one automatically (v13.22)', async () => {
+    // In this environment the GPU encoders are listed by ffmpeg but do not open (no driver): the probe must pick
+    // libx264 instead of failing the copy.
+    const files = new Map<string, Buffer>([[SRC_PATH, src]])
+    const fake = await makeFakeRc({ serveFs: 'gcrypt', files })
+    const service = new LiteCopyService({
+      rc: ((p: string, params: Record<string, unknown>) => fake.stat(String(params.fs), String(params.remote))) as never,
+      vaultRemote: 'gcrypt',
+      rcBase: () => ({ url: fake.url, auth: fake.auth }),
+      ffmpeg: 'ffmpeg',
+      verify: false
+    })
+    try {
+      expect(await service.unavailable()).toBeNull()
+      const res = await service.start({ path: SRC_PATH, quality: '480p' as LiteQuality })
+      expect(res.bytes).toBeGreaterThan(1000)
+      expect(fake.uploads).toHaveLength(1)
+    } finally {
+      service.close()
+      await fake.close()
+    }
+  }, 60_000)
+
+  it('encodes a longer 720p video whose moov atom is at the end (ffmpeg seeks through the block proxy) (v13.22)', async () => {
+    const big = path.join(dir, 'long.mp4')
+    const made = spawnSync(
+      'ffmpeg',
+      [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=24',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000',
+        '-t', '10',
+        '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac', '-shortest', big
+      ],
+      { encoding: 'utf8' }
+    )
+    expect(made.status).toBe(0)
+    const longSrc = readFileSync(big)
+    // what a camera writes: the index (moov) sits after the video data, so ffmpeg must seek
+    expect(longSrc.indexOf(Buffer.from('moov'))).toBeGreaterThan(longSrc.length / 2)
+    expect(longSrc.length).toBeGreaterThan(1024 * 1024)
+    const files = new Map<string, Buffer>([['가족/long.mp4', longSrc]])
+    const fake = await makeFakeRc({ serveFs: 'gcrypt', files })
+    const service = new LiteCopyService({
+      rc: ((p: string, params: Record<string, unknown>) => fake.stat(String(params.fs), String(params.remote))) as never,
+      vaultRemote: 'gcrypt',
+      rcBase: () => ({ url: fake.url, auth: fake.auth }),
+      ffmpeg: 'ffmpeg',
+      verify: false
+    })
+    try {
+      const res = await service.start({ path: '가족/long.mp4', quality: '480p' as LiteQuality })
+      expect(res.companionPath).toBe(`가족/${companionName('long.mp4', '480p', longSrc.length)}`)
+      expect(fake.uploads).toHaveLength(1)
+      expect(fake.uploads[0].bytes.length).toBeGreaterThan(10_000)
+    } finally {
+      service.close()
+      await fake.close()
+    }
+  }, 120_000)
+
+  it('falls back to the next encoder when a GPU encoder fails at run time, uploading only the good copy (v13.22)', async () => {
+    const files = new Map<string, Buffer>([[SRC_PATH, src]])
+    const fake = await makeFakeRc({ serveFs: 'gcrypt', files })
+    let nvencEncodes = 0
+    let nvencProbed = false
+    const spawn: SpawnLike = (cmd, args, o) => {
+      const a = [...args]
+      if (a.includes('h264_nvenc')) {
+        if (a.includes('lavfi')) {
+          // Pretend the probe succeeds (a GPU encoder that opens for one tiny frame)...
+          nvencProbed = true
+          return nodeSpawn(process.execPath, ['-e', ''], { ...o, stdio: ['ignore', 'pipe', 'pipe'] }) as never
+        }
+        // ...then fails on the real video, like a driver that gives up mid-run.
+        nvencEncodes++
+        return nodeSpawn(process.execPath, ['-e', 'process.exit(1)'], { ...o, stdio: ['ignore', 'pipe', 'pipe'] }) as never
+      }
+      return realSpawn(cmd, a, o)
+    }
+    const logs: string[] = []
+    const service = new LiteCopyService({
+      rc: ((p: string, params: Record<string, unknown>) => fake.stat(String(params.fs), String(params.remote))) as never,
+      vaultRemote: 'gcrypt',
+      rcBase: () => ({ url: fake.url, auth: fake.auth }),
+      ffmpeg: 'ffmpeg',
+      verify: false,
+      spawn,
+      log: (line) => logs.push(line)
+    })
+    try {
+      const res = await service.start({ path: SRC_PATH, quality: '480p' as LiteQuality })
+      expect(nvencProbed).toBe(true)
+      expect(nvencEncodes).toBe(1)
+      expect(res.companionPath).toBe(`가족/${companionName(SRC_NAME, '480p', src.length)}`)
+      expect(res.bytes).toBeGreaterThan(1000)
+      // only the software retry reached Drive: the failed attempt wrote no object
+      expect(fake.uploads).toHaveLength(1)
+      expect(fake.uploads[0].name).toBe(companionName(SRC_NAME, '480p', src.length))
+      expect(logs.some((l) => l.includes('h264_nvenc') && l.includes('다시 시도'))).toBe(true)
+    } finally {
+      service.close()
+      await fake.close()
+    }
+  }, 60_000)
+
+  it('encodes up to two copies at once and uploads both (v13.22)', async () => {
+    const OTHER = '가족/둘째.mp4'
+    const files = new Map<string, Buffer>([
+      [SRC_PATH, src],
+      [OTHER, src]
+    ])
+    const fake = await makeFakeRc({ serveFs: 'gcrypt', files })
+    let active = 0
+    let maxActive = 0
+    const spawn: SpawnLike = (cmd, args, o) => {
+      const a = [...args]
+      if (a[a.length - 1] !== 'pipe:1') return realSpawn(cmd, a, o)
+      const child = nodeSpawn(cmd, a, { ...o, stdio: ['ignore', 'pipe', 'pipe'] })
+      active++
+      maxActive = Math.max(maxActive, active)
+      child.on('close', () => {
+        active--
+      })
+      return child as never
+    }
+    const service = new LiteCopyService({
+      rc: ((p: string, params: Record<string, unknown>) => fake.stat(String(params.fs), String(params.remote))) as never,
+      vaultRemote: 'gcrypt',
+      rcBase: () => ({ url: fake.url, auth: fake.auth }),
+      ffmpeg: 'ffmpeg',
+      verify: false,
+      spawn,
+      concurrency: LITE_COPY_CONCURRENCY
+    })
+    try {
+      expect(LITE_COPY_CONCURRENCY).toBe(2)
+      const [a, b] = await Promise.all([
+        service.start({ path: SRC_PATH, quality: '480p' as LiteQuality }),
+        service.start({ path: OTHER, quality: '480p' as LiteQuality })
+      ])
+      expect(maxActive).toBe(2)
+      expect(fake.uploads).toHaveLength(2)
+      expect(new Set([a.companionName, b.companionName]).size).toBe(2)
     } finally {
       service.close()
       await fake.close()

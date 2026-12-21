@@ -383,7 +383,7 @@ function ToolsCard({ active, can, refresh }: { active: boolean; can: CanRunMap; 
         />
       </Row>
       <Row label={TOOL_REBUILD_INDEX.label} help={TOOL_REBUILD_INDEX.help}>
-        <span className="set-path">{indexLine(index.state)}</span>
+        <span className="set-text">{indexLine(index.state)}</span>
         <Button
           small
           busy={doer.running === 'index'}
@@ -430,7 +430,7 @@ function BackupRows({
   return (
     <>
       <Row label={TOOL_BACKUP.label} help={TOOL_BACKUP.help}>
-        <span className="set-path">{backupLine(s.backups)}</span>
+        <span className="set-text">{backupLine(s.backups)}</span>
         <Button
           small
           busy={doer.running === 'backup'}

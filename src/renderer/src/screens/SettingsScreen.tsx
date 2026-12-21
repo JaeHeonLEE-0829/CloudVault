@@ -330,7 +330,7 @@ function IndexRow() {
   return (
     <>
       <Row label="색인" help={INDEX_HELP}>
-        <span className="set-path">{indexLine(index.state)}</span>
+        <span className="set-text">{indexLine(index.state)}</span>
         <Button small busy={rebuild.busy} disabled={building} onClick={() => void rebuild.run()}>
           {REBUILD_BUTTON}
         </Button>
@@ -372,7 +372,7 @@ export function ThumbRow({ active }: { active: boolean }) {
   return (
     <>
       <Row label="썸네일" help={THUMB_HELP}>
-        <span className="set-path">{thumbLine(usage)}</span>
+        <span className="set-text">{thumbLine(usage)}</span>
         <Button small busy={clear.busy} disabled={usage === null} onClick={() => void clear.run()}>
           {THUMB_CLEAR_BUTTON}
         </Button>

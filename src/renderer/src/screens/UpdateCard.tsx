@@ -74,7 +74,7 @@ export default function UpdateCard({ active }: { active: boolean }) {
       <p className="muted">{UPDATE_LEAD}</p>
 
       <Row label={UPDATE_CURRENT_LABEL}>
-        <span className="set-path">{s ? versionLine(s.currentVersion) : '…'}</span>
+        <span className="set-text">{s ? versionLine(s.currentVersion) : '…'}</span>
       </Row>
 
       <Row label={UPDATE_AUTO_LABEL} help={UPDATE_AUTO_HELP}>
@@ -89,7 +89,7 @@ export default function UpdateCard({ active }: { active: boolean }) {
 
       <Row label={UPDATE_STATUS_LABEL}>
         <div className="row">
-          <span className="set-path">{updateLine(s)}</span>
+          <span className="set-text">{updateLine(s)}</span>
           {action !== 'none' && (
             <Button
               variant={action === 'check' ? 'default' : 'primary'}
@@ -115,7 +115,7 @@ export default function UpdateCard({ active }: { active: boolean }) {
       <p className="muted small">{UPDATE_TOKEN_HELP}</p>
       {s?.hasToken ? (
         <div className="row">
-          <span className="set-path">{UPDATE_TOKEN_SAVED}</span>
+          <span className="set-text">{UPDATE_TOKEN_SAVED}</span>
           <Button small busy={clearToken.busy} onClick={() => void clearToken.run()}>
             {UPDATE_TOKEN_CLEAR}
           </Button>

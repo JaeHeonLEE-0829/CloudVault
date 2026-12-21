@@ -130,7 +130,7 @@ import { UploadMaker } from './vault/thumbUpload'
 import { ThumbStore } from './vault/thumbStore'
 import { createServeFetcher, readThumbSource } from './vault/thumbFetch'
 import { LITE_CLEAN_TEXT, LITE_TEXT, LiteCopyService, linkedCompanionPaths, moveCompanionsAfterMove, removeCompanionsAfterDelete, removeLinkedCompanions, staleCompanionNames, type CompanionOps, type LiteFolderEntry } from './vault/liteCopy'
-import { LiteBatchRunner, LiteCleanupRunner, LiteRunLock, listVaultForLite } from './vault/liteBatch'
+import { LiteBatchRunner, LiteCleanupRunner, LiteRunLock, listVaultForLite, LITE_BATCH_CONCURRENCY } from './vault/liteBatch'
 import { IDLE_LITE_BATCH, IDLE_LITE_CLEANUP, shownInVault, type LiteBatchScope, type LiteQuality } from '../shared/liteCopy'
 import { RangeSession, VideoProxy, createVideoMaker, ffmpegPath, type VideoMaker } from './vault/videoThumb'
 import { createThumbDecoder, createThumbWorkers } from './thumbWorkers'
@@ -2338,6 +2338,10 @@ function registerIpc(): void {
     return st
   })
   handle('lite:batchStop', () => liteBatch?.stop() ?? { ...IDLE_LITE_BATCH, failures: [] })
+  // v13.22: [일시정지] keeps the rest of the queue and every count (partial uploads are cancelled, never saved);
+  // [계속] resumes the paused run from its remaining videos.
+  handle('lite:batchPause', () => liteBatch?.pause() ?? { ...IDLE_LITE_BATCH, failures: [] })
+  handle('lite:batchResume', () => liteBatch?.resume() ?? { ...IDLE_LITE_BATCH, failures: [] })
   // v13.21: the right-click menu's lightweight copy lines. 'vault:liteCopies' counts the copies linked to the picked
   // videos (so the menu offers [경량 사본 지우기] only when the folders have some); 'vault:liteDelete' moves only
   // those copies to the Drive trash (originals are never touched) and forgets each folder in the X: cache.
@@ -2375,6 +2379,8 @@ function registerIpc(): void {
     return st
   })
   handle('lite:cleanupStop', () => liteCleanup?.stop() ?? { ...IDLE_LITE_CLEANUP, failures: [] })
+  handle('lite:cleanupPause', () => liteCleanup?.pause() ?? { ...IDLE_LITE_CLEANUP, failures: [] })
+  handle('lite:cleanupResume', () => liteCleanup?.resume() ?? { ...IDLE_LITE_CLEANUP, failures: [] })
   handle('vault:delete', (a) => {
     if (vaultChanging) throw new Error(MOVE_TEXT.running)
     const why = refusal(a?.path, deleteContext()) ?? extractTouchRefusal([a?.path])
@@ -4936,7 +4942,9 @@ async function boot(): Promise<void> {
     vaultRemote: settings.vaultRemote,
     rcBase: () => daemon.serveBase(),
     ffmpeg: existsSync(ffmpegExe) ? ffmpegExe : null,
-    log: appLog
+    log: appLog,
+    // v13.22: the batch converts up to LITE_BATCH_CONCURRENCY videos at once; the service runs as many at once.
+    concurrency: LITE_BATCH_CONCURRENCY
   })
   liteBatch = new LiteBatchRunner({
     list: (scope) => listVaultForLite(daemon.rc, settings.vaultRemote, scope),
@@ -4947,7 +4955,8 @@ async function boot(): Promise<void> {
       return r
     },
     onState: (s) => send('lite:batch', s),
-    lock: liteRunLock
+    lock: liteRunLock,
+    concurrency: LITE_BATCH_CONCURRENCY
   })
   // v13.21: 경량 사본 정리 — every lightweight copy in the scope goes to the Drive trash through the same vault delete
   // as the right-click menu's line (deleteVaultPath → rclone deletefile → Drive trash), then the folder is forgotten in

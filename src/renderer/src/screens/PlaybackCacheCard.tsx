@@ -139,7 +139,7 @@ export default function PlaybackCacheCard({ active }: { active: boolean }) {
       <p className="muted small">{CACHE_LIMIT_NOTE}</p>
 
       <Row label={CACHE_SIZE_LABEL}>
-        <span className="set-path">{usageLine(usage)}</span>
+        <span className="set-text">{usageLine(usage)}</span>
         <ConfirmButton
           small
           label={CACHE_CLEAR_BUTTON}

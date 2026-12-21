@@ -29,8 +29,11 @@ import {
   LITE_FOLDER_PICK_BUTTON,
   LITE_FOLDER_PICK_OK,
   LITE_FOLDER_PICK_TITLE,
+  LITE_PAUSED_NOTE,
+  LITE_PAUSE_BUTTON,
   LITE_QUALITY_CHOICES,
   LITE_QUALITY_LABEL,
+  LITE_RESUME_BUTTON,
   LITE_RUNNING_NOTE,
   LITE_SCOPE_CHOICES,
   LITE_SCOPE_LABEL,
@@ -74,10 +77,14 @@ export default function LiteCopyCard({ active }: { active: boolean }) {
   const start = useAction(async () => {
     live.set(await call('lite:batchStart', { scope: scope(), quality }))
   })
+  const pause = useAction(async () => live.set(await call('lite:batchPause')))
+  const resume = useAction(async () => live.set(await call('lite:batchResume')))
   const stop = useAction(async () => live.set(await call('lite:batchStop')))
   const startClean = useAction(async () => {
     liveClean.set(await call('lite:cleanupStart', { scope: scope() }))
   })
+  const pauseClean = useAction(async () => liveClean.set(await call('lite:cleanupPause')))
+  const resumeClean = useAction(async () => liveClean.set(await call('lite:cleanupResume')))
   const stopClean = useAction(async () => liveClean.set(await call('lite:cleanupStop')))
 
   const ending = s !== null && !running && (s.phase === 'done' || s.phase === 'cancelled')
@@ -111,6 +118,17 @@ export default function LiteCopyCard({ active }: { active: boolean }) {
         <Button variant="primary" busy={start.busy} disabled={anyRunning || needsFolder} onClick={() => void start.run()}>
           {LITE_START_BUTTON}
         </Button>
+        {running && s && (s.phase === 'scanning' || s.phase === 'running') && (
+          <Button busy={pause.busy} onClick={() => void pause.run()}>
+            {LITE_PAUSE_BUTTON}
+          </Button>
+        )}
+        {running && s?.phase === 'pausing' && <Button disabled>{LITE_PAUSE_BUTTON}</Button>}
+        {running && s?.phase === 'paused' && (
+          <Button variant="primary" busy={resume.busy} onClick={() => void resume.run()}>
+            {LITE_RESUME_BUTTON}
+          </Button>
+        )}
         {running && (
           <Button busy={stop.busy} disabled={s?.phase === 'stopping'} onClick={() => void stop.run()}>
             {LITE_STOP_BUTTON}
@@ -118,18 +136,18 @@ export default function LiteCopyCard({ active }: { active: boolean }) {
         )}
       </div>
       <ErrorText>{live.error}</ErrorText>
-      <ErrorText>{start.error || stop.error}</ErrorText>
+      <ErrorText>{start.error || stop.error || pause.error || resume.error}</ErrorText>
 
       {running && s && (
         <div className="lite-batch-progress" role="status">
           <ProgressBar
             value={liteBatchPercent(s)}
-            indeterminate={s.phase === 'scanning' || s.phase === 'stopping'}
+            indeterminate={s.phase === 'scanning' || s.phase === 'pausing' || s.phase === 'stopping'}
             label="경량 사본 진행률"
           />
           <p className="lite-batch-status">{liteBatchStatusLine(s)}</p>
           {liteBatchCurrentLine(s) !== '' && <p className="muted small">{liteBatchCurrentLine(s)}</p>}
-          <p className="muted small">{LITE_RUNNING_NOTE}</p>
+          <p className="muted small">{s.phase === 'paused' ? LITE_PAUSED_NOTE : LITE_RUNNING_NOTE}</p>
         </div>
       )}
       {ending && s && <OkText>{liteBatchStatusLine(s)}</OkText>}
@@ -151,6 +169,17 @@ export default function LiteCopyCard({ active }: { active: boolean }) {
         <Button busy={startClean.busy} disabled={anyRunning || needsFolder} onClick={() => void startClean.run()}>
           {LITE_CLEAN_BUTTON}
         </Button>
+        {cleanRunning && c && (c.phase === 'scanning' || c.phase === 'running') && (
+          <Button busy={pauseClean.busy} onClick={() => void pauseClean.run()}>
+            {LITE_PAUSE_BUTTON}
+          </Button>
+        )}
+        {cleanRunning && c?.phase === 'pausing' && <Button disabled>{LITE_PAUSE_BUTTON}</Button>}
+        {cleanRunning && c?.phase === 'paused' && (
+          <Button variant="primary" busy={resumeClean.busy} onClick={() => void resumeClean.run()}>
+            {LITE_RESUME_BUTTON}
+          </Button>
+        )}
         {cleanRunning && (
           <Button busy={stopClean.busy} disabled={c?.phase === 'stopping'} onClick={() => void stopClean.run()}>
             {LITE_STOP_BUTTON}
@@ -159,13 +188,13 @@ export default function LiteCopyCard({ active }: { active: boolean }) {
       </div>
       <p className="muted small">{LITE_CLEAN_HELP}</p>
       <ErrorText>{liveClean.error}</ErrorText>
-      <ErrorText>{startClean.error || stopClean.error}</ErrorText>
+      <ErrorText>{startClean.error || stopClean.error || pauseClean.error || resumeClean.error}</ErrorText>
 
       {cleanRunning && c && (
         <div className="lite-batch-progress" role="status">
           <ProgressBar
             value={liteCleanupPercent(c)}
-            indeterminate={c.phase === 'scanning' || c.phase === 'stopping'}
+            indeterminate={c.phase === 'scanning' || c.phase === 'pausing' || c.phase === 'stopping'}
             label="경량 사본 정리 진행률"
           />
           <p className="lite-batch-status">{liteCleanupStatusLine(c)}</p>

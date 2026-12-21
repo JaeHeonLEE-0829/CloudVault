@@ -950,6 +950,10 @@ export type Api = {
   'lite:batchGet': [void, LiteBatchState]
   /** [경량 사본 만들기]: starts a batch over the scope; throws the sentence when one is already under way or copying is not possible now. */
   'lite:batchStart': [{ scope: LiteBatchScope; quality: '480p' | '720p' }, LiteBatchState]
+  /** v13.22 [일시정지]: cancels the videos being converted (not saved) and keeps the remaining queue and counts. */
+  'lite:batchPause': [void, LiteBatchState]
+  /** v13.22 [계속]: continues a paused batch from its remaining videos, with every count kept. */
+  'lite:batchResume': [void, LiteBatchState]
   /** [중지]: cancels the video being converted and starts no further one. Resolves to the state as it is then. */
   'lite:batchStop': [void, LiteBatchState]
   // ---- v13.21 lite copy cleanup (main: src/main/vault/liteBatch.ts, LiteCleanupRunner) ----
@@ -957,6 +961,10 @@ export type Api = {
   'lite:cleanupGet': [void, LiteCleanupState]
   /** [경량 사본 정리]: removes every lightweight copy in the scope to the Drive trash; refused while a copy batch runs. */
   'lite:cleanupStart': [{ scope: LiteBatchScope }, LiteCleanupState]
+  /** v13.22 [일시정지]: stops removing after the copy under way; keeps the remaining queue and counts. */
+  'lite:cleanupPause': [void, LiteCleanupState]
+  /** v13.22 [계속]: continues a paused cleanup from its remaining copies. */
+  'lite:cleanupResume': [void, LiteCleanupState]
   /** [중지]: no further copy is removed. Resolves to the state as it is then. */
   'lite:cleanupStop': [void, LiteCleanupState]
   /** `undone` false: it was already being sent, or is not there. */

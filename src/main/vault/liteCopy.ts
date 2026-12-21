@@ -36,7 +36,7 @@ export const LITE_TEXT = {
   busy: '이미 다른 영상을 경량 사본으로 만드는 중입니다. 끝난 뒤에 다시 시도하세요.',
   notReady: 'rclone 이 실행 중이 아니어서 지금은 만들 수 없습니다. 잠시 뒤 다시 시도하세요.',
   noFfmpeg: 'ffmpeg 를 찾을 수 없어 경량 사본을 만들 수 없습니다.',
-  noEncoder: '이 ffmpeg 에 H.264 인코더(libx264 / libopenh264)가 없어 경량 사본을 만들 수 없습니다.',
+  noEncoder: '이 ffmpeg 에 쓸 수 있는 H.264 인코더(GPU 또는 libx264 / libopenh264)가 없어 경량 사본을 만들 수 없습니다.',
   missing: '원본 영상을 보관함에서 찾지 못했습니다. 새로 고친 뒤 다시 시도하세요.',
   changed: '원본이 변환하는 동안 바뀌었습니다. 다시 시도하세요.',
   cancelled: '경량 사본 만들기를 취소했습니다.',
@@ -55,7 +55,17 @@ export const LITE_CLEAN_TEXT = {
 // ffmpeg
 // ---------------------------------------------------------------------------------------------------------------------
 
-export type EncoderChoice = 'libx264' | 'libopenh264'
+export type EncoderChoice = 'h264_nvenc' | 'h264_qsv' | 'h264_amf' | 'libx264' | 'libopenh264'
+
+/** v13.22: H.264 encoders tried in this order: GPU encoders first, then software. */
+export const ENCODER_PRIORITY: readonly EncoderChoice[] = ['h264_nvenc', 'h264_qsv', 'h264_amf', 'libx264', 'libopenh264']
+
+/** Encoders that need a GPU and its driver (a listed encoder may still fail to open at run time). */
+export const HARDWARE_ENCODERS: readonly EncoderChoice[] = ['h264_nvenc', 'h264_qsv', 'h264_amf']
+
+export function isHardwareEncoder(encoder: EncoderChoice): boolean {
+  return HARDWARE_ENCODERS.includes(encoder)
+}
 
 export const LITE_PROFILE: Record<
   LiteQuality,
@@ -65,22 +75,50 @@ export const LITE_PROFILE: Record<
   '720p': { maxW: 1280, maxH: 720, kbps: 1800, maxKbps: 2200, bufKbps: 3600, audioKbps: 128, crf: 24 }
 }
 
-/** Which H.264 encoder this ffmpeg has: libx264 (better, GPL builds) first, then libopenh264 (the shipped LGPL build). */
-export function chooseEncoder(encodersText: string): EncoderChoice | null {
+/** Every H.264 encoder this ffmpeg lists, in preference order (GPU first, then software). */
+export function encoderCandidates(encodersText: string): EncoderChoice[] {
   const found = new Set<string>()
   for (const line of encodersText.split(/\r?\n/)) {
     const m = /^\s*[VAS][.A-Z]{5}\s+(\S+)\s/.exec(line)
     if (m) found.add(m[1])
   }
-  if (found.has('libx264')) return 'libx264'
-  if (found.has('libopenh264')) return 'libopenh264'
-  return null
+  return ENCODER_PRIORITY.filter((e) => found.has(e))
+}
+
+/** Which H.264 encoder this ffmpeg lists first: GPU encoders (nvenc → qsv → amf), then libx264, then libopenh264. */
+export function chooseEncoder(encodersText: string): EncoderChoice | null {
+  return encoderCandidates(encodersText)[0] ?? null
 }
 
 /** Scale keeping the aspect ratio, never upscaling, even dimensions (yuv420p), square pixels. */
 export function scaleFilter(q: LiteQuality): string {
   const p = LITE_PROFILE[q]
   return `scale=w=min(${p.maxW}\\,iw):h=min(${p.maxH}\\,ih):force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1`
+}
+
+/** The encoder-specific part of the video stream (rate control and speed). */
+export function videoEncoderArgs(encoder: EncoderChoice, q: LiteQuality): string[] {
+  const p = LITE_PROFILE[q]
+  const rate = ['-b:v', `${p.kbps}k`, '-maxrate', `${p.maxKbps}k`, '-bufsize', `${p.bufKbps}k`, '-g', '60']
+  switch (encoder) {
+    case 'h264_nvenc':
+      return ['-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-profile:v', 'main', ...rate, '-bf', '2']
+    case 'h264_qsv':
+      return ['-c:v', 'h264_qsv', '-preset', 'veryfast', '-profile:v', 'main', ...rate]
+    case 'h264_amf':
+      return ['-c:v', 'h264_amf', '-quality', 'speed', '-profile:v', 'main', ...rate]
+    case 'libx264':
+      // `-threads 0`: every core, the faster software fallback.
+      return [
+        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', String(p.crf),
+        '-maxrate', `${p.maxKbps}k`, '-bufsize', `${p.bufKbps}k`, '-g', '60', '-threads', '0'
+      ]
+    case 'libopenh264':
+      return [
+        '-c:v', 'libopenh264', '-profile:v', 'main', '-rc_mode', 'bitrate',
+        '-b:v', `${p.kbps}k`, '-maxrate', `${p.maxKbps}k`, '-bufsize', `${p.bufKbps}k`, '-g', '60', '-threads', '0'
+      ]
+  }
 }
 
 /**
@@ -90,10 +128,6 @@ export function scaleFilter(q: LiteQuality): string {
  */
 export function encodeArgs(o: { url: string; quality: LiteQuality; encoder: EncoderChoice }): string[] {
   const p = LITE_PROFILE[o.quality]
-  const video =
-    o.encoder === 'libx264'
-      ? ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', String(p.crf), '-maxrate', `${p.maxKbps}k`, '-bufsize', `${p.bufKbps}k`, '-g', '60']
-      : ['-c:v', 'libopenh264', '-profile:v', 'main', '-rc_mode', 'bitrate', '-b:v', `${p.kbps}k`, '-maxrate', `${p.maxKbps}k`, '-bufsize', `${p.bufKbps}k`, '-g', '60']
   return [
     '-hide_banner',
     '-nostdin',
@@ -116,7 +150,7 @@ export function encodeArgs(o: { url: string; quality: LiteQuality; encoder: Enco
     '-dn',
     '-vf',
     scaleFilter(o.quality),
-    ...video,
+    ...videoEncoderArgs(o.encoder, o.quality),
     '-pix_fmt',
     'yuv420p',
     '-c:a',
@@ -133,11 +167,57 @@ export function encodeArgs(o: { url: string; quality: LiteQuality; encoder: Enco
   ]
 }
 
+/**
+ * v13.22: one tiny synthetic frame encoded to nowhere (`-f null -`). Tells whether an encoder really works on this
+ * PC — its driver / GPU is there — before the batch spends a video on it. Nothing is read or written on disk.
+ */
+export function probeArgs(encoder: EncoderChoice): string[] {
+  return [
+    '-hide_banner',
+    '-nostdin',
+    '-loglevel',
+    'error',
+    '-f',
+    'lavfi',
+    '-i',
+    'color=c=black:s=256x144:r=24:d=0.2',
+    '-frames:v',
+    '1',
+    ...videoEncoderArgs(encoder, '480p'),
+    '-pix_fmt',
+    'yuv420p',
+    '-an',
+    '-f',
+    'null',
+    '-'
+  ]
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Loopback input proxy: ffmpeg → main → rclone --rc-serve (decrypted in memory)
 // ---------------------------------------------------------------------------------------------------------------------
 
 export type ServeBase = { url: string; auth: string }
+
+/** v13.22: blocks the loopback proxy reads from rclone and keeps in memory (sequential encoding reads 2 MB at a time). */
+export const LITE_PROXY_BLOCK = 2 * 1024 * 1024
+/** v13.22: blocks read ahead of the one being read — one rclone range request covers the run. */
+export const LITE_PROXY_AHEAD = 2
+/** v13.22: the most blocks kept per copy (16 MB): the least recently read fall out, so memory stays bounded. */
+export const LITE_PROXY_MAX_BLOCKS = 8
+
+type BlockRecord = {
+  index: number
+  length: number
+  buf: Buffer
+  filled: number
+  value: Buffer | null
+  settled: boolean
+  used: number
+  resolve: (b: Buffer) => void
+  reject: (e: Error) => void
+  promise: Promise<Buffer>
+}
 
 type ProxySession = {
   serve: ServeBase
@@ -148,9 +228,38 @@ type ProxySession = {
   bytes: number
   failure: 'changed' | 'refused' | 'read' | null
   aborted: boolean
+  blocks: Map<number, BlockRecord>
+  inFlight: Set<http.ClientRequest>
+  usedSeq: number
 }
 
-/** One loopback HTTP server per service: `/<token>` is one video, nothing else is served. */
+/** The byte range a client `Range` header asks for; null when there is none, 'invalid' when it can not be satisfied. */
+export function parseRangeHeader(header: string | undefined, size: number): { start: number; end: number } | null | 'invalid' {
+  if (header === undefined) return null
+  const m = /^bytes=(\d*)-(\d*)$/.exec(header.trim())
+  if (!m || (m[1] === '' && m[2] === '')) return 'invalid'
+  if (m[1] === '') {
+    const n = Number(m[2])
+    if (!Number.isFinite(n) || n <= 0) return 'invalid'
+    return { start: Math.max(0, size - n), end: size - 1 }
+  }
+  const start = Number(m[1])
+  const end = m[2] === '' ? size - 1 : Math.min(size - 1, Number(m[2]))
+  if (!Number.isFinite(start) || start >= size || end < start) return 'invalid'
+  return { start, end }
+}
+
+/**
+ * One loopback HTTP server per service: `/<token>` is one video, nothing else is served.
+ *
+ * v13.22: the source is read from rclone in LITE_PROXY_BLOCK blocks and cached in memory (bounded:
+ * LITE_PROXY_MAX_BLOCKS per copy, least recently read evicted). A missing block starts one rclone Range request
+ * covering it and up to LITE_PROXY_AHEAD blocks after it, and the blocks are handed to ffmpeg as they arrive: the
+ * Drive download stays ahead of the encoder instead of waiting for ffmpeg's small reads, and ffmpeg's seeks (the moov
+ * atom at the end of an MP4, a jump back to the first sample) are answered from blocks already in memory where they
+ * can be. Nothing is written to disk; the original must still have the listed total size (a changed source fails the
+ * session with 409 and nothing is uploaded).
+ */
 export class LiteInputProxy {
   private server: http.Server | null = null
   private starting: Promise<number> | null = null
@@ -163,7 +272,16 @@ export class LiteInputProxy {
   }> {
     const port = await this.listen()
     const token = randomBytes(18).toString('hex')
-    const session: ProxySession = { ...o, requests: 0, bytes: 0, failure: null, aborted: false }
+    const session: ProxySession = {
+      ...o,
+      requests: 0,
+      bytes: 0,
+      failure: null,
+      aborted: false,
+      blocks: new Map(),
+      inFlight: new Set(),
+      usedSeq: 0
+    }
     this.sessions.set(token, session)
     return {
       url: `http://127.0.0.1:${port}/${token}`,
@@ -171,12 +289,35 @@ export class LiteInputProxy {
       remove: () => {
         session.aborted = true
         this.sessions.delete(token)
+        for (const req of session.inFlight) {
+          try {
+            req.destroy()
+          } catch {
+            /* already gone */
+          }
+        }
+        session.inFlight.clear()
+        const err = new Error('aborted')
+        for (const rec of session.blocks.values()) if (!rec.settled) this.settle(rec, false, err)
+        session.blocks.clear()
       }
     }
   }
 
   close(): void {
-    for (const s of this.sessions.values()) s.aborted = true
+    for (const s of this.sessions.values()) {
+      s.aborted = true
+      for (const req of s.inFlight) {
+        try {
+          req.destroy()
+        } catch {
+          /* already gone */
+        }
+      }
+      const err = new Error('aborted')
+      for (const rec of s.blocks.values()) if (!rec.settled) this.settle(rec, false, err)
+      s.blocks.clear()
+    }
     this.sessions.clear()
     const s = this.server
     this.server = null
@@ -201,6 +342,221 @@ export class LiteInputProxy {
     return this.starting
   }
 
+  private blockLength(s: ProxySession, index: number): number {
+    return Math.max(0, Math.min(LITE_PROXY_BLOCK, s.size - index * LITE_PROXY_BLOCK))
+  }
+
+  private lastBlock(s: ProxySession): number {
+    return Math.max(0, Math.ceil(s.size / LITE_PROXY_BLOCK) - 1)
+  }
+
+  private makeRecord(s: ProxySession, index: number): BlockRecord {
+    const length = this.blockLength(s, index)
+    let resolve: (b: Buffer) => void = () => undefined
+    let reject: (e: Error) => void = () => undefined
+    const promise = new Promise<Buffer>((res, rej) => {
+      resolve = res
+      reject = rej
+    })
+    // A block whose answer nobody waits for any more (client gone, read ahead) must not become an unhandled rejection.
+    promise.catch(() => undefined)
+    const rec: BlockRecord = {
+      index,
+      length,
+      buf: Buffer.allocUnsafe(length),
+      filled: 0,
+      value: null,
+      settled: false,
+      used: ++s.usedSeq,
+      resolve,
+      reject,
+      promise
+    }
+    s.blocks.set(index, rec)
+    return rec
+  }
+
+  private settle(rec: BlockRecord, ok: boolean, value: Buffer | Error): void {
+    if (rec.settled) return
+    rec.settled = true
+    if (ok) {
+      rec.value = value as Buffer
+      rec.resolve(rec.value)
+    } else {
+      rec.reject(value as Error)
+    }
+  }
+
+  /** Keeps at most LITE_PROXY_MAX_BLOCKS resolved blocks; the least recently read fall out. */
+  private evict(s: ProxySession): void {
+    const resolved = [...s.blocks.values()].filter((r) => r.settled && r.value !== null)
+    if (resolved.length <= LITE_PROXY_MAX_BLOCKS) return
+    resolved.sort((a, b) => a.used - b.used)
+    for (const r of resolved.slice(0, resolved.length - LITE_PROXY_MAX_BLOCKS)) s.blocks.delete(r.index)
+  }
+
+  private failSession(s: ProxySession, failure: 'changed' | 'refused' | 'read'): void {
+    if (s.aborted) return
+    s.failure ??= failure
+    const err = new Error(s.failure)
+    for (const rec of s.blocks.values()) if (!rec.settled) this.settle(rec, false, err)
+    s.blocks.clear()
+    for (const req of s.inFlight) {
+      try {
+        req.destroy()
+      } catch {
+        /* already gone */
+      }
+    }
+    s.inFlight.clear()
+  }
+
+  /** Block `index`, read together with the next blocks that are not there yet when it is missing. */
+  private ensureBlock(s: ProxySession, index: number): Promise<Buffer> {
+    if (s.aborted) return Promise.reject(new Error('aborted'))
+    if (s.failure !== null) return Promise.reject(new Error(s.failure))
+    const have = s.blocks.get(index)
+    if (have) {
+      have.used = ++s.usedSeq
+      return have.promise
+    }
+    const last = this.lastBlock(s)
+    const runEnd = Math.min(last, index + LITE_PROXY_AHEAD)
+    let end = index
+    while (end < runEnd && !s.blocks.has(end + 1)) end++
+    const records: BlockRecord[] = []
+    for (let k = index; k <= end; k++) records.push(this.makeRecord(s, k))
+    this.fetchRun(s, index, end, records)
+    return records[0].promise
+  }
+
+  /** Reads blocks `fromBlock`…`toBlock` (one range request to rclone) and fills their records as the data arrives. */
+  private fetchRun(s: ProxySession, fromBlock: number, toBlock: number, records: BlockRecord[]): void {
+    const from = fromBlock * LITE_PROXY_BLOCK
+    const to = Math.min(s.size, (toBlock + 1) * LITE_PROXY_BLOCK) - 1
+    let req: http.ClientRequest
+    try {
+      req = http.request(
+        `${s.serve.url}${servePath(s.fs, s.vaultPath)}`,
+        { method: 'GET', headers: { Authorization: s.serve.auth, Range: `bytes=${from}-${to}` } },
+        (ur) => {
+          if (s.aborted) {
+            ur.resume()
+            return
+          }
+          const status = ur.statusCode ?? 0
+          if (status === 416) {
+            ur.resume()
+            const m = /^\s*bytes\s+\*\/(\d+)\s*$/.exec(String(ur.headers['content-range'] ?? ''))
+            this.failSession(s, m && Number(m[1]) !== s.size ? 'changed' : 'read')
+            return
+          }
+          if (status !== 200 && status !== 206) {
+            ur.resume()
+            this.failSession(s, status === 403 || status === 429 ? 'refused' : 'read')
+            return
+          }
+          // The file must still be the one listed: its total size must be `size`.
+          const cr = ur.headers['content-range']
+          if (typeof cr === 'string') {
+            const m = /^bytes\s+(\d+)-(\d+)\/(\d+)\s*$/.exec(cr)
+            if (!m || Number(m[3]) !== s.size || Number(m[1]) !== from) {
+              ur.resume()
+              this.failSession(s, m && Number(m[3]) !== s.size ? 'changed' : 'read')
+              return
+            }
+          } else if (status === 200) {
+            const cl = ur.headers['content-length']
+            const badLength = cl !== undefined && /^\d+$/.test(cl) && Number(cl) !== s.size
+            if (from !== 0 || badLength) {
+              ur.resume()
+              this.failSession(s, badLength ? 'changed' : 'read')
+              return
+            }
+          } else {
+            ur.resume()
+            this.failSession(s, 'read')
+            return
+          }
+          let ri = 0
+          ur.on('data', (c: Buffer) => {
+            if (s.aborted || s.failure !== null) return
+            s.bytes += c.length
+            let off = 0
+            while (off < c.length && ri < records.length) {
+              const rec = records[ri]
+              const take = Math.min(c.length - off, rec.length - rec.filled)
+              c.copy(rec.buf, rec.filled, off, off + take)
+              rec.filled += take
+              off += take
+              if (rec.filled === rec.length) {
+                this.settle(rec, true, rec.buf)
+                this.evict(s)
+                ri++
+              }
+            }
+          })
+          ur.on('error', () => {
+            s.inFlight.delete(req)
+            if (!s.aborted) this.failSession(s, 'read')
+          })
+          ur.on('aborted', () => {
+            s.inFlight.delete(req)
+            if (!s.aborted) this.failSession(s, 'read')
+          })
+          ur.on('end', () => {
+            s.inFlight.delete(req)
+            if (s.aborted) return
+            if (ri < records.length) this.failSession(s, 'read')
+          })
+        }
+      )
+    } catch {
+      this.failSession(s, 'read')
+      return
+    }
+    s.inFlight.add(req)
+    req.on('error', () => {
+      s.inFlight.delete(req)
+      if (!s.aborted && s.failure === null) this.failSession(s, 'read')
+    })
+    req.end()
+  }
+
+  private async writeChunk(s: ProxySession, res: http.ServerResponse, chunk: Buffer): Promise<boolean> {
+    if (res.destroyed || s.aborted || res.writableEnded) return false
+    if (res.write(chunk)) return true
+    await new Promise<void>((resolve) => {
+      const wake = (): void => {
+        res.off('drain', wake)
+        res.off('close', wake)
+        resolve()
+      }
+      res.once('drain', wake)
+      res.once('close', wake)
+    })
+    return !res.destroyed && !s.aborted && !res.writableEnded
+  }
+
+  /**
+   * An answer for a read that failed before its headers went out. A changed source is a plain 409 (the listed size
+   * no longer matches); any other failure breaks the connection, as before (the client sees a failed read, and the
+   * next request gets 502 from the session's failure).
+   */
+  private failResponse(s: ProxySession, res: http.ServerResponse): void {
+    if (res.headersSent) {
+      res.destroy()
+      return
+    }
+    if (s.failure === 'changed') {
+      res.writeHead(409, { 'Accept-Ranges': 'bytes' })
+      res.end()
+    } else {
+      res.statusCode = 502
+      res.destroy()
+    }
+  }
+
   private serve(req: http.IncomingMessage, res: http.ServerResponse): void {
     const token = req.url ? req.url.slice(1).split('?')[0] : ''
     const s = this.sessions.get(token)
@@ -214,102 +570,58 @@ export class LiteInputProxy {
       void res.end()
       return
     }
-    const range = typeof req.headers.range === 'string' ? req.headers.range : undefined
     s.requests++
-    const headers: Record<string, string> = { Authorization: s.serve.auth }
-    if (range !== undefined) headers.Range = range
-    // ffmpeg treats every HTTP connection as disposable: to seek (e.g. to the `moov` atom at the end of an MP4) it
-    // opens a new connection with another Range and closes the previous one, which may still be mid-download. That
-    // client-side close is normal, not an upstream failure — the upstream request it cancels is ours to drop, and
-    // the errors that dropping raises must NOT poison the session (v13.19 did, so the next Range request got 502
-    // and ffmpeg failed with `stream 0, offset 0x20: partial file`).
-    let clientGone = false
-    const up = http.request(`${s.serve.url}${servePath(s.fs, s.vaultPath)}`, { method: req.method, headers }, (ur) => {
-      if (s.aborted) {
-        ur.resume()
-        res.destroy()
-        return
-      }
-      const status = ur.statusCode ?? 0
-      if (status === 416) {
-        // A range starting at or past the end of the file: an answer about the range, not a broken file.
-        // Passed on as it is (with `Content-Range: bytes */<size>`) and the session stays usable.
-        const crr = ur.headers['content-range']
-        ur.resume()
-        const o: Record<string, string | number> = { 'Accept-Ranges': 'bytes' }
-        if (typeof crr === 'string') o['Content-Range'] = crr
-        res.writeHead(416, o)
-        res.end()
-        return
-      }
-      if (status !== 200 && status !== 206) {
-        ur.resume()
-        if (!clientGone) s.failure ??= status === 403 || status === 429 ? 'refused' : 'read'
-        res.statusCode = status === 404 ? 404 : 502
-        void res.end()
-        return
-      }
-      // The file must still be the one listed: its total size (Content-Range `/total`) must be `size`.
-      const cr = ur.headers['content-range']
-      if (typeof cr === 'string') {
-        const total = /\/(\d+)$/.exec(cr)
-        if (total && Number(total[1]) !== s.size) {
-          ur.resume()
-          s.failure ??= 'changed'
-          res.statusCode = 409
-          void res.end()
+    const range = parseRangeHeader(typeof req.headers.range === 'string' ? req.headers.range : undefined, s.size)
+    if (range === 'invalid') {
+      res.writeHead(416, { 'Accept-Ranges': 'bytes', 'Content-Range': `bytes */${s.size}` })
+      res.end()
+      return
+    }
+    const start = range ? range.start : 0
+    const end = range ? range.end : s.size - 1
+    const headers: Record<string, string | number> = {
+      'Accept-Ranges': 'bytes',
+      'Content-Length': end - start + 1,
+      ...(range ? { 'Content-Range': `bytes ${start}-${end}/${s.size}` } : {})
+    }
+    if (req.method === 'HEAD') {
+      res.writeHead(range ? 206 : 200, headers)
+      res.end()
+      return
+    }
+    const first = Math.floor(start / LITE_PROXY_BLOCK)
+    // The first block is waited for before the headers are sent, so a changed or unreadable source is answered
+    // with 409 / a broken connection instead of a half-sent 206.
+    this.ensureBlock(s, first).then(
+      () => {
+        if (s.aborted || s.failure !== null) {
+          this.failResponse(s, res)
           return
         }
-      } else if (status === 200) {
-        const cl = ur.headers['content-length']
-        if (cl !== undefined && /^\d+$/.test(cl) && Number(cl) !== s.size) {
-          ur.resume()
-          s.failure ??= 'changed'
-          res.statusCode = 409
-          void res.end()
-          return
-        }
+        res.writeHead(range ? 206 : 200, headers)
+        void (async () => {
+          let pos = start
+          try {
+            while (pos <= end) {
+              const bi = Math.floor(pos / LITE_PROXY_BLOCK)
+              const buf = await this.ensureBlock(s, bi)
+              const off = pos - bi * LITE_PROXY_BLOCK
+              const take = Math.min(buf.length - off, end - bi * LITE_PROXY_BLOCK + 1)
+              if (take <= 0) break
+              const ok = await this.writeChunk(s, res, buf.subarray(off, off + take))
+              if (!ok) return
+              pos += take
+            }
+            if (!res.destroyed && !res.writableEnded) res.end()
+          } catch {
+            if (!res.destroyed) res.destroy()
+          }
+        })()
+      },
+      () => {
+        this.failResponse(s, res)
       }
-      const out: Record<string, string | number> = { 'Accept-Ranges': 'bytes' }
-      if (typeof ur.headers['content-length'] === 'string') out['Content-Length'] = ur.headers['content-length']
-      if (typeof cr === 'string') out['Content-Range'] = cr
-      if (req.method === 'HEAD') {
-        ur.resume()
-        res.writeHead(status, out)
-        res.end()
-        return
-      }
-      res.writeHead(status, out)
-      ur.on('data', (c: Buffer) => {
-        s.bytes += c.length
-      })
-      // An upstream error only matters while the client is still waiting for this response; once ffmpeg closed
-      // its connection (clientGone) the abort it caused says nothing about the file or the rest of the session.
-      ur.on('error', () => {
-        if (clientGone) return
-        s.failure ??= 'read'
-        res.destroy()
-      })
-      ur.on('aborted', () => {
-        if (clientGone) return
-        s.failure ??= 'read'
-        res.destroy()
-      })
-      ur.pipe(res)
-    })
-    up.on('error', () => {
-      if (clientGone) return
-      s.failure ??= 'read'
-      if (!res.headersSent) res.statusCode = 502
-      res.destroy()
-    })
-    res.on('close', () => {
-      if (!res.writableEnded) {
-        clientGone = true
-        up.destroy()
-      }
-    })
-    up.end()
+    )
   }
 }
 
@@ -504,6 +816,8 @@ export type LiteCopyDeps = {
   sha256?: string
   log?: (line: string) => void
   proxy?: LiteInputProxy
+  /** v13.22: how many copies to encode at once (default LITE_COPY_CONCURRENCY = 2). */
+  concurrency?: number
 }
 
 const strip = (text: string): string => text.replace(/[A-Za-z0-9_-]{25,}/g, '…').slice(0, 200)
@@ -518,20 +832,30 @@ function hashFile(file: string): Promise<string> {
   })
 }
 
+/** v13.22: how many copies one service encodes at once (a batch runs up to this many videos in parallel). */
+export const LITE_COPY_CONCURRENCY = 2
+
+type SlotWaiter = { grant: () => void; cancel: (e: Error) => void; onAbort: () => void }
+
 export class LiteCopyService {
   private readonly proxy: LiteInputProxy
   private ownsProxy: boolean
-  private encoder: Promise<EncoderChoice | null> | null = null
+  private encoderList: Promise<EncoderChoice[]> | null = null
+  private workingEncoders: Promise<EncoderChoice[]> | null = null
+  private failedEncoders = new Set<EncoderChoice>()
   private ffmpegOk: 'unchecked' | 'ok' | 'bad' = 'unchecked'
   private ffmpegChecking: Promise<void> | null = null
   private children = new Set<ChildProcessByStdio<null, Readable, Readable>>()
-  private queue: Promise<unknown> = Promise.resolve()
   private queued = 0
   private closed = false
+  private slots = 0
+  private readonly maxJobs: number
+  private waiters: SlotWaiter[] = []
 
   constructor(private readonly deps: LiteCopyDeps) {
     this.ownsProxy = deps.proxy === undefined
     this.proxy = deps.proxy ?? new LiteInputProxy()
+    this.maxJobs = Math.max(1, Math.floor(deps.concurrency ?? LITE_COPY_CONCURRENCY))
   }
 
   /** Jobs waiting or running. */
@@ -540,8 +864,8 @@ export class LiteCopyService {
   }
 
   /**
-   * Why no copy can be made right now (closing, rclone away, no ffmpeg, no H.264 encoder), or null when one can.
-   * A batch asks this once before it starts, so that it does not fail on every video one by one.
+   * Why no copy can be made right now (closing, rclone away, no ffmpeg, no working H.264 encoder), or null when one
+   * can. A batch asks this once before it starts, so that it does not fail on every video one by one.
    */
   async unavailable(): Promise<string | null> {
     if (this.closed) return LITE_TEXT.failed('closed')
@@ -553,6 +877,7 @@ export class LiteCopyService {
 
   close(): void {
     this.closed = true
+    for (const w of this.waiters.splice(0)) w.cancel(new Error(LITE_TEXT.failed('closed')))
     for (const c of this.children) {
       try {
         c.kill()
@@ -582,10 +907,11 @@ export class LiteCopyService {
     return this.ffmpegOk === 'ok'
   }
 
-  private pickEncoder(): Promise<EncoderChoice | null> {
-    this.encoder ??= new Promise<EncoderChoice | null>((resolve) => {
+  /** The H.264 encoders this ffmpeg lists, in preference order (GPU encoders first, then software). */
+  private listedEncoders(): Promise<EncoderChoice[]> {
+    this.encoderList ??= new Promise<EncoderChoice[]>((resolve) => {
       let done = false
-      const end = (v: EncoderChoice | null): void => {
+      const end = (v: EncoderChoice[]): void => {
         if (done) return
         done = true
         resolve(v)
@@ -594,22 +920,119 @@ export class LiteCopyService {
       try {
         child = this.spawn(this.deps.ffmpeg as string, ['-hide_banner', '-encoders'], { windowsHide: true })
       } catch {
-        return end(null)
+        return end([])
       }
       let out = ''
       child.stdout.on('data', (c: Buffer) => {
         if (out.length < 256 * 1024) out += c.toString('utf8')
       })
       child.stderr.on('data', () => undefined)
-      child.on('error', () => end(null))
-      child.on('close', () => end(chooseEncoder(out)))
+      child.on('error', () => end([]))
+      child.on('close', () => end(encoderCandidates(out)))
     })
-    return this.encoder
+    return this.encoderList
   }
 
   /**
-   * Makes a lightweight copy of the vault video at `o.path` at `o.quality`. Jobs run one at a time; the
-   * returned promise settles when the encrypted copy is on Drive (or with the reason it is not).
+   * Whether this encoder really opens on this PC (a listed GPU encoder still fails without its driver/GPU): one tiny
+   * synthetic frame encoded to nowhere. Never touches the vault or the disk.
+   */
+  private probeEncoder(encoder: EncoderChoice): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      let child: ChildProcessByStdio<null, Readable, Readable>
+      try {
+        child = this.spawn(this.deps.ffmpeg as string, probeArgs(encoder), { windowsHide: true })
+      } catch {
+        return resolve(false)
+      }
+      let done = false
+      let timer: NodeJS.Timeout | undefined
+      const end = (ok: boolean): void => {
+        if (done) return
+        done = true
+        if (timer) clearTimeout(timer)
+        resolve(ok)
+      }
+      timer = setTimeout(() => {
+        try {
+          child.kill()
+        } catch {
+          /* already gone */
+        }
+        end(false)
+      }, 15_000)
+      child.stdout.on('data', () => undefined)
+      child.stderr.on('data', () => undefined)
+      child.on('error', () => end(false))
+      child.on('close', (code) => end(code === 0))
+    })
+  }
+
+  /** The encoders that work on this PC, probed in preference order (kept for the service's life). */
+  private workingEncoderList(): Promise<EncoderChoice[]> {
+    this.workingEncoders ??= (async () => {
+      const ok: EncoderChoice[] = []
+      for (const enc of await this.listedEncoders()) {
+        if (await this.probeEncoder(enc)) ok.push(enc)
+      }
+      return ok
+    })()
+    return this.workingEncoders
+  }
+
+  /** The best encoder that works and has not failed at run time yet, or null. */
+  private async pickEncoder(): Promise<EncoderChoice | null> {
+    const list = await this.workingEncoderList()
+    return list.find((e) => !this.failedEncoders.has(e)) ?? null
+  }
+
+  private async acquireSlot(signal: AbortSignal): Promise<void> {
+    if (this.closed) throw new Error(LITE_TEXT.failed('closed'))
+    if (signal.aborted) throw new Error(LITE_TEXT.cancelled)
+    if (this.slots < this.maxJobs) {
+      this.slots++
+      return
+    }
+    await new Promise<void>((resolve, reject) => {
+      let onAbort: () => void = () => undefined
+      const waiter: SlotWaiter = {
+        grant: () => {
+          signal.removeEventListener('abort', onAbort)
+          resolve()
+        },
+        cancel: (e) => {
+          signal.removeEventListener('abort', onAbort)
+          reject(e)
+        },
+        onAbort: () => {
+          const at = this.waiters.indexOf(waiter)
+          if (at >= 0) this.waiters.splice(at, 1)
+          reject(new Error(LITE_TEXT.cancelled))
+        }
+      }
+      onAbort = (): void => waiter.onAbort()
+      signal.addEventListener('abort', onAbort, { once: true })
+      this.waiters.push(waiter)
+    })
+    if (this.closed) {
+      this.releaseSlot()
+      throw new Error(LITE_TEXT.failed('closed'))
+    }
+    if (signal.aborted) {
+      this.releaseSlot()
+      throw new Error(LITE_TEXT.cancelled)
+    }
+  }
+
+  private releaseSlot(): void {
+    const next = this.waiters.shift()
+    if (next) next.grant()
+    else this.slots = Math.max(0, this.slots - 1)
+  }
+
+  /**
+   * Makes a lightweight copy of the vault video at `o.path` at `o.quality`. Up to `concurrency` (default 2) copies are
+   * encoded at once; the returned promise settles when the encrypted copy is on Drive (or with the reason it is not).
    */
   start(o: {
     path: string
@@ -620,14 +1043,17 @@ export class LiteCopyService {
     if (this.closed) return Promise.reject(new Error(LITE_TEXT.failed('closed')))
     const signal = o.signal ?? new AbortController().signal
     this.queued++
-    const run = this.queue.then(
-      () => this.run({ ...o, signal }),
-      () => this.run({ ...o, signal })
-    )
-    this.queue = run.catch(() => undefined).finally(() => {
+    const run = (async () => {
+      await this.acquireSlot(signal)
+      try {
+        return await this.run({ ...o, signal })
+      } finally {
+        this.releaseSlot()
+      }
+    })()
+    return run.finally(() => {
       this.queued--
     })
-    return run
   }
 
   private async run(o: {
@@ -657,13 +1083,40 @@ export class LiteCopyService {
     const refusal = makeCopyRefusal(sourceName, false, size, o.quality)
     if (refusal !== null) throw new Error(refusal)
     if (!(await this.checkFfmpeg())) throw new Error(LITE_TEXT.noFfmpeg)
-    const encoder = await this.pickEncoder()
-    if (encoder === null) throw new Error(LITE_TEXT.noEncoder)
+    if ((await this.pickEncoder()) === null) throw new Error(LITE_TEXT.noEncoder)
     if (o.signal.aborted) throw new Error(LITE_TEXT.cancelled)
 
     const cName = companionName(sourceName, o.quality, size)
     const companionPath = dir === '' ? cName : `${dir}/${cName}`
-    return this.transcode({ ...o, sourceName, dir, size, modTimeMs, companionName: cName, companionPath, encoder, base })
+    let last: unknown = null
+    for (;;) {
+      const encoder = await this.pickEncoder()
+      if (encoder === null) throw last ?? new Error(LITE_TEXT.noEncoder)
+      if (o.signal.aborted) throw new Error(LITE_TEXT.cancelled)
+      try {
+        return await this.transcode({
+          ...o,
+          sourceName,
+          dir,
+          size,
+          modTimeMs,
+          companionName: cName,
+          companionPath,
+          encoder,
+          base
+        })
+      } catch (e) {
+        // A GPU encoder that passed the probe can still fail on a real video (driver reset, unsupported size): it is
+        // remembered as failed and the next encoder (software at the end) is tried. A failed attempt uploads nothing.
+        if ((e as { encoderFailed?: boolean } | null)?.encoderFailed === true && !o.signal.aborted) {
+          this.failedEncoders.add(encoder)
+          this.deps.log?.(`경량 사본: ${encoder} 인코더로 변환하지 못해 다른 인코더로 다시 시도`)
+          last = e
+          continue
+        }
+        throw e
+      }
+    }
   }
 
   private async transcode(o: {
@@ -711,6 +1164,10 @@ export class LiteCopyService {
       const exit = new Promise<{ code: number | null; why: string }>((resolve) => {
         child.on('error', (e: NodeJS.ErrnoException) => resolve({ code: null, why: e.code ?? 'spawn' }))
         child.on('close', (code) => resolve({ code, why: '' }))
+      })
+      const exitBox: { result: { code: number | null; why: string } | null } = { result: null }
+      void exit.then((r) => {
+        exitBox.result = r
       })
       const kill = (): void => {
         try {
@@ -763,7 +1220,12 @@ export class LiteCopyService {
         if (typeof code === 'string' && (code === 'ENOENT' || code === 'spawn')) throw new Error(LITE_TEXT.noFfmpeg)
         const why =
           code === 'upload-rejected' ? strip(String((e as Error)?.message ?? '')) : strip(err || String((e as Error)?.message ?? e))
-        throw new Error(LITE_TEXT.failed(why))
+        // The encoder itself failed (ffmpeg exited nonzero although the source stream was whole): let run() try
+        // another encoder.
+        const exitResult = exitBox.result
+        const encoderFailed =
+          serve.session.failure === null && exitResult !== null && exitResult.code !== 0 && exitResult.why === ''
+        throw Object.assign(new Error(LITE_TEXT.failed(why)), encoderFailed ? { encoderFailed: true } : {})
       } finally {
         o.signal.removeEventListener('abort', kill)
         if (child.exitCode === null) kill()

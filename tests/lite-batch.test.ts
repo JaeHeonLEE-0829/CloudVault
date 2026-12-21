@@ -22,14 +22,21 @@ import {
   liteBatchCurrentLine,
   liteBatchFailureLines,
   liteBatchPercent,
+  liteBatchRemaining,
   liteBatchStatusLine,
   liteCleanupActive,
   liteCleanupCurrentLine,
   liteCleanupFailureLines,
   liteCleanupPercent,
+  liteCleanupRemaining,
   liteCleanupStatusLine,
-  liteFolderLine
+  liteFolderLine,
+  LITE_PAUSE_BUTTON,
+  LITE_PAUSED_NOTE,
+  LITE_RESUME_BUTTON
 } from '../src/renderer/src/screens/liteCopyView'
+
+const tick = (): Promise<void> => new Promise((r) => setTimeout(r, 0))
 
 const MOD = Date.parse('2026-01-01T00:00:00Z')
 const file = (path: string, size: number, modTimeMs = MOD): LiteScanEntry => ({
@@ -147,6 +154,7 @@ function makeRunner(o: {
   progressMs?: number
   listError?: string
   lock?: LiteRunLock
+  concurrency?: number
 }) {
   const states: LiteBatchState[] = []
   const calls: CopyCall[] = []
@@ -159,7 +167,8 @@ function makeRunner(o: {
     onState: (s) => states.push(s),
     ...(o.now ? { now: o.now } : {}),
     ...(o.progressMs !== undefined ? { progressMs: o.progressMs } : {}),
-    ...(o.lock ? { lock: o.lock } : {})
+    ...(o.lock ? { lock: o.lock } : {}),
+    ...(o.concurrency !== undefined ? { concurrency: o.concurrency } : {})
   })
   return { runner, states, calls }
 }
@@ -261,17 +270,145 @@ describe('LiteBatchRunner', () => {
     })
     runner.start({ scope: { kind: 'folder', path: '가족' }, quality: '480p' })
     await new Promise((r) => setTimeout(r, 0))
-    expect(calls.map((c) => c.path)).toEqual(['a.mp4'])
+    // v13.22: two videos are converted at once, so both under way are cancelled and neither is counted as failed
+    expect(calls.map((c) => c.path)).toEqual(['a.mp4', 'b.mp4'])
     const stopping = runner.stop()
     expect(stopping.phase).toBe('stopping')
     expect(runner.current.scope).toEqual({ kind: 'folder', path: '가족' })
     await runner.whenDone()
     expect(runner.current.phase).toBe('cancelled')
-    expect(runner.current.current).toBeNull()
-    expect(calls).toHaveLength(1)
+    expect(runner.current).toMatchObject({ current: null, done: 0, failed: 0, handled: 0, total: 3 })
+    expect(calls).toHaveLength(2)
     expect(states[states.length - 1].phase).toBe('cancelled')
     expect(runner.stop()).toBe(runner.current)
     void onCopy
+  })
+
+  it('converts up to two videos at once and shows both as active (v13.22)', async () => {
+    const entries: LiteScanEntry[] = [file('a.mp4', 100), file('b.mp4', 200), file('c.mp4', 300)]
+    const releases: (() => void)[] = []
+    const { runner, calls } = makeRunner({
+      entries,
+      copy: () =>
+        new Promise<void>((resolve) => {
+          releases.push(resolve)
+        })
+    })
+    runner.start({ scope: { kind: 'all' }, quality: '480p' })
+    await tick()
+    expect(calls.map((c) => c.path)).toEqual(['a.mp4', 'b.mp4'])
+    expect(runner.current.active?.map((a) => a.path)).toEqual(['a.mp4', 'b.mp4'])
+    expect(runner.current.current).toBe('a.mp4')
+    expect(liteBatchCurrentLine(runner.current)).toBe('지금 변환 중: a.mp4 · b.mp4')
+    releases.shift()?.()
+    await tick()
+    expect(calls.map((c) => c.path)).toEqual(['a.mp4', 'b.mp4', 'c.mp4'])
+    expect(runner.current).toMatchObject({ phase: 'running', done: 1, handled: 1, total: 3 })
+    while (releases.length > 0) releases.shift()?.()
+    await tick()
+    while (releases.length > 0) releases.shift()?.()
+    await runner.whenDone()
+    expect(runner.current).toMatchObject({ phase: 'done', done: 3, failed: 0, handled: 3, total: 3 })
+    expect(runner.current.active).toEqual([])
+    expect(runner.current.current).toBeNull()
+  })
+
+  it('pauses: the videos being converted are cancelled (not failed), the queue and counts stay, and resume continues (v13.22)', async () => {
+    const entries: LiteScanEntry[] = [file('a.mp4', 100), file('b.mp4', 200), file('c.mp4', 300), file('d.mp4', 400)]
+    const held = new Map<string, () => void>()
+    let afterPause = false
+    const { runner, calls } = makeRunner({
+      entries,
+      now: () => MOD,
+      copy: (c) =>
+        new Promise<void>((resolve, reject) => {
+          if (afterPause) return resolve()
+          c.signal.addEventListener('abort', () => reject(new Error(LITE_TEXT.cancelled)), { once: true })
+          held.set(c.path, resolve)
+        })
+    })
+    runner.start({ scope: { kind: 'all' }, quality: '480p' })
+    await tick()
+    expect(calls.map((c) => c.path)).toEqual(['a.mp4', 'b.mp4'])
+    held.get('a.mp4')?.()
+    await tick()
+    // a is done and its worker took c; b and c are under way
+    expect(calls.map((c) => c.path)).toEqual(['a.mp4', 'b.mp4', 'c.mp4'])
+    expect(runner.current).toMatchObject({ phase: 'running', done: 1, failed: 0, handled: 1, total: 4 })
+    expect(runner.pause().phase).toBe('pausing')
+    expect(runner.pause().phase).toBe('pausing')
+    await tick()
+    expect(runner.current.phase).toBe('paused')
+    expect(runner.current).toMatchObject({ done: 1, skipped: 0, failed: 0, handled: 1, total: 4, current: null, currentBytes: 0 })
+    expect(runner.current.active).toEqual([])
+    expect(runner.active).toBe(true)
+    expect(() => runner.start({ scope: { kind: 'all' }, quality: '480p' })).toThrow(LITE_TEXT.busy)
+    expect(liteBatchRemaining(runner.current)).toBe(3)
+    expect(liteBatchStatusLine(runner.current)).toBe('일시정지됨 · 이미 만든 1개는 Drive에 저장됨 · 남은 3개 대기 중')
+    expect(runner.pause().phase).toBe('paused')
+    afterPause = true
+    expect(runner.resume().phase).toBe('running')
+    await runner.whenDone()
+    expect(runner.current).toMatchObject({ phase: 'done', done: 4, skipped: 0, failed: 0, handled: 4, total: 4 })
+    // b and c were cancelled by the pause and go back to the front of the queue in path order
+    expect(calls.map((c) => c.path)).toEqual(['a.mp4', 'b.mp4', 'c.mp4', 'b.mp4', 'c.mp4', 'd.mp4'])
+  })
+
+  it('pausing while scanning keeps the plan as the queue and waits for resume (v13.22)', async () => {
+    let releaseList: (() => void) | null = null
+    const calls: string[] = []
+    const runner = new LiteBatchRunner({
+      list: () =>
+        new Promise<LiteScanEntry[]>((resolve) => {
+          releaseList = () => resolve([file('a.mp4', 100), file('b.mp4', 200)])
+        }),
+      copy: async (c) => {
+        calls.push(c.path)
+      },
+      onState: () => undefined
+    })
+    runner.start({ scope: { kind: 'all' }, quality: '480p' })
+    expect(runner.pause().phase).toBe('pausing')
+    ;(releaseList as (() => void) | null)?.()
+    await tick()
+    expect(runner.current.phase).toBe('paused')
+    expect(runner.current).toMatchObject({ total: 2, done: 0, handled: 0, skipped: 0, failed: 0 })
+    expect(calls).toEqual([])
+    expect(runner.active).toBe(true)
+    runner.resume()
+    await runner.whenDone()
+    expect(runner.current).toMatchObject({ phase: 'done', done: 2, handled: 2, total: 2 })
+    expect(calls).toEqual(['a.mp4', 'b.mp4'])
+  })
+
+  it('stopping while paused keeps what was made and starts nothing more (v13.22)', async () => {
+    const entries: LiteScanEntry[] = [file('a.mp4', 100), file('b.mp4', 200)]
+    const held = new Map<string, () => void>()
+    const { runner, calls } = makeRunner({
+      entries,
+      copy: (c) =>
+        new Promise<void>((resolve, reject) => {
+          c.signal.addEventListener('abort', () => reject(new Error(LITE_TEXT.cancelled)), { once: true })
+          held.set(c.path, resolve)
+        })
+    })
+    runner.start({ scope: { kind: 'all' }, quality: '480p' })
+    await tick()
+    expect(calls.map((c) => c.path)).toEqual(['a.mp4', 'b.mp4'])
+    held.get('a.mp4')?.()
+    await tick()
+    runner.pause()
+    await tick()
+    expect(runner.current.phase).toBe('paused')
+    expect(runner.current).toMatchObject({ done: 1, handled: 1, total: 2, current: null })
+    expect(runner.stop().phase).toBe('cancelled')
+    await runner.whenDone()
+    expect(runner.current.phase).toBe('cancelled')
+    expect(runner.current).toMatchObject({ done: 1, failed: 0, handled: 1, total: 2 })
+    expect(calls.map((c) => c.path)).toEqual(['a.mp4', 'b.mp4'])
+    expect(runner.active).toBe(false)
+    expect(liteBatchStatusLine(runner.current)).toContain('완료된 1개는 Drive에 그대로 유지')
+    expect(liteBatchStatusLine(runner.current)).toContain('남은 1개는 시작하지 않았습니다')
   })
 
   it('refuses a second run while one is under way', async () => {
@@ -415,6 +552,78 @@ describe('LiteCleanupRunner (v13.21)', () => {
     expect(runner.current.current).toBeNull()
     expect(calls).toHaveLength(1)
     expect(states[states.length - 1].phase).toBe('cancelled')
+  })
+
+  it('pauses after the copy under way and resumes from its queue with counts kept (v13.22)', async () => {
+    const entries: LiteScanEntry[] = ['a', 'b', 'c', 'd'].flatMap((n) => [
+      file(`가족/${n}.mp4`, 1000),
+      file(`가족/${companionName(`${n}.mp4`, '480p', 1000)}`, 100, MOD + 60_000)
+    ])
+    const plan = planLiteCleanup(entries)
+    const order = plan.todo.map((t) => t.path)
+    let afterPause = false
+    const held = new Map<string, () => void>()
+    const { runner, calls } = makeCleanupRunner({
+      entries,
+      now: () => MOD,
+      remove: (c) =>
+        new Promise<void>((resolve, reject) => {
+          if (afterPause) return resolve()
+          c.signal.addEventListener('abort', () => reject(new Error(LITE_CLEAN_TEXT.cancelled)), { once: true })
+          held.set(c.path, resolve)
+        })
+    })
+    runner.start({ scope: { kind: 'all' } })
+    await tick()
+    expect(calls.map((c) => c.path)).toEqual([order[0]])
+    held.get(order[0])?.()
+    await tick()
+    expect(calls.map((c) => c.path)).toEqual([order[0], order[1]])
+    expect(runner.pause().phase).toBe('pausing')
+    await tick()
+    expect(runner.current.phase).toBe('paused')
+    expect(runner.current).toMatchObject({ total: 4, deleted: 1, handled: 1, failed: 0, orphan: 0, current: null })
+    expect(runner.active).toBe(true)
+    expect(liteCleanupRemaining(runner.current)).toBe(3)
+    expect(liteCleanupStatusLine(runner.current)).toBe('일시정지됨 · 지운 1개는 Drive 휴지통으로 옮김 · 남은 3개 대기 중')
+    expect(liteCleanupCurrentLine(runner.current)).toBe('')
+    afterPause = true
+    expect(runner.resume().phase).toBe('running')
+    await runner.whenDone()
+    expect(runner.current).toMatchObject({ phase: 'done', total: 4, deleted: 4, handled: 4, failed: 0, orphan: 0 })
+    expect(calls.map((c) => c.path)).toEqual([order[0], order[1], order[1], order[2], order[3]])
+  })
+
+  it('stopping while paused keeps the deleted count and removes nothing more (v13.22)', async () => {
+    const entries: LiteScanEntry[] = ['a', 'b'].flatMap((n) => [
+      file(`가족/${n}.mp4`, 1000),
+      file(`가족/${companionName(`${n}.mp4`, '480p', 1000)}`, 100, MOD + 60_000)
+    ])
+    const plan = planLiteCleanup(entries)
+    const order = plan.todo.map((t) => t.path)
+    const held = new Map<string, () => void>()
+    const { runner, calls } = makeCleanupRunner({
+      entries,
+      remove: (c) =>
+        new Promise<void>((resolve, reject) => {
+          c.signal.addEventListener('abort', () => reject(new Error(LITE_CLEAN_TEXT.cancelled)), { once: true })
+          held.set(c.path, resolve)
+        })
+    })
+    runner.start({ scope: { kind: 'all' } })
+    await tick()
+    held.get(order[0])?.()
+    await tick()
+    runner.pause()
+    await tick()
+    expect(runner.current.phase).toBe('paused')
+    expect(runner.current).toMatchObject({ total: 2, deleted: 1, handled: 1 })
+    expect(runner.stop().phase).toBe('cancelled')
+    await runner.whenDone()
+    expect(runner.current.phase).toBe('cancelled')
+    expect(runner.current).toMatchObject({ deleted: 1, failed: 0, handled: 1, total: 2 })
+    expect(calls.map((c) => c.path)).toEqual([order[0], order[1]])
+    expect(runner.active).toBe(false)
   })
 
   it('refuses a second run while one is under way', async () => {
@@ -581,12 +790,18 @@ describe('lite copy card texts', () => {
     expect(liteFolderLine(long).length).toBeLessThan(long.length)
   })
 
-  it('shows scanning, the counts with a percentage, ending, cancelling and a failed start', () => {
+  it('shows scanning, the counts with a percentage, pausing, ending, cancelling and a failed start', () => {
     expect(liteBatchActive({ ...base, phase: 'scanning' })).toBe(true)
     expect(liteBatchActive({ ...base, phase: 'running' })).toBe(true)
+    expect(liteBatchActive({ ...base, phase: 'pausing' })).toBe(true)
+    expect(liteBatchActive({ ...base, phase: 'paused' })).toBe(true)
     expect(liteBatchActive({ ...base, phase: 'stopping' })).toBe(true)
     expect(liteBatchActive({ ...base, phase: 'done' })).toBe(false)
     expect(liteBatchActive(null)).toBe(false)
+
+    expect(LITE_PAUSE_BUTTON).toBe('일시정지')
+    expect(LITE_RESUME_BUTTON).toBe('계속')
+    expect(LITE_PAUSED_NOTE).toContain('계속')
 
     expect(liteBatchPercent({ ...base, total: 4, handled: 1 })).toBe(25)
     expect(liteBatchPercent({ ...base, total: 0, handled: 0 })).toBe(0)
@@ -595,12 +810,23 @@ describe('lite copy card texts', () => {
     expect(liteBatchStatusLine({ ...base, phase: 'running', total: 4, handled: 1, skipped: 1 })).toBe(
       '1 / 4 (25%) · 완료 0 · 건너뜀 1 · 실패 0'
     )
+    expect(liteBatchStatusLine({ ...base, phase: 'pausing', total: 4, handled: 1, skipped: 1 })).toBe(
+      '일시정지하는 중… 1 / 4 · 완료 0 · 건너뜀 1 · 실패 0'
+    )
+    // v13.22: a pause says what is already on Drive and what is waiting
+    expect(liteBatchStatusLine({ ...base, phase: 'paused', total: 4, handled: 2, done: 1, skipped: 1 })).toBe(
+      '일시정지됨 · 이미 만든 1개는 Drive에 저장됨 · 남은 2개 대기 중'
+    )
+    expect(liteBatchRemaining({ ...base, total: 4, handled: 2 })).toBe(2)
     expect(liteBatchStatusLine({ ...base, phase: 'stopping', total: 4, handled: 2, done: 2 })).toContain('멈추는 중…')
     expect(liteBatchStatusLine({ ...base, phase: 'done', total: 3, done: 2, skipped: 1 })).toBe(
       '마쳤습니다. 완료 2 · 건너뜀 1 · 실패 0'
     )
     expect(liteBatchStatusLine({ ...base, phase: 'done', total: 0 })).toBe('경량 사본을 만들 영상이 없습니다.')
-    expect(liteBatchStatusLine({ ...base, phase: 'cancelled', total: 3, done: 1 })).toBe('중지했습니다. 완료 1 · 건너뜀 0 · 실패 0')
+    // v13.22: what a stop left behind — the made copies stay on Drive, the one under way was not saved, the rest did not start
+    expect(liteBatchStatusLine({ ...base, phase: 'cancelled', total: 3, handled: 1, done: 1 })).toBe(
+      '중지했습니다. 완료된 1개는 Drive에 그대로 유지되고, 지금 변환 중이던 파일은 저장되지 않았으며, 남은 2개는 시작하지 않았습니다. (완료 1 · 건너뜀 0 · 실패 0)'
+    )
     expect(liteBatchStatusLine({ ...base, phase: 'failed', error: 'rclone 이 없습니다.' })).toBe('시작하지 못했습니다: rclone 이 없습니다.')
     expect(liteBatchStatusLine(base)).toBe('')
   })
@@ -610,6 +836,18 @@ describe('lite copy card texts', () => {
     expect(liteBatchCurrentLine({ ...base, phase: 'running', current: '가족/여행.mp4', currentBytes: 2 * 1024 * 1024 })).toBe(
       '지금 변환 중: 여행.mp4 · 2.00 MB'
     )
+    expect(
+      liteBatchCurrentLine({
+        ...base,
+        phase: 'running',
+        active: [
+          { path: '가족/a.mp4', bytes: 2 * 1024 * 1024 },
+          { path: '가족/b.mp4', bytes: 0 }
+        ]
+      })
+    ).toBe('지금 변환 중: a.mp4 · 2.00 MB · b.mp4')
+    expect(liteBatchCurrentLine({ ...base, phase: 'pausing', current: '가족/여행.mp4' })).toBe('변환을 일시정지하는 중…')
+    expect(liteBatchCurrentLine({ ...base, phase: 'paused', current: '가족/여행.mp4' })).toBe('')
     expect(liteBatchCurrentLine({ ...base, phase: 'stopping', current: '가족/여행.mp4' })).toBe('변환을 멈추는 중…')
     expect(liteBatchCurrentLine({ ...base, phase: 'done', current: '가족/여행.mp4' })).toBe('')
     expect(liteBatchCurrentLine({ ...base, phase: 'running' })).toBe('')
@@ -633,9 +871,11 @@ describe('lite cleanup card texts (v13.21)', () => {
     expect(LITE_CLEAN_HELP).toContain('휴지통')
   })
 
-  it('shows scanning, deleted / 원본 없음 / failed counts with a percentage, ending, cancelling and a failed start', () => {
+  it('shows scanning, deleted / 원본 없음 / failed counts with a percentage, pausing, ending, cancelling and a failed start', () => {
     expect(liteCleanupActive({ ...base, phase: 'scanning' })).toBe(true)
     expect(liteCleanupActive({ ...base, phase: 'running' })).toBe(true)
+    expect(liteCleanupActive({ ...base, phase: 'pausing' })).toBe(true)
+    expect(liteCleanupActive({ ...base, phase: 'paused' })).toBe(true)
     expect(liteCleanupActive({ ...base, phase: 'stopping' })).toBe(true)
     expect(liteCleanupActive({ ...base, phase: 'done' })).toBe(false)
     expect(liteCleanupActive(null)).toBe(false)
@@ -647,18 +887,29 @@ describe('lite cleanup card texts (v13.21)', () => {
     expect(liteCleanupStatusLine({ ...base, phase: 'running', total: 4, handled: 2, deleted: 2, orphan: 1 })).toBe(
       '2 / 4 (50%) · 삭제됨 2 · 원본 없음 1 · 실패 0'
     )
+    expect(liteCleanupStatusLine({ ...base, phase: 'pausing', total: 4, handled: 2, deleted: 2, orphan: 1 })).toBe(
+      '일시정지하는 중… 2 / 4 · 삭제됨 2 · 원본 없음 1 · 실패 0'
+    )
+    expect(liteCleanupStatusLine({ ...base, phase: 'paused', total: 4, handled: 1, deleted: 1 })).toBe(
+      '일시정지됨 · 지운 1개는 Drive 휴지통으로 옮김 · 남은 3개 대기 중'
+    )
+    expect(liteCleanupRemaining({ ...base, total: 4, handled: 1 })).toBe(3)
     expect(liteCleanupStatusLine({ ...base, phase: 'stopping', total: 4, handled: 2, deleted: 2 })).toContain('멈추는 중…')
     expect(liteCleanupStatusLine({ ...base, phase: 'done', total: 3, deleted: 2, orphan: 1 })).toBe(
       '정리 완료. 삭제됨 2 · 원본 없음 1 · 실패 0'
     )
     expect(liteCleanupStatusLine({ ...base, phase: 'done', total: 0 })).toBe('정리할 경량 사본이 없습니다.')
-    expect(liteCleanupStatusLine({ ...base, phase: 'cancelled', total: 3, deleted: 1 })).toBe('중지했습니다. 삭제됨 1 · 원본 없음 0 · 실패 0')
+    expect(liteCleanupStatusLine({ ...base, phase: 'cancelled', total: 3, handled: 1, deleted: 1 })).toBe(
+      '중지했습니다. 지운 1개는 Drive 휴지통으로 옮겨졌고, 남은 2개는 지우지 않았습니다. (삭제됨 1 · 원본 없음 0 · 실패 0)'
+    )
     expect(liteCleanupStatusLine({ ...base, phase: 'failed', error: 'rclone 이 없습니다.' })).toBe('시작하지 못했습니다: rclone 이 없습니다.')
     expect(liteCleanupStatusLine(base)).toBe('')
   })
 
   it('names the original of the copy being removed, and the last failures', () => {
     expect(liteCleanupCurrentLine({ ...base, phase: 'running', current: copy })).toBe('지우는 중: 여행.mp4의 경량 사본')
+    expect(liteCleanupCurrentLine({ ...base, phase: 'pausing', current: copy })).toBe('정리를 일시정지하는 중…')
+    expect(liteCleanupCurrentLine({ ...base, phase: 'paused', current: copy })).toBe('')
     expect(liteCleanupCurrentLine({ ...base, phase: 'stopping', current: copy })).toBe('정리를 멈추는 중…')
     expect(liteCleanupCurrentLine({ ...base, phase: 'done', current: copy })).toBe('')
     expect(liteCleanupCurrentLine({ ...base, phase: 'running' })).toBe('')
