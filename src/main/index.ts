@@ -129,9 +129,9 @@ import { ThumbnailService, previewCssOk, tileCssOk } from './vault/thumbnails'
 import { UploadMaker } from './vault/thumbUpload'
 import { ThumbStore } from './vault/thumbStore'
 import { createServeFetcher, readThumbSource } from './vault/thumbFetch'
-import { LITE_TEXT, LiteCopyService, moveCompanionsAfterMove, removeCompanionsAfterDelete, staleCompanionNames, type CompanionOps, type LiteFolderEntry } from './vault/liteCopy'
-import { LiteBatchRunner, listVaultForLite } from './vault/liteBatch'
-import { IDLE_LITE_BATCH, shownInVault, type LiteBatchScope, type LiteQuality } from '../shared/liteCopy'
+import { LITE_CLEAN_TEXT, LITE_TEXT, LiteCopyService, linkedCompanionPaths, moveCompanionsAfterMove, removeCompanionsAfterDelete, removeLinkedCompanions, staleCompanionNames, type CompanionOps, type LiteFolderEntry } from './vault/liteCopy'
+import { LiteBatchRunner, LiteCleanupRunner, LiteRunLock, listVaultForLite } from './vault/liteBatch'
+import { IDLE_LITE_BATCH, IDLE_LITE_CLEANUP, shownInVault, type LiteBatchScope, type LiteQuality } from '../shared/liteCopy'
 import { RangeSession, VideoProxy, createVideoMaker, ffmpegPath, type VideoMaker } from './vault/videoThumb'
 import { createThumbDecoder, createThumbWorkers } from './thumbWorkers'
 import { extensionOf, motionKind, xPathOf } from '../shared/vaultNames'
@@ -280,6 +280,10 @@ let thumbVideo: VideoMaker | undefined
 let liteCopyService: LiteCopyService | undefined
 /** v13.20: 설정 › 영상 경량 사본: the batch over the vault (scan, skip existing copies, convert one by one). */
 let liteBatch: LiteBatchRunner | undefined
+/** v13.21: 설정 › 영상 경량 사본 › 경량 사본 정리: removes every lightweight copy in a scope to the Drive trash. */
+let liteCleanup: LiteCleanupRunner | undefined
+/** v13.21: one lock for the batch and the cleanup: they never run at the same time. */
+const liteRunLock = new LiteRunLock()
 // v13.16: the one moving file the hover preview plays (a webm or gif), served to the window from 127.0.0.1 as ffmpeg's are.
 const motionProxy = new VideoProxy()
 let motion: { stop: () => void } | null = null
@@ -624,7 +628,8 @@ function send<K extends keyof Events>(event: K, payload: Events[K]): void {
     event === 'favorites:changed' ||
     event === 'safety:changed' ||
     event === 'update:changed' ||
-    event === 'lite:batch'
+    event === 'lite:batch' ||
+    event === 'lite:cleanup'
       ? [win]
       : event === 'upload:changed'
         ? [pickers.get((payload as Events['upload:changed']).id)?.win]
@@ -673,6 +678,9 @@ const QUIET_CHANNELS: readonly string[] = [
   'vault:unmountCheck',
   // v13.20: the settings card reads the batch state whenever it is shown.
   'lite:batchGet',
+  // v13.21: the same for the cleanup; the right-click menu asks which picked videos have copies before it opens.
+  'lite:cleanupGet',
+  'vault:liteCopies',
   // v13.6: read by both windows whenever the transfer list is shown.
   'vault:jobs',
   // v13.7: the same for the archive jobs.
@@ -2274,6 +2282,30 @@ function registerIpc(): void {
       folderFs: isDir && count ? await folderFs() : undefined
     })
   })
+  // v13.21: what the batch and the cleanup share: a scope from the window (all, or one vault folder).
+  const liteScopeOf = (value: unknown): LiteBatchScope => {
+    const raw = value as { kind?: unknown; path?: unknown } | null | undefined
+    if (raw?.kind === 'all') return { kind: 'all' }
+    if (raw?.kind === 'folder' && typeof raw.path === 'string' && raw.path !== '' && isVaultPath(raw.path)) {
+      return { kind: 'folder', path: raw.path }
+    }
+    throw new Error(BAD_VAULT_PATH)
+  }
+  // v13.21: the picked vault paths the right-click menu sends: each a vault path, at most 10,000, no repeats.
+  const litePathsOf = (value: unknown): string[] => {
+    if (value === undefined) return []
+    if (!Array.isArray(value) || value.length > 10_000) throw new Error(BAD_VAULT_PATH)
+    const out: string[] = []
+    const seen = new Set<string>()
+    for (const p of value) {
+      if (typeof p !== 'string' || p === '' || !isVaultPath(p)) throw new Error(BAD_VAULT_PATH)
+      if (!seen.has(p)) {
+        seen.add(p)
+        out.push(p)
+      }
+    }
+    return out
+  }
   // v13.19: makes a lightweight copy (480p / 720p) of one vault video. The copy is encoded in memory and streamed
   // encrypted into the vault beside the original; the window waits for the answer and says why when it failed.
   handle('vault:liteCopy', async (a) => {
@@ -2296,12 +2328,8 @@ function registerIpc(): void {
     if (!liteCopyService) throw new Error(PREPARING)
     const quality: LiteQuality | null = a?.quality === '720p' ? '720p' : a?.quality === '480p' ? '480p' : null
     if (quality === null) throw new Error('경량 사본 화질이 올바르지 않습니다.')
-    const raw = a?.scope as { kind?: unknown; path?: unknown } | null | undefined
-    let scope: LiteBatchScope
-    if (raw?.kind === 'all') scope = { kind: 'all' }
-    else if (raw?.kind === 'folder' && typeof raw.path === 'string' && raw.path !== '' && isVaultPath(raw.path)) {
-      scope = { kind: 'folder', path: raw.path }
-    } else throw new Error(BAD_VAULT_PATH)
+    const scope = liteScopeOf(a?.scope)
+    if (liteCleanup?.active) throw new Error(LITE_CLEAN_TEXT.busy)
     if (liteBatch.active) throw new Error(LITE_TEXT.busy)
     const why = await liteCopyService.unavailable()
     if (why !== null) throw new Error(why)
@@ -2310,6 +2338,43 @@ function registerIpc(): void {
     return st
   })
   handle('lite:batchStop', () => liteBatch?.stop() ?? { ...IDLE_LITE_BATCH, failures: [] })
+  // v13.21: the right-click menu's lightweight copy lines. 'vault:liteCopies' counts the copies linked to the picked
+  // videos (so the menu offers [경량 사본 지우기] only when the folders have some); 'vault:liteDelete' moves only
+  // those copies to the Drive trash (originals are never touched) and forgets each folder in the X: cache.
+  handle('vault:liteCopies', async (a) => {
+    if (!booted) return { count: 0 }
+    const paths = litePathsOf(a?.paths)
+    if (paths.length === 0) return { count: 0 }
+    const scan = await linkedCompanionPaths(companionOps(), paths)
+    return { count: scan.paths.length }
+  })
+  handle('vault:liteDelete', async (a) => {
+    if (quitting) throw new Error(QUITTING)
+    if (!booted) throw new Error(PREPARING)
+    const paths = litePathsOf(a?.paths)
+    if (paths.length === 0) return { deleted: 0, failed: 0 }
+    const r = await removeLinkedCompanions(companionOps(), paths)
+    if (r.removed.length > 0) {
+      appLog(`경량 사본 지우기: ${r.removed.length}개`)
+      for (const dir of new Set(r.removed.map(parentOf))) await forgetFolder(dir).catch(() => undefined)
+    }
+    if (r.removed.length === 0 && r.failed.length === 0 && r.listErrors > 0) throw new Error(LITE_CLEAN_TEXT.listFailed)
+    return { deleted: r.removed.length, failed: r.failed.length }
+  })
+  // v13.21: 설정 › 영상 경량 사본 › 경량 사본 정리. Scans the scope and moves every lightweight copy in it to the
+  // Drive trash, one at a time; the batch and the cleanup share liteRunLock, so they never run at once.
+  handle('lite:cleanupGet', () => liteCleanup?.current ?? { ...IDLE_LITE_CLEANUP, failures: [] })
+  handle('lite:cleanupStart', async (a) => {
+    if (quitting) throw new Error(QUITTING)
+    if (!liteCleanup) throw new Error(PREPARING)
+    const scope = liteScopeOf(a?.scope)
+    if (liteBatch?.active) throw new Error(LITE_TEXT.busy)
+    if (liteCleanup.active) throw new Error(LITE_CLEAN_TEXT.busy)
+    const st = liteCleanup.start({ scope })
+    appLog(`경량 사본 정리 시작: ${scope.kind === 'folder' ? '한 폴더' : '보관함 전체'}`)
+    return st
+  })
+  handle('lite:cleanupStop', () => liteCleanup?.stop() ?? { ...IDLE_LITE_CLEANUP, failures: [] })
   handle('vault:delete', (a) => {
     if (vaultChanging) throw new Error(MOVE_TEXT.running)
     const why = refusal(a?.path, deleteContext()) ?? extractTouchRefusal([a?.path])
@@ -4604,6 +4669,7 @@ async function shutdown(): Promise<void> {
   thumbDecoder?.closeAll()
   thumbVideo?.close()
   liteBatch?.stop()
+  liteCleanup?.stop()
   liteCopyService?.close()
   dropMotion()
   motionProxy.close()
@@ -4880,7 +4946,21 @@ async function boot(): Promise<void> {
       await forgetFolder(parentOf(r.sourcePath)).catch(() => undefined)
       return r
     },
-    onState: (s) => send('lite:batch', s)
+    onState: (s) => send('lite:batch', s),
+    lock: liteRunLock
+  })
+  // v13.21: 경량 사본 정리 — every lightweight copy in the scope goes to the Drive trash through the same vault delete
+  // as the right-click menu's line (deleteVaultPath → rclone deletefile → Drive trash), then the folder is forgotten in
+  // the X: cache. It holds the same lock as liteBatch.
+  liteCleanup = new LiteCleanupRunner({
+    list: (scope) => listVaultForLite(daemon.rc, settings.vaultRemote, scope),
+    remove: async (o) => {
+      if (o.signal.aborted) throw new Error(LITE_CLEAN_TEXT.cancelled)
+      await companionOps().deleteFile(o.path)
+      await forgetFolder(parentOf(o.path)).catch(() => undefined)
+    },
+    onState: (s) => send('lite:cleanup', s),
+    lock: liteRunLock
   })
   // Counted and pruned once now (the PNG files of v13.1 removed), in the background: the first thumbnails wait for neither.
   thumbStore = new ThumbStore(path.join(userData(), 'thumbs'), { maxBytes: thumbStoreBytes(uiPrefs().thumbStoreGB) })

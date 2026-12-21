@@ -22,6 +22,7 @@ import { VIDEO_FFMPEG_SHA256 } from './videoThumb'
 import {
   companionName,
   companionNamesOfSource,
+  isLiteSourceName,
   makeCopyRefusal,
   renameCompanionPairs,
   staleCompanionNames,
@@ -41,6 +42,13 @@ export const LITE_TEXT = {
   cancelled: '경량 사본 만들기를 취소했습니다.',
   failed: (why: string): string => `경량 사본을 만들지 못했습니다${why ? `: ${why}` : ''}.`,
   done: (quality: string): string => `${quality} 경량 사본을 만들었습니다.`
+} as const
+
+/** v13.21: text for the window (Korean, user-facing) of the lightweight copy cleanup. */
+export const LITE_CLEAN_TEXT = {
+  busy: '이미 다른 경량 사본 작업이 진행 중입니다. 끝난 뒤에 다시 시도하세요.',
+  cancelled: '경량 사본 정리를 취소했습니다.',
+  listFailed: '보관함에서 경량 사본을 확인하지 못했습니다. 잠시 뒤 다시 시도해 주세요.'
 } as const
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -853,6 +861,91 @@ export async function moveCompanionsAfterMove(
     }
   }
   return moved
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// v13.21: removing the lightweight copies linked to picked videos (right-click menu · '경량 사본 지우기')
+// ---------------------------------------------------------------------------------------------------------------------
+
+export type LinkedCompanionScan = { paths: string[]; listErrors: number }
+
+/**
+ * The lightweight copies linked to the picked videos (`sourcePaths`, vault paths): only copies whose own name parses
+ * to one of the picked source names in the same folder. An original, a copy of another video, a picture, or a name
+ * that is itself a copy is never matched. Each folder is listed once. Never throws: a folder that can not be listed
+ * is counted in `listErrors` and reported through `ops.onError`.
+ */
+export async function linkedCompanionPaths(
+  ops: Pick<CompanionOps, 'listFolder' | 'onError'>,
+  sourcePaths: readonly string[]
+): Promise<LinkedCompanionScan> {
+  const dirs = new Map<string, Set<string>>()
+  for (const p of sourcePaths) {
+    if (typeof p !== 'string' || p === '') continue
+    const dir = parentOf(p)
+    const name = nameOf(p)
+    if (name === '' || !isLiteSourceName(name, false)) continue
+    let set = dirs.get(dir)
+    if (!set) {
+      set = new Set()
+      dirs.set(dir, set)
+    }
+    set.add(name)
+  }
+  const paths: string[] = []
+  const seen = new Set<string>()
+  let listErrors = 0
+  for (const [dir, names] of dirs) {
+    let entries: LiteFolderEntry[]
+    try {
+      entries = await ops.listFolder(dir)
+    } catch (e) {
+      listErrors++
+      ops.onError?.('list', e)
+      continue
+    }
+    for (const name of names) {
+      for (const copy of companionNamesOfSource(name, entries)) {
+        const p = joinPath(dir, copy)
+        if (!seen.has(p)) {
+          seen.add(p)
+          paths.push(p)
+        }
+      }
+    }
+  }
+  paths.sort((a, b) => a.localeCompare(b, 'ko', { numeric: true }))
+  return { paths, listErrors }
+}
+
+export type LinkedCompanionRemoval = {
+  removed: string[]
+  failed: { path: string; reason: string }[]
+  listErrors: number
+}
+
+/**
+ * Removes (to the Drive trash, through `ops.deleteFile` — the app's own vault delete) the lightweight copies linked
+ * to the picked videos. Originals are never touched: only names `parseCompanionName` reads as a copy of a picked video
+ * are given to `deleteFile`. Never throws; what could not be removed is in `failed`.
+ */
+export async function removeLinkedCompanions(
+  ops: CompanionOps,
+  sourcePaths: readonly string[]
+): Promise<LinkedCompanionRemoval> {
+  const scan = await linkedCompanionPaths(ops, sourcePaths)
+  const removed: string[] = []
+  const failed: { path: string; reason: string }[] = []
+  for (const p of scan.paths) {
+    try {
+      await ops.deleteFile(p)
+      removed.push(p)
+    } catch (e) {
+      ops.onError?.('delete', e)
+      failed.push({ path: p, reason: String((e as { message?: unknown } | null)?.message ?? e) })
+    }
+  }
+  return { removed, failed, listErrors: scan.listErrors }
 }
 
 export { staleCompanionNames }

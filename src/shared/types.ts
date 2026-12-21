@@ -5,7 +5,7 @@ import type { BinDeleteResult, BinListing, BinProgress, BinRestoreResult, BinRun
 import type { BackupSetView, CheckReport, HeldWork, SafetyAction, SafetyState } from './safety'
 import type { FileKind } from './fileKinds'
 import type { UpdateState } from './update'
-import type { LiteBatchScope, LiteBatchState } from './liteCopy'
+import type { LiteBatchScope, LiteBatchState, LiteCleanupState } from './liteCopy'
 
 export type RemoteInfo = { name: string; type: string }
 
@@ -934,6 +934,17 @@ export type Api = {
    * the copy is streamed encrypted into the vault beside it; answers when the copy is there.
    */
   'vault:liteCopy': [{ path: string; quality: '480p' | '720p' }, { companionPath: string; bytes: number }]
+  // ---- v13.21 right-click lite copy removal (main: src/main/vault/liteCopy.ts) ----
+  /**
+   * How many lightweight copies exist in the folders of these picked videos (`paths`): copies named after one of
+   * them, in its own folder. The menu shows [경량 사본 지우기] only when this is more than 0.
+   */
+  'vault:liteCopies': [{ paths: string[] }, { count: number }]
+  /**
+   * [경량 사본 지우기]: moves the lightweight copies linked to these picked videos to the Drive trash (the originals
+   * are never touched) and forgets the folders in the X: cache. Answers with how many went and how many failed.
+   */
+  'vault:liteDelete': [{ paths: string[] }, { deleted: number; failed: number }]
   // ---- v13.20 lite copy batch (main: src/main/vault/liteBatch.ts) ----
   /** 설정 › 영상 경량 사본: the batch running or the last one ended (IDLE_LITE_BATCH before the first). 'lite:batch' pushes changes. */
   'lite:batchGet': [void, LiteBatchState]
@@ -941,6 +952,13 @@ export type Api = {
   'lite:batchStart': [{ scope: LiteBatchScope; quality: '480p' | '720p' }, LiteBatchState]
   /** [중지]: cancels the video being converted and starts no further one. Resolves to the state as it is then. */
   'lite:batchStop': [void, LiteBatchState]
+  // ---- v13.21 lite copy cleanup (main: src/main/vault/liteBatch.ts, LiteCleanupRunner) ----
+  /** 설정 › 영상 경량 사본: the cleanup running or the last one ended (IDLE_LITE_CLEANUP before the first). 'lite:cleanup' pushes changes. */
+  'lite:cleanupGet': [void, LiteCleanupState]
+  /** [경량 사본 정리]: removes every lightweight copy in the scope to the Drive trash; refused while a copy batch runs. */
+  'lite:cleanupStart': [{ scope: LiteBatchScope }, LiteCleanupState]
+  /** [중지]: no further copy is removed. Resolves to the state as it is then. */
+  'lite:cleanupStop': [void, LiteCleanupState]
   /** `undone` false: it was already being sent, or is not there. */
   'vault:undoDelete': [{ id: string }, { undone: boolean; pending: PendingDelete[] }]
   'vault:undoDeletes': [{ ids: string[] }, { undone: string[]; pending: PendingDelete[] }]
@@ -1204,4 +1222,6 @@ export type Events = {
   'update:changed': UpdateState
   /** v13.20: the lightweight copy batch changed (scanning, each video, progress, end). Only to the main window. */
   'lite:batch': LiteBatchState
+  /** v13.21: the lightweight copy cleanup changed (scanning, each copy, progress, end). Only to the main window. */
+  'lite:cleanup': LiteCleanupState
 }

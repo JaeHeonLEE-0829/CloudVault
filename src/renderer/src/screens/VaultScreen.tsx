@@ -17,6 +17,7 @@ import type {
 import { FAV_LOCAL_NOTE, registeredPaths, type Favorites } from '../../../shared/favorites'
 import { call, pathForFile, subscribe } from '../api'
 import { motionKind } from '../../../shared/vaultNames'
+import { isLiteSourceName } from '../../../shared/liteCopy'
 import { formatBytes, formatCount, formatDateTime } from '../format'
 import { errorMessage, useAction } from '../useAction'
 import { ExtractDialog } from './ExtractDialog'
@@ -813,6 +814,8 @@ function Browser({
   const [dropClash, setDropClash] = useState<{ items: DirEntry[]; target: string; clashes: MoveClash[] } | null>(null)
   const moveRunning = useRef(false)
   const menuOpen = useRef(false)
+  // v13.21: the latest right-click that may show [경량 사본 지우기]: an older answer of 'vault:liteCopies' is dropped.
+  const menuCheckSeq = useRef(0)
   // v13.11: the row a menu was opened over (its [보관함 위치로 이동] acts on that one even with several picked).
   const menuOver = useRef<DirEntry | null>(null)
   const section = useRef<HTMLElement>(null)
@@ -1821,6 +1824,39 @@ function Browser({
         }
         break
       }
+      case 'liteDelete': {
+        // v13.21: removes only the lightweight copies linked to the picked videos (originals stay); main forgets
+        // each folder in the X: cache and moves the copies to the Drive trash.
+        const paths = items.filter((i) => isLiteSourceName(i.name, i.isDir)).map((i) => i.path)
+        if (paths.length > 0) {
+          setOpenError(null)
+          setMoveNote('경량 사본을 지우는 중…')
+          void call('vault:liteDelete', { paths }).then(
+            (r) => {
+              if (!alive.current) return
+              if (r.deleted > 0) {
+                setMoveNote(
+                  r.failed > 0
+                    ? `경량 사본 ${r.deleted}개를 지웠습니다. ${r.failed}개는 지우지 못했습니다`
+                    : `경량 사본 ${r.deleted}개를 지웠습니다`
+                )
+              } else if (r.failed > 0) {
+                setMoveNote(null)
+                setOpenError('경량 사본을 지우지 못했습니다. 잠시 뒤 다시 시도해 주세요.')
+              } else {
+                setMoveNote('지울 경량 사본이 없습니다')
+              }
+            },
+            (e) => {
+              if (alive.current) {
+                setMoveNote(null)
+                setOpenError(errorMessage(e))
+              }
+            }
+          )
+        }
+        break
+      }
       case 'properties':
         openProperties(items)
         break
@@ -1849,8 +1885,8 @@ function Browser({
     }
   }
 
-  /** What the menus need to know beside the picked rows. */
-  const menuContext = (over: readonly DirEntry[]): MenuContext => ({
+  /** What the menus need to know beside the picked rows. `liteCopies`: copies linked to the picked videos (v13.21). */
+  const menuContext = (over: readonly DirEntry[], liteCopies = 0): MenuContext => ({
     mounted,
     received: over.length === 1 && receivedFolder(marks, over[0].path) !== null,
     starred: starState(
@@ -1858,11 +1894,12 @@ function Browser({
       registered
     ),
     targets: favTargets(favorites, fav ? favPicked(over as FavRow[]).folderIds : []),
-    results: searching
+    results: searching,
+    ...(liteCopies > 0 ? { liteCopies } : {})
   })
   /** The menu over the picked rows, or over empty space (null): the folder's and the results', or the favourites' own. */
-  const rowMenu = (over: DirEntry[] | null): MenuChoice[] => {
-    if (!fav) return menuFor(over, menuContext(over ?? []))
+  const rowMenu = (over: DirEntry[] | null, liteCopies = 0): MenuChoice[] => {
+    if (!fav) return menuFor(over, menuContext(over ?? [], liteCopies))
     if (over === null) return favMenuFor(null, menuContext([]))
     const rows = over as FavRow[]
     const sel = favPicked(rows)
@@ -1870,6 +1907,26 @@ function Browser({
       { folders: sel.folderIds.length, items: rows.filter((r) => r.fav === 'item' && !r.missing), missing: sel.missing },
       menuContext(over)
     )
+  }
+
+  /**
+   * v13.21: how many lightweight copies hang off the picked videos (main counts them through 'vault:liteCopies' from
+   * the folders' listings). 0 when nothing is picked that could have one, or when the answer is late or fails (the
+   * menu then simply has no [경량 사본 지우기]).
+   */
+  const liteCopiesOf = async (rows: readonly DirEntry[]): Promise<number> => {
+    if (fav) return 0
+    const paths = rows.filter((r) => isLiteSourceName(r.name, r.isDir)).map((r) => r.path)
+    if (paths.length === 0) return 0
+    try {
+      const answer = await Promise.race([
+        call('vault:liteCopies', { paths }),
+        new Promise<{ count: number }>((resolve) => setTimeout(() => resolve({ count: 0 }), 1500))
+      ])
+      return answer.count
+    } catch {
+      return 0
+    }
   }
 
   const showMenu = async (items: MenuChoice[], x: number, y: number, over: DirEntry[]): Promise<void> => {
@@ -1896,11 +1953,25 @@ function Browser({
     setCurrent(entry.path)
     setSelection(sel)
     const over = pickedInOrder(sel, listed)
-    void showMenu(rowMenu(over), Math.round(e.clientX), Math.round(e.clientY), over)
+    const x = Math.round(e.clientX)
+    const y = Math.round(e.clientY)
+    const seq = ++menuCheckSeq.current
+    // Videos only: ask main whether their folders really have lightweight copies, so [경량 사본 지우기] is shown
+    // only when there is something to remove. Anything else (or the favourites view) opens the menu at once.
+    if (fav || !over.some((r) => isLiteSourceName(r.name, r.isDir))) {
+      void showMenu(rowMenu(over), x, y, over)
+      return
+    }
+    void (async () => {
+      const copies = await liteCopiesOf(over)
+      if (!alive.current || seq !== menuCheckSeq.current) return
+      await showMenu(rowMenu(over, copies), x, y, over)
+    })()
   }
 
   const onBodyContext = (e: MouseEvent): void => {
     e.preventDefault()
+    menuCheckSeq.current++
     menuOver.current = null
     if (folderView && listing.status !== 'loaded') return
     setSelection(NO_SELECTION)

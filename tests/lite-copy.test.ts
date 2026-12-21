@@ -12,6 +12,7 @@ import {
   companionPathsFor,
   companionStanding,
   isCompanionName,
+  isLiteSourceName,
   makeCopyRefusal,
   parseCompanionName,
   renameCompanionPairs,
@@ -23,10 +24,13 @@ import {
   LITE_TEXT,
   LiteCopyService,
   LiteInputProxy,
+  LITE_CLEAN_TEXT,
   chooseEncoder,
   encodeArgs,
+  linkedCompanionPaths,
   moveCompanionsAfterMove,
   removeCompanionsAfterDelete,
+  removeLinkedCompanions,
   scaleFilter,
   uploadStream,
   type CompanionOps,
@@ -703,6 +707,85 @@ describe('companion lifecycle', () => {
   })
 })
 
+describe('linked companion removal (v13.21)', () => {
+  const entry = (name: string, size = 20): LiteFolderEntry => ({ name, isDir: false, size })
+  const aC480 = companionName('a.mp4', '480p', 1000)
+  const bC480 = companionName('b.mp4', '480p', 2000)
+  const rootC480 = companionName('root.mp4', '480p', 1000)
+  const rootC720 = companionName('root.mp4', '720p', 1000)
+  const otherC = companionName('other.mp4', '480p', 500)
+  const listings: Record<string, LiteFolderEntry[]> = {
+    '': [entry('root.mp4', 1000), entry(rootC480), entry(rootC720), entry('other.mp4', 500), entry(otherC)],
+    '가족': [entry('a.mp4', 1000), entry(aC480), entry('b.mp4', 2000), entry(bC480), entry('사진.jpg', 100)]
+  }
+  const sorted = (xs: string[]): string[] => [...xs].sort((a, b) => a.localeCompare(b, 'ko', { numeric: true }))
+  const ops = (asked: string[], deleted: string[], fail: string[] = [], errors: string[] = []): CompanionOps => ({
+    listFolder: async (dir) => {
+      asked.push(dir)
+      const list = listings[dir]
+      if (list === undefined) throw new Error('no such folder')
+      return list
+    },
+    deleteFile: async (p) => {
+      if (fail.some((f) => p.endsWith(f))) throw new Error('boom')
+      deleted.push(p)
+    },
+    moveFile: async () => undefined,
+    onError: (op) => void errors.push(op)
+  })
+
+  it('tells a video source from a copy, a picture and a folder', () => {
+    expect(isLiteSourceName('clip.mov', false)).toBe(true)
+    expect(isLiteSourceName('clip.mp4', true)).toBe(false)
+    expect(isLiteSourceName('photo.jpg', false)).toBe(false)
+    expect(isLiteSourceName(companionName('clip.mp4', '480p', 100), false)).toBe(false)
+  })
+
+  it('finds only the copies of the picked videos in their own folders (480p and 720p), each folder listed once', async () => {
+    const asked: string[] = []
+    const scan = await linkedCompanionPaths(ops(asked, []), ['가족/a.mp4', '가족/a.mp4', 'root.mp4', 'other.mp4'])
+    expect(sorted(scan.paths)).toEqual(sorted([`가족/${aC480}`, rootC480, rootC720, otherC]))
+    expect(asked.filter((d) => d === '가족')).toHaveLength(1)
+    expect(asked.filter((d) => d === '')).toHaveLength(1)
+    expect(scan.listErrors).toBe(0)
+    // b.mp4's copy and the pictures are in the same folder but not of a picked video
+    expect(scan.paths).not.toContain(`가족/${bC480}`)
+  })
+
+  it('ignores folders, pictures, non-video names and copies handed in as sources', async () => {
+    const scan = await linkedCompanionPaths(ops([], []), ['가족/사진.jpg', `가족/${aC480}`, '', '가족'])
+    expect(scan).toEqual({ paths: [], listErrors: 0 })
+  })
+
+  it('removes only the linked copies: an original, a copy of another video and the rest of the folder stay', async () => {
+    const asked: string[] = []
+    const deleted: string[] = []
+    const res = await removeLinkedCompanions(ops(asked, deleted), ['가족/a.mp4', '가족/b.mp4', 'root.mp4'])
+    const want = sorted([`가족/${aC480}`, `가족/${bC480}`, rootC480, rootC720])
+    expect(sorted(res.removed)).toEqual(want)
+    expect(sorted(deleted)).toEqual(want)
+    expect(res.failed).toEqual([])
+    expect(deleted).not.toContain('가족/a.mp4')
+    expect(deleted).not.toContain('가족/b.mp4')
+    expect(deleted).not.toContain('root.mp4')
+    expect(deleted).not.toContain('other.mp4')
+    expect(deleted).not.toContain(otherC)
+    expect(deleted).not.toContain('가족/사진.jpg')
+  })
+
+  it('keeps going when one delete fails, and counts a folder that could not be listed', async () => {
+    const deleted: string[] = []
+    const errors: string[] = []
+    const res = await removeLinkedCompanions(ops([], deleted, [rootC480], errors), ['missing-folder/a.mp4', 'root.mp4'])
+    expect(res.removed).toEqual([rootC720])
+    expect(deleted).toEqual([rootC720])
+    expect(res.failed.map((f) => f.path)).toEqual([rootC480])
+    expect(res.listErrors).toBe(1)
+    expect(errors).toEqual(['list', 'delete'])
+    expect(LITE_CLEAN_TEXT.cancelled).toContain('취소')
+  })
+})
+
 describe('vault menu', () => {
   it('offers a lightweight copy submenu to one video only', async () => {
     const { menuFor, menuChoice } = await import('../src/renderer/src/screens/browserMenu')
@@ -720,6 +803,27 @@ describe('vault menu', () => {
     expect(menuFor([{ name: companionName('clip.mp4', '480p', 1000), isDir: false, size: 1000 }], ctx).some((e) => e.id === 'liteCopy')).toBe(false)
     expect(menuFor([{ name: 'clip.mp4', isDir: false }], ctx).some((e) => e.id === 'liteCopy')).toBe(false)
     expect(menuFor([{ name: 'a.mp4', isDir: false, size: 1 }, { name: 'b.mp4', isDir: false, size: 1 }], ctx).some((e) => e.id === 'liteCopy')).toBe(false)
+  })
+
+  it('offers 경량 사본 지우기 only when the folders really have copies (one video or several)', async () => {
+    const { menuFor, menuChoice } = await import('../src/renderer/src/screens/browserMenu')
+    const { menuChoicesOk } = await import('../src/shared/menuChoices')
+    const base = { mounted: true, received: false, starred: 'none', targets: [{ id: 'top', label: '맨 위' }] } as const
+    const ctx = { ...base, liteCopies: 2 }
+    const one = menuFor([{ name: 'clip.mov', isDir: false, size: 1000 }], ctx)
+    const line = one.find((e) => e.id === 'liteDelete')
+    expect(line?.label).toBe('경량 사본 지우기')
+    expect(line?.enabled).toBe(true)
+    expect(menuChoicesOk(one)).toBe(true)
+    expect(menuChoice('liteDelete')).toEqual({ action: 'liteDelete', arg: null })
+    const many = menuFor([{ name: 'a.mp4', isDir: false, size: 1 }, { name: 'b.mp4', isDir: false, size: 1 }], ctx)
+    expect(many.some((e) => e.id === 'liteDelete')).toBe(true)
+    expect(menuChoicesOk(many)).toBe(true)
+    // no copies in the folders (0, or never asked): the line is not there, for one video and for several
+    for (const c of [{ ...base, liteCopies: 0 }, base]) {
+      expect(menuFor([{ name: 'clip.mov', isDir: false, size: 1000 }], c).some((e) => e.id === 'liteDelete')).toBe(false)
+      expect(menuFor([{ name: 'a.mp4', isDir: false, size: 1 }, { name: 'b.mp4', isDir: false, size: 1 }], c).some((e) => e.id === 'liteDelete')).toBe(false)
+    }
   })
 })
 

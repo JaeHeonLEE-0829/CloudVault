@@ -29,6 +29,8 @@ export type MenuAction =
   | 'extract'
   // v13.19: a lightweight copy of a video (480p / 720p).
   | 'liteCopy'
+  // v13.21: removes the lightweight copies linked to the picked videos (only when the folders have some).
+  | 'liteDelete'
   // v13.11: a search result: its folder, with it selected there.
   | 'locate'
 export type MenuEntry = { id: MenuAction; label: string; enabled: boolean }
@@ -47,6 +49,8 @@ export const LOCATE = '보관함 위치로 이동'
 /** v13.19: the submenu of a single video that makes a lightweight copy. */
 export const LITE_COPY = '경량 사본 만들기'
 export const LITE_COPY_QUALITY: Record<string, string> = { '480p': '480p — 가볍게', '720p': '720p — 더 선명하게' }
+/** v13.21: removes the lightweight copies linked to the picked video(s); shown only when copies exist. */
+export const LITE_DELETE = '경량 사본 지우기'
 
 /** v13.19: one video picked: the qualities whose copy name fits rclone crypt's name limit. */
 function liteCopyLines(picked: readonly { name: string; isDir: boolean; size?: number }[]): MenuChoice[] {
@@ -63,6 +67,14 @@ function liteCopyLines(picked: readonly { name: string; isDir: boolean; size?: n
       submenu: options.map((q) => ({ id: `liteCopy:${q}`, label: LITE_COPY_QUALITY[q] ?? q, enabled: true }))
     }
   ]
+}
+
+/**
+ * v13.21: `경량 사본 지우기` when the folders of the picked videos really have copies (`ctx.liteCopies` — counted by
+ * main through 'vault:liteCopies'); nothing when they have none (or the count was not asked for).
+ */
+function liteDeleteLines(ctx: MenuContext): MenuChoice[] {
+  return (ctx.liteCopies ?? 0) > 0 ? [entry('liteDelete', LITE_DELETE, true)] : []
 }
 
 /** v13.7: the line `압축 풀기…` above `속성` when every picked item is an archive; disabled (with the reason in its label) when it can not be extracted as picked. */
@@ -93,6 +105,8 @@ export type MenuContext = {
   targets: readonly { id: string; label: string }[]
   /** v13.11: the menu is over search results: [보관함 위치로 이동] leads it (for the item right-clicked). */
   results?: boolean
+  /** v13.21: how many lightweight copies linked to the picked videos exist in their folders (0 or absent: no line). */
+  liteCopies?: number
 }
 
 /** A chosen menu id as the action and what it names (`favAdd:<folder>`, `favMove:<folder>`). */
@@ -129,7 +143,7 @@ export function menuFor(picked: readonly { name: string; isDir: boolean; path?: 
     }
     const locate: MenuChoice[] = ctx.results === true ? [entry('locate', LOCATE), LINE] : []
     if (picked.length > 1) {
-      return [...locate, entry('download', '내려받기'), LINE, ...favLines(ctx), LINE, entry('move', '옮기기'), entry('delete', '삭제'), LINE, ...extractLines(picked), entry('properties', PROPERTIES)]
+      return [...locate, entry('download', '내려받기'), LINE, ...favLines(ctx), LINE, entry('move', '옮기기'), entry('delete', '삭제'), ...liteDeleteLines(ctx), LINE, ...extractLines(picked), entry('properties', PROPERTIES)]
     }
     const [open, download, rename, move, del] = menuFor(picked)
     return [
@@ -137,6 +151,7 @@ export function menuFor(picked: readonly { name: string; isDir: boolean; path?: 
       open,
       download,
       ...liteCopyLines(picked),
+      ...liteDeleteLines(ctx),
       LINE,
       entry('reveal', REVEAL, ctx.mounted),
       entry('received', RECEIVED, ctx.received),

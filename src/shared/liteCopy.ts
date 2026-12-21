@@ -83,10 +83,20 @@ export function companionNameFits(name: string): boolean {
   return new TextEncoder().encode(name).length <= LITE_MAX_NAME_BYTES
 }
 
+/**
+ * v13.21: whether a vault item can be the source of lightweight copies at all: a video by extension that is not a
+ * copy itself. Unlike canMakeLiteCopy it asks nothing of the size or the name's length, so a video whose copies
+ * already exist (from an older size, or a long name) still counts as a source in the right-click menu.
+ */
+export function isLiteSourceName(name: string, isDir: boolean): boolean {
+  if (isDir) return false
+  return thumbKind(name) === 'video' && !isCompanionName(name) && !name.includes(LITE_TAG)
+}
+
 /** Whether a source item may get a lightweight copy: a video (by extension), not a copy itself, with a size. */
 export function canMakeLiteCopy(name: string, isDir: boolean, size: number, quality?: LiteQuality): boolean {
-  if (isDir || !(Number.isFinite(size) && size > 0)) return false
-  if (thumbKind(name) !== 'video' || name.includes(LITE_TAG)) return false
+  if (!(Number.isFinite(size) && size > 0)) return false
+  if (!isLiteSourceName(name, isDir)) return false
   const list = quality === undefined ? LITE_QUALITIES : [quality]
   return list.some((q) => companionNameFits(companionName(name, q, size)))
 }
@@ -318,4 +328,92 @@ export function planLiteBatch(entries: readonly LiteScanEntry[], quality: LiteQu
     todo.push({ path: s.path, name: s.name, size: s.size })
   }
   return { todo, skip }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// v13.21: cleaning up the lightweight copies in a scope (설정 › 영상 경량 사본 › 경량 사본 정리).
+// ---------------------------------------------------------------------------------------------------------------------
+
+export type LiteCleanupPhase = 'idle' | 'scanning' | 'running' | 'stopping' | 'done' | 'cancelled' | 'failed'
+
+export type LiteCleanupFailure = { path: string; reason: string }
+
+/** How a cleanup run stands. Kept by main; the settings card shows it and the event 'lite:cleanup' pushes every change. */
+export type LiteCleanupState = {
+  phase: LiteCleanupPhase
+  /** What the run covers (null before the first run). */
+  scope: LiteBatchScope | null
+  /** Copies found in the scope. */
+  total: number
+  /** Copies moved to the Drive trash. */
+  deleted: number
+  /** Deleted copies whose original video was not in the folder any more (원본 없음). */
+  orphan: number
+  /** Copies whose delete failed. */
+  failed: number
+  /** Copies handled so far (deleted + failed). */
+  handled: number
+  /** Vault path of the copy being deleted right now, else null. */
+  current: string | null
+  /** Why the run itself could not go on (phase 'failed'). */
+  error: string | null
+  /** The most recent single-copy failures (newest last). */
+  failures: LiteCleanupFailure[]
+  startedAt: number | null
+  endedAt: number | null
+}
+
+/** No cleanup has run yet. */
+export const IDLE_LITE_CLEANUP: LiteCleanupState = {
+  phase: 'idle',
+  scope: null,
+  total: 0,
+  deleted: 0,
+  orphan: 0,
+  failed: 0,
+  handled: 0,
+  current: null,
+  error: null,
+  failures: [],
+  startedAt: null,
+  endedAt: null
+}
+
+/** One lightweight copy to remove, with how it stands against the original named in its own name. */
+export type LiteCleanupItem = {
+  path: string
+  name: string
+  sourceName: string
+  standing: CompanionStanding
+}
+
+export type LiteCleanupPlan = {
+  /** Every valid lightweight copy in the scope, in path order. */
+  todo: LiteCleanupItem[]
+  /** How many of `todo` have no original in their folder any more (standing 'orphan'). */
+  orphan: number
+}
+
+/**
+ * From one listing of the vault (or of one folder inside it), the lightweight copies a cleanup removes, in path
+ * order. Only names parseCompanionName accepts are copies: every other file (originals, pictures, names that merely
+ * carry the suffix) is never taken.
+ */
+export function planLiteCleanup(entries: readonly LiteScanEntry[]): LiteCleanupPlan {
+  const byPath = new Map<string, LiteScanEntry>()
+  for (const e of entries) if (!e.isDir) byPath.set(e.path, e)
+  const todo: LiteCleanupItem[] = []
+  for (const e of entries) {
+    if (e.isDir) continue
+    const parsed = parseCompanionName(e.name)
+    if (parsed === null) continue
+    const i = e.path.lastIndexOf('/')
+    const dir = i < 0 ? '' : e.path.slice(0, i)
+    const src = byPath.get(dir === '' ? parsed.sourceName : `${dir}/${parsed.sourceName}`)
+    const source = src && !src.isDir && src.size > 0 ? { size: src.size, modTimeMs: src.modTimeMs } : null
+    const standing = companionStanding({ name: e.name, modTimeMs: e.modTimeMs }, source)
+    todo.push({ path: e.path, name: e.name, sourceName: parsed.sourceName, standing })
+  }
+  todo.sort((a, b) => a.path.localeCompare(b.path, 'ko', { numeric: true }))
+  return { todo, orphan: todo.filter((t) => t.standing === 'orphan').length }
 }

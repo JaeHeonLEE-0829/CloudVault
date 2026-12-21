@@ -1,7 +1,7 @@
 // v13.20: what the lightweight copy card (설정 › 영상 경량 사본) says. Pure, so it can be tested without a window;
 // LiteCopyCard.tsx draws it.
 import { formatBytes } from '../../../shared/formatBytes'
-import type { LiteBatchState, LiteQuality } from '../../../shared/liteCopy'
+import { parseCompanionName, type LiteBatchState, type LiteCleanupState, type LiteQuality } from '../../../shared/liteCopy'
 import { middlePath } from './cacheView'
 import type { ChoiceItem } from './settingsView'
 
@@ -90,4 +90,68 @@ export function liteBatchCurrentLine(s: LiteBatchState): string {
 /** The last few single-video failures as lines for the card (newest last). */
 export function liteBatchFailureLines(s: LiteBatchState): string[] {
   return s.failures.slice(-3).map((f) => `${baseName(f.path)} — ${f.reason}`)
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// v13.21: 설정 › 영상 경량 사본 › 경량 사본 정리
+// ---------------------------------------------------------------------------------------------------------------------
+
+export const LITE_CLEAN_BUTTON = '경량 사본 정리'
+export const LITE_CLEAN_HELP =
+  '선택한 범위의 경량 사본(480p · 720p)을 모두 찾아 Google Drive 휴지통으로 보냅니다. 원본 동영상은 그대로 둡니다.'
+export const LITE_CLEAN_RUNNING_NOTE = '지우는 동안 설정 화면을 옮겨도 작업은 계속됩니다.'
+export const LITE_CLEAN_FAILURES_TITLE = '지우지 못한 경량 사본'
+
+/** True while the cleanup scans, removes or stops. */
+export function liteCleanupActive(s: LiteCleanupState | null): boolean {
+  return s !== null && (s.phase === 'scanning' || s.phase === 'running' || s.phase === 'stopping')
+}
+
+/** 0..100: the share of the copies handled (deleted and failed count). */
+export function liteCleanupPercent(s: LiteCleanupState): number {
+  if (!(s.total > 0)) return 0
+  return Math.min(100, Math.max(0, Math.floor((s.handled / s.total) * 100)))
+}
+
+/** The counts of a cleanup: what was deleted, how many of those had no original any more (원본 없음), and failures. */
+export function liteCleanupCounts(s: LiteCleanupState): string {
+  return `삭제됨 ${s.deleted} · 원본 없음 ${s.orphan} · 실패 ${s.failed}`
+}
+
+/** The line under the cleanup's bar (or its result when it ended). */
+export function liteCleanupStatusLine(s: LiteCleanupState): string {
+  switch (s.phase) {
+    case 'scanning':
+      return '보관함에서 경량 사본을 찾는 중…'
+    case 'running':
+      return `${s.handled} / ${s.total} (${liteCleanupPercent(s)}%) · ${liteCleanupCounts(s)}`
+    case 'stopping':
+      return `멈추는 중… ${s.handled} / ${s.total} · ${liteCleanupCounts(s)}`
+    case 'done':
+      return s.total === 0 ? '정리할 경량 사본이 없습니다.' : `정리 완료. ${liteCleanupCounts(s)}`
+    case 'cancelled':
+      return `중지했습니다. ${liteCleanupCounts(s)}`
+    case 'failed':
+      return `시작하지 못했습니다${s.error ? `: ${s.error}` : '.'}`
+    default:
+      return ''
+  }
+}
+
+/** The copy's original name (from the copy's own name), or the file name when it does not parse. */
+function companionSourceName(path: string): string {
+  const name = baseName(path)
+  return parseCompanionName(name)?.sourceName ?? name
+}
+
+/** The copy being removed right now; '' when none is. */
+export function liteCleanupCurrentLine(s: LiteCleanupState): string {
+  if (s.phase === 'stopping') return '정리를 멈추는 중…'
+  if (s.phase !== 'running' || s.current === null) return ''
+  return `지우는 중: ${companionSourceName(s.current)}의 경량 사본`
+}
+
+/** The last few single-copy failures as lines for the card (newest last). */
+export function liteCleanupFailureLines(s: LiteCleanupState): string[] {
+  return s.failures.slice(-3).map((f) => `${companionSourceName(f.path)} — ${f.reason}`)
 }

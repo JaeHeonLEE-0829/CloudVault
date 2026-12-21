@@ -2,8 +2,12 @@
 // or one folder — skipping videos that already have a valid copy. The batch runs in main (src/main/vault/liteBatch.ts)
 // and pushes its state through 'lite:batch'; this card only chooses the scope and quality, shows how far it is, and
 // asks to stop. Words and rules: liteCopyView.ts.
+//
+// v13.21: the same scope also cleans up (경량 사본 정리): every lightweight copy in the chosen scope goes to the
+// Drive trash, originals untouched. Its state comes through 'lite:cleanup'. Main holds one lock for both, so making
+// copies and cleaning them up never run at the same time; this card disables both buttons while either runs.
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
-import type { LiteBatchState, LiteQuality } from '../../../shared/liteCopy'
+import type { LiteBatchState, LiteCleanupState, LiteQuality } from '../../../shared/liteCopy'
 import type { DirEntry } from '../../../shared/types'
 import { call } from '../api'
 import { useAction } from '../useAction'
@@ -14,6 +18,10 @@ import { Button, Choice, ErrorText, Modal, OkText, ProgressBar, cx } from '../ui
 import {
   LITE_CARD_HELP,
   LITE_CARD_TITLE,
+  LITE_CLEAN_BUTTON,
+  LITE_CLEAN_FAILURES_TITLE,
+  LITE_CLEAN_HELP,
+  LITE_CLEAN_RUNNING_NOTE,
   LITE_FAILURES_TITLE,
   LITE_FOLDER_LABEL,
   LITE_FOLDER_NEEDED,
@@ -33,15 +41,23 @@ import {
   liteBatchFailureLines,
   liteBatchPercent,
   liteBatchStatusLine,
+  liteCleanupActive,
+  liteCleanupCurrentLine,
+  liteCleanupFailureLines,
+  liteCleanupPercent,
+  liteCleanupStatusLine,
   liteFolderLine,
   type LiteScopeChoice
 } from './liteCopyView'
 
 const getLiteBatch = (): Promise<LiteBatchState> => call('lite:batchGet')
+const getLiteCleanup = (): Promise<LiteCleanupState> => call('lite:cleanupGet')
 
 export default function LiteCopyCard({ active }: { active: boolean }) {
   const live = useLive('lite:batch', getLiteBatch)
   const s = live.state
+  const liveClean = useLive('lite:cleanup', getLiteCleanup)
+  const c = liveClean.state
   const [scopeKind, setScopeKind] = useState<LiteScopeChoice>('all')
   // null: 폴더별 선택 with no folder picked yet; '' is the vault's top (the whole vault).
   const [folder, setFolder] = useState<string | null>(null)
@@ -49,16 +65,25 @@ export default function LiteCopyCard({ active }: { active: boolean }) {
   const [picking, setPicking] = useState(false)
 
   const running = liteBatchActive(s)
+  const cleanRunning = liteCleanupActive(c)
+  const anyRunning = running || cleanRunning
   const needsFolder = scopeKind === 'folder' && folder === null
+  const scope = (): { kind: 'all' } | { kind: 'folder'; path: string } =>
+    scopeKind === 'all' || folder === null || folder === '' ? { kind: 'all' } : { kind: 'folder', path: folder }
 
   const start = useAction(async () => {
-    const scope = scopeKind === 'all' || folder === null || folder === '' ? { kind: 'all' as const } : { kind: 'folder' as const, path: folder }
-    live.set(await call('lite:batchStart', { scope, quality }))
+    live.set(await call('lite:batchStart', { scope: scope(), quality }))
   })
   const stop = useAction(async () => live.set(await call('lite:batchStop')))
+  const startClean = useAction(async () => {
+    liveClean.set(await call('lite:cleanupStart', { scope: scope() }))
+  })
+  const stopClean = useAction(async () => liveClean.set(await call('lite:cleanupStop')))
 
   const ending = s !== null && !running && (s.phase === 'done' || s.phase === 'cancelled')
   const failedRun = s !== null && s.phase === 'failed'
+  const cleanEnding = c !== null && !cleanRunning && (c.phase === 'done' || c.phase === 'cancelled')
+  const cleanFailed = c !== null && c.phase === 'failed'
 
   return (
     <section className="card">
@@ -66,24 +91,24 @@ export default function LiteCopyCard({ active }: { active: boolean }) {
       <p className="muted">{LITE_CARD_HELP}</p>
 
       <Row label={LITE_SCOPE_LABEL}>
-        <Choice label={LITE_SCOPE_LABEL} value={scopeKind} choices={LITE_SCOPE_CHOICES} disabled={running} onChange={setScopeKind} />
+        <Choice label={LITE_SCOPE_LABEL} value={scopeKind} choices={LITE_SCOPE_CHOICES} disabled={anyRunning} onChange={setScopeKind} />
       </Row>
       {scopeKind === 'folder' && (
         <Row label={LITE_FOLDER_LABEL} help={needsFolder ? LITE_FOLDER_NEEDED : undefined}>
           <span className={cx('set-path', folder === null && 'muted')} title={folder ? folder : undefined}>
             {liteFolderLine(folder)}
           </span>
-          <Button small disabled={running} onClick={() => setPicking(true)}>
+          <Button small disabled={anyRunning} onClick={() => setPicking(true)}>
             {LITE_FOLDER_PICK_BUTTON}
           </Button>
         </Row>
       )}
       <Row label={LITE_QUALITY_LABEL}>
-        <Choice label={LITE_QUALITY_LABEL} value={quality} choices={LITE_QUALITY_CHOICES} disabled={running} onChange={setQuality} />
+        <Choice label={LITE_QUALITY_LABEL} value={quality} choices={LITE_QUALITY_CHOICES} disabled={anyRunning} onChange={setQuality} />
       </Row>
 
       <div className="row">
-        <Button variant="primary" busy={start.busy} disabled={running || needsFolder} onClick={() => void start.run()}>
+        <Button variant="primary" busy={start.busy} disabled={anyRunning || needsFolder} onClick={() => void start.run()}>
           {LITE_START_BUTTON}
         </Button>
         {running && (
@@ -114,6 +139,47 @@ export default function LiteCopyCard({ active }: { active: boolean }) {
         <div className="lite-batch-failures">
           <p className="field-label">{LITE_FAILURES_TITLE}</p>
           {liteBatchFailureLines(s).map((line, i) => (
+            <p key={i} className="muted small">
+              {line}
+            </p>
+          ))}
+        </div>
+      )}
+
+      {/* v13.21: 경량 사본 정리 — the lightweight copies in the scope go to the Drive trash (originals stay). */}
+      <div className="row">
+        <Button busy={startClean.busy} disabled={anyRunning || needsFolder} onClick={() => void startClean.run()}>
+          {LITE_CLEAN_BUTTON}
+        </Button>
+        {cleanRunning && (
+          <Button busy={stopClean.busy} disabled={c?.phase === 'stopping'} onClick={() => void stopClean.run()}>
+            {LITE_STOP_BUTTON}
+          </Button>
+        )}
+      </div>
+      <p className="muted small">{LITE_CLEAN_HELP}</p>
+      <ErrorText>{liveClean.error}</ErrorText>
+      <ErrorText>{startClean.error || stopClean.error}</ErrorText>
+
+      {cleanRunning && c && (
+        <div className="lite-batch-progress" role="status">
+          <ProgressBar
+            value={liteCleanupPercent(c)}
+            indeterminate={c.phase === 'scanning' || c.phase === 'stopping'}
+            label="경량 사본 정리 진행률"
+          />
+          <p className="lite-batch-status">{liteCleanupStatusLine(c)}</p>
+          {liteCleanupCurrentLine(c) !== '' && <p className="muted small">{liteCleanupCurrentLine(c)}</p>}
+          <p className="muted small">{LITE_CLEAN_RUNNING_NOTE}</p>
+        </div>
+      )}
+      {cleanEnding && c && <OkText>{liteCleanupStatusLine(c)}</OkText>}
+      {cleanFailed && c && <ErrorText>{liteCleanupStatusLine(c)}</ErrorText>}
+
+      {c !== null && c.failures.length > 0 && (
+        <div className="lite-batch-failures">
+          <p className="field-label">{LITE_CLEAN_FAILURES_TITLE}</p>
+          {liteCleanupFailureLines(c).map((line, i) => (
             <p key={i} className="muted small">
               {line}
             </p>
