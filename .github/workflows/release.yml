@@ -1,0 +1,86 @@
+﻿name: Release Windows installer
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v13.21)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Check out the release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Resolve tag and version
+        id: ver
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag="${RELEASE_TAG#refs/tags/}"
+          semver="$(RELEASE_TAG="$tag" node -e 'import(require("node:url").pathToFileURL(process.cwd() + "/scripts/releasePlan.mjs").href).then((m) => { const s = m.semverOf(process.env.RELEASE_TAG); if (!s) { console.error("not a version tag: " + process.env.RELEASE_TAG); process.exit(1) } console.log(s) })')"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "semver=$semver" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Place the pinned ffmpeg.exe (BtbN autobuild-2026-12-11-12-45)
+        shell: pwsh
+        run: |
+          $exe = 'build/ffmpeg/ffmpeg.exe'
+          $wantExe = '493e84486fe255ab55fa7e853dc2c78390a870f34ee1586e416ca6f6f54763ea'
+          if ((Test-Path -LiteralPath $exe) -and ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLower() -eq $wantExe)) { exit 0 }
+          $url = 'https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-11-12-45/ffmpeg-n8.1.4-18-g22b33bc196-win64-lgpl-8.1.zip'
+          $wantZip = '5f7b5e9be1082a7bc39934397be915cdacbf6a218e19dbed370aed33c056277f'
+          $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg-pinned.zip'
+          $unpack = Join-Path $env:RUNNER_TEMP 'ffmpeg-unpack'
+          curl.exe -sS -L -f -o $zip $url
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower() -ne $wantZip) { throw 'unexpected ffmpeg zip SHA-256' }
+          New-Item -ItemType Directory -Path $unpack -Force | Out-Null
+          tar.exe -xf $zip -C $unpack
+          $found = Get-ChildItem -LiteralPath $unpack -Filter 'ffmpeg.exe' -Recurse | Select-Object -First 1
+          New-Item -ItemType Directory -Path (Split-Path -Parent $exe) -Force | Out-Null
+          Copy-Item -LiteralPath $found.FullName -Destination $exe -Force
+          if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLower() -ne $wantExe) { throw 'unexpected ffmpeg.exe SHA-256' }
+
+      - name: Fetch and verify ffmpeg
+        run: node scripts/fetch-ffmpeg.mjs
+
+      - name: Build the Explorer shell handler
+        run: node scripts/build-shell.mjs
+
+      - name: Build the app (electron-vite)
+        run: npx electron-vite build
+
+      - name: Build the Windows installer (nsis)
+        run: npx electron-builder --win nsis --publish never --config.extraMetadata.version=${{ steps.ver.outputs.semver }}
+
+      - name: Publish to the GitHub Release for this tag
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: CloudVault ${{ steps.ver.outputs.tag }}
+          files: dist/CloudVault Setup ${{ steps.ver.outputs.semver }}.exe
+          fail_on_unmatched_files: true
+          generate_release_notes: true
