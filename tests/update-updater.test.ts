@@ -6,7 +6,7 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { UpdateFetch, UpdateFetchResponse, UpdateState } from '../src/shared/update'
 import { UPDATE_API_LATEST, UPDATE_TEXT } from '../src/shared/update'
-import { Updater, type UpdaterDeps } from '../src/main/update/updater'
+import { Updater, pendingInstalled, type UpdaterDeps } from '../src/main/update/updater'
 
 let dir: string
 beforeEach(() => {
@@ -372,5 +372,23 @@ describe('Updater: settings and lifecycle', () => {
     const s = h.updater.state()
     expect(s.hasToken).toBe(true)
     expect(JSON.stringify(s)).not.toContain('ghp_new')
+  })
+})
+
+// v13.23: a pending marker left by an older helper after the update was already installed is stale — the running app
+// silences and clears it instead of warning. Anything newer (or unreadable) keeps warning.
+describe('pending marker left after a successful install (v13.23)', () => {
+  it('is stale when its version is the running app version or older', () => {
+    expect(pendingInstalled(JSON.stringify({ version: 'v13.23', installer: 'CloudVault.Setup.13.23.0.exe', at: 1 }), '13.23.0')).toBe(true)
+    expect(pendingInstalled(JSON.stringify({ version: 'v13.22', installer: 'x.exe', at: 1 }), '13.23.0')).toBe(true)
+    expect(pendingInstalled(JSON.stringify({ version: '13.23.0', installer: 'x.exe', at: 1 }), '13.23.0')).toBe(true)
+  })
+
+  it('keeps warning for a newer version and for anything it cannot read', () => {
+    expect(pendingInstalled(JSON.stringify({ version: 'v13.24', installer: 'x.exe', at: 1 }), '13.23.0')).toBe(false)
+    expect(pendingInstalled(JSON.stringify({ version: '', installer: 'x.exe', at: 1 }), '13.23.0')).toBe(false)
+    expect(pendingInstalled(JSON.stringify({ at: 1 }), '13.23.0')).toBe(false)
+    expect(pendingInstalled('not json', '13.23.0')).toBe(false)
+    expect(pendingInstalled(JSON.stringify({ version: 'vNext', at: 1 }), '13.23.0')).toBe(false)
   })
 })

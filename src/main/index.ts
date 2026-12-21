@@ -23,7 +23,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { SafetyService } from './safety/service'
 import { maySave, readSettings, writeSettings } from './settingsFile'
-import { Updater, updaterDirOf } from './update/updater'
+import { Updater, pendingInstalled, updaterDirOf } from './update/updater'
 import { UPDATE_TOKEN_FILE, UpdateTokenStore } from './update/token'
 import { spawnInstaller } from './update/install'
 import { UPDATE_TEXT, type UpdateFetchResponse } from '../shared/update'
@@ -495,6 +495,30 @@ const userData = (): string => app.getPath('userData')
 /** v13.20: 내려받은 업데이트를 두는 폴더. 시작 점검이 `pending` 을 보는 자리와 같다. */
 function updaterDir(): string {
   return updaterDirOf(process.env.LOCALAPPDATA, userData())
+}
+/**
+ * v13.23: `pending` 표시가 남아 있는가. 표시의 버전이 지금 설치된 버전 이하면(업데이트가 이미 설치됐는데 옛 도우미가
+ * 표시를 못 지운 것) 조용히 지우고 알리지 않는다. 그 밖에는 남겨 시작 점검이 알리게 한다.
+ */
+function updatePendingLeftover(): boolean {
+  const dir = process.env.LOCALAPPDATA
+  if (!dir) return false
+  const file = path.join(dir, 'cloudvault-updater', 'pending')
+  let raw: string
+  try {
+    raw = readFileSync(file, 'utf8')
+  } catch {
+    return false
+  }
+  if (!pendingInstalled(raw, app.getVersion())) return true
+  try {
+    rmSync(file, { force: true })
+    appLog(`업데이트: 이미 설치된 ${app.getVersion()} 의 남은 pending 표시를 지움`)
+  } catch {
+    /* 표시가 남아 다음 시작 점검이 알린다 */
+    return true
+  }
+  return false
 }
 const settingsPath = (): string => path.join(userData(), 'settings.json')
 const logPath = (): string => path.join(userData(), 'logs', 'rclone.log')
@@ -3869,7 +3893,7 @@ async function gatherFacts(withDrive: boolean): Promise<CheckFacts> {
     interrupted: xdrive.state.interrupted.length,
     transfersCut: s.findings.transfersCut,
     binCut: s.findings.binCut,
-    updateLeftover: !!process.env.LOCALAPPDATA && existsSync(path.join(process.env.LOCALAPPDATA, 'cloudvault-updater', 'pending')),
+    updateLeftover: updatePendingLeftover(),
     recoveryKitSaved: settings.recoveryKitSaved,
     backups: s.backups.info(),
     ...(withDrive ? { reach: await driveReach() } : {})

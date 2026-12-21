@@ -10,6 +10,7 @@ import {
   UPDATE_INTERVAL_MS,
   UPDATE_PROGRESS_MS,
   UPDATE_TEXT,
+  compareVersions,
   describeHttpFailure,
   digestMatches,
   githubHeaders,
@@ -330,5 +331,23 @@ export class Updater {
 /** 앱 디렉터리 밖에 두는 업데이트 파일 폴더. 2026-12-21 이전부터 시작 점검이 `%LOCALAPPDATA%\cloudvault-updater\pending` 을 본다. */
 export function updaterDirOf(localAppData: string | undefined, fallback: string): string {
   return localAppData ? path.join(localAppData, 'cloudvault-updater') : path.join(fallback, 'updater')
+}
+
+/**
+ * v13.23: `pending` 표시의 내용(JSON)이 지금 설치된 앱 버전의 것인가 — 업데이트가 이미 설치됐는데 옛 도우미(v13.22 이하는
+ * 설치본의 종료 코드를 읽지 못해 표시를 못 지웠다)가 표시만 남긴 경우다. 그때는 표시를 지우고 시작 점검이 알리지 않는다.
+ * 읽지 못한 내용이나 표시의 버전이 더 새 버전이면 false: 표시를 남겨 시작 점검이 알리게 한다.
+ */
+export function pendingInstalled(raw: string, currentVersion: string): boolean {
+  let info: { version?: unknown } | null = null
+  try {
+    info = JSON.parse(raw)
+  } catch {
+    return false
+  }
+  const v = typeof info?.version === 'string' ? info.version : null
+  if (v === null || v.trim() === '') return false
+  const cmp = compareVersions(v, currentVersion)
+  return cmp !== null && cmp <= 0
 }
 
