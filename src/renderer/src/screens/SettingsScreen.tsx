@@ -13,6 +13,7 @@ import DriveSettings from './DriveSettings'
 import UsageCard from './UsageCard'
 import PlaybackCacheCard from './PlaybackCacheCard'
 import { ArchivePasswordsCard, ToolsCard } from './ArchivePasswordsCard'
+import UpdateCard from './UpdateCard'
 import {
   DATE_ONLY_CHOICES,
   DATE_ONLY_HELP,
@@ -256,6 +257,8 @@ export default function SettingsScreen({ transfers, active, status, subscription
       )}
 
       {hasVault && <ArchivePasswordsCard active={active} />}
+
+      <UpdateCard active={active} />
 
       <section className="card">
         <div className="card-head">

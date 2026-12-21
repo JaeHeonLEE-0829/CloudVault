@@ -1,5 +1,6 @@
 // Types of scripts/releasePlan.mjs, for the tests.
 export function validName(name: string): boolean
+export function semverOf(name: string): string | null
 export function isBuildLog(name: string): boolean
 export function insideDist(root: string, p: string): boolean
 export function busyFolders(root: string, names: readonly string[], processes: readonly { exe?: string; cmd?: string }[]): Set<string>

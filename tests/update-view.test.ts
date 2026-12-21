@@ -1,0 +1,132 @@
+// v13.20: the 업데이트 card's wording and state picks (updateView.ts).
+import { describe, expect, it } from 'vitest'
+import type { UpdateState } from '../src/shared/update'
+import {
+  UPDATE_AUTO_HELP,
+  UPDATE_AUTO_LABEL,
+  UPDATE_CHECK_BUTTON,
+  UPDATE_CURRENT_LABEL,
+  UPDATE_DOWNLOAD_BUTTON,
+  UPDATE_RESTART_BUTTON,
+  UPDATE_RETRY_BUTTON,
+  UPDATE_TITLE,
+  formatPercent,
+  hasNewer,
+  lastCheckedLine,
+  primaryAction,
+  primaryLabel,
+  progressLine,
+  updateBadge,
+  updateLine,
+  versionLine
+} from '../src/renderer/src/screens/updateView'
+
+const release = (version: string) => ({
+  tag: `v${version}`,
+  version,
+  title: `CloudVault v${version}`,
+  notes: '',
+  publishedAt: '',
+  pageUrl: '',
+  asset: { id: 1, name: `CloudVault-Setup-v${version}.exe`, apiUrl: 'https://api.github.com/x', url: 'https://github.com/x', size: 100, digest: null }
+})
+
+const state = (patch: Partial<UpdateState>): UpdateState => ({
+  phase: 'idle',
+  currentVersion: '13.19.0',
+  autoUpdate: true,
+  hasToken: false,
+  latest: null,
+  progress: null,
+  error: null,
+  checkedAt: null,
+  ...patch
+})
+
+describe('update card', () => {
+  it('has the headings and buttons', () => {
+    expect(UPDATE_TITLE).toBe('업데이트')
+    expect(UPDATE_CURRENT_LABEL).toBe('지금 버전')
+    expect(UPDATE_AUTO_LABEL).toBe('자동 업데이트')
+    expect(UPDATE_AUTO_HELP).toContain('6시간마다')
+    expect(UPDATE_CHECK_BUTTON).toBe('업데이트 확인')
+    expect(UPDATE_DOWNLOAD_BUTTON).toBe('지금 업데이트')
+    expect(UPDATE_RESTART_BUTTON).toBe('지금 다시 시작해 업데이트')
+    expect(UPDATE_RETRY_BUTTON).toBe('다시 시도')
+  })
+
+  it('shows the current version with a v', () => {
+    expect(versionLine('13.19.0')).toBe('v13.19.0')
+    expect(versionLine('v0.1.0')).toBe('v0.1.0')
+    expect(versionLine('')).toBe('')
+  })
+
+  it('formats download progress', () => {
+    expect(formatPercent(null)).toBeNull()
+    expect(formatPercent({ done: 10, total: 0 })).toBeNull()
+    expect(formatPercent({ done: 50, total: 100 })).toBe(50)
+    expect(formatPercent({ done: 200, total: 100 })).toBe(100)
+    expect(progressLine(null)).toBe('')
+    expect(progressLine({ done: 0, total: 0 })).toBe('')
+    expect(progressLine({ done: 74 * 1024 * 1024, total: 165 * 1024 * 1024 })).toContain('44%')
+    expect(progressLine({ done: 74 * 1024 * 1024, total: 165 * 1024 * 1024 })).toContain('MB')
+  })
+
+  it('says one line per phase', () => {
+    expect(updateLine(null)).toBe('불러오는 중…')
+    expect(updateLine(state({ phase: 'idle' }))).toBe('아직 확인하지 않았습니다.')
+    expect(updateLine(state({ phase: 'checking' }))).toContain('확인하는 중')
+    expect(updateLine(state({ phase: 'up-to-date', latest: release('13.19.0') }))).toContain('최신 버전')
+    expect(updateLine(state({ phase: 'up-to-date', latest: release('13.19.0') }))).toContain('v13.19.0')
+    expect(updateLine(state({ phase: 'available', latest: release('13.20.0') }))).toContain('v13.20.0')
+    expect(updateLine(state({ phase: 'downloading', latest: release('13.20.0') }))).toContain('내려받는 중')
+    expect(updateLine(state({ phase: 'ready', latest: release('13.20.0') }))).toContain('앱을 끄면 설치')
+    expect(updateLine(state({ phase: 'installing' }))).toContain('설치하는 중')
+    expect(updateLine(state({ phase: 'auth' }))).toContain('토큰')
+    expect(updateLine(state({ phase: 'error' }))).toContain('문제')
+  })
+
+  it('picks the button: 확인 / 지금 업데이트 / 지금 다시 시작해 업데이트 / 없음', () => {
+    expect(primaryAction(null)).toBe('none')
+    expect(primaryAction(state({ phase: 'idle' }))).toBe('check')
+    expect(primaryAction(state({ phase: 'up-to-date' }))).toBe('check')
+    expect(primaryAction(state({ phase: 'auth' }))).toBe('check')
+    expect(primaryAction(state({ phase: 'checking' }))).toBe('none')
+    expect(primaryAction(state({ phase: 'downloading' }))).toBe('none')
+    expect(primaryAction(state({ phase: 'installing' }))).toBe('none')
+    expect(primaryAction(state({ phase: 'available', latest: release('13.20.0') }))).toBe('download')
+    expect(primaryAction(state({ phase: 'ready', latest: release('13.20.0') }))).toBe('install')
+    // After a download error the newer release is still known: try the download again.
+    expect(primaryAction(state({ phase: 'error', latest: release('13.20.0') }))).toBe('download')
+    // After a check error there is nothing newer known: check again.
+    expect(primaryAction(state({ phase: 'error' }))).toBe('check')
+
+    expect(primaryLabel('check', 'idle')).toBe(UPDATE_CHECK_BUTTON)
+    expect(primaryLabel('check', 'error')).toBe(UPDATE_RETRY_BUTTON)
+    expect(primaryLabel('check', 'auth')).toBe(UPDATE_RETRY_BUTTON)
+    expect(primaryLabel('download', 'available')).toBe(UPDATE_DOWNLOAD_BUTTON)
+    expect(primaryLabel('download', 'error')).toBe(UPDATE_RETRY_BUTTON)
+    expect(primaryLabel('install', 'ready')).toBe(UPDATE_RESTART_BUTTON)
+    expect(primaryLabel('none', 'idle')).toBe('')
+  })
+
+  it('knows a newer release by number, not by string', () => {
+    expect(hasNewer(state({ latest: release('13.20.0') }))).toBe(true)
+    expect(hasNewer(state({ latest: release('13.19.0') }))).toBe(false)
+    expect(hasNewer(state({ currentVersion: '13.9.0', latest: release('13.10.0') }))).toBe(true)
+    expect(hasNewer(null)).toBe(false)
+  })
+
+  it('has a small badge per phase and a last-checked line', () => {
+    expect(updateBadge(null)).toBeNull()
+    expect(updateBadge(state({ phase: 'idle' }))).toBeNull()
+    expect(updateBadge(state({ phase: 'up-to-date' }))).toEqual({ text: '최신', tone: 'ok' })
+    expect(updateBadge(state({ phase: 'ready' }))).toEqual({ text: '설치 준비됨', tone: 'ok' })
+    expect(updateBadge(state({ phase: 'downloading' }))).toMatchObject({ tone: 'info' })
+    expect(updateBadge(state({ phase: 'auth' }))).toMatchObject({ tone: 'warn' })
+    expect(updateBadge(state({ phase: 'error' }))).toMatchObject({ tone: 'danger' })
+    expect(lastCheckedLine(null)).toBe('')
+    expect(lastCheckedLine(0)).toBe('')
+    expect(lastCheckedLine(new Date(2026, 11, 21, 9, 5).getTime())).toBe('마지막 확인 12월 21일 09:05')
+  })
+})

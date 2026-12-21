@@ -4,6 +4,7 @@ import type { Favorites } from './favorites'
 import type { BinDeleteResult, BinListing, BinProgress, BinRestoreResult, BinRunning } from './recycleBin'
 import type { BackupSetView, CheckReport, HeldWork, SafetyAction, SafetyState } from './safety'
 import type { FileKind } from './fileKinds'
+import type { UpdateState } from './update'
 
 export type RemoteInfo = { name: string; type: string }
 
@@ -657,6 +658,8 @@ export type Settings = {
   playbackCacheMaxGB?: number
   /** v13.9: how long a cached copy not used is kept. Missing: '1h'. */
   playbackCacheMaxAge?: CacheMaxAge
+  /** v13.20: 주기적으로 GitHub 릴리즈를 확인해 새 버전을 받아 둔다. Missing = true. */
+  autoUpdate?: boolean
   sourceRemote: string
   driveRemote: string
   vaultRemote: string
@@ -925,6 +928,11 @@ export type Api = {
   'vault:deleteCheck': [{ items: VaultItem[] }, { trash: boolean }]
   /** Schedules the delete of every item (all or none); returns what is pending. */
   'vault:deleteMany': [{ items: VaultItem[] }, PendingDelete[]]
+  /**
+   * v13.19: makes a lightweight copy (480p / 720p H.264 MP4) of one vault video. The original is read in memory and
+   * the copy is streamed encrypted into the vault beside it; answers when the copy is there.
+   */
+  'vault:liteCopy': [{ path: string; quality: '480p' | '720p' }, { companionPath: string; bytes: number }]
   /** `undone` false: it was already being sent, or is not there. */
   'vault:undoDelete': [{ id: string }, { undone: boolean; pending: PendingDelete[] }]
   'vault:undoDeletes': [{ ids: string[] }, { undone: string[]; pending: PendingDelete[] }]
@@ -1110,6 +1118,19 @@ export type Api = {
   'safety:diagnostics': [{ rcloneLog?: boolean }, string]
   /** 진단 파일 저장: the same text through the system's save dialog. Never sent anywhere. */
   'safety:saveDiagnostics': [{ rcloneLog?: boolean }, { saved: boolean; path?: string }]
+  /** v13.20: 자동 업데이트 — 지금 버전과 상태(토큰 값은 main 밖으로 나오지 않는다: 있다/없다만). */
+  'update:get': [void, UpdateState]
+  /** GitHub 의 최신 릴리즈를 확인한다(자동 업데이트가 켜져 있으면 새 버전을 곧바로 내려받는다). */
+  'update:check': [void, UpdateState]
+  /** [지금 업데이트]: 새 버전 설치 파일을 내려받기 시작한다(진행률은 'update:changed' 로). */
+  'update:download': [void, UpdateState]
+  /** [지금 다시 시작해 업데이트]: 진행 중인 일을 묻고, 앱을 끝낸 뒤 조용히 설치하고 다시 띄운다. */
+  'update:install': [void, UpdateState]
+  /** 주기적 자동 업데이트를 켜거나 끈다. */
+  'update:setAuto': [{ on: boolean }, UpdateState]
+  /** GitHub 토큰을 암호화해 저장한다(값은 돌아오지 않는다). */
+  'update:setToken': [{ token: string }, UpdateState]
+  'update:clearToken': [void, UpdateState]
 }
 
 export type Events = {
@@ -1171,4 +1192,6 @@ export type Events = {
   'favorites:changed': Favorites
   /** v13.4: the safety nets' state changed (a check ran, the disk level, a notice, a cut-off move). Only to the main window. */
   'safety:changed': SafetyState
+  /** v13.20: 자동 업데이트의 상태가 바뀌었다(확인 결과, 내려받기 진행률, 준비 완료). Only to the main window. */
+  'update:changed': UpdateState
 }

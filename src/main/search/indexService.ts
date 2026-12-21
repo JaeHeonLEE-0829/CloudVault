@@ -7,6 +7,7 @@
 //  - a folder the user opens fits its entries to the listing (`fitFolder`);
 //  - once a day (when transfers are idle) the vault is read again; a changed index is saved every 10 minutes.
 import { EventEmitter } from 'node:events'
+import { isCompanionName } from '../../shared/liteCopy'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { DirEntry, FavoriteInfo, FolderPreview, IndexStatus, PropertiesView, SearchResult } from '../../shared/types'
@@ -262,6 +263,8 @@ export class IndexService extends EventEmitter {
       const next = new NameIndex()
       const put = (it: RcItem, folder: string): void => {
         const name = it.Name ?? lastPiece(it.Path ?? '')
+        // v13.19: lightweight copies belong to their original; they are never items of the search index.
+        if (isCompanionName(name)) return
         const isDir = !!it.IsDir
         next.put(
           it.Path ?? joinPath(folder, name),
@@ -441,6 +444,7 @@ export class IndexService extends EventEmitter {
         if (gen !== this.generation) return
       }
       const name = it.Name ?? lastPiece(it.Path ?? '')
+      if (isCompanionName(name)) continue
       const full = it.Path ?? joinPath(where, name)
       // A file listed in the folder of the ones that were uploaded is not what this refresh is for.
       if (!recursive && !wanted.has(full)) continue

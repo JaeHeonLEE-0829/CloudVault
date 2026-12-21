@@ -1801,6 +1801,26 @@ function Browser({
       case 'received':
         if (items.length === 1) void openReceived(one.path)
         break
+      case 'liteCopy': {
+        if (items.length === 1) {
+          const q = arg === '720p' ? '720p' : '480p'
+          setOpenError(null)
+          setMoveNote(`${q} 경량 사본을 만드는 중… (영상에 따라 몇 분 걸릴 수 있습니다)`)
+          void call('vault:liteCopy', { path: one.path, quality: q }).then(
+            (r) => {
+              if (alive.current)
+                setMoveNote(`${q} 경량 사본을 만들었습니다 (${Math.max(1, Math.round((r.bytes / 1048576) * 10) / 10)} MB)`)
+            },
+            (e) => {
+              if (alive.current) {
+                setMoveNote(null)
+                setOpenError(errorMessage(e))
+              }
+            }
+          )
+        }
+        break
+      }
       case 'properties':
         openProperties(items)
         break

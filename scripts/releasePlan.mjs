@@ -7,6 +7,19 @@ export function validName(name) {
   return typeof name === 'string' && /^[A-Za-z0-9._-]+$/.test(name) && name !== '.' && name !== '..'
 }
 
+/**
+ * v13.20: the folder name of a build (`v13.19`, `v13.8.1`) → the package version electron-builder stamps into the app
+ * (`13.19.0`, `13.8.1`). The app's package.json stays 0.1.0; release.mjs passes this with
+ * `--config.extraMetadata.version=…`, so app.getVersion() names the release the updater compares with GitHub tags.
+ * One to three dot-separated numbers, with or without a leading v; null otherwise.
+ */
+export function semverOf(name) {
+  if (typeof name !== 'string') return null
+  const m = /^[vV]?(\d+)(?:\.(\d+))?(?:\.(\d+))?$/.exec(name.trim())
+  if (!m) return null
+  return `${Number(m[1])}.${Number(m[2] ?? 0)}.${Number(m[3] ?? 0)}`
+}
+
 /** The build logs left by hand-made builds (`build-v13.8.log`, `build-1.log`). */
 export function isBuildLog(name) {
   return /^build-.*\.log$/i.test(name)

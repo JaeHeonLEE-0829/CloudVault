@@ -1,0 +1,619 @@
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import {
+  LITE_MAX_NAME_BYTES,
+  canMakeLiteCopy,
+  companionName,
+  companionNamesOfSource,
+  companionPathsFor,
+  companionStanding,
+  isCompanionName,
+  makeCopyRefusal,
+  parseCompanionName,
+  renameCompanionPairs,
+  shownInVault,
+  staleCompanionNames,
+  type LiteQuality
+} from '../src/shared/liteCopy'
+import {
+  LITE_TEXT,
+  LiteCopyService,
+  LiteInputProxy,
+  chooseEncoder,
+  encodeArgs,
+  moveCompanionsAfterMove,
+  removeCompanionsAfterDelete,
+  scaleFilter,
+  uploadStream,
+  type CompanionOps,
+  type LiteFolderEntry
+} from '../src/main/vault/liteCopy'
+import { servePath } from '../src/main/vault/thumbRules'
+
+const FFMPEG = (() => {
+  const r = spawnSync('ffmpeg', ['-version'], { encoding: 'utf8' })
+  return r.status === 0 ? 'ffmpeg' : null
+})()
+
+describe('shared lite copy names', () => {
+  it('names and parses a copy of a Korean video with its size', () => {
+    const name = companionName('여행.mp4', '480p', 123456)
+    expect(name).toBe('여행.mp4.__cv480p.s2n9c.mp4')
+    expect(parseCompanionName(name)).toEqual({ sourceName: '여행.mp4', quality: '480p', sourceSize: 123456 })
+    expect(isCompanionName(name)).toBe(true)
+    expect(isCompanionName('여행.mp4')).toBe(false)
+    expect(isCompanionName('notes.__cv480p.txt')).toBe(false)
+    expect(parseCompanionName('a.__cv480p.s0.mp4')).toBeNull()
+    expect(parseCompanionName('a.__cv480p.s01.mp4')).toBeNull()
+    expect(parseCompanionName('a.__cv240p.s1.mp4')).toBeNull()
+    expect(parseCompanionName(companionName(name, '720p', 5))).toBeNull()
+    expect(companionPathsFor('dir/여행.mp4', 100)).toEqual([
+      { quality: '480p', path: 'dir/여행.mp4.__cv480p.s2s.mp4' },
+      { quality: '720p', path: 'dir/여행.mp4.__cv720p.s2s.mp4' }
+    ])
+  })
+
+  it('refuses non videos, copies and names over the rclone crypt limit', () => {
+    expect(canMakeLiteCopy('clip.mov', false, 10)).toBe(true)
+    expect(canMakeLiteCopy('photo.jpg', false, 10)).toBe(false)
+    expect(canMakeLiteCopy('clip.mp4', true, 10)).toBe(false)
+    expect(canMakeLiteCopy('clip.mp4', false, 0)).toBe(false)
+    const copy = companionName('clip.mp4', '720p', 10)
+    expect(canMakeLiteCopy(copy, false, 10)).toBe(false)
+    expect(makeCopyRefusal('clip.mp4', false, 10, '480p')).toBeNull()
+    const long = '가'.repeat(45) + '.mp4' // 146 bytes with the .mp4
+    expect(makeCopyRefusal(long, false, 10, '480p')).not.toBeNull()
+    const fits = '가'.repeat(35) + '.mp4'
+    expect(new TextEncoder().encode(companionName(fits, '480p', 1)).length).toBeLessThanOrEqual(LITE_MAX_NAME_BYTES)
+  })
+
+  it('tells current, stale and orphan copies apart', () => {
+    const name = companionName('a.mp4', '480p', 1000)
+    expect(companionStanding({ name, modTimeMs: 5000 }, { size: 1000, modTimeMs: 1000 })).toBe('current')
+    expect(companionStanding({ name, modTimeMs: 5000 }, { size: 999 })).toBe('stale')
+    expect(companionStanding({ name, modTimeMs: 5000 }, null)).toBe('orphan')
+    expect(companionStanding({ name, modTimeMs: 5000 }, { size: 1000, modTimeMs: 5000 + 10 * 60_000 })).toBe('stale')
+    // clock slack: a modified time a minute after the copy is not yet a different file
+    expect(companionStanding({ name, modTimeMs: 5000 }, { size: 1000, modTimeMs: 5000 + 60_000 }, 10_000_000)).toBe('current')
+    // a source dated far in the future (a camera clock set wrong) is not taken for a later replacement
+    expect(companionStanding({ name, modTimeMs: 5000 }, { size: 1000, modTimeMs: 9_999_999_999_000 }, 10_000_000)).toBe('current')
+    // a source written later than the copy, and not in the future, is a replacement
+    expect(companionStanding({ name, modTimeMs: 5000 }, { size: 1000, modTimeMs: 5000 + 10 * 60_000 }, 10_000_000)).toBe('stale')
+  })
+
+  it('lists stale copies of a folder and hides all copies from the vault view', () => {
+    const good = companionName('good.mp4', '480p', 100)
+    const orphan = companionName('gone.mp4', '720p', 100)
+    const stale = companionName('old.mp4', '480p', 100)
+    const entries = [
+      { name: 'good.mp4', isDir: false, size: 100 },
+      { name: good, isDir: false, size: 20 },
+      { name: orphan, isDir: false, size: 20 },
+      { name: 'old.mp4', isDir: false, size: 250 },
+      { name: stale, isDir: false, size: 20 },
+      { name: 'other.mp4', isDir: false, size: 100 }
+    ]
+    expect(staleCompanionNames(entries).sort()).toEqual([orphan, stale].sort())
+    expect(shownInVault(entries).map((e) => e.name)).toEqual(['good.mp4', 'old.mp4', 'other.mp4'])
+    expect(companionNamesOfSource('good.mp4', entries)).toEqual([good])
+    expect(renameCompanionPairs('good.mp4', '새 이름.mp4', entries)).toEqual([
+      { fromName: good, toName: companionName('새 이름.mp4', '480p', 100) }
+    ])
+  })
+})
+
+describe('ffmpeg arguments', () => {
+  it('picks libx264 first, then libopenh264, else nothing', () => {
+    const table = ' V....D libx264              libx264 H.264\n V....D libopenh264          OpenH264 H.264\n'
+    expect(chooseEncoder(table)).toBe('libx264')
+    expect(chooseEncoder(' V....D libopenh264          OpenH264 H.264\n')).toBe('libopenh264')
+    expect(chooseEncoder(' V....D mpeg4                MPEG-4 part 2\n')).toBeNull()
+  })
+
+  it('builds a fragmented MP4 that goes to stdout with metadata dropped', () => {
+    const a = encodeArgs({ url: 'http://127.0.0.1:1/tok', quality: '720p', encoder: 'libopenh264' })
+    expect(a[a.length - 1]).toBe('pipe:1')
+    expect(a).toContain('+frag_keyframe+empty_moov+default_base_moof')
+    expect(a[a.indexOf('-map_metadata') + 1]).toBe('-1')
+    expect(a).toContain('libopenh264')
+    expect(a).toContain('bitrate')
+    expect(a[a.indexOf('-b:a') + 1]).toBe('128k')
+    expect(scaleFilter('720p')).toContain('min(1280\\,iw)')
+    expect(scaleFilter('480p')).toContain('min(854\\,iw)')
+    expect(scaleFilter('480p')).toContain('force_original_aspect_ratio=decrease')
+    const b = encodeArgs({ url: 'http://127.0.0.1:1/tok', quality: '480p', encoder: 'libx264' })
+    expect(b).toContain('libx264')
+    expect(b).toContain('veryfast')
+  })
+})
+
+// ---------------------------------------------------------------------------------------------------------------------
+// A stand-in rclone rc (serve + uploadfile) and the vault's stat calls, in memory.
+// ---------------------------------------------------------------------------------------------------------------------
+
+type Uploaded = { dir: string; name: string; bytes: Buffer }
+
+function makeFakeRc(o: { serveFs: string; files: Map<string, Buffer>; serveOverride?: (p: string) => Buffer | null }) {
+  const auth = 'Basic ' + Buffer.from('cv:secret').toString('base64')
+  const uploads: Uploaded[] = []
+  const aborted: string[] = []
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1')
+    if (req.headers.authorization !== auth) {
+      res.statusCode = 401
+      return void res.end()
+    }
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      // rc-serve path: /[<encoded fs>]/<vault path segments>
+      const segs = u.pathname.split('/').filter((s) => s !== '')
+      const fs = decodeURIComponent(segs[0] ?? '').replace(/^\[|\]$/g, '')
+      if (fs !== `${o.serveFs}:`) {
+        res.statusCode = 404
+        return void res.end()
+      }
+      const vaultPath = segs.slice(1).map(decodeURIComponent).join('/')
+      const bytes = o.serveOverride?.(vaultPath) ?? o.files.get(vaultPath) ?? null
+      if (bytes === null) {
+        res.statusCode = 404
+        return void res.end()
+      }
+      const range = /^bytes=(\d+)-(\d*)$/.exec(String(req.headers.range ?? ''))
+      const a = range ? Number(range[1]) : 0
+      const b = range && range[2] !== '' ? Math.min(bytes.length - 1, Number(range[2])) : bytes.length - 1
+      if (a >= bytes.length || b < a) {
+        res.writeHead(416, { 'Content-Range': `bytes */${bytes.length}` })
+        return void res.end()
+      }
+      const slice = bytes.subarray(a, b + 1)
+      res.writeHead(range ? 206 : 200, {
+        'Accept-Ranges': 'bytes',
+        'Content-Length': slice.length,
+        ...(range ? { 'Content-Range': `bytes ${a}-${b}/${bytes.length}` } : {})
+      })
+      if (req.method === 'HEAD') return void res.end()
+      return void res.end(slice)
+    }
+    if (req.method === 'POST' && u.pathname === '/operations/uploadfile') {
+      const dir = u.searchParams.get('remote') ?? ''
+      const chunks: Buffer[] = []
+      req.on('data', (c: Buffer) => chunks.push(c))
+      req.on('aborted', () => aborted.push(dir))
+      req.on('close', () => {
+        if (!req.complete) aborted.push(dir)
+      })
+      req.on('end', () => {
+        if (!req.complete) return
+        const body = Buffer.concat(chunks)
+        const m = /boundary=([^;]+)/.exec(String(req.headers['content-type'] ?? ''))
+        if (!m) {
+          res.statusCode = 400
+          return void res.end(JSON.stringify({ error: 'no boundary' }))
+        }
+        const boundary = m[1]
+        const closing = Buffer.from(`\r\n--${boundary}--\r\n`)
+        if (!body.subarray(body.length - closing.length).equals(closing)) {
+          res.statusCode = 400
+          return void res.end(JSON.stringify({ error: 'no closing boundary' }))
+        }
+        const headEnd = body.indexOf('\r\n\r\n')
+        const headers = body.subarray(0, headEnd).toString('utf8')
+        const fm = /filename\*=UTF-8''([^\r\n;]+)/.exec(headers)
+        if (!fm) {
+          res.statusCode = 400
+          return void res.end(JSON.stringify({ error: 'no filename' }))
+        }
+        const name = decodeURIComponent(fm[1].replace(/%(?![0-9A-Fa-f]{2})/g, '%25'))
+        const bytes = Buffer.from(body.subarray(headEnd + 4, body.length - closing.length))
+        uploads.push({ dir, name, bytes })
+        o.files.set(dir === '' ? name : `${dir}/${name}`, bytes)
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end('{}')
+      })
+      return
+    }
+    res.statusCode = 404
+    res.end()
+  })
+  return new Promise<{
+    url: string
+    auth: string
+    uploads: Uploaded[]
+    aborted: string[]
+    stat: (fs: string, remote: string) => Promise<{ item: { Size: number; ModTime: string; IsDir: boolean } | null }>
+    close: () => Promise<void>
+  }>((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      const port = (server.address() as { port: number }).port
+      resolve({
+        url: `http://127.0.0.1:${port}`,
+        auth,
+        uploads,
+        aborted,
+        stat: async (fs, remote) => {
+          if (fs !== `${o.serveFs}:`) return { item: null }
+          const bytes = o.files.get(remote)
+          if (bytes !== undefined) return { item: { Size: bytes.length, ModTime: new Date(1_700_000_000_000).toUTCString(), IsDir: false } }
+          // A folder exists when it holds something.
+          if ([...o.files.keys()].some((k) => k.startsWith(remote === '' ? '' : `${remote}/`))) {
+            return { item: { Size: 0, ModTime: new Date(1_700_000_000_000).toUTCString(), IsDir: true } }
+          }
+          return { item: null }
+        },
+        close: () => new Promise<void>((r) => server.close(() => r()))
+      })
+    })
+  })
+}
+
+describe('uploadStream', () => {
+  it('streams a Korean file name as one multipart part and refuses a finish that says no', async () => {
+    const files = new Map<string, Buffer>()
+    const fake = await makeFakeRc({ serveFs: 'gcrypt', files })
+    try {
+      const { Readable } = await import('node:stream')
+      const name = companionName('한글 영상.mp4', '480p', 1234)
+      const up = await uploadStream({
+        base: { url: fake.url, auth: fake.auth },
+        fs: 'gcrypt:',
+        remoteDir: '폴더',
+        fileName: name,
+        mime: 'video/mp4',
+        source: Readable.from([Buffer.from('hello '), Buffer.from('world')]),
+        signal: new AbortController().signal,
+        beforeFinish: async () => null
+      })
+      expect(up.bytes).toBe(11)
+      expect(fake.uploads).toHaveLength(1)
+      expect(fake.uploads[0].dir).toBe('폴더')
+      expect(fake.uploads[0].name).toBe(name)
+      expect(fake.uploads[0].bytes.toString()).toBe('hello world')
+
+      await expect(
+        uploadStream({
+          base: { url: fake.url, auth: fake.auth },
+          fs: 'gcrypt:',
+          remoteDir: '폴더',
+          fileName: companionName('거부.mp4', '480p', 1),
+          mime: 'video/mp4',
+          source: Readable.from([Buffer.from('partial')]),
+          signal: new AbortController().signal,
+          beforeFinish: async () => 'no'
+        })
+      ).rejects.toThrow()
+      expect(fake.uploads).toHaveLength(1)
+    } finally {
+      await fake.close()
+    }
+  })
+})
+
+describe('LiteInputProxy', () => {
+  it('forwards range reads to rclone with auth and reports a changed source', async () => {
+    const files = new Map<string, Buffer>([['d/v.mp4', Buffer.from('0123456789')]])
+    const fake = await makeFakeRc({ serveFs: 'gcrypt', files, serveOverride: () => Buffer.from('0123456789abcdef') })
+    const proxy = new LiteInputProxy()
+    try {
+      const served = await proxy.add({
+        serve: { url: fake.url, auth: fake.auth },
+        fs: 'gcrypt:',
+        vaultPath: 'd/v.mp4',
+        size: 10
+      })
+      const r = await fetch(served.url, { headers: { Range: 'bytes=2-5' } })
+      // the server now has 16 bytes: the proxy expected 10 → changed
+      expect(r.status).toBe(409)
+      expect(served.session.failure).toBe('changed')
+      served.remove()
+    } finally {
+      proxy.close()
+      await fake.close()
+    }
+  })
+
+  it('serves the listed size with the upstream range status', async () => {
+    const files = new Map<string, Buffer>([['d/v.mp4', Buffer.from('0123456789')]])
+    const fake = await makeFakeRc({ serveFs: 'gcrypt', files })
+    const proxy = new LiteInputProxy()
+    try {
+      const served = await proxy.add({ serve: { url: fake.url, auth: fake.auth }, fs: 'gcrypt:', vaultPath: 'd/v.mp4', size: 10 })
+      const r = await fetch(served.url, { headers: { Range: 'bytes=2-5' } })
+      expect(r.status).toBe(206)
+      expect(await r.text()).toBe('2345')
+      expect(r.headers.get('content-range')).toBe('bytes 2-5/10')
+      expect(served.session.failure).toBeNull()
+      served.remove()
+    } finally {
+      proxy.close()
+      await fake.close()
+    }
+  })
+})
+
+const topLevelBoxes = (b: Buffer): { type: string; at: number }[] => {
+  const out: { type: string; at: number }[] = []
+  let pos = 0
+  while (pos + 8 <= b.length) {
+    let size = b.readUInt32BE(pos)
+    const type = b.toString('latin1', pos + 4, pos + 8)
+    if (size === 1 && pos + 16 <= b.length) size = Number(b.readBigUInt64BE(pos + 8))
+    if (size === 0) size = b.length - pos
+    if (size < 8 || pos + size > b.length) break
+    out.push({ type, at: pos })
+    pos += size
+  }
+  return out
+}
+
+describe.skipIf(FFMPEG === null)('LiteCopyService with real ffmpeg', () => {
+  let dir = ''
+  let src: Buffer
+  const SRC_NAME = '테스트 영상.mp4'
+  const SRC_PATH = `가족/${SRC_NAME}`
+
+  beforeAll(() => {
+    dir = mkdtempSync(path.join(os.tmpdir(), 'cv-lite-test-'))
+    const out = path.join(dir, 'src.mp4')
+    const r = spawnSync(
+      'ffmpeg',
+      [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=24',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000',
+        '-t', '2',
+        '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac', '-shortest', out
+      ],
+      { encoding: 'utf8' }
+    )
+    if (r.status !== 0) throw new Error(r.stderr)
+    src = readFileSync(out)
+  })
+
+  afterAll(() => {
+    if (dir !== '') rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('encodes 480p straight into rclone uploadfile with no file written beside it', async () => {
+    const files = new Map<string, Buffer>([[SRC_PATH, src]])
+    const fake = await makeFakeRc({ serveFs: 'gcrypt', files })
+    const service = new LiteCopyService({
+      rc: ((p: string, params: Record<string, unknown>) => fake.stat(String(params.fs), String(params.remote))) as never,
+      vaultRemote: 'gcrypt',
+      rcBase: () => ({ url: fake.url, auth: fake.auth }),
+      ffmpeg: 'ffmpeg',
+      verify: false
+    })
+    try {
+      const before = new Set(readdirSync(os.tmpdir()))
+      let lastProgress = 0
+      const res = await service.start({ path: SRC_PATH, quality: '480p' as LiteQuality, onProgress: (n) => (lastProgress = n) })
+      const expected = companionName(SRC_NAME, '480p', src.length)
+      expect(res.companionPath).toBe(`가족/${expected}`)
+      expect(res.companionName).toBe(expected)
+      expect(res.bytes).toBeGreaterThan(1000)
+      expect(lastProgress).toBe(res.bytes)
+      expect(fake.uploads).toHaveLength(1)
+      expect(fake.uploads[0].dir).toBe('가족')
+      expect(fake.uploads[0].name).toBe(expected)
+      const out = fake.uploads[0].bytes
+      const boxes = topLevelBoxes(out)
+      const moov = boxes.find((b) => b.type === 'moov')
+      const mdat = boxes.find((b) => b.type === 'mdat')
+      expect(moov).toBeDefined()
+      expect(mdat).toBeDefined()
+      // moov at the front: playable while it downloads (what faststart does to a file)
+      expect((moov as { at: number }).at).toBeLessThan((mdat as { at: number }).at)
+
+      // ffprobe reads the streamed copy: H.264, 480p keeping the aspect, AAC
+      const probeFile = path.join(dir, 'probe.mp4')
+      writeFileSync(probeFile, out)
+      const probe = spawnSync(
+        'ffprobe',
+        ['-v', 'error', '-show_entries', 'stream=codec_type,codec_name,width,height', '-show_entries', 'format_tags', '-of', 'json', probeFile],
+        { encoding: 'utf8' }
+      )
+      const j = JSON.parse(probe.stdout) as {
+        streams: { codec_type: string; codec_name: string; width?: number; height?: number }[]
+        format: { tags?: Record<string, string> }
+      }
+      const v = j.streams.find((s) => s.codec_type === 'video')
+      expect(v?.codec_name).toBe('h264')
+      expect(v?.width).toBe(640)
+      expect(v?.height).toBe(360)
+      expect(j.streams.some((s) => s.codec_type === 'audio' && s.codec_name === 'aac')).toBe(true)
+      // no camera / location metadata came along: only the muxer's own brand and encoder tags
+      expect(Object.keys(j.format.tags ?? {}).sort()).toEqual(['compatible_brands', 'encoder', 'major_brand', 'minor_version'])
+      // nothing new in the temp folder (the copy never was a file)
+      const added = readdirSync(os.tmpdir()).filter((n) => !before.has(n) && !n.startsWith('cv-lite-test-'))
+      expect(added, added.join(', ')).toEqual([])
+    } finally {
+      service.close()
+      await fake.close()
+    }
+  }, 60_000)
+
+  it('uploads nothing when the source changed after it was listed', async () => {
+    const files = new Map<string, Buffer>([[SRC_PATH, src]])
+    const fake = await makeFakeRc({
+      serveFs: 'gcrypt',
+      files,
+      // rclone now answers with another total size: the file is not the one listed
+      serveOverride: () => Buffer.concat([src, Buffer.from('x')])
+    })
+    const service = new LiteCopyService({
+      rc: ((p: string, params: Record<string, unknown>) => fake.stat(String(params.fs), String(params.remote))) as never,
+      vaultRemote: 'gcrypt',
+      rcBase: () => ({ url: fake.url, auth: fake.auth }),
+      ffmpeg: 'ffmpeg',
+      verify: false,
+      proxy: new LiteInputProxy()
+    })
+    try {
+      await expect(service.start({ path: SRC_PATH, quality: '480p' })).rejects.toThrow(LITE_TEXT.changed)
+      expect(fake.uploads).toHaveLength(0)
+    } finally {
+      service.close()
+      await fake.close()
+    }
+  }, 60_000)
+
+  it('a cancelled job leaves no object behind', async () => {
+    const files = new Map<string, Buffer>([[SRC_PATH, src]])
+    const fake = await makeFakeRc({ serveFs: 'gcrypt', files })
+    const service = new LiteCopyService({
+      rc: ((p: string, params: Record<string, unknown>) => fake.stat(String(params.fs), String(params.remote))) as never,
+      vaultRemote: 'gcrypt',
+      rcBase: () => ({ url: fake.url, auth: fake.auth }),
+      ffmpeg: 'ffmpeg',
+      verify: false,
+      proxy: new LiteInputProxy()
+    })
+    try {
+      const ac = new AbortController()
+      ac.abort()
+      await expect(service.start({ path: SRC_PATH, quality: '720p', signal: ac.signal })).rejects.toThrow(LITE_TEXT.cancelled)
+      expect(fake.uploads).toHaveLength(0)
+    } finally {
+      service.close()
+      await fake.close()
+    }
+  }, 60_000)
+
+  it('refuses what is not a video and what rclone does not have', async () => {
+    const files = new Map<string, Buffer>([['가족/사진.jpg', Buffer.from('x')]])
+    const fake = await makeFakeRc({ serveFs: 'gcrypt', files })
+    const service = new LiteCopyService({
+      rc: ((p: string, params: Record<string, unknown>) => fake.stat(String(params.fs), String(params.remote))) as never,
+      vaultRemote: 'gcrypt',
+      rcBase: () => ({ url: fake.url, auth: fake.auth }),
+      ffmpeg: 'ffmpeg',
+      verify: false,
+      proxy: new LiteInputProxy()
+    })
+    try {
+      await expect(service.start({ path: '가족/사진.jpg', quality: '480p' })).rejects.toThrow('동영상 파일만')
+      await expect(service.start({ path: '가족/없음.mp4', quality: '480p' })).rejects.toThrow(LITE_TEXT.missing)
+      expect(fake.uploads).toHaveLength(0)
+    } finally {
+      service.close()
+      await fake.close()
+    }
+  }, 60_000)
+})
+
+describe('companion lifecycle', () => {
+  const entry = (name: string, size = 20): LiteFolderEntry => ({ name, isDir: false, size })
+  const source = { name: 'v.mp4', isDir: false, size: 1000 }
+
+  it('removes the copies of a deleted file, and none for a folder', async () => {
+    const c480 = companionName('v.mp4', '480p', 1000)
+    const c720 = companionName('v.mp4', '720p', 1000)
+    const other = companionName('w.mp4', '480p', 500)
+    const listing = [source, entry(c480), entry(c720), entry(other)]
+    const deleted: string[] = []
+    const ops: CompanionOps = {
+      listFolder: async () => listing,
+      deleteFile: async (p) => void deleted.push(p),
+      moveFile: async () => undefined
+    }
+    expect((await removeCompanionsAfterDelete(ops, 'dir/v.mp4', false)).sort()).toEqual([`dir/${c480}`, `dir/${c720}`].sort())
+    expect(deleted.sort()).toEqual([`dir/${c480}`, `dir/${c720}`].sort())
+    expect(await removeCompanionsAfterDelete(ops, 'dir', true)).toEqual([])
+  })
+
+  it('keeps going when one delete fails', async () => {
+    const c480 = companionName('v.mp4', '480p', 1000)
+    const c720 = companionName('v.mp4', '720p', 1000)
+    const errors: string[] = []
+    const ops: CompanionOps = {
+      listFolder: async () => [source, entry(c480), entry(c720)],
+      deleteFile: async (p) => {
+        if (p.endsWith(c480)) throw new Error('no')
+      },
+      moveFile: async () => undefined,
+      onError: (op) => void errors.push(op)
+    }
+    expect(await removeCompanionsAfterDelete(ops, 'v.mp4', false)).toEqual([c720])
+    expect(errors).toEqual(['delete'])
+  })
+
+  it('renames and moves copies beside their renamed original', async () => {
+    const c480 = companionName('v.mp4', '480p', 1000)
+    const before = [source, entry(c480)]
+    const moved: { from: string; to: string }[] = []
+    const ops: CompanionOps = {
+      listFolder: async (d) => (d === 'a' ? before : []),
+      deleteFile: async () => undefined,
+      moveFile: async (from, to) => void moved.push({ from, to })
+    }
+    const res = await moveCompanionsAfterMove(ops, 'a/v.mp4', 'a/새.mp4', before, false)
+    const to = companionName('새.mp4', '480p', 1000)
+    expect(res).toEqual([{ from: `a/${c480}`, to: `a/${to}` }])
+    expect(moved).toEqual([{ from: `a/${c480}`, to: `a/${to}` }])
+
+    // to another folder, same name
+    const moved2: { from: string; to: string }[] = []
+    const ops2: CompanionOps = {
+      listFolder: async () => [],
+      deleteFile: async () => undefined,
+      moveFile: async (from, to) => void moved2.push({ from, to })
+    }
+    expect(await moveCompanionsAfterMove(ops2, 'a/v.mp4', 'b/v.mp4', before, false)).toEqual([{ from: `a/${c480}`, to: `b/${c480}` }])
+    expect(moved2).toEqual([{ from: `a/${c480}`, to: `b/${c480}` }])
+    // a folder carries its copies itself
+    expect(await moveCompanionsAfterMove(ops2, 'a', 'b', before, true)).toEqual([])
+  })
+
+  it('replaces a copy already at the destination and reports failures without throwing', async () => {
+    const c480 = companionName('v.mp4', '480p', 1000)
+    const before = [entry(c480)]
+    const order: string[] = []
+    const destName = companionName('w.mp4', '480p', 1000)
+    const ops: CompanionOps = {
+      listFolder: async () => [entry(destName)],
+      deleteFile: async (p) => void order.push(`delete:${p}`),
+      moveFile: async (f, t) => void order.push(`move:${f}->${t}`)
+    }
+    await moveCompanionsAfterMove(ops, 'v.mp4', 'w.mp4', before, false)
+    expect(order).toEqual([`delete:${destName}`, `move:${c480}->${destName}`])
+
+    const errors: string[] = []
+    const failing: CompanionOps = {
+      listFolder: async () => [],
+      deleteFile: async () => undefined,
+      moveFile: async () => {
+        throw new Error('taken')
+      },
+      onError: (op) => void errors.push(op)
+    }
+    expect(await moveCompanionsAfterMove(failing, 'v.mp4', 'w.mp4', before, false)).toEqual([])
+    expect(errors).toEqual(['move'])
+  })
+})
+
+describe('vault menu', () => {
+  it('offers a lightweight copy submenu to one video only', async () => {
+    const { menuFor, menuChoice } = await import('../src/renderer/src/screens/browserMenu')
+    const { menuChoicesOk } = await import('../src/shared/menuChoices')
+    const ctx = { mounted: true, received: false, starred: 'none', targets: [{ id: 'top', label: '맨 위' }] } as const
+    const m = menuFor([{ name: 'clip.mov', isDir: false, size: 1000 }], ctx)
+    const line = m.find((e) => e.id === 'liteCopy')
+    expect(line?.label).toBe('경량 사본 만들기')
+    expect(line?.submenu?.map((s) => s.id)).toEqual(['liteCopy:480p', 'liteCopy:720p'])
+    expect(menuChoicesOk(m)).toBe(true)
+    expect(menuChoice('liteCopy:720p')).toEqual({ action: 'liteCopy', arg: '720p' })
+    // a picture, a folder, a copy itself, and a video without its size (not known to the menu) get no line
+    expect(menuFor([{ name: 'photo.jpg', isDir: false, size: 1000 }], ctx).some((e) => e.id === 'liteCopy')).toBe(false)
+    expect(menuFor([{ name: 'clip.mp4', isDir: true, size: 1000 }], ctx).some((e) => e.id === 'liteCopy')).toBe(false)
+    expect(menuFor([{ name: companionName('clip.mp4', '480p', 1000), isDir: false, size: 1000 }], ctx).some((e) => e.id === 'liteCopy')).toBe(false)
+    expect(menuFor([{ name: 'clip.mp4', isDir: false }], ctx).some((e) => e.id === 'liteCopy')).toBe(false)
+    expect(menuFor([{ name: 'a.mp4', isDir: false, size: 1 }, { name: 'b.mp4', isDir: false, size: 1 }], ctx).some((e) => e.id === 'liteCopy')).toBe(false)
+  })
+})
+
+// Keep the URL helper referenced: the fake rc serves rclone's own --rc-serve path shape.
+void servePath
