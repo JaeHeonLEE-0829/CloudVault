@@ -2306,6 +2306,12 @@ function registerIpc(): void {
       folderFs: isDir && count ? await folderFs() : undefined
     })
   })
+  // v13.24: what a batch's log line calls its scope (counts only: never a path or a name).
+  const settledLiteScopeLabel = (scope: LiteBatchScope): string => {
+    if (scope.kind === 'all') return '보관함 전체'
+    if (scope.kind === 'folder') return '한 폴더'
+    return `선택한 항목 ${scope.paths.length + scope.folders.length}개`
+  }
   // v13.21: what the batch and the cleanup share: a scope from the window (all, or one vault folder).
   const liteScopeOf = (value: unknown): LiteBatchScope => {
     const raw = value as { kind?: unknown; path?: unknown } | null | undefined
@@ -2330,6 +2336,13 @@ function registerIpc(): void {
     }
     return out
   }
+  // v13.24: a batch over the items picked in the vault's right-click menu: the picked videos and/or the picked folders.
+  const litePickScopeOf = (pathsValue: unknown, foldersValue: unknown): LiteBatchScope => {
+    const paths = litePathsOf(pathsValue)
+    const folders = litePathsOf(foldersValue)
+    if (paths.length === 0 && folders.length === 0) throw new Error('경량 사본을 만들 항목이 없습니다.')
+    return { kind: 'pick', paths, folders }
+  }
   // v13.19: makes a lightweight copy (480p / 720p) of one vault video. The copy is encoded in memory and streamed
   // encrypted into the vault beside the original; the window waits for the answer and says why when it failed.
   handle('vault:liteCopy', async (a) => {
@@ -2352,13 +2365,14 @@ function registerIpc(): void {
     if (!liteCopyService) throw new Error(PREPARING)
     const quality: LiteQuality | null = a?.quality === '720p' ? '720p' : a?.quality === '480p' ? '480p' : null
     if (quality === null) throw new Error('경량 사본 화질이 올바르지 않습니다.')
-    const scope = liteScopeOf(a?.scope)
+    const scope: LiteBatchScope =
+      a?.paths !== undefined || a?.folders !== undefined ? litePickScopeOf(a?.paths, a?.folders) : liteScopeOf(a?.scope)
     if (liteCleanup?.active) throw new Error(LITE_CLEAN_TEXT.busy)
     if (liteBatch.active) throw new Error(LITE_TEXT.busy)
     const why = await liteCopyService.unavailable()
     if (why !== null) throw new Error(why)
     const st = liteBatch.start({ scope, quality })
-    appLog(`경량 사본 일괄 시작: ${scope.kind === 'folder' ? '한 폴더' : '보관함 전체'} ${quality}`)
+    appLog(`경량 사본 일괄 시작: ${settledLiteScopeLabel(scope)} ${quality}`)
     return st
   })
   handle('lite:batchStop', () => liteBatch?.stop() ?? { ...IDLE_LITE_BATCH, failures: [] })

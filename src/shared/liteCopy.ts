@@ -233,8 +233,14 @@ export function shownInVault<T extends { name: string }>(entries: readonly T[]):
 // v13.20: a batch over the vault (설정 › 영상 경량 사본): the whole vault or one folder, one quality at a time.
 // ---------------------------------------------------------------------------------------------------------------------
 
-/** Which videos a batch covers: the whole vault, or one vault folder (its sub-folders included). */
-export type LiteBatchScope = { kind: 'all' } | { kind: 'folder'; path: string }
+/**
+ * Which videos a batch covers: the whole vault, one vault folder (its sub-folders included), or the items picked in the
+ * vault's right-click menu (v13.24: picked videos and/or folders — every video below a picked folder is covered).
+ */
+export type LiteBatchScope =
+  | { kind: 'all' }
+  | { kind: 'folder'; path: string }
+  | { kind: 'pick'; paths: string[]; folders: string[] }
 
 export type LiteBatchPhase = 'idle' | 'scanning' | 'running' | 'pausing' | 'paused' | 'stopping' | 'done' | 'cancelled' | 'failed'
 
@@ -255,6 +261,12 @@ export type LiteBatchState = {
   done: number
   /** Videos skipped: a valid copy already exists, or no copy name fits. */
   skipped: number
+  /** v13.24: skipped videos whose current copy already exists (이미 있음). */
+  skippedExisting: number
+  /** v13.24: skipped videos whose copy name would exceed rclone crypt's 143-byte limit (이름 너무 김). */
+  skippedTooLong: number
+  /** v13.24: skipped videos that are empty (빈 파일). */
+  skippedEmpty: number
   /** Videos whose copy failed. */
   failed: number
   /** Videos handled so far (done + skipped + failed). */
@@ -281,6 +293,9 @@ export const IDLE_LITE_BATCH: LiteBatchState = {
   total: 0,
   done: 0,
   skipped: 0,
+  skippedExisting: 0,
+  skippedTooLong: 0,
+  skippedEmpty: 0,
   failed: 0,
   handled: 0,
   current: null,
@@ -298,26 +313,56 @@ export type LiteScanEntry = { name: string; path: string; isDir: boolean; size: 
 export type LiteScanPlan = {
   /** Videos still without a valid copy, in path order. */
   todo: { path: string; name: string; size: number }[]
-  /** Video paths skipped: a valid copy already exists, or the name can not hold a copy name. */
+  /** Video paths skipped: a valid copy already exists, the file is empty, or the name can not hold a copy name. */
   skip: string[]
+  /** v13.24: why the videos in `skip` were skipped (the three counts sum to `skip.length`). */
+  skippedExisting: number
+  skippedTooLong: number
+  skippedEmpty: number
 }
+
+/**
+ * v13.24: which of a listing's videos a batch covers (a right-click selection): the picked video paths, and everything
+ * below the picked folders. Absent: every video in the listing.
+ */
+export type LiteBatchFilter = { paths?: readonly string[]; folders?: readonly string[] }
 
 /**
  * From one listing of the vault (or of one folder inside it), the videos a batch at `quality` still has to convert
  * and the ones it skips. A copy counts as existing only when it is `current` for its original (same size, and not older
  * than the original's last change); copies are themselves never taken for videos.
+ *
+ * v13.24: with `filter`, only the picked videos (`paths`) and the videos below the picked folders (`folders`) are
+ * planned; the rest of the listing is used only to find their copies. The skipped videos are counted by reason.
  */
-export function planLiteBatch(entries: readonly LiteScanEntry[], quality: LiteQuality): LiteScanPlan {
+export function planLiteBatch(entries: readonly LiteScanEntry[], quality: LiteQuality, filter?: LiteBatchFilter): LiteScanPlan {
   const byPath = new Map<string, LiteScanEntry>()
   for (const e of entries) if (!e.isDir) byPath.set(e.path, e)
+  const pickedPaths = filter?.paths === undefined ? null : new Set(filter.paths)
+  const pickedFolders = filter?.folders ?? []
+  const inScope = (path: string): boolean => {
+    if (filter === undefined) return true
+    if (pickedPaths?.has(path) === true) return true
+    return pickedFolders.some((f) => path.startsWith(`${f}/`))
+  }
   const videos = entries
     .filter((e) => !e.isDir && thumbKind(e.name) === 'video' && !isCompanionName(e.name) && !e.name.includes(LITE_TAG))
+    .filter((e) => inScope(e.path))
     .sort((a, b) => a.path.localeCompare(b.path, 'ko', { numeric: true }))
   const todo: LiteScanPlan['todo'] = []
   const skip: string[] = []
+  let skippedExisting = 0
+  let skippedTooLong = 0
+  let skippedEmpty = 0
   for (const s of videos) {
-    if (!(Number.isFinite(s.size) && s.size > 0) || !companionNameFits(companionName(s.name, quality, s.size))) {
+    if (!(Number.isFinite(s.size) && s.size > 0)) {
       skip.push(s.path)
+      skippedEmpty++
+      continue
+    }
+    if (!companionNameFits(companionName(s.name, quality, s.size))) {
+      skip.push(s.path)
+      skippedTooLong++
       continue
     }
     const i = s.path.lastIndexOf('/')
@@ -329,11 +374,12 @@ export function planLiteBatch(entries: readonly LiteScanEntry[], quality: LiteQu
       companionStanding({ name: copy.name, modTimeMs: copy.modTimeMs }, { size: s.size, modTimeMs: s.modTimeMs }) === 'current'
     ) {
       skip.push(s.path)
+      skippedExisting++
       continue
     }
     todo.push({ path: s.path, name: s.name, size: s.size })
   }
-  return { todo, skip }
+  return { todo, skip, skippedExisting, skippedTooLong, skippedEmpty }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

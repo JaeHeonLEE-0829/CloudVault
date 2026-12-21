@@ -1081,22 +1081,60 @@ describe('linked companion removal (v13.21)', () => {
 })
 
 describe('vault menu', () => {
-  it('offers a lightweight copy submenu to one video only', async () => {
+  const baseCtx = { mounted: true, received: false, starred: 'none', targets: [{ id: 'top', label: '맨 위' }] } as const
+
+  it('offers a lightweight copy submenu to one video (the qualities whose copy name fits)', async () => {
     const { menuFor, menuChoice } = await import('../src/renderer/src/screens/browserMenu')
     const { menuChoicesOk } = await import('../src/shared/menuChoices')
-    const ctx = { mounted: true, received: false, starred: 'none', targets: [{ id: 'top', label: '맨 위' }] } as const
+    const ctx = baseCtx
     const m = menuFor([{ name: 'clip.mov', isDir: false, size: 1000 }], ctx)
     const line = m.find((e) => e.id === 'liteCopy')
     expect(line?.label).toBe('경량 사본 만들기')
+    expect(line?.enabled).toBe(true)
     expect(line?.submenu?.map((s) => s.id)).toEqual(['liteCopy:480p', 'liteCopy:720p'])
     expect(menuChoicesOk(m)).toBe(true)
     expect(menuChoice('liteCopy:720p')).toEqual({ action: 'liteCopy', arg: '720p' })
-    // a picture, a folder, a copy itself, and a video without its size (not known to the menu) get no line
+    // a picture, a copy itself, and a video without its size (not known to the menu) get no line
     expect(menuFor([{ name: 'photo.jpg', isDir: false, size: 1000 }], ctx).some((e) => e.id === 'liteCopy')).toBe(false)
-    expect(menuFor([{ name: 'clip.mp4', isDir: true, size: 1000 }], ctx).some((e) => e.id === 'liteCopy')).toBe(false)
     expect(menuFor([{ name: companionName('clip.mp4', '480p', 1000), isDir: false, size: 1000 }], ctx).some((e) => e.id === 'liteCopy')).toBe(false)
     expect(menuFor([{ name: 'clip.mp4', isDir: false }], ctx).some((e) => e.id === 'liteCopy')).toBe(false)
-    expect(menuFor([{ name: 'a.mp4', isDir: false, size: 1 }, { name: 'b.mp4', isDir: false, size: 1 }], ctx).some((e) => e.id === 'liteCopy')).toBe(false)
+  })
+
+  it('offers a lightweight copy submenu to a folder and to several videos or folders (v13.24)', async () => {
+    const { LITE_COPY, LITE_COPY_BUSY, menuChoice, menuFor } = await import('../src/renderer/src/screens/browserMenu')
+    const { menuChoicesOk } = await import('../src/shared/menuChoices')
+    const ctx = baseCtx
+    const sub = (m: { id: string; submenu?: { id: string; enabled: boolean }[] }[]) => m.find((e) => e.id === 'liteCopy')?.submenu?.map((s) => s.id)
+    // one folder: the batch scans everything below it
+    expect(sub(menuFor([{ name: '가족', isDir: true, size: 0 }], ctx))).toEqual(['liteCopy:480p', 'liteCopy:720p'])
+    // several videos: only the picked videos are converted by the batch
+    const videos = menuFor([{ name: 'a.mp4', isDir: false, size: 1 }, { name: 'b.mov', isDir: false, size: 2 }], ctx)
+    expect(sub(videos)).toEqual(['liteCopy:480p', 'liteCopy:720p'])
+    expect(videos.find((e) => e.id === 'liteCopy')?.label).toBe(LITE_COPY)
+    expect(menuChoicesOk(videos)).toBe(true)
+    // a folder among other picked rows (a picture next to it) still offers it
+    const mixed = menuFor([{ name: '가족', isDir: true, size: 0 }, { name: 'photo.jpg', isDir: false, size: 10 }], ctx)
+    expect(sub(mixed)).toEqual(['liteCopy:480p', 'liteCopy:720p'])
+    expect(menuChoicesOk(mixed)).toBe(true)
+    // several rows with no video and no folder: no line
+    expect(menuFor([{ name: 'photo.jpg', isDir: false, size: 10 }, { name: 'note.txt', isDir: false, size: 5 }], ctx).some((e) => e.id === 'liteCopy')).toBe(false)
+    expect(menuFor([{ name: companionName('a.mp4', '480p', 1), isDir: false, size: 1 }], ctx).some((e) => e.id === 'liteCopy')).toBe(false)
+    // while a batch runs the line is shown disabled with a note, for one video and for several rows
+    const busyCtx = { ...baseCtx, liteRunning: true }
+    for (const picked of [
+      [{ name: 'clip.mov', isDir: false, size: 1000 }],
+      [{ name: 'a.mp4', isDir: false, size: 1 }, { name: 'b.mp4', isDir: false, size: 1 }],
+      [{ name: '가족', isDir: true, size: 0 }]
+    ]) {
+      const m = menuFor(picked, busyCtx)
+      const line = m.find((e) => e.id === 'liteCopy')
+      expect(line?.label).toBe(LITE_COPY_BUSY)
+      expect(line?.enabled).toBe(false)
+      expect(line?.submenu?.every((s) => !s.enabled)).toBe(true)
+      // the batch still starts from the returned id when it is enabled again
+      expect(menuChoice('liteCopy:480p')).toEqual({ action: 'liteCopy', arg: '480p' })
+      expect(menuChoicesOk(m)).toBe(true)
+    }
   })
 
   it('offers 경량 사본 지우기 only when the folders really have copies (one video or several)', async () => {
@@ -1112,6 +1150,7 @@ describe('vault menu', () => {
     expect(menuChoice('liteDelete')).toEqual({ action: 'liteDelete', arg: null })
     const many = menuFor([{ name: 'a.mp4', isDir: false, size: 1 }, { name: 'b.mp4', isDir: false, size: 1 }], ctx)
     expect(many.some((e) => e.id === 'liteDelete')).toBe(true)
+    expect(many.some((e) => e.id === 'liteCopy')).toBe(true)
     expect(menuChoicesOk(many)).toBe(true)
     // no copies in the folders (0, or never asked): the line is not there, for one video and for several
     for (const c of [{ ...base, liteCopies: 0 }, base]) {

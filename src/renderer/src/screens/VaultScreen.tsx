@@ -17,9 +17,10 @@ import type {
 import { FAV_LOCAL_NOTE, registeredPaths, type Favorites } from '../../../shared/favorites'
 import { call, pathForFile, subscribe } from '../api'
 import { motionKind } from '../../../shared/vaultNames'
-import { isLiteSourceName } from '../../../shared/liteCopy'
+import { isLiteSourceName, type LiteBatchState } from '../../../shared/liteCopy'
 import { formatBytes, formatCount, formatDateTime } from '../format'
 import { errorMessage, useAction } from '../useAction'
+import { useLive } from '../useLive'
 import { ExtractDialog } from './ExtractDialog'
 import { FOLDER_GONE_NOTE } from './jobView'
 import { MOVE_SEEN_IN_TRANSFERS, jobStopText, runningJob, stoppedChoiceLine, stoppedMoveLine } from './jobView'
@@ -29,6 +30,8 @@ import {
   ErrorText,
   IconButton,
   Loading,
+  OkText,
+  ProgressBar,
   Screen,
   SetupRequired,
   Spinner,
@@ -134,6 +137,16 @@ import {
   type DropProps,
   type Pending
 } from './VaultBars'
+import {
+  LITE_PAUSE_BUTTON,
+  LITE_RESUME_BUTTON,
+  LITE_STOP_BUTTON,
+  liteBatchActive,
+  liteBatchCurrentLine,
+  liteBatchFailureLines,
+  liteBatchPercent,
+  liteBatchStatusLine
+} from './liteCopyView'
 import {
   RECEIVED,
   REVEAL,
@@ -330,6 +343,85 @@ function askedVisit(
           ...(same ? { reload: true } : {})
         }
   return { history, arrival }
+}
+
+const getLiteBatch = (): Promise<LiteBatchState> => call('lite:batchGet')
+
+/**
+ * v13.24: the lightweight copy batch under the vault list (the settings card's state, through 'lite:batch'): while it
+ * runs the progress, the counts with skip reasons, the current videos and [일시정지]/[계속]/[중지]; when it ended the
+ * result (with [닫기]), or the reason it could not start.
+ */
+function LiteBatchNote({
+  state,
+  closedAt,
+  pauseBusy,
+  resumeBusy,
+  stopBusy,
+  onClose,
+  onPause,
+  onResume,
+  onStop
+}: {
+  state: LiteBatchState
+  closedAt: number | null
+  pauseBusy: boolean
+  resumeBusy: boolean
+  stopBusy: boolean
+  onClose: () => void
+  onPause: () => void
+  onResume: () => void
+  onStop: () => void
+}) {
+  if (state.phase === 'idle') return null
+  const active = liteBatchActive(state)
+  if (!active && state.endedAt !== null && state.endedAt === closedAt) return null
+  if (!active) {
+    return (
+      <div className="lite-batch-note" role="status">
+        <div className="row lite-batch-ended">
+          {state.phase === 'failed' ? (
+            <ErrorText>{liteBatchStatusLine(state)}</ErrorText>
+          ) : (
+            <OkText>{liteBatchStatusLine(state)}</OkText>
+          )}
+          <Button small onClick={onClose}>
+            닫기
+          </Button>
+        </div>
+      </div>
+    )
+  }
+  const failure = liteBatchFailureLines(state).slice(-1)[0]
+  return (
+    <div className="lite-batch-note" role="status">
+      <div className="lite-batch-progress">
+        <ProgressBar
+          value={liteBatchPercent(state)}
+          indeterminate={state.phase === 'scanning' || state.phase === 'pausing' || state.phase === 'stopping'}
+          label="경량 사본 진행률"
+        />
+        <p className="lite-batch-status">{liteBatchStatusLine(state)}</p>
+        {liteBatchCurrentLine(state) !== '' && <p className="muted small">{liteBatchCurrentLine(state)}</p>}
+        {failure !== undefined && <p className="muted small">최근 실패: {failure}</p>}
+      </div>
+      <div className="row">
+        {(state.phase === 'scanning' || state.phase === 'running') && (
+          <Button small busy={pauseBusy} onClick={onPause}>
+            {LITE_PAUSE_BUTTON}
+          </Button>
+        )}
+        {state.phase === 'paused' && (
+          <Button small variant="primary" busy={resumeBusy} onClick={onResume}>
+            {LITE_RESUME_BUTTON}
+          </Button>
+        )}
+        <Button small busy={stopBusy} disabled={state.phase === 'stopping'} onClick={onStop}>
+          {LITE_STOP_BUTTON}
+        </Button>
+      </div>
+    </div>
+  )
 }
 
 export default function VaultScreen({
@@ -800,6 +892,14 @@ function Browser({
   // Why a file did not open, and what a partial move left behind; both go with the next open, move or folder change.
   const [openError, setOpenError] = useState<string | null>(null)
   const [moveNote, setMoveNote] = useState<string | null>(null)
+  // v13.24: the lightweight copy batch (the same 'lite:batch' state the settings card shows), so a batch started from
+  // the right-click menu says how far it is here and can be paused or stopped without leaving the vault.
+  const lite = useLive('lite:batch', getLiteBatch)
+  const litePause = useAction(async () => lite.set(await call('lite:batchPause')))
+  const liteResume = useAction(async () => lite.set(await call('lite:batchResume')))
+  const liteStop = useAction(async () => lite.set(await call('lite:batchStop')))
+  // The ended result the user closed (its endedAt), so it does not stay under the list.
+  const [liteClosedAt, setLiteClosedAt] = useState<number | null>(null)
   // Rows dragged inside the list: what is dragged now (kept here; the drag itself carries only its type), the folder
   // they are over when they may be dropped there, and what the last drop is doing or left to say.
   const appDrag = useRef<DirEntry[] | null>(null)
@@ -1805,8 +1905,10 @@ function Browser({
         if (items.length === 1) void openReceived(one.path)
         break
       case 'liteCopy': {
-        if (items.length === 1) {
-          const q = arg === '720p' ? '720p' : '480p'
+        const q = arg === '720p' ? '720p' : '480p'
+        // v13.24: one video keeps the direct copy (its own note); picked folders, or several picked rows, go through
+        // the same shared LiteBatchRunner as Settings — only the picked videos, scanning the picked folders.
+        if (items.length === 1 && isLiteSourceName(one.name, one.isDir)) {
           setOpenError(null)
           setMoveNote(`${q} 경량 사본을 만드는 중… (영상에 따라 몇 분 걸릴 수 있습니다)`)
           void call('vault:liteCopy', { path: one.path, quality: q }).then(
@@ -1821,7 +1923,31 @@ function Browser({
               }
             }
           )
+          break
         }
+        const paths = items.filter((i) => isLiteSourceName(i.name, i.isDir)).map((i) => i.path)
+        const folders = items.filter((i) => i.isDir).map((i) => i.path)
+        if (paths.length === 0 && folders.length === 0) break
+        setOpenError(null)
+        setMoveNote(null)
+        void call('lite:batchStart', {
+          quality: q,
+          ...(paths.length > 0 ? { paths } : {}),
+          ...(folders.length > 0 ? { folders } : {})
+        }).then(
+          (st) => {
+            if (alive.current) {
+              setLiteClosedAt(null)
+              lite.set(st)
+            }
+          },
+          (e) => {
+            if (alive.current) {
+              setMoveNote(null)
+              setOpenError(errorMessage(e))
+            }
+          }
+        )
         break
       }
       case 'liteDelete': {
@@ -1895,7 +2021,8 @@ function Browser({
     ),
     targets: favTargets(favorites, fav ? favPicked(over as FavRow[]).folderIds : []),
     results: searching,
-    ...(liteCopies > 0 ? { liteCopies } : {})
+    ...(liteCopies > 0 ? { liteCopies } : {}),
+    ...(liteBatchActive(lite.state) ? { liteRunning: true } : {})
   })
   /** The menu over the picked rows, or over empty space (null): the folder's and the results', or the favourites' own. */
   const rowMenu = (over: DirEntry[] | null, liteCopies = 0): MenuChoice[] => {
@@ -3109,6 +3236,22 @@ function Browser({
               </p>
             )}
             {moveNote !== null && <ErrorText>{moveNote}</ErrorText>}
+
+            {/* v13.24: the lightweight copy batch (started here or in Settings): progress, pause/stop and the result. */}
+            {lite.state !== null && (
+              <LiteBatchNote
+                state={lite.state}
+                closedAt={liteClosedAt}
+                pauseBusy={litePause.busy}
+                resumeBusy={liteResume.busy}
+                stopBusy={liteStop.busy}
+                onClose={() => setLiteClosedAt(lite.state?.endedAt ?? null)}
+                onPause={() => void litePause.run()}
+                onResume={() => void liteResume.run()}
+                onStop={() => void liteStop.run()}
+              />
+            )}
+            <ErrorText>{lite.error || litePause.error || liteResume.error || liteStop.error}</ErrorText>
 
             {upload?.phase === 'busy' && (
               <p className="msg">

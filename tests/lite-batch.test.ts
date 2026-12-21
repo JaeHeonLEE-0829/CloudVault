@@ -70,6 +70,8 @@ describe('planLiteBatch', () => {
     expect(plan.todo.map((t) => t.path)).toEqual(['가족/b.mp4', '가족/c.mov', 'root.mp4'])
     expect(plan.todo.find((t) => t.path === '가족/b.mp4')).toEqual({ path: '가족/b.mp4', name: 'b.mp4', size: 2000 })
     expect([...plan.skip].sort()).toEqual(['가족/a.mp4', '가족/밤/night.mp4'].sort())
+    // v13.24: the two skipped videos both already had a current copy
+    expect(plan).toMatchObject({ skippedExisting: 2, skippedTooLong: 0, skippedEmpty: 0 })
   })
 
   it('skips names that can not hold a copy name, empty files and copies themselves', () => {
@@ -85,14 +87,60 @@ describe('planLiteBatch', () => {
     const plan = planLiteBatch(entries, '480p')
     expect(plan.todo.map((t) => t.path)).toEqual(['x.mp4'])
     expect(plan.skip).toEqual([long, 'empty.mp4'])
+    // v13.24: each skipped video is counted under its own reason
+    expect(plan).toMatchObject({ skippedExisting: 0, skippedTooLong: 1, skippedEmpty: 1 })
   })
   it('the same videos again with the quality they were copied at: all skipped', () => {
     const entries: LiteScanEntry[] = [
       file('a.mp4', 1000),
       file(companionName('a.mp4', '720p', 1000), 100, MOD + 60_000)
     ]
-    expect(planLiteBatch(entries, '720p')).toEqual({ todo: [], skip: ['a.mp4'] })
+    expect(planLiteBatch(entries, '720p')).toEqual({ todo: [], skip: ['a.mp4'], skippedExisting: 1, skippedTooLong: 0, skippedEmpty: 0 })
     expect(planLiteBatch(entries, '480p').todo.map((t) => t.path)).toEqual(['a.mp4'])
+  })
+
+  it('counts every skipped reason together (v13.24)', () => {
+    const long = `${'가'.repeat(45)}.mp4`
+    const entries: LiteScanEntry[] = [
+      file('a.mp4', 1000),
+      file(companionName('a.mp4', '480p', 1000), 100, MOD + 60_000),
+      file('b.mp4', 2000),
+      file(companionName('b.mp4', '480p', 2000), 100, MOD + 60_000),
+      file(long, 100),
+      file('empty.mp4', 0)
+    ]
+    expect(planLiteBatch(entries, '480p')).toMatchObject({
+      todo: [],
+      skippedExisting: 2,
+      skippedTooLong: 1,
+      skippedEmpty: 1
+    })
+    expect(planLiteBatch(entries, '480p').skip).toHaveLength(4)
+  })
+
+  it('plans only the picked videos and the videos below the picked folders (v13.24)', () => {
+    const entries: LiteScanEntry[] = [
+      dir('가족'),
+      file('가족/a.mp4', 1000),
+      file(`가족/${companionName('a.mp4', '480p', 1000)}`, 100, MOD + 60_000),
+      file('가족/b.mp4', 2000),
+      dir('가족/밤'),
+      file('가족/밤/night.mp4', 700),
+      file('가족/밤/night2.mp4', 800),
+      file('root.mp4', 900),
+      file('other/root2.mp4', 500)
+    ]
+    // only b.mp4 and the videos below 가족/밤: a.mp4 (already has a copy) and root.mp4 stay out of the plan
+    const picked = planLiteBatch(entries, '480p', { paths: ['가족/b.mp4'], folders: ['가족/밤'] })
+    expect(picked.todo.map((t) => t.path)).toEqual(['가족/밤/night.mp4', '가족/밤/night2.mp4', '가족/b.mp4'])
+    expect(picked).toMatchObject({ skippedExisting: 0, skippedTooLong: 0, skippedEmpty: 0 })
+    // a picked video that already has a copy is counted as skipped (이미 있음), and nothing else is touched
+    const one = planLiteBatch(entries, '480p', { paths: ['가족/a.mp4'] })
+    expect(one.todo).toEqual([])
+    expect(one.skip).toEqual(['가족/a.mp4'])
+    expect(one).toMatchObject({ skippedExisting: 1, skippedTooLong: 0, skippedEmpty: 0 })
+    // nothing picked: nothing planned
+    expect(planLiteBatch(entries, '480p', { paths: [], folders: [] })).toMatchObject({ todo: [], skip: [], skippedExisting: 0 })
   })
 })
 
@@ -205,6 +253,9 @@ describe('LiteBatchRunner', () => {
       total: 4,
       done: 2,
       skipped: 1,
+      skippedExisting: 1,
+      skippedTooLong: 0,
+      skippedEmpty: 0,
       failed: 1,
       handled: 4,
       current: null,
@@ -232,6 +283,42 @@ describe('LiteBatchRunner', () => {
     await runner.whenDone()
     expect(calls).toHaveLength(0)
     expect(runner.current).toMatchObject({ phase: 'done', total: 1, skipped: 1, done: 0, failed: 0, handled: 1 })
+    expect(runner.current).toMatchObject({ skippedExisting: 1, skippedTooLong: 0, skippedEmpty: 0 })
+  })
+
+  it('converts only the picked videos and the videos below the picked folders, counting skip reasons (v13.24)', async () => {
+    const long = `${'가'.repeat(45)}.mp4`
+    const entries: LiteScanEntry[] = [
+      dir('가족'),
+      file('가족/a.mp4', 1000),
+      file(`가족/${companionName('a.mp4', '480p', 1000)}`, 100, MOD + 60_000),
+      file('가족/b.mp4', 2000),
+      file(long, 100),
+      file('가족/empty.mp4', 0),
+      dir('가족/밤'),
+      file('가족/밤/night.mp4', 700),
+      file('root.mp4', 900)
+    ]
+    const { runner, calls } = makeRunner({ entries, now: () => MOD })
+    runner.start({
+      scope: { kind: 'pick', paths: ['가족/a.mp4', long, '가족/empty.mp4'], folders: ['가족/밤'] },
+      quality: '480p'
+    })
+    await runner.whenDone()
+    // root.mp4 was not picked and 가족/ is not a picked folder: not converted, not counted
+    expect(calls.map((c) => c.path)).toEqual(['가족/밤/night.mp4'])
+    expect(runner.current).toMatchObject({
+      phase: 'done',
+      scope: { kind: 'pick', paths: ['가족/a.mp4', long, '가족/empty.mp4'], folders: ['가족/밤'] },
+      total: 4,
+      done: 1,
+      skipped: 3,
+      skippedExisting: 1,
+      skippedTooLong: 1,
+      skippedEmpty: 1,
+      failed: 0,
+      handled: 4
+    })
   })
 
   it('throttles the byte progress it tells', async () => {
@@ -754,6 +841,43 @@ describe('listVaultForLite', () => {
     }) as never
     await expect(listVaultForLite(rc, 'gcrypt', { kind: 'all' })).rejects.toThrow('보관함에서 영상 목록을 읽지 못했습니다')
   })
+
+  it('lists the picked videos by their folders one level deep and the picked folders recursively (v13.24)', async () => {
+    const calls: { remote: string; recurse: boolean }[] = []
+    const rc = (async (_endpoint: string, params: Record<string, any>) => {
+      const recursive = params.opt?.recurse === true
+      calls.push({ remote: params.remote, recurse: recursive })
+      if (params.remote === '가족') return { list: [item('가족/a.mp4'), item('가족/b.mp4'), item('가족/밤', { IsDir: true, Size: 0 })] }
+      if (params.remote === '가족/밤') {
+        return { list: [item('가족/밤/night.mp4'), item('가족/밤/deep', { IsDir: true, Size: 0 }), item('가족/밤/deep/d.mp4')] }
+      }
+      if (params.remote === '다른') return { list: [item('다른/c.mp4')] }
+      if (params.remote === '') return { list: [item('root.mp4')] }
+      return { list: [] }
+    }) as never
+    // 가족/밤 and a folder inside another picked folder (가족/밤/deep) are listed once; the root video's folder is ''
+    const entries = await listVaultForLite(rc, 'gcrypt', {
+      kind: 'pick',
+      paths: ['가족/a.mp4', 'root.mp4'],
+      folders: ['가족/밤', '가족/밤/deep', '다른']
+    })
+    expect(calls).toEqual([
+      { remote: '가족/밤', recurse: true },
+      { remote: '다른', recurse: true },
+      { remote: '가족', recurse: false },
+      { remote: '', recurse: false }
+    ])
+    expect(entries.map((e) => e.path)).toEqual([
+      '가족/밤/night.mp4',
+      '가족/밤/deep',
+      '가족/밤/deep/d.mp4',
+      '다른/c.mp4',
+      '가족/a.mp4',
+      '가족/b.mp4',
+      '가족/밤',
+      'root.mp4'
+    ])
+  })
 })
 
 describe('lite copy card texts', () => {
@@ -764,6 +888,9 @@ describe('lite copy card texts', () => {
     total: 0,
     done: 0,
     skipped: 0,
+    skippedExisting: 0,
+    skippedTooLong: 0,
+    skippedEmpty: 0,
     failed: 0,
     handled: 0,
     current: null,
@@ -822,11 +949,33 @@ describe('lite copy card texts', () => {
     expect(liteBatchStatusLine({ ...base, phase: 'done', total: 3, done: 2, skipped: 1 })).toBe(
       '마쳤습니다. 완료 2 · 건너뜀 1 · 실패 0'
     )
+    // v13.24: the skipped reasons are named beside the total (only the reasons that were counted)
+    expect(
+      liteBatchStatusLine({ ...base, phase: 'done', total: 15, done: 3, skipped: 12, skippedExisting: 9, skippedTooLong: 3 })
+    ).toBe('마쳤습니다. 완료 3 · 건너뜀 12 (이미 있음 9 · 이름 너무 김 3) · 실패 0')
+    expect(
+      liteBatchStatusLine({
+        ...base,
+        phase: 'running',
+        total: 6,
+        handled: 2,
+        done: 1,
+        skipped: 1,
+        skippedEmpty: 1,
+        failed: 0
+      })
+    ).toBe('2 / 6 (33%) · 완료 1 · 건너뜀 1 (빈 파일 1) · 실패 0')
+    expect(
+      liteBatchStatusLine({ ...base, phase: 'done', total: 5, done: 0, skipped: 5, skippedExisting: 3, skippedTooLong: 1, skippedEmpty: 1 })
+    ).toBe('마쳤습니다. 완료 0 · 건너뜀 5 (이미 있음 3 · 이름 너무 김 1 · 빈 파일 1) · 실패 0')
     expect(liteBatchStatusLine({ ...base, phase: 'done', total: 0 })).toBe('경량 사본을 만들 영상이 없습니다.')
     // v13.22: what a stop left behind — the made copies stay on Drive, the one under way was not saved, the rest did not start
     expect(liteBatchStatusLine({ ...base, phase: 'cancelled', total: 3, handled: 1, done: 1 })).toBe(
       '중지했습니다. 완료된 1개는 Drive에 그대로 유지되고, 지금 변환 중이던 파일은 저장되지 않았으며, 남은 2개는 시작하지 않았습니다. (완료 1 · 건너뜀 0 · 실패 0)'
     )
+    expect(
+      liteBatchStatusLine({ ...base, phase: 'cancelled', total: 5, handled: 2, done: 1, skipped: 1, skippedExisting: 1 })
+    ).toContain('(완료 1 · 건너뜀 1 (이미 있음 1) · 실패 0)')
     expect(liteBatchStatusLine({ ...base, phase: 'failed', error: 'rclone 이 없습니다.' })).toBe('시작하지 못했습니다: rclone 이 없습니다.')
     expect(liteBatchStatusLine(base)).toBe('')
   })

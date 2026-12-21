@@ -68,8 +68,21 @@ export function liteBatchPercent(s: LiteBatchState): number {
   return Math.min(100, Math.max(0, Math.floor((s.handled / s.total) * 100)))
 }
 
+/**
+ * v13.24: why videos were skipped, e.g. `이미 있음 9 · 이름 너무 김 3`; '' when none has been counted. Only the reasons
+ * with a count are named, so the skipped total reads `건너뜀 12 (이미 있음 9 · 이름 너무 김 3)`.
+ */
+export function liteSkippedDetail(s: Pick<LiteBatchState, 'skippedExisting' | 'skippedTooLong' | 'skippedEmpty'>): string {
+  const parts: string[] = []
+  if ((s.skippedExisting ?? 0) > 0) parts.push(`이미 있음 ${s.skippedExisting}`)
+  if ((s.skippedTooLong ?? 0) > 0) parts.push(`이름 너무 김 ${s.skippedTooLong}`)
+  if ((s.skippedEmpty ?? 0) > 0) parts.push(`빈 파일 ${s.skippedEmpty}`)
+  return parts.join(' · ')
+}
+
 export function liteBatchCounts(s: LiteBatchState): string {
-  return `완료 ${s.done} · 건너뜀 ${s.skipped} · 실패 ${s.failed}`
+  const detail = liteSkippedDetail(s)
+  return `완료 ${s.done} · 건너뜀 ${s.skipped}${detail === '' ? '' : ` (${detail})`} · 실패 ${s.failed}`
 }
 
 /** The line under the bar (or beside the button when nothing runs now). */
@@ -90,7 +103,7 @@ export function liteBatchStatusLine(s: LiteBatchState): string {
     case 'cancelled':
       // v13.22: what stopping left behind, in plain words: copies on Drive stay, the one under way was not saved, the
       // rest did not start.
-      return `중지했습니다. 완료된 ${s.done}개는 Drive에 그대로 유지되고, 지금 변환 중이던 파일은 저장되지 않았으며, 남은 ${liteBatchRemaining(s)}개는 시작하지 않았습니다. (완료 ${s.done} · 건너뜀 ${s.skipped} · 실패 ${s.failed})`
+      return `중지했습니다. 완료된 ${s.done}개는 Drive에 그대로 유지되고, 지금 변환 중이던 파일은 저장되지 않았으며, 남은 ${liteBatchRemaining(s)}개는 시작하지 않았습니다. (${liteBatchCounts(s)})`
     case 'failed':
       return `시작하지 못했습니다${s.error ? `: ${s.error}` : '.'}`
     default:

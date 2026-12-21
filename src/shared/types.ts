@@ -948,8 +948,15 @@ export type Api = {
   // ---- v13.20 lite copy batch (main: src/main/vault/liteBatch.ts) ----
   /** 설정 › 영상 경량 사본: the batch running or the last one ended (IDLE_LITE_BATCH before the first). 'lite:batch' pushes changes. */
   'lite:batchGet': [void, LiteBatchState]
-  /** [경량 사본 만들기]: starts a batch over the scope; throws the sentence when one is already under way or copying is not possible now. */
-  'lite:batchStart': [{ scope: LiteBatchScope; quality: '480p' | '720p' }, LiteBatchState]
+  /**
+   * [경량 사본 만들기]: starts a batch over `scope` (Settings: all or one folder), or over the items picked in the vault's
+   * right-click menu (`paths`: videos, `folders`: folders whose videos are scanned, v13.24); throws the sentence when one
+   * is already under way or copying is not possible now.
+   */
+  'lite:batchStart': [
+    { scope?: LiteBatchScope; quality: '480p' | '720p'; paths?: string[]; folders?: string[] },
+    LiteBatchState
+  ]
   /** v13.22 [일시정지]: cancels the videos being converted (not saved) and keeps the remaining queue and counts. */
   'lite:batchPause': [void, LiteBatchState]
   /** v13.22 [계속]: continues a paused batch from its remaining videos, with every count kept. */

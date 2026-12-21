@@ -4581,3 +4581,28 @@ body:has(> #root > .pw) {
   margin-top: 8px;
   overflow-wrap: anywhere;
 }
+
+/* v13.24: the lightweight copy batch under the vault list (right-click 경량 사본 만들기), the same state as Settings. */
+.lite-batch-note {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 4px;
+}
+
+.lite-batch-note .lite-batch-progress {
+  margin-top: 0;
+}
+
+.lite-batch-note .row {
+  align-items: center;
+}
+
+.lite-batch-ended {
+  flex-wrap: nowrap;
+}
+
+.lite-batch-ended > .msg {
+  flex: 0 1 auto;
+  min-width: 0;
+}

@@ -43,7 +43,10 @@ function toEntry(it: RcItem, dir: string): LiteScanEntry {
 
 /**
  * Lists what a batch over `scope` covers, as vault-relative entries: the whole vault (its top, then one recursive
- * listing per top folder, as the name index's first build does) or one folder with everything below it.
+ * listing per top folder, as the name index's first build does), one folder with everything below it, or the picked
+ * items of the right-click menu (v13.24). For picked videos the folder holding them is read one level deep (the
+ * originals and their copies sit there); for picked folders everything below them is read. A folder inside another
+ * picked folder is covered by its parent's listing, and each entry is returned once.
  */
 export async function listVaultForLite(rc: RcCaller, vaultRemote: string, scope: LiteBatchScope): Promise<LiteScanEntry[]> {
   const one = async (remote: string, recursive: boolean): Promise<RcItem[]> => {
@@ -57,6 +60,25 @@ export async function listVaultForLite(rc: RcCaller, vaultRemote: string, scope:
   }
   try {
     if (scope.kind === 'folder') return (await one(scope.path, true)).map((it) => toEntry(it, scope.path))
+    if (scope.kind === 'pick') {
+      const out: LiteScanEntry[] = []
+      const seen = new Set<string>()
+      const add = (entries: LiteScanEntry[]): void => {
+        for (const e of entries) {
+          if (seen.has(e.path)) continue
+          seen.add(e.path)
+          out.push(e)
+        }
+      }
+      const folders = [...scope.folders].sort((a, b) => a.localeCompare(b, 'ko', { numeric: true }))
+      for (const folder of folders) {
+        if (folders.some((f) => f !== folder && folder.startsWith(`${f}/`))) continue
+        add((await one(folder, true)).map((it) => toEntry(it, folder)))
+      }
+      const dirs = [...new Set(scope.paths.map(parentOfLite))]
+      for (const dir of dirs) add((await one(dir, false)).map((it) => toEntry(it, dir)))
+      return out
+    }
     const out: LiteScanEntry[] = []
     const top = await one('', false)
     for (const it of top) out.push(toEntry(it, ''))
@@ -70,6 +92,12 @@ export async function listVaultForLite(rc: RcCaller, vaultRemote: string, scope:
   } catch (e: any) {
     throw new Error(`보관함에서 영상 목록을 읽지 못했습니다: ${withoutIds(String(e?.message ?? e))}`)
   }
+}
+
+/** The folder holding a vault path ('' at the vault's top). */
+const parentOfLite = (p: string): string => {
+  const i = p.lastIndexOf('/')
+  return i < 0 ? '' : p.slice(0, i)
 }
 
 /**
@@ -307,13 +335,17 @@ export class LiteBatchRunner {
       this.patch({ phase: 'cancelled', current: null, currentBytes: 0, active: [], endedAt: this.now() })
       return
     }
-    const plan = planLiteBatch(entries, quality)
+    const filter = scope.kind === 'pick' ? { paths: scope.paths, folders: scope.folders } : undefined
+    const plan = planLiteBatch(entries, quality, filter)
     this.pending = plan.todo.map((t, order) => ({ ...t, order }))
     this.activeList = []
-    // Skipped videos are handled from the start: the bar begins at their share.
+    // Skipped videos are handled from the start: the bar begins at their share, with the reason of each skip counted.
     const base = {
       total: plan.todo.length + plan.skip.length,
       skipped: plan.skip.length,
+      skippedExisting: plan.skippedExisting,
+      skippedTooLong: plan.skippedTooLong,
+      skippedEmpty: plan.skippedEmpty,
       handled: plan.skip.length
     }
     if (this.pauseRequested && this.pending.length > 0) {

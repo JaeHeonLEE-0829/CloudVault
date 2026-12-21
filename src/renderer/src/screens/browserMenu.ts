@@ -1,6 +1,6 @@
 // Which context-menu items and keys apply in the vault list (pure; the main process shows the menu).
 import { isExecutableName } from '../../../shared/vaultNames'
-import { LITE_QUALITIES, canMakeLiteCopy } from '../../../shared/liteCopy'
+import { LITE_QUALITIES, canMakeLiteCopy, isLiteSourceName } from '../../../shared/liteCopy'
 import type { MenuChoice } from '../../../shared/types'
 import { extractMenu } from '../../../shared/archiveNames'
 import { menuLabel } from './extractView'
@@ -46,25 +46,41 @@ export const PROPERTIES = '속성'
 export const PROPERTIES_HERE = '이 폴더의 속성'
 /** v13.11: the first line of the menu over search results. */
 export const LOCATE = '보관함 위치로 이동'
-/** v13.19: the submenu of a single video that makes a lightweight copy. */
+/** v13.19: the submenu that makes a lightweight copy (one video, or v13.24 several picked videos / folders). */
 export const LITE_COPY = '경량 사본 만들기'
+/** v13.24: the same line while a lightweight copy batch is already running (shown disabled). */
+export const LITE_COPY_BUSY = '경량 사본 만들기 (실행 중)'
 export const LITE_COPY_QUALITY: Record<string, string> = { '480p': '480p — 가볍게', '720p': '720p — 더 선명하게' }
 /** v13.21: removes the lightweight copies linked to the picked video(s); shown only when copies exist. */
 export const LITE_DELETE = '경량 사본 지우기'
 
-/** v13.19: one video picked: the qualities whose copy name fits rclone crypt's name limit. */
-function liteCopyLines(picked: readonly { name: string; isDir: boolean; size?: number }[]): MenuChoice[] {
-  if (picked.length !== 1) return []
-  const one = picked[0]
-  const size = typeof one.size === 'number' ? one.size : 0
-  const options = LITE_QUALITIES.filter((q) => canMakeLiteCopy(one.name, one.isDir, size, q))
+/**
+ * v13.24: whether the menu offers a lightweight copy: one video whose copy name fits (v13.19), one folder (the videos
+ * below it are scanned), or several picked rows that include at least one video or folder.
+ */
+function liteCopyOptions(picked: readonly { name: string; isDir: boolean; size?: number }[]): readonly string[] {
+  if (picked.length === 0) return []
+  if (picked.length === 1) {
+    const one = picked[0]
+    if (one.isDir) return LITE_QUALITIES
+    const size = typeof one.size === 'number' ? one.size : 0
+    return LITE_QUALITIES.filter((q) => canMakeLiteCopy(one.name, one.isDir, size, q))
+  }
+  // Several rows: a batch over the picked videos and folders tells per video what it skipped and why, so both
+  // qualities are offered whenever at least one of them is a video or a folder.
+  return picked.some((p) => p.isDir || isLiteSourceName(p.name, p.isDir)) ? LITE_QUALITIES : []
+}
+
+/** v13.24: while a batch runs the line is shown disabled (`busy`: ctx.liteRunning); otherwise the qualities apply. */
+function liteCopyLines(picked: readonly { name: string; isDir: boolean; size?: number }[], busy = false): MenuChoice[] {
+  const options = liteCopyOptions(picked)
   if (options.length === 0) return []
   return [
     {
       id: 'liteCopy',
-      label: LITE_COPY,
-      enabled: true,
-      submenu: options.map((q) => ({ id: `liteCopy:${q}`, label: LITE_COPY_QUALITY[q] ?? q, enabled: true }))
+      label: busy ? LITE_COPY_BUSY : LITE_COPY,
+      enabled: !busy,
+      submenu: options.map((q) => ({ id: `liteCopy:${q}`, label: LITE_COPY_QUALITY[q] ?? q, enabled: !busy }))
     }
   ]
 }
@@ -107,6 +123,8 @@ export type MenuContext = {
   results?: boolean
   /** v13.21: how many lightweight copies linked to the picked videos exist in their folders (0 or absent: no line). */
   liteCopies?: number
+  /** v13.24: a lightweight copy batch (or cleanup) is running now: 경량 사본 만들기 is shown disabled with a note. */
+  liteRunning?: boolean
 }
 
 /** A chosen menu id as the action and what it names (`favAdd:<folder>`, `favMove:<folder>`). */
@@ -142,15 +160,29 @@ export function menuFor(picked: readonly { name: string; isDir: boolean; path?: 
       return [...menuFor(null), LINE, entry('revealFolder', REVEAL_FOLDER, ctx.mounted), LINE, entry('properties', PROPERTIES_HERE)]
     }
     const locate: MenuChoice[] = ctx.results === true ? [entry('locate', LOCATE), LINE] : []
+    const liteBusy = ctx.liteRunning === true
     if (picked.length > 1) {
-      return [...locate, entry('download', '내려받기'), LINE, ...favLines(ctx), LINE, entry('move', '옮기기'), entry('delete', '삭제'), ...liteDeleteLines(ctx), LINE, ...extractLines(picked), entry('properties', PROPERTIES)]
+      return [
+        ...locate,
+        entry('download', '내려받기'),
+        LINE,
+        ...favLines(ctx),
+        LINE,
+        entry('move', '옮기기'),
+        entry('delete', '삭제'),
+        ...liteCopyLines(picked, liteBusy),
+        ...liteDeleteLines(ctx),
+        LINE,
+        ...extractLines(picked),
+        entry('properties', PROPERTIES)
+      ]
     }
     const [open, download, rename, move, del] = menuFor(picked)
     return [
       ...locate,
       open,
       download,
-      ...liteCopyLines(picked),
+      ...liteCopyLines(picked, liteBusy),
       ...liteDeleteLines(ctx),
       LINE,
       entry('reveal', REVEAL, ctx.mounted),
