@@ -1,6 +1,6 @@
 // v13.20: auto-update pure parts — versions, GitHub release parsing, headers, failures, token check, helper script.
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -29,6 +29,7 @@ import {
   installScript,
   processNameOf,
   psQuote,
+  spawnInstaller,
   writePending
 } from '../src/main/update/install'
 import { semverOf } from '../scripts/releasePlan.mjs'
@@ -295,6 +296,20 @@ describe('install helper', () => {
     const s = `Write-Output '한글'`
     expect(Buffer.from(encodePs(s), 'base64').toString('utf16le')).toBe(s)
   })
+
+  it.runIf(process.platform === 'win32')('starts a helper that really runs to its end (a detached PowerShell ran nothing)', async () => {
+    dir = mkdtempSync(path.join(tmpdir(), 'cv-upd-'))
+    const logFile = path.join(dir, 'install.log')
+    // where.exe stands for the installer: it ends at once with a code of its own.
+    const installer = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'where.exe')
+    expect(
+      spawnInstaller({ pid: 0x7ffffffc, installer, pendingFile: path.join(dir, 'pending'), logFile, exePath: installer, relaunch: false, version: 'v0.0.1' })
+    ).toBe(true)
+    const read = (): string => (existsSync(logFile) ? readFileSync(logFile, 'utf8') : '')
+    for (let i = 0; i < 240 && !read().trimEnd().endsWith('done'); i++) await new Promise((r) => setTimeout(r, 250))
+    expect(read()).toMatch(/installer-exit=\d+/)
+    expect(read().trimEnd()).toMatch(/done$/)
+  }, 70_000)
 
   it('writes the pending marker as JSON', () => {
     dir = mkdtempSync(path.join(tmpdir(), 'cv-upd-'))

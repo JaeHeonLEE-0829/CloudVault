@@ -192,8 +192,13 @@ export function psExecutableOf(
   return 'powershell.exe'
 }
 
+/** 환경 변수로 받은 도우미 스크립트를 실행한다(cmd 의 명령줄은 8191자까지라 명령줄에 싣지 못한다). */
+const RUN_HELPER = '$s = $env:CV_UPDATE_HELPER; Remove-Item Env:CV_UPDATE_HELPER; & ([scriptblock]::Create($s))'
+
 /**
  * 앱이 곧 끝난다고 보고 도우미를 띄운다. 띄웠으면 true. 무엇도 던지지 않는다.
+ * v13.27: PowerShell 을 `detached` 로 바로 띄우면 콘솔이 없어 아무것도 실행하지 않고 0 으로 끝난다(v13.25 의
+ * 업데이트가 앱만 끄고 설치하지 않던 원인). detached 가 아니면 앱과 함께 죽는다. 그래서 cmd 의 start 로 콘솔을 만들어 띄운다.
  * v13.25: spawn 이 비동기로 실패해도(오류 이벤트) 이벤트 없는 자식이 예외를 내지 않게 하고, 프로세스가 실제로
  * 만들어진 경우(pid)에만 true 를 돌려준다 — 실패를 감추고 '넘김'을 기록하지 않도록.
  */
@@ -201,9 +206,9 @@ export function spawnInstaller(p: InstallPlan & { version: string }): boolean {
   try {
     writePending(p.pendingFile, { version: p.version, installer: path.basename(p.installer), at: Date.now() })
     const child = spawn(
-      psExecutableOf(),
-      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encodePs(installScript(p))],
-      { detached: true, stdio: 'ignore', windowsHide: true }
+      process.env.ComSpec || 'cmd.exe',
+      ['/d', '/c', 'start', '""', '/min', psExecutableOf(), '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encodePs(RUN_HELPER)],
+      { detached: true, stdio: 'ignore', windowsHide: true, windowsVerbatimArguments: true, env: { ...process.env, CV_UPDATE_HELPER: installScript(p) } }
     )
     child.on('error', () => undefined)
     child.unref()
