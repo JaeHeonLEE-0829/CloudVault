@@ -65,6 +65,7 @@ describe('the text', () => {
     expect(text).toContain('안전 모드: 예 (crashes)')
     expect(text).toContain('문제 | rclone 이 응답하지 않습니다.')
     expect(text).toContain('즐겨찾기 (favorites.json): 깨짐, 12바이트')
+    expect(diagnosticsText({ ...base, files: [{ name: 'favorites.json', state: 'other', bytes: 12 }] })).toContain('다른 판의 형식, 12바이트')
     expect(text).toContain('stagingDir: (정해짐)')
     expect(text).toContain('<앱>\\out\\main\\index.js:1:2')
     expect(text).not.toMatch(/홍길동|사진|pllop|secret\.txt/)

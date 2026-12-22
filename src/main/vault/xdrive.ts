@@ -90,6 +90,8 @@ export type XDriveDeps = {
   copying?: () => { rel: string; size: number }[]
   /** Ask `copying` at most this often (default 2000). */
   copyingMs?: number
+  /** True while the chosen cache place could not be used: files left there are not in this queue, so an empty one proves nothing. */
+  cacheElsewhere?: () => boolean
   /** A line for app.log. What is logged here carries no file name (only an error code). */
   log?: (line: string) => void
 }
@@ -339,7 +341,8 @@ export class XDriveWatcher extends EventEmitter {
 
     // Only 0 <-> positive is written while running; an empty queue on a mounted drive clears what was left.
     const pending = waiting + uploading
-    if ((pending > 0) !== (this.saved.pending > 0)) this.savePending(pending)
+    const unseen = pending === 0 && this.deps.cacheElsewhere?.() === true
+    if ((pending > 0) !== (this.saved.pending > 0) && !unseen) this.savePending(pending)
 
     this.queue = queue
     this.set({

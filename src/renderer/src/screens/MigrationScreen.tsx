@@ -133,7 +133,7 @@ function MigrationBody({
               locked={state.phase === 'running' || state.phase === 'waiting-quota'}
               onApplied={setState}
             />
-            <ItemList items={state.items} currentId={state.currentId} />
+            <ItemList items={state.items} currentId={state.currentId} active={state.phase === 'running' || state.phase === 'waiting-quota'} />
           </div>
         </>
       )}
@@ -199,6 +199,8 @@ function ProgressCard({ state, setState }: { state: MigrationState; setState: (s
   else if (phase === 'finished' && failed === 0) headline = '고른 항목을 모두 옮겼습니다. ‘검증’ 화면에서 빠진 파일이 없는지 확인해 보세요.'
   else if (phase === 'finished') headline = `끝났지만 ${formatCount(failed)}개 항목은 옮기지 못했습니다. 아래 목록에서 이유를 확인하세요.`
   else if (phase === 'running') headline = current ? `옮기는 중: ${itemLabel(current)}` : '다음 항목을 준비하는 중…'
+  else if (phase === 'paused' && waiting === 0 && failed > 0)
+    headline = '옮기지 못한 항목이 있어 멈췄습니다. 아래 목록에서 이유를 확인한 뒤 ‘실패 항목 다시 시도’를 누르세요.'
   else if (phase === 'paused') headline = '일시정지했습니다. ‘이어서 시작’을 누르면 멈춘 곳부터 계속합니다.'
   else if (phase === 'waiting-quota') headline = '오늘 옮길 수 있는 양을 다 써서 잠시 쉬고 있습니다. 시간이 되면 자동으로 이어집니다.'
   else headline = '‘시작’을 누르면 목록 순서대로 옮기기 시작합니다.'
@@ -538,7 +540,8 @@ const STATUS_BADGE: Record<ItemStatus, { text: string; tone: Tone }> = {
   error: { text: '실패', tone: 'danger' }
 }
 
-function ItemList({ items, currentId }: { items: MigrationItem[]; currentId?: string }) {
+/** `active`: the queue goes on by itself (an item that failed is tried again without the user). */
+function ItemList({ items, currentId, active }: { items: MigrationItem[]; currentId?: string; active: boolean }) {
   return (
     <section className="card panel">
       <div className="card-head">
@@ -566,7 +569,7 @@ function ItemList({ items, currentId }: { items: MigrationItem[]; currentId?: st
                 {meta.length > 0 && <div className="item-meta">{meta.join(' · ')}</div>}
                 {item.lastError && item.status !== 'done' && (
                   <div className={item.status === 'error' ? 'item-error' : 'item-error is-soft'}>
-                    {item.status === 'error' ? '실패 이유: ' : '마지막 오류(자동으로 다시 시도합니다): '}
+                    {item.status === 'error' ? '실패 이유: ' : active ? '마지막 오류(자동으로 다시 시도합니다): ' : '마지막 오류: '}
                     {item.lastError}
                   </div>
                 )}

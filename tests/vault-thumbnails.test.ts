@@ -9,6 +9,7 @@ import {
   THUMB_GIVE_UP_MS,
   THUMB_GIVE_UP_TTL_MS,
   THUMB_HOLD_POLL_MS,
+  THUMB_MAX_TRIES,
   THUMB_SHELL_SLOTS,
   THUMB_UPLOAD_AT_ONCE,
   THUMB_VIDEO_AT_ONCE,
@@ -1337,6 +1338,19 @@ describe('v13.12: videos made by ffmpeg from ranged reads', () => {
     expect(r.made.map((m) => m.outcome)).toEqual(['made'])
     r.svc.want('f', 1, [item('f/b.mp4')])
     expect(r.makes).toHaveLength(2)
+  })
+
+  it('music and pictures only ffmpeg decodes: a read cut off is tried again by ffmpeg, then failed; never Windows', async () => {
+    const r = videoSetup()
+    r.svc.want('f', 1, [item('f/a.flac')])
+    for (let i = 0; i < THUMB_MAX_TRIES; i++) {
+      expect(r.makes).toHaveLength(i + 1)
+      r.makes[i].resolve({ ok: false, kind: 'error', why: 'a read failed' })
+      await flush()
+    }
+    expect(r.makes).toHaveLength(THUMB_MAX_TRIES)
+    expect(r.made.map((m) => [m.path, m.outcome])).toEqual([['f/a.flac', 'failed']])
+    expect(r.shells).toEqual([])
   })
 
   it('a decode that fails sends the file to Windows too', async () => {

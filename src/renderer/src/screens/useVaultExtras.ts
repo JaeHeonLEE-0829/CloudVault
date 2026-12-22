@@ -19,8 +19,9 @@ export function useRecentSearches(): readonly string[] {
 }
 
 /** The favourites of this PC, kept current by the main process (empty until the first answer). */
-export function useFavorites(): Favorites {
-  return useLive('favorites:changed', getFavorites).state ?? EMPTY_FAVORITES
+export function useFavorites(): { favorites: Favorites; error: string | null } {
+  const live = useLive('favorites:changed', getFavorites)
+  return { favorites: live.state ?? EMPTY_FAVORITES, error: live.error }
 }
 
 const NO_MARKS: DownloadMarks = { under: null, own: {} }

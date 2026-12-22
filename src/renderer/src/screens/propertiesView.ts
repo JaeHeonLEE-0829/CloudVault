@@ -267,7 +267,8 @@ export function indexBasis(index: IndexStatus): string | null {
   if (at === null) return null
   const when = formatDateTime(at)
   if (when === '') return null
-  return index.state === 'ready' ? `색인 기준 · ${when}` : `색인 기준 · ${when} (색인을 다시 만드는 중)`
+  if (index.state === 'ready') return `색인 기준 · ${when}`
+  return `색인 기준 · ${when} (${index.state === 'failed' ? '색인을 다시 만들지 못했습니다' : '색인을 다시 만드는 중'})`
 }
 
 /** Why there are no numbers: the index is being built, is missing or failed (null when there is one to count from). */

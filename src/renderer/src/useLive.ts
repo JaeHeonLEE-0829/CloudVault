@@ -27,6 +27,7 @@ export function useLive<E extends keyof Events>(event: E, get: () => Promise<Eve
 
   const set = useCallback((next: Events[E]) => {
     version.current++
+    setError(null)
     setState(next)
   }, [])
 

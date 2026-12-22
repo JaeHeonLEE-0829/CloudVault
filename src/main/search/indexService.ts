@@ -298,7 +298,14 @@ export class IndexService extends EventEmitter {
           shouldStop: () => this.stopRequested || gen !== this.generation
         })
         if (st.stopped) throw new Stopped()
-        if (!st.success) throw new Error(st.error || 'rclone 목록 읽기 실패')
+        if (!st.success) {
+          // Renamed, moved or deleted since the top was listed: gone from here (the journal puts a moved one at its new place), not a failed build.
+          if (/directory not found/i.test(st.error ?? '')) {
+            next.remove(folder)
+            continue
+          }
+          throw new Error(st.error || 'rclone 목록 읽기 실패')
+        }
         let k = 0
         for (const it of (st.output?.list as RcItem[] | undefined) ?? []) {
           put(it, folder)
@@ -312,7 +319,10 @@ export class IndexService extends EventEmitter {
       // The journal may grow while it is replayed (changes arrive between chunks): the loop reads its length afresh, and
       // nothing awaits between its end and the swap, so no change is missed.
       for (let i = 0; i < this.queued.length; i++) {
-        next.apply(this.queued[i].c, this.queued[i].at)
+        const { c, at } = this.queued[i]
+        // Moved out of a folder not read yet into one already read: neither listing showed it, so its new place is read again.
+        if (c.kind === 'move' && !next.entry(c.from) && !next.hasFolder(c.from)) this.refreshSubtree(c.to, c.isDir)
+        next.apply(c, at)
         if ((i + 1) % INGEST_CHUNK === 0) await this.turn(gen)
       }
       this.queued = []

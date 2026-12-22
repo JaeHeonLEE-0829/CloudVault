@@ -124,7 +124,7 @@ export function interruptedText(list: XDriveInterrupted[]): string | null {
   return (
     `복사가 끊겨 올리지 않은 파일 ${formatCount(list.length)}개: ${names.join(', ')}` +
     (more > 0 ? ` 외 ${formatCount(more)}개` : '') +
-    ' — 탐색기에서 다시 넣어 주세요. 따로 옮겨 둔 파일은 [목록 지우기] 를 누를 때까지 C: 공간을 차지합니다.'
+    ' — 탐색기에서 다시 넣어 주세요. 따로 옮겨 둔 파일은 [목록 지우기] 를 누를 때까지 디스크 공간을 차지합니다.'
   )
 }
 

@@ -236,7 +236,7 @@ describe('install helper', () => {
     expect(s).toContain('if ($cvCode -eq 0) {')
   })
 
-  it('clears pending and waits for the installed exe only when the installer exited 0', () => {
+  it('clears pending only when the installer exited 0', () => {
     const s = installScript(plan)
     expect(s).toContain(`Remove-Item -LiteralPath 'C:\\Users\\o\\AppData\\Local\\cloudvault-updater\\pending' -Force`)
     expect(s).toContain('Test-Path -LiteralPath $cvExe -PathType Leaf')
@@ -266,6 +266,8 @@ describe('install helper', () => {
     expect(s).toContain("Write-CvLog 'relaunch-failed'")
     // relaunch happens after a successful install (exe check), and the log closes after the relaunch block
     expect(s.indexOf('Start-Process -FilePath $cvExe')).toBeGreaterThan(s.indexOf('exe-present='))
+    // a failed install brings the old app back too: the exit-0 branch is closed before the exe check and the restart
+    expect(s).toContain("Write-CvLog 'pending-cleared'\n}\n$cvExeOk = $false")
     expect(s.lastIndexOf("Write-CvLog 'done'")).toBeGreaterThan(s.indexOf('relaunch-failed'))
   })
 

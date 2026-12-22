@@ -107,6 +107,8 @@ describe('the app’s guards know archive jobs', () => {
   it('quitting asks while a job works before its upload', () => {
     expect(isBusy(idle)).toBe(false)
     expect(isBusy({ ...idle, extracting: 1 })).toBe(true)
+    expect([isBusy({ ...idle, moving: true }), isBusy({ ...idle, lite: true })]).toEqual([true, true])
+    expect(quitLines({ ...idle, moving: true, lite: true }, 'X:')).toHaveLength(2)
     expect(quitLines({ ...idle, extracting: 2 }, 'X:')).toEqual(['압축 풀기 2개가 끝나지 않았습니다. 멈추며, 다음에 다시 풀어야 합니다 (압축 파일은 그대로입니다).'])
   })
 

@@ -77,6 +77,8 @@ it('codepageOf, lastPercent, saysWrongPassword', () => {
   expect([codepageOf('auto'), codepageOf('ko'), codepageOf('ja'), codepageOf('utf8')]).toEqual([null, 949, 932, 65001])
   expect(lastPercent('  0M Scan\r  0%\r 35% 2\r 71% 3 - a.txt\r')).toBe(71)
   expect(lastPercent('nothing')).toBeNull()
+  // A name after the percent may hold one of its own.
+  expect(lastPercent('\r 12% 3 - 할인 90%.jpg\r')).toBe(12)
   expect(saysWrongPassword('ERROR: Wrong password : a.txt')).toBe(true)
   expect(saysWrongPassword('ERROR: x.7z : Cannot open encrypted archive. Wrong password?')).toBe(true)
   expect(saysWrongPassword('ERROR: Data Error : a.txt')).toBe(false)
@@ -195,7 +197,7 @@ describe('uploadOutcome', () => {
 })
 
 it('doneSummary, keptSummary, diskLowText', () => {
-  expect(doneSummary({ files: 12, trashed: true })).toBe('풀었습니다 · 파일 12개 · 압축 파일은 휴지통으로')
+  expect(doneSummary({ files: 12, trashed: true })).toBe('풀었습니다 · 파일 12개 · 압축 파일은 휴지통으로 보내도록 예약했습니다 (되돌리거나 그 전에 앱을 끄면 남습니다)')
   expect(doneSummary({ files: 1, trashed: false })).toBe('풀었습니다 · 파일 1개')
   expect(keptSummary({ files: 3, why: KEPT.incomplete })).toBe('풀었습니다 · 파일 3개 · 압축 안의 일부를 풀지 못해 압축 파일을 남겨 두었습니다')
   expect(SUMMARY.interrupted).toBe('앱이 꺼져 중단되었습니다. 다시 시도해 주세요.')

@@ -1,7 +1,7 @@
 // Job rules of src/main/rclone/job.ts: status, stop, polling failures and rclone's identity. A scripted rc
 // stands in for rclone; the last test asks the real rcd of transfer-fixture.ts.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { RcError, type JobStatus, type RcCaller } from '../src/main/rclone/client'
+import { RcError, waitJob, type JobStatus, type RcCaller } from '../src/main/rclone/client'
 import { jobStatus, rcloneIdentity, statusReader, stopJob } from '../src/main/rclone/job'
 import { openVault, type VaultFixture } from './transfer-fixture'
 
@@ -28,6 +28,22 @@ const running = (executeId?: string): JobStatus => ({ finished: false, success: 
 const finished = (executeId?: string): JobStatus => ({ finished: true, success: true, error: '', executeId }) as JobStatus
 const notFound = () => new RcError('job not found', 500, 'job/status')
 const failed = () => new RcError('connection refused', 500, 'job/status')
+
+describe('waitJob', () => {
+  it('reads again after a missed answer, and gives up after five in a row', async () => {
+    const once = scripted({ 'job/status': [running(), failed(), finished()] })
+    expect((await waitJob(once.rc, 1, { pollMs: 1 })).success).toBe(true)
+    const never = scripted({ 'job/status': [failed()] })
+    await expect(waitJob(never.rc, 1, { pollMs: 1 })).rejects.toThrow('connection refused')
+    expect(never.calls.length).toBe(5)
+  })
+
+  it('ends at once when rclone no longer has the job', async () => {
+    const { rc, calls } = scripted({ 'job/status': [notFound()] })
+    await expect(waitJob(rc, 1, { pollMs: 1 })).rejects.toThrow('job not found')
+    expect(calls.length).toBe(1)
+  })
+})
 
 describe('jobStatus', () => {
   it("returns 'gone' for an RcError 'job not found'", async () => {

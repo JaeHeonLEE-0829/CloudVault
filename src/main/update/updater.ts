@@ -2,7 +2,8 @@
 // 설치 파일을 스트리밍으로 내려받아 SHA-256·크기를 확인한 뒤 `ready` 로 둔다. 설치는 index.ts 가 맡는다(앱을 끈
 // 뒤 도우미가 조용히 설치하고, 사용자가 '지금 다시 시작'을 눌렀으면 앱을 다시 띄운다).
 import { createHash } from 'node:crypto'
-import { closeSync, createWriteStream, mkdirSync, openSync, readSync, renameSync, rmSync, statSync } from 'node:fs'
+import { once } from 'node:events'
+import { closeSync, createWriteStream, mkdirSync, openSync, readSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs'
 import path from 'node:path'
 import {
   UPDATE_API_LATEST,
@@ -23,6 +24,9 @@ import {
   type UpdateState
 } from '../../shared/update'
 
+/** GitHub 이 이만큼 아무것도 보내지 않으면 연결이 끊긴 것으로 보고 멈춘다(다시 시도할 수 있게). */
+export const UPDATE_STALL_MS = 60_000
+
 export type UpdaterDeps = {
   /** app.getVersion(): 릴리즈 빌드는 release.mjs 가 --config.extraMetadata.version 으로 넣은 '13.19.0'. */
   currentVersion: string
@@ -42,6 +46,8 @@ export type UpdaterDeps = {
   /** 새 버전을 받아 확인까지 마쳤을 때 한 번. */
   notifyReady?: (release: UpdateRelease) => void
   now?: () => number
+  /** 시험용: UPDATE_STALL_MS 대신. */
+  stallMs?: number
 }
 
 const errorText = (e: unknown): string => String((e as { message?: unknown } | null)?.message ?? e).slice(0, 200)
@@ -145,7 +151,10 @@ export class Updater {
     const token = this.tokenNow()
     let raw: unknown
     try {
-      const res = await this.o.fetch(UPDATE_API_LATEST, { headers: githubHeaders(token, false) })
+      const res = await this.o.fetch(UPDATE_API_LATEST, {
+        headers: githubHeaders(token, false),
+        signal: AbortSignal.timeout(this.o.stallMs ?? UPDATE_STALL_MS)
+      })
       if (!res.ok) {
         const f = describeHttpFailure(res.status, token !== null)
         this.o.log(`업데이트 확인 실패: HTTP ${res.status}`)
@@ -176,15 +185,17 @@ export class Updater {
     return this.state()
   }
 
-  /** 받아서 확인까지 마친 설치 파일의 경로. 준비되지 않았으면 null. */
+  /** 받아서 확인까지 마친 설치 파일의 경로. 준비되지 않았으면 null(파일이 사라졌으면 다시 받을 수 있게 error 로 돌린다). */
   installerPath(): string | null {
     if (this.st.phase !== 'ready' || !this.st.latest) return null
     const file = path.join(this.o.dir, 'downloads', safeAssetName(this.st.latest.asset.name))
     try {
-      return statSync(file).isFile() ? file : null
+      if (statSync(file).isFile()) return file
     } catch {
-      return null
+      /* 아래 */
     }
+    this.emit({ phase: 'error', error: UPDATE_TEXT.notReady })
+    return null
   }
 
   /** 앱을 끌 때 설치할 준비가 되었는가. */
@@ -210,8 +221,19 @@ export class Updater {
     const dir = path.join(this.o.dir, 'downloads')
     const target = path.join(dir, safeAssetName(asset.name))
     const part = `${target}.part`
+    const stall = new AbortController()
+    const idle = setTimeout(() => stall.abort(), this.o.stallMs ?? UPDATE_STALL_MS)
     try {
       mkdirSync(dir, { recursive: true })
+      // 지난 버전의 설치 파일(하나에 100 MB 넘음)이 업데이트마다 쌓이지 않게 한다.
+      for (const name of readdirSync(dir)) {
+        if (name === path.basename(target)) continue
+        try {
+          rmSync(path.join(dir, name), { force: true })
+        } catch {
+          /* 쓰는 중이면 다음에 */
+        }
+      }
       if (this.existingOk(target, asset)) {
         this.o.log('업데이트: 이미 받아 둔 설치 파일을 씁니다')
         return this.ready(release)
@@ -221,7 +243,7 @@ export class Updater {
       this.lastProgressAt = -Infinity
       this.emit({ phase: 'downloading', error: null, progress: { done: 0, total: asset.size } })
       const token = this.tokenNow()
-      const res = await this.o.fetch(asset.apiUrl, { headers: githubHeaders(token, true) })
+      const res = await this.o.fetch(asset.apiUrl, { headers: githubHeaders(token, true), signal: stall.signal })
       if (!res.ok) {
         const f = describeHttpFailure(res.status, token !== null)
         this.o.log(`업데이트 내려받기 실패: HTTP ${res.status}`)
@@ -240,10 +262,12 @@ export class Updater {
       try {
         for await (const chunk of res.body) {
           if (writeError) throw writeError
+          idle.refresh()
           const buf = Buffer.from(chunk)
           done += buf.length
           hash.update(buf)
-          if (!out.write(buf)) await new Promise<void>((resolve) => out.once('drain', resolve))
+          // once() 는 쓰기 오류(디스크 가득 참)에서 던진다: 오지 않을 'drain' 을 영영 기다리지 않는다.
+          if (!out.write(buf)) await once(out, 'drain')
           this.progress(done, total)
         }
       } finally {
@@ -271,6 +295,8 @@ export class Updater {
       }
       this.o.log(`업데이트 내려받기 실패: ${errorText(e)}`)
       return this.emit({ phase: 'error', error: UPDATE_TEXT.downloadFailed, progress: null })
+    } finally {
+      clearTimeout(idle)
     }
   }
 

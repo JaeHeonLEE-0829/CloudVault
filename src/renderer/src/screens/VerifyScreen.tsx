@@ -207,7 +207,7 @@ function VerifyBody() {
           <RunningPanel state={state} stopping={stop.busy} onStop={() => void stop.run()} />
         )}
         <ErrorText>{stop.error}</ErrorText>
-        {state?.error && !running && <ErrorText>마지막 검사가 오류로 끝났습니다: {state.error}</ErrorText>}
+        {state?.error && !running && <ErrorText>{state.error}</ErrorText>}
       </section>
 
       <section className="card">

@@ -212,10 +212,10 @@ export function codepageOf(c: ExtractCodepage | undefined): number | null {
   return c === 'ko' ? 949 : c === 'ja' ? 932 : c === 'utf8' ? 65001 : null
 }
 
-/** The last `NN%` 7-Zip printed (`-bsp1`), or null when the text holds none. */
+/** The last `NN%` 7-Zip printed at the start of a progress line (`-bsp1`; an entry's name follows it and may hold a `%` too), or null. */
 export function lastPercent(text: string): number | null {
   let last: number | null = null
-  for (const m of text.matchAll(/(\d{1,3})%/g)) {
+  for (const m of text.matchAll(/(?:^|[\r\n\b])\s*(\d{1,3})%/g)) {
     const n = Number(m[1])
     if (n >= 0 && n <= 100) last = n
   }
@@ -415,7 +415,10 @@ export const SUMMARY = {
   upload: {
     failed: '올리지 못한 파일이 있어 압축 파일은 그대로 두었습니다. 전송 목록에서 [다시 시도] 할 수 있습니다.',
     cancelled: '전송이 취소되어 압축 파일은 그대로 두었습니다.',
-    gone: '전송 목록에서 사라진 묶음이 있어 압축 파일은 그대로 두었습니다.'
+    gone: '전송 목록에서 사라진 묶음이 있어 압축 파일은 그대로 두었습니다.',
+    // What 'failed' becomes once its temp folder is gone: there is nothing left to try again.
+    retried: '다시 시도해 모두 올렸습니다. 압축 파일은 그대로 두었습니다.',
+    left: '올리지 못한 파일이 있어 압축 파일은 그대로 두었습니다.'
   }
 } as const
 
@@ -432,9 +435,9 @@ export const KEPT = {
   record: '작업 기록을 확인할 수 없어'
 } as const
 
-/** A job that went through, every file confirmed: `풀었습니다 · 파일 N개` (+ `· 압축 파일은 휴지통으로`). */
+/** A job that went through, every file confirmed: `풀었습니다 · 파일 N개` (+ the archive's delete, which is only scheduled here: it can still be taken back, and quitting drops it). */
 export function doneSummary(o: { files: number; trashed: boolean }): string {
-  return `풀었습니다 · 파일 ${o.files}개${o.trashed ? ' · 압축 파일은 휴지통으로' : ''}`
+  return `풀었습니다 · 파일 ${o.files}개${o.trashed ? ' · 압축 파일은 휴지통으로 보내도록 예약했습니다 (되돌리거나 그 전에 앱을 끄면 남습니다)' : ''}`
 }
 
 /**

@@ -103,6 +103,7 @@ export function liteBatchStatusLine(s: LiteBatchState): string {
     case 'cancelled':
       // v13.22: what stopping left behind, in plain words: copies on Drive stay, the one under way was not saved, the
       // rest did not start.
+      if (s.total === 0) return '중지했습니다. 영상을 찾는 중이어서 변환은 시작하지 않았습니다.'
       return `중지했습니다. 완료된 ${s.done}개는 Drive에 그대로 유지되고, 지금 변환 중이던 파일은 저장되지 않았으며, 남은 ${liteBatchRemaining(s)}개는 시작하지 않았습니다. (${liteBatchCounts(s)})`
     case 'failed':
       return `시작하지 못했습니다${s.error ? `: ${s.error}` : '.'}`
@@ -183,6 +184,7 @@ export function liteCleanupStatusLine(s: LiteCleanupState): string {
     case 'done':
       return s.total === 0 ? '정리할 경량 사본이 없습니다.' : `정리 완료. ${liteCleanupCounts(s)}`
     case 'cancelled':
+      if (s.total === 0) return '중지했습니다. 경량 사본을 찾는 중이어서 지운 것이 없습니다.'
       return `중지했습니다. 지운 ${s.deleted}개는 Drive 휴지통으로 옮겨졌고, 남은 ${liteCleanupRemaining(s)}개는 지우지 않았습니다. (삭제됨 ${s.deleted} · 원본 없음 ${s.orphan} · 실패 ${s.failed})`
     case 'failed':
       return `시작하지 못했습니다${s.error ? `: ${s.error}` : '.'}`

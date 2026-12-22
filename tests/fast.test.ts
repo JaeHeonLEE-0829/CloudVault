@@ -919,3 +919,63 @@ describe('staging rules', () => {
     expect(() => buildStageMove({ ...base, srcDir: 'relative\\item' })).toThrow(ProtectedRemoteError)
   })
 })
+
+describe('what the queue does with an error', () => {
+  const NO_HOST = 'Post "https://oauth2.googleapis.com/token": dial tcp: lookup oauth2.googleapis.com: no such host'
+
+  /** A queue whose copies end with the given errors in turn, then succeed. */
+  function failing(errors: string[], extra: Partial<ConstructorParameters<typeof MigrationQueue>[0]> = {}): MigrationQueue {
+    let jobid = 0
+    const rc = (async (p: string) => {
+      if (p === 'sync/copy') return { jobid: ++jobid }
+      if (p !== 'job/status') return {}
+      const error = errors[jobid - 1] ?? ''
+      return { finished: true, success: error === '', error }
+    }) as RcCaller
+    return new MigrationQueue({
+      rc: () => rc,
+      statePath: path.join(tmp, `errors-${++n}.json`),
+      sourceRemote: 'src',
+      destRemote: 'dst',
+      protectedRemotes: () => ['src'],
+      pollMs: 1,
+      retryDelayMs: 1,
+      maxAttempts: 2,
+      ...extra
+    })
+  }
+  const ends = async (q: MigrationQueue): Promise<void> => {
+    q.setItems([{ src: 'a' }])
+    q.start()
+    await expect.poll(() => q.state.phase, { timeout: 5000 }).not.toBe('running')
+  }
+
+  it('a token that could not be renewed without a network is not an expired sign-in', () => {
+    expect(classifyError(`couldn't fetch token: ${NO_HOST}`)).toBe('other')
+    expect(classifyError(`couldn't fetch token: invalid_grant: ${NO_HOST}`)).toBe('auth')
+  })
+
+  it('a lost connection does not use up the attempts of an item, another error does', async () => {
+    const q = failing(Array(5).fill(`couldn't fetch token: ${NO_HOST}`))
+    await ends(q)
+    expect([q.state.phase, q.state.items[0].status, q.state.items[0].attempts]).toEqual(['finished', 'done', 0])
+    const bad = failing(Array(5).fill('corrupted on transfer'))
+    await ends(bad)
+    expect([bad.state.items[0].status, bad.state.items[0].attempts]).toEqual(['error', 2])
+  })
+
+  it('a full drive stops the queue and says what to do', async () => {
+    const q = failing(['googleapi: Error 403: storageQuotaExceeded'])
+    await ends(q)
+    expect([q.state.phase, q.state.items[0].status]).toEqual(['paused', 'error'])
+    expect(q.state.items[0].lastError).toContain('저장 공간이 부족합니다')
+  })
+
+  it('a state file that can not be written does not end the queue half-way', async () => {
+    const statePath = path.join(tmp, 'errors-locked.json')
+    mkdirSync(statePath) // a folder in its place: every save fails
+    const q = failing([], { statePath })
+    await ends(q)
+    expect([q.state.phase, q.state.items[0].status]).toEqual(['finished', 'done'])
+  })
+})

@@ -130,35 +130,36 @@ export function installScript(p: InstallPlan): string {
     `if ($cvCode -eq 0) {`,
     `  Remove-Item -LiteralPath ${psQuote(p.pendingFile)} -Force -ErrorAction SilentlyContinue`,
     `  Write-CvLog 'pending-cleared'`,
+    `}`,
     // 4. 옛 판 언인스톨러가 먼저 지우고 새 파일이 나중에 놓인다: 설치된 exe 가 보일 때까지 짧게 재시도한다.
-    `  $cvExeOk = $false`,
-    `  for ($cvW = 0; $cvW -lt ${UPDATE_EXE_WAIT_TRIES}; $cvW++) { if (Test-Path -LiteralPath $cvExe -PathType Leaf) { $cvExeOk = $true; break }; Start-Sleep -Milliseconds ${UPDATE_EXE_WAIT_MS} }`,
-    `  Write-CvLog "exe-present=$cvExeOk"`
+    `$cvExeOk = $false`,
+    `for ($cvW = 0; $cvW -lt ${UPDATE_EXE_WAIT_TRIES}; $cvW++) { if (Test-Path -LiteralPath $cvExe -PathType Leaf) { $cvExeOk = $true; break }; Start-Sleep -Milliseconds ${UPDATE_EXE_WAIT_MS} }`,
+    `Write-CvLog "exe-present=$cvExeOk"`
   ]
   if (p.relaunch) {
     lines.push(
       // 5. 설치된 앱을 설치 폴더를 WorkingDirectory 로 두고 다시 띄운다. 곧바로 끝나면(단일 인스턴스 경합·파일 잠금)
       //    잠시 뒤 다시 시도하고, 다른 인스턴스가 이미 살아 있으면 그것으로 성공으로 본다.
-      `  if (-not $cvExeOk) { Write-CvLog 'relaunch=skipped-no-exe' }`,
-      `  if ($cvExeOk) {`,
-      `    $cvLaunched = $false`,
-      `    for ($cvTry = 1; $cvTry -le ${UPDATE_RELAUNCH_TRIES}; $cvTry++) {`,
-      `      $cvApp = $null`,
-      `      try { $cvApp = Start-Process -FilePath $cvExe -WorkingDirectory ${psQuote(exeDir)} -PassThru } catch {}`,
-      `      if ($cvApp) {`,
-      `        Start-Sleep -Milliseconds ${UPDATE_RELAUNCH_CHECK_MS}`,
-      `        if (Get-Process -Id $cvApp.Id -ErrorAction SilentlyContinue) { Write-CvLog "relaunched pid=$($cvApp.Id) try=$cvTry"; $cvLaunched = $true; break }`,
-      `        $cvOther = @(Get-Process -Name ${procName} -ErrorAction SilentlyContinue)`,
-      `        if ($cvOther.Count -gt 0) { Write-CvLog "running pid=$($cvOther[0].Id) try=$cvTry"; $cvLaunched = $true; break }`,
-      `        Write-CvLog "relaunch-exited try=$cvTry"`,
-      `      } else { Write-CvLog "relaunch-start-failed try=$cvTry" }`,
-      `      Start-Sleep -Milliseconds ${UPDATE_RELAUNCH_GAP_MS}`,
-      `    }`,
-      `    if (-not $cvLaunched) { Write-CvLog 'relaunch-failed' }`,
-      `  }`
+      `if (-not $cvExeOk) { Write-CvLog 'relaunch=skipped-no-exe' }`,
+      `if ($cvExeOk) {`,
+      `  $cvLaunched = $false`,
+      `  for ($cvTry = 1; $cvTry -le ${UPDATE_RELAUNCH_TRIES}; $cvTry++) {`,
+      `    $cvApp = $null`,
+      `    try { $cvApp = Start-Process -FilePath $cvExe -WorkingDirectory ${psQuote(exeDir)} -PassThru } catch {}`,
+      `    if ($cvApp) {`,
+      `      Start-Sleep -Milliseconds ${UPDATE_RELAUNCH_CHECK_MS}`,
+      `      if (Get-Process -Id $cvApp.Id -ErrorAction SilentlyContinue) { Write-CvLog "relaunched pid=$($cvApp.Id) try=$cvTry"; $cvLaunched = $true; break }`,
+      `      $cvOther = @(Get-Process -Name ${procName} -ErrorAction SilentlyContinue)`,
+      `      if ($cvOther.Count -gt 0) { Write-CvLog "running pid=$($cvOther[0].Id) try=$cvTry"; $cvLaunched = $true; break }`,
+      `      Write-CvLog "relaunch-exited try=$cvTry"`,
+      `    } else { Write-CvLog "relaunch-start-failed try=$cvTry" }`,
+      `    Start-Sleep -Milliseconds ${UPDATE_RELAUNCH_GAP_MS}`,
+      `  }`,
+      `  if (-not $cvLaunched) { Write-CvLog 'relaunch-failed' }`,
+      `}`
     )
   }
-  lines.push(`}`, `Write-CvLog 'done'`)
+  lines.push(`Write-CvLog 'done'`)
   return lines.join('\n')
 }
 

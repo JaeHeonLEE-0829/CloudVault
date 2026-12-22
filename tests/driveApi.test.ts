@@ -317,6 +317,20 @@ describe('time limits and stopping', () => {
     expect(drive.files.has(A)).toBe(true)
   })
 
+  it('a call that waits for a new token ends at once when its signal aborts; the others still get the token', async () => {
+    let give: () => void = () => undefined
+    const { drive, api } = make({ creds: () => new Promise((resolve) => (give = () => resolve(CREDS))) })
+    const stop = new AbortController()
+    const call = failure(api.remove(A, { signal: stop.signal }))
+    const other = api.get(B)
+    await new Promise((r) => setTimeout(r, 5))
+    stop.abort()
+    expect(await call).toBeInstanceOf(DriveStopped)
+    give()
+    expect((await other)?.id).toBe(B)
+    expect(drive.files.has(A)).toBe(true)
+  })
+
   it('sends nothing for a signal that has already aborted', async () => {
     const { drive, api } = make()
     const stop = new AbortController()

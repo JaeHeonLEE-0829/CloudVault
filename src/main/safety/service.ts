@@ -316,12 +316,21 @@ export class SafetyService {
   /** The journal of the cut-off move is gone (resumed, or the user let it be). */
   moveSettled(): void {
     this.cutMove = null
+    this.dropLine('move')
     this.changed()
   }
 
   release(what: HeldWork): void {
     this.held.delete(what)
+    this.dropLine(`held:${what}`)
     this.changed()
+  }
+
+  /** What a line of the last check asked for is done: the line and its button go. */
+  private dropLine(id: string): void {
+    if (!this.check) return
+    const lines = this.check.lines.filter((l) => l.id !== id)
+    this.check = { ...this.check, lines, worst: worstOf(lines) }
   }
 
   state(): SafetyState {

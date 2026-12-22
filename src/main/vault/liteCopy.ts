@@ -41,6 +41,12 @@ export const LITE_TEXT = {
   changed: '원본이 변환하는 동안 바뀌었습니다. 다시 시도하세요.',
   cancelled: '경량 사본 만들기를 취소했습니다.',
   failed: (why: string): string => `경량 사본을 만들지 못했습니다${why ? `: ${why}` : ''}.`,
+  why: {
+    read: '원본을 끝까지 읽지 못했습니다',
+    refused: 'Google Drive가 요청을 잠시 거절했습니다',
+    'no-answer': '업로드가 끝났다는 답을 받지 못했습니다',
+    'missing-after-upload': '올린 사본을 보관함에서 확인하지 못했습니다'
+  } as Record<string, string>,
   done: (quality: string): string => `${quality} 경량 사본을 만들었습니다.`
 } as const
 
@@ -657,19 +663,20 @@ export function uploadStream(o: {
   signal: AbortSignal
   beforeFinish: () => Promise<string | null>
   onBytes?: (bytes: number) => void
+  /** How long rclone may take to answer once the whole part was sent (the encoding itself has no limit). */
   timeoutMs?: number
 }): Promise<UploadResult> {
   return new Promise<UploadResult>((resolve, reject) => {
     const boundary = `----cvLite${randomBytes(12).toString('hex')}`
-    const q = new URLSearchParams({ fs: o.fs, remote: o.remoteDir })
+    // Without a cutoff of 0 rclone stores a part cut off below 100 KiB as a whole small file: a broken copy.
+    const q = new URLSearchParams({ fs: o.fs, remote: o.remoteDir, _config: '{"StreamingUploadCutoff":"0"}' })
     const head =
       `--${boundary}\r\n` +
       `Content-Disposition: form-data; name="file"; filename="${asciiFallback(o.fileName)}"; filename*=UTF-8''${rfc5987(o.fileName)}\r\n` +
       `Content-Type: ${o.mime}\r\n\r\n`
     let settled = false
     let bytes = 0
-    let responseDone: { status: number; text: string } | null = null
-    let responseWaiters: (() => void) | null = null
+    let answerTimer: NodeJS.Timeout | undefined
     const req = http.request(`${o.base.url}/operations/uploadfile?${q.toString()}`, {
       method: 'POST',
       headers: {
@@ -682,6 +689,7 @@ export function uploadStream(o: {
     const finish = (err: Error | null, value?: UploadResult): void => {
       if (settled) return
       settled = true
+      clearTimeout(answerTimer)
       o.signal.removeEventListener('abort', onAbort)
       source.off('data', onData)
       source.off('end', onEnd)
@@ -732,6 +740,7 @@ export function uploadStream(o: {
         } catch {
           return fail('upload-error')
         }
+        answerTimer = setTimeout(() => fail('no-answer'), o.timeoutMs ?? 600_000)
       })()
     }
     req.on('drain', () => {
@@ -745,11 +754,18 @@ export function uploadStream(o: {
         if (got < 16 * 1024) chunks.push(c)
         got += c.length
       })
-      const done = (): void => {
-        responseDone = { status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8').slice(0, 2048) }
-        responseWaiters?.()
-      }
-      res.on('end', done)
+      res.on('end', () => {
+        const status = res.statusCode ?? 0
+        if (status >= 200 && status < 300) return finish(null, { bytes })
+        let why = `HTTP ${status}`
+        try {
+          const j = JSON.parse(Buffer.concat(chunks).toString('utf8').slice(0, 2048)) as { error?: unknown }
+          if (typeof j?.error === 'string' && j.error !== '') why = j.error
+        } catch {
+          /* not JSON */
+        }
+        finish(Object.assign(new Error(why), { code: 'upload-rejected' }))
+      })
       res.on('error', () => fail('upload-error'))
       res.on('aborted', () => fail('upload-error'))
     })
@@ -763,30 +779,6 @@ export function uploadStream(o: {
     source.on('data', onData)
     source.on('end', onEnd)
     source.on('error', onSourceError)
-    const waitResponse = (): Promise<{ status: number; text: string } | null> =>
-      new Promise((resolve) => {
-        if (responseDone !== null) return resolve(responseDone)
-        const timer = setTimeout(() => resolve(null), o.timeoutMs ?? 600_000)
-        responseWaiters = () => {
-          clearTimeout(timer)
-          resolve(responseDone)
-        }
-      })
-    void waitResponse().then((r) => {
-      if (settled) return
-      if (r === null) return fail('no-answer')
-      if (r.status < 200 || r.status >= 300) {
-        let why = `HTTP ${r.status}`
-        try {
-          const j = JSON.parse(r.text) as { error?: unknown }
-          if (typeof j?.error === 'string' && j.error !== '') why = j.error
-        } catch {
-          /* not JSON */
-        }
-        return finish(Object.assign(new Error(why), { code: 'upload-rejected' }))
-      }
-      finish(null, { bytes })
-    })
   })
 }
 
@@ -897,12 +889,11 @@ export class LiteCopyService {
     if (path === null || path === '') return false
     if (this.deps.verify === false) return true
     if (this.ffmpegOk === 'unchecked') {
-      const checking = hashFile(path).then(
+      this.ffmpegChecking ??= hashFile(path).then(
         (h) => void (this.ffmpegOk = h === (this.deps.sha256 ?? VIDEO_FFMPEG_SHA256) ? 'ok' : 'bad'),
         () => void (this.ffmpegOk = 'bad')
       )
-      this.ffmpegChecking ??= checking
-      await checking
+      await this.ffmpegChecking
     }
     return this.ffmpegOk === 'ok'
   }
@@ -968,22 +959,23 @@ export class LiteCopyService {
     })
   }
 
-  /** The encoders that work on this PC, probed in preference order (kept for the service's life). */
+  /** The encoders that work on this PC, probed in preference order (kept once one works; none is asked again). */
   private workingEncoderList(): Promise<EncoderChoice[]> {
     this.workingEncoders ??= (async () => {
       const ok: EncoderChoice[] = []
       for (const enc of await this.listedEncoders()) {
         if (await this.probeEncoder(enc)) ok.push(enc)
       }
+      if (ok.length === 0) this.workingEncoders = this.encoderList = null
       return ok
     })()
     return this.workingEncoders
   }
 
-  /** The best encoder that works and has not failed at run time yet, or null. */
-  private async pickEncoder(): Promise<EncoderChoice | null> {
+  /** The best encoder that works, has not failed at run time and was not `tried` on this video yet, or null. */
+  private async pickEncoder(tried?: ReadonlySet<EncoderChoice>): Promise<EncoderChoice | null> {
     const list = await this.workingEncoderList()
-    return list.find((e) => !this.failedEncoders.has(e)) ?? null
+    return list.find((e) => !this.failedEncoders.has(e) && tried?.has(e) !== true) ?? null
   }
 
   private async acquireSlot(signal: AbortSignal): Promise<void> {
@@ -1089,12 +1081,14 @@ export class LiteCopyService {
     const cName = companionName(sourceName, o.quality, size)
     const companionPath = dir === '' ? cName : `${dir}/${cName}`
     let last: unknown = null
+    const tried = new Set<EncoderChoice>()
     for (;;) {
-      const encoder = await this.pickEncoder()
+      if (this.closed) throw new Error(LITE_TEXT.failed('closed'))
+      const encoder = await this.pickEncoder(tried)
       if (encoder === null) throw last ?? new Error(LITE_TEXT.noEncoder)
       if (o.signal.aborted) throw new Error(LITE_TEXT.cancelled)
       try {
-        return await this.transcode({
+        const made = await this.transcode({
           ...o,
           sourceName,
           dir,
@@ -1105,11 +1099,15 @@ export class LiteCopyService {
           encoder,
           base
         })
+        // Another encoder made this very video: the ones before it are at fault. When none can, the video is, and
+        // no encoder may be given up for the videos after it.
+        for (const failed of tried) this.failedEncoders.add(failed)
+        return made
       } catch (e) {
-        // A GPU encoder that passed the probe can still fail on a real video (driver reset, unsupported size): it is
-        // remembered as failed and the next encoder (software at the end) is tried. A failed attempt uploads nothing.
+        // A GPU encoder that passed the probe can still fail on a real video (driver reset, unsupported size): the
+        // next encoder (software at the end) is tried. A failed attempt uploads nothing.
         if ((e as { encoderFailed?: boolean } | null)?.encoderFailed === true && !o.signal.aborted) {
-          this.failedEncoders.add(encoder)
+          tried.add(encoder)
           this.deps.log?.(`경량 사본: ${encoder} 인코더로 변환하지 못해 다른 인코더로 다시 시도`)
           last = e
           continue
@@ -1218,8 +1216,9 @@ export class LiteCopyService {
         if (o.signal.aborted || code === 'aborted') throw new Error(LITE_TEXT.cancelled)
         if (code === 'changed' || serve.session.failure === 'changed') throw new Error(LITE_TEXT.changed)
         if (typeof code === 'string' && (code === 'ENOENT' || code === 'spawn')) throw new Error(LITE_TEXT.noFfmpeg)
+        const message = String((e as Error)?.message ?? e)
         const why =
-          code === 'upload-rejected' ? strip(String((e as Error)?.message ?? '')) : strip(err || String((e as Error)?.message ?? e))
+          LITE_TEXT.why[serve.session.failure ?? message] ?? strip(code === 'upload-rejected' ? message : err || message)
         // The encoder itself failed (ffmpeg exited nonzero although the source stream was whole): let run() try
         // another encoder.
         const exitResult = exitBox.result

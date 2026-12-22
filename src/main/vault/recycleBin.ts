@@ -540,7 +540,8 @@ export class RecycleBin extends EventEmitter {
                 this.failText('restore', e)
                 settled(n, false)
               }
-            }
+            },
+            () => !this.stopAsked
           )
         }
       }

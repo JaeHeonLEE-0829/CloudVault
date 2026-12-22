@@ -41,7 +41,7 @@ export function ConfirmButton({
           <Button
             small={small}
             variant={variant ?? 'primary'}
-            data-autofocus
+            autoFocus
             onClick={() => {
               setAsking(false)
               onRun()

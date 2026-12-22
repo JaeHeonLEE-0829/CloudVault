@@ -465,7 +465,7 @@ describe('laneNotices', () => {
     expect(laneNotices(state({ blocked: { up: 'needs-login', down: 'needs-login' } }))).toEqual([
       {
         tone: 'warn',
-        text: 'Google 로그인이 만료되었습니다 — ‘연결 설정’에서 다시 로그인한 뒤 [계속]을 누르세요.'
+        text: 'Google 로그인이 만료되었습니다 — ‘연결 설정’에서 다시 로그인하면 저절로 이어집니다.'
       }
     ])
   })

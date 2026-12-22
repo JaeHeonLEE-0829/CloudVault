@@ -7,7 +7,7 @@ import { THUMB_STORE_GB_CHOICES, type DateOnlyChoice, type IconSize, type ListFo
 
 export type ChoiceItem<T> = { value: T; label: string }
 
-export const SETTINGS_LEAD = '드라이브 연결과 화면, 보관함, 내려받기, 전송을 내 손에 맞게 바꿉니다. 바꾸면 바로 적용됩니다.'
+export const SETTINGS_LEAD = '드라이브 연결과 화면, 보관함, 내려받기, 전송을 내 손에 맞게 바꿉니다. 대부분 바꾸는 즉시 적용됩니다.'
 
 export const THEME_CHOICES: readonly ChoiceItem<ThemeChoice>[] = [
   { value: 'system', label: 'Windows 설정 따르기' },
@@ -66,7 +66,7 @@ export const DOWNLOAD_CHOICES: readonly ChoiceItem<DownloadMode>[] = [
 export const limitHelp = (letter: string): string => `비워 두면 그 방향은 제한하지 않습니다. ${letter} 복사·이전·검증에도 적용됩니다.`
 
 export const THUMB_HELP =
-  '한 번 본 그림의 작은 미리보기를 이 PC 에 저장해 다음에는 바로 보여 줍니다. 암호화되지 않은 채로 저장됩니다.'
+  '사진·동영상·음악의 작은 미리보기를 이 PC 에 저장해 다음에는 바로 보여 줍니다. 암호화되지 않은 채로 저장됩니다.'
 export const THUMB_CLEAR_BUTTON = '썸네일 비우기'
 
 /** v13.2: how much room the kept thumbnails may take. */

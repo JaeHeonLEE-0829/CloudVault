@@ -5,6 +5,7 @@ import path from 'node:path'
 import { buildCopy, joinFs } from '../rclone/commands'
 import { sleep, type JobStatus, type RcCaller } from '../rclone/client'
 import { transferringOf } from '../rclone/stats'
+import { meansOffline } from '../transfer/offline'
 import { BIG_FILE_MIN, type FastProgress } from './fast'
 import type { MigrationItem, MigrationState, TransferStats } from '../../shared/types'
 
@@ -70,8 +71,14 @@ const AUTH_RE =
 export const AUTH_MESSAGE =
   'Google 로그인이 만료되었습니다. ‘연결 설정’에서 Google 다시 로그인을 한 뒤 ‘이어서 시작’을 누르세요. 지금까지 옮긴 파일은 그대로입니다.'
 
+const FULL_MESSAGE = 'Google Drive 저장 공간이 부족합니다. 공간을 늘린 뒤 ‘실패 항목 다시 시도’를 누르세요.'
+
+/** The network itself is gone (no name lookup, no route): no file or folder causes these, so an item is not to blame. */
+const NO_NETWORK_RE = /no such host|getaddrinfow|network is unreachable|unreachable (network|host)|no route to host/i
+
 export function classifyError(msg: string): 'quota' | 'full' | 'auth' | 'other' {
-  if (AUTH_RE.test(msg)) return 'auth'
+  // A token that could not be renewed because the network is down also reads "couldn't fetch token".
+  if (AUTH_RE.test(msg) && !meansOffline(msg)) return 'auth'
   if (FULL_RE.test(msg)) return 'full'
   if (DAILY_CAP_RE.test(msg)) return 'quota'
   if (TRANSIENT_RE.test(msg)) return 'other'
@@ -137,7 +144,8 @@ export class MigrationQueue extends EventEmitter {
   private load(): void {
     if (!existsSync(this.deps.statePath)) return
     try {
-      const saved = JSON.parse(readFileSync(this.deps.statePath, 'utf8')) as MigrationState
+      const saved = JSON.parse(readFileSync(this.deps.statePath, 'utf8')) as MigrationState | null
+      if (!Array.isArray(saved?.items)) return
       this.state = {
         ...saved,
         stats: undefined,
@@ -165,7 +173,11 @@ export class MigrationQueue extends EventEmitter {
   }
 
   private emitUpdate(persist = true): void {
-    if (persist) this.save()
+    try {
+      if (persist) this.save()
+    } catch {
+      /* antivirus or the indexer holding the file: the next change saves it, and the loop must not die of it */
+    }
     this.emit('update', this.state)
   }
 
@@ -324,9 +336,10 @@ export class MigrationQueue extends EventEmitter {
         this.state.waitReason = undefined
         continue
       }
-      item.attempts += 1
+      if (!NO_NETWORK_RE.test(result.error)) item.attempts += 1
       if (kind === 'full' || item.attempts >= maxAttempts) {
         item.status = 'error'
+        if (kind === 'full') item.lastError = FULL_MESSAGE
         this.emitUpdate()
         if (kind === 'full') return this.finish('paused')
         continue

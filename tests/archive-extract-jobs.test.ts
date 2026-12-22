@@ -402,7 +402,7 @@ describe('shapes and names', () => {
     h.queue.set(b.id, { status: 'done', doneFiles: 3, plannedFiles: 3 })
     await ended(h)
     expect(h.job().status).toBe('done')
-    expect(h.job().summary).toBe('풀었습니다 · 파일 3개 · 압축 파일은 휴지통으로')
+    expect(h.job().summary).toBe('풀었습니다 · 파일 3개 · 압축 파일은 휴지통으로 보내도록 예약했습니다 (되돌리거나 그 전에 앱을 끄면 남습니다)')
     expect(h.job().trashed).toBe(true)
     expect(h.trash).toEqual([['docs/plain.zip']])
     expect(existsSync(h.tmpOf())).toBe(false)
@@ -752,6 +752,8 @@ describe('the trash only when every batch is done', () => {
     h.queue.set(b.id, { status: 'done' })
     await until(() => !existsSync(h.tmpOf()))
     expect(h.job().status).toBe('failed')
+    // Nothing is left to try again: the row no longer offers it.
+    await until(() => h.job().summary === SUMMARY.upload.retried)
     expect(h.trash).toEqual([])
     archiveUntouched(h, rel, before)
   })

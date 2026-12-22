@@ -189,6 +189,37 @@ describe('index service', () => {
     expect(got!.index.search('새파일', () => false).total).toBe(1)
   })
 
+  it('a top folder renamed or deleted elsewhere before its turn does not fail the build', async () => {
+    const r = rig()
+    r.fake.failFolder = { folder: '사진', message: 'directory not found' }
+    await r.svc.start()
+    await until(isState(r, 'ready'))
+    expect(r.svc.search('보고서').total).toBe(1)
+    expect(r.svc.search('사진').total).toBe(0)
+    await r.svc.stop()
+  })
+
+  it('what is moved during a build out of a folder not read yet into one already read has its new place read again', async () => {
+    const r = rig()
+    // 문서 is read before the move and 사진 after it: neither list shows 2024.
+    r.fake.tree = { '문서': { isDir: true }, '사진': { isDir: true }, '사진/2024': { isDir: true }, '사진/2024/바다.jpg': { isDir: false, size: 10 } }
+    const hold0 = deferred()
+    r.fake.holds.set('문서', hold0)
+    void r.svc.start()
+    await until(() => r.fake.calls.some((c) => c.params._async && c.params.remote === '문서'))
+    delete r.fake.tree['사진/2024']
+    delete r.fake.tree['사진/2024/바다.jpg']
+    r.fake.tree['문서/2024'] = { isDir: true }
+    r.fake.tree['문서/2024/바다.jpg'] = { isDir: false, size: 10 }
+    r.svc.changed({ kind: 'move', from: '사진/2024', to: '문서/2024', isDir: true })
+    const again = vi.spyOn(r.svc, 'refreshSubtree')
+    hold0.release()
+    await until(isState(r, 'ready'))
+    expect(r.svc.search('2024').hits.map((h) => h.path)).toEqual(['문서/2024'])
+    expect(again.mock.calls).toEqual([['문서/2024', true]])
+    await r.svc.stop()
+  })
+
   it('a delete made while building does not come back', async () => {
     const fake = new FakeVault()
     const hold = deferred()

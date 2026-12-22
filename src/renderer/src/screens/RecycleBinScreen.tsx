@@ -61,6 +61,8 @@ export default function RecycleBinScreen({ active, onClose }: { active: boolean;
   const [notice, setNotice] = useState<BinNotice | null>(null)
   const alive = useRef(true)
   const reading = useRef(0)
+  /** A command of this very screen is under way: its answer updates the list. */
+  const own = useRef(false)
   const menuOpen = useRef(false)
   const letter = useDriveLetter(active)
   const rowHeight = rowHeightFor(LIST_FONT_PX[useUiPrefs().listFont] as 13 | 14 | 16)
@@ -84,7 +86,11 @@ export default function RecycleBinScreen({ active, onClose }: { active: boolean;
     const offProgress = subscribe('bin:progress', (p) => {
       setListing((l) => (l.status === 'loading' ? { status: 'loading', scanned: p.scanned } : l))
     })
-    const offRunning = subscribe('bin:running', (e) => setRunning(e.running))
+    const offRunning = subscribe('bin:running', (e) => {
+      setRunning(e.running)
+      // A run sent before this screen was opened again has ended: its answer went to the screen that is gone.
+      if (e.running === null && !own.current) load()
+    })
     call('bin:running').then(
       (r) => {
         if (alive.current) setRunning(r.running)
@@ -124,6 +130,9 @@ export default function RecycleBinScreen({ active, onClose }: { active: boolean;
     setAsk(null)
     setNotice(null)
     setSending(true)
+    own.current = true
+    // The pressed button is disabled now: the keys go on working on the list.
+    frame.current?.focus({ preventScroll: true })
     try {
       if (kind === 'restore') {
         const r = await call('bin:restore', { ids })
@@ -139,6 +148,7 @@ export default function RecycleBinScreen({ active, onClose }: { active: boolean;
     } catch (e) {
       if (alive.current) setNotice({ tone: 'error', text: errorMessage(e) })
     } finally {
+      own.current = false
       if (alive.current) setSending(false)
     }
   }
@@ -149,6 +159,7 @@ export default function RecycleBinScreen({ active, onClose }: { active: boolean;
       if (now.refresh) {
         setNotice(null)
         load()
+        frame.current?.focus({ preventScroll: true })
       }
     } else if (id === 'restore' && now.restore) {
       const ids = items.map((l) => l.id)
@@ -320,7 +331,7 @@ export default function RecycleBinScreen({ active, onClose }: { active: boolean;
       </section>
 
       {active && ask && (
-        <Modal title={ask.dialog.title} onClose={() => setAsk(null)}>
+        <Modal title={ask.dialog.title} returnFocus={() => frame.current} onClose={() => setAsk(null)}>
           <p>{ask.dialog.body}</p>
           {ask.dialog.notes.map((note) => (
             <p key={note}>{note}</p>

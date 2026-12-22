@@ -2294,7 +2294,7 @@ describe('transfer queue', () => {
     expect(jobs).toHaveLength(2)
     expect(notified.map((x) => x.status)).toEqual(['done'])
     expect((await vaultList('up62')).map((e) => [e.Path, e.Size])).toEqual([['big.bin', 3_000_000]])
-    expect(logs).toEqual(['전송 묶음 ‘big.bin’: rclone 이 다시 시작되어 이어서 보냅니다 (1번째)'])
+    expect(logs).toEqual(['전송 묶음: rclone 이 다시 시작되어 이어서 보냅니다 (1번째)'])
   }, 60000)
 
   it('a job that does not stop when asked fails its batch, and no second job is started beside it', async () => {
@@ -2408,7 +2408,7 @@ describe('transfer queue', () => {
     expect(restarted).toBe(true)
     expect([end.status, end.error, end.failed]).toEqual(['done', undefined, 0])
     expect(notified.map((x) => x.status)).toEqual(['done'])
-    expect(logs).toEqual(['전송 묶음 ‘docs’: rclone 이 다시 시작되어 이어서 보냅니다 (1번째)'])
+    expect(logs).toEqual(['전송 묶음: rclone 이 다시 시작되어 이어서 보냅니다 (1번째)'])
     expect(await vaultEntries('up74')).toEqual(['docs/', 'docs/a.txt', 'docs/sub/', 'docs/sub/b.txt'])
   }, 60000)
 
@@ -2501,8 +2501,8 @@ describe('transfer queue', () => {
     expect(restarts).toBe(0)
     expect(notified.map((x) => x.status)).toEqual(['failed'])
     expect(logs).toEqual([
-      '전송 묶음 ‘docs’: rclone 이 다시 시작되어 이어서 보냅니다 (1번째)',
-      '전송 묶음 ‘docs’: rclone 이 다시 시작되어 이어서 보냅니다 (2번째)'
+      '전송 묶음: rclone 이 다시 시작되어 이어서 보냅니다 (1번째)',
+      '전송 묶음: rclone 이 다시 시작되어 이어서 보냅니다 (2번째)'
     ])
 
     // [다시 시작]: the count starts again, so one more restart only sends the batch round once more.
@@ -2510,7 +2510,7 @@ describe('transfer queue', () => {
     q.retry(b.id)
 
     expect((await settled(q, b.id)).status).toBe('done')
-    expect(logs.slice(2)).toEqual(['전송 묶음 ‘docs’: rclone 이 다시 시작되어 이어서 보냅니다 (1번째)'])
+    expect(logs.slice(2)).toEqual(['전송 묶음: rclone 이 다시 시작되어 이어서 보냅니다 (1번째)'])
     expect(await vaultEntries('up77')).toEqual(['docs/', 'docs/a.txt'])
   }, 60000)
 
@@ -2561,9 +2561,9 @@ describe('transfer queue', () => {
     const end = await settled(q, b.id)
     expect([end.status, end.error, listings]).toEqual(['done', undefined, 5])
     expect(logs).toEqual([
-      '전송 묶음 ‘docs’: rclone 이 다시 시작되어 이어서 보냅니다 (1번째)',
-      '전송 묶음 ‘docs’: rclone 이 다시 시작되어 이어서 보냅니다 (1번째)',
-      '전송 묶음 ‘docs’: rclone 이 다시 시작되어 이어서 보냅니다 (2번째)'
+      '전송 묶음: rclone 이 다시 시작되어 이어서 보냅니다 (1번째)',
+      '전송 묶음: rclone 이 다시 시작되어 이어서 보냅니다 (1번째)',
+      '전송 묶음: rclone 이 다시 시작되어 이어서 보냅니다 (2번째)'
     ])
   }, 60000)
 
@@ -2691,7 +2691,7 @@ describe('transfer queue', () => {
     expect(restarted).toBe(true)
     expect([end.status, end.error, end.failed]).toEqual(['done', undefined, 0])
     expect(notified.map((x) => x.status)).toEqual(['done'])
-    expect(logs).toEqual(['전송 묶음 ‘docs’: rclone 이 다시 시작되어 이어서 보냅니다 (1번째)'])
+    expect(logs).toEqual(['전송 묶음: rclone 이 다시 시작되어 이어서 보냅니다 (1번째)'])
     expect(await vaultEntries('upA85')).toEqual(['docs/', 'docs/new.txt', 'docs/same.txt'])
   }, 60000)
 
@@ -2727,14 +2727,14 @@ describe('transfer queue', () => {
 
     const failed = await settled(q, b.id)
     expect([failed.status, failed.error]).toEqual(['failed', 'window is gone'])
-    expect(logs).toEqual(['전송 묶음 ‘docs’: rclone 이 다시 시작되어 이어서 보냅니다 (1번째)'])
+    expect(logs).toEqual(['전송 묶음: rclone 이 다시 시작되어 이어서 보냅니다 (1번째)'])
 
     q.retry(b.id)
 
     expect((await settled(q, b.id)).status).toBe('done')
     expect(logs).toEqual([
-      '전송 묶음 ‘docs’: rclone 이 다시 시작되어 이어서 보냅니다 (1번째)',
-      '전송 묶음 ‘docs’: rclone 이 다시 시작되어 이어서 보냅니다 (1번째)'
+      '전송 묶음: rclone 이 다시 시작되어 이어서 보냅니다 (1번째)',
+      '전송 묶음: rclone 이 다시 시작되어 이어서 보냅니다 (1번째)'
     ])
     expect(restarts).toBe(0)
     expect(notified.map((x) => x.status)).toEqual(['failed', 'done'])

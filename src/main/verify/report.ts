@@ -8,6 +8,9 @@ import type { VerifyKind, VerifyResult, VerifyState } from '../../shared/types'
 
 export const LIST_CAP = 500
 
+/** '3개 적음', '1,200바이트 많음', '같음'. */
+const gapText = (n: number, unit: string): string => (n === 0 ? '같음' : `${Math.abs(n).toLocaleString('ko-KR')}${unit} ${n < 0 ? '적음' : '많음'}`)
+
 export type VerifierDeps = {
   rc: () => RcCaller
   sourceRemote: string
@@ -54,11 +57,15 @@ export class Verifier extends EventEmitter {
     this.done = this.execute(kind, p)
       .then((result) => {
         this.state.results = [result, ...this.state.results].slice(0, 50)
-        mkdirSync(path.dirname(this.deps.reportPath), { recursive: true })
-        writeFileSync(this.deps.reportPath, JSON.stringify(this.state.results, null, 2))
+        try {
+          mkdirSync(path.dirname(this.deps.reportPath), { recursive: true })
+          writeFileSync(this.deps.reportPath, JSON.stringify(this.state.results, null, 2))
+        } catch {
+          this.state.error = '검사는 끝났지만 결과를 파일에 저장하지 못했습니다. 앱을 끄면 이 결과는 사라집니다.'
+        }
       })
       .catch((e) => {
-        this.state.error = this.stopRequested ? '검증을 중지했습니다.' : String(e?.message ?? e)
+        this.state.error = this.stopRequested ? '검증을 중지했습니다.' : `마지막 검사가 오류로 끝났습니다: ${String(e?.message ?? e)}`
       })
       .finally(() => {
         this.state.running = false
@@ -111,7 +118,7 @@ export class Verifier extends EventEmitter {
         dest,
         summary: ok
           ? '파일 개수와 총 용량이 일치합니다.'
-          : `일치하지 않습니다: 파일 ${dest.count - source.count}개, ${dest.bytes - source.bytes}바이트 차이`
+          : `일치하지 않습니다. 보관함이 MEGA보다 파일 수 ${gapText(dest.count - source.count, '개')}, 용량 ${gapText(dest.bytes - source.bytes, '바이트')}.`
       }
     }
 

@@ -332,6 +332,51 @@ describe('Updater: downloading', () => {
     expect(s.progress).toBeNull()
   })
 
+  it('a download that stops sending or can not be written ends in error, so it can be tried again', async () => {
+    const calls: string[] = []
+    const h = harness({
+      current: '13.19.0',
+      extra: {
+        stallMs: 100,
+        fetch: async (url, init) => {
+          calls.push(url)
+          if (url === UPDATE_API_LATEST) return jsonResponse(payload('13.20'))
+          const res = binResponse(installerBytes)
+          if (calls.length > 2) {
+            // the folder is gone when the first bytes are written; the chunk is bigger than the stream's buffer
+            rmSync(path.join(dir, 'downloads'), { recursive: true })
+            return { ...res, body: (async function* () { yield Buffer.alloc(1024 * 1024) })() }
+          }
+          return {
+            ...res,
+            body: (async function* () {
+              yield installerBytes.subarray(0, 16)
+              await new Promise((_, reject) => init.signal?.addEventListener('abort', () => reject(new Error('aborted'))))
+            })()
+          }
+        }
+      }
+    })
+    await h.updater.check()
+    expect(await h.updater.download()).toMatchObject({ phase: 'error', error: UPDATE_TEXT.downloadFailed })
+    expect(await h.updater.download()).toMatchObject({ phase: 'error', error: UPDATE_TEXT.downloadFailed })
+    expect(calls).toHaveLength(3)
+  })
+
+  it('removes the installers of older versions, and offers the download again when the ready file is gone', async () => {
+    const dl = path.join(dir, 'downloads')
+    mkdirSync(dl)
+    writeFileSync(path.join(dl, 'CloudVault-Setup-v13.18.exe'), 'old')
+    const h = harness({ current: '13.19.0', api: () => jsonResponse(payload('13.20')) })
+    await h.updater.check()
+    expect((await h.updater.download()).phase).toBe('ready')
+    expect(readdirSync(dl)).toEqual(['CloudVault-Setup-v13.20.exe'])
+    rmSync(path.join(dl, 'CloudVault-Setup-v13.20.exe'))
+    expect(h.updater.readyToInstallOnQuit()).toBe(false)
+    expect(h.updater.state()).toMatchObject({ phase: 'error', error: UPDATE_TEXT.notReady })
+    expect((await h.updater.download()).phase).toBe('ready')
+  })
+
   it('download() before any newer release known does nothing', async () => {
     const h = harness({ current: '13.19.0' })
     const s = await h.updater.download()

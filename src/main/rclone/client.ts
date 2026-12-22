@@ -99,19 +99,35 @@ export function atMost(work: PromiseLike<unknown> | undefined, ms: number): Prom
   })
 }
 
-/** Polls an async job until it finishes. `shouldStop` lets the caller cancel the job. */
+/** Consecutive failed status reads after which a job is not followed any longer. */
+const MAX_FAILED_READS = 5
+
+/**
+ * Polls an async job until it finishes. `shouldStop` lets the caller cancel the job. A status read that fails is read
+ * again: the job may go on for hours, and one missed answer does not end it.
+ */
 export async function waitJob(
   rc: RcCaller,
   jobid: number,
   opts: { pollMs?: number; shouldStop?: () => boolean; onTick?: () => Promise<void> | void } = {}
 ): Promise<JobStatus & { stopped: boolean }> {
   const pollMs = opts.pollMs ?? 2000
+  let failures = 0
   for (;;) {
     if (opts.shouldStop?.()) {
       await rc('job/stop', { jobid }).catch(() => undefined)
       return { finished: true, success: false, error: 'stopped', stopped: true }
     }
-    const st = await rc<JobStatus>('job/status', { jobid })
+    let st: JobStatus
+    try {
+      st = await rc<JobStatus>('job/status', { jobid })
+      failures = 0
+    } catch (e) {
+      // rclone does not have the job (it was started again): reading again would not bring it back.
+      if (/job not found/i.test(String((e as Error)?.message ?? e)) || ++failures >= MAX_FAILED_READS) throw e
+      await sleep(pollMs)
+      continue
+    }
     if (opts.onTick) await opts.onTick()
     if (st.finished) return { ...st, stopped: false }
     await sleep(pollMs)

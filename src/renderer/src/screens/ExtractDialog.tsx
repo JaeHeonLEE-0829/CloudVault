@@ -22,6 +22,7 @@ import {
   WRAP_NOTE,
   archivesLine,
   buildRequest,
+  effectiveWrap,
   parseChoices,
   serializeChoices,
   startState,
@@ -126,7 +127,7 @@ export function ExtractDialog(p: { items: readonly VaultItem[]; onStarted: () =>
                 <input
                   type="radio"
                   name="extract-wrap"
-                  checked={choices.wrap === c.value}
+                  checked={effectiveWrap(choices.wrap, archives) === c.value}
                   onChange={() => {
                     set({ wrap: c.value })
                     if (c.value === 'typed') requestAnimationFrame(() => typedBox.current?.focus())

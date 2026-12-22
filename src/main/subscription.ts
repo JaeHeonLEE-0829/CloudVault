@@ -45,10 +45,15 @@ export function evaluate(s: Settings, usage: Usage | undefined, now: Date): Subs
   }
 }
 
-/** Records a quota reading; flags a shrink. Returns true if settings changed. */
+/** Records a quota reading; flags a shrink, and clears the flag once the quota is back. Returns true if settings changed. */
 export function recordQuota(s: Settings, usage: Usage | undefined): boolean {
   if (usage?.total === undefined) return false
   let changed = false
+  // The quota is back (renewed): the shrink warning ends by itself.
+  if (s.quotaShrunkFrom !== undefined && usage.total >= s.quotaShrunkFrom) {
+    s.quotaShrunkFrom = undefined
+    changed = true
+  }
   if (s.lastKnownTotal !== undefined && usage.total < s.lastKnownTotal && s.quotaShrunkFrom === undefined) {
     s.quotaShrunkFrom = s.lastKnownTotal
     changed = true
@@ -71,12 +76,12 @@ export function warningText(st: SubscriptionState): { title: string; body: strin
     case 'ending-soon':
       return {
         title: st.daysLeft === 0 ? 'Google 저장 용량 구독이 오늘 끝납니다' : `Google 저장 용량 구독이 ${st.daysLeft}일 뒤 끝납니다`,
-        body: `종료일 ${st.endsOn}. 구독이 끝나면 보관함 자료가 삭제될 수 있습니다. ${ask}`
+        body: `종료일 ${st.endsOn}. 구독이 끝난 뒤 용량 초과가 2년 이어지면 보관함 자료가 삭제될 수 있습니다. ${ask}`
       }
     case 'ended':
       return {
         title: 'Google 저장 용량 구독 종료일이 지났습니다',
-        body: `종료일 ${st.endsOn}. 자료가 언제든 삭제될 수 있습니다. ${ask}`
+        body: `종료일 ${st.endsOn}. 용량 초과가 2년 이어지면 보관함 자료가 삭제될 수 있습니다. ${ask}`
       }
     case 'quota-shrunk':
       return {
@@ -86,7 +91,7 @@ export function warningText(st: SubscriptionState): { title: string; body: strin
     case 'over-quota':
       return {
         title: 'Google Drive 용량을 초과했습니다',
-        body: `저장된 양이 허용 용량보다 많습니다. Google 이 자료를 삭제할 수 있습니다. ${ask}`
+        body: `저장된 양이 허용 용량보다 많아 새 파일을 올릴 수 없습니다. 이 상태가 2년 이어지면 Google 이 자료를 삭제할 수 있습니다. ${ask}`
       }
     default:
       return { title: '', body: '' }

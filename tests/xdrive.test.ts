@@ -173,6 +173,17 @@ describe('XDriveWatcher edges', () => {
       expect([x.state.mounted, x.state.leftover]).toEqual([false, 3])
     }
   })
+  it('keeps the count of files left in a cache place that could not be used this time', async () => {
+    const w = world(); const statePath = tmpState()
+    fs.writeFileSync(statePath, JSON.stringify({ pending: 3, at: 1, interrupted: [] }))
+    let elsewhere = true
+    const x = new XDriveWatcher({ rc: () => fakeRc(w), vaultRemote: 'gcrypt', mountPoint: () => 'X:', statePath, cacheElsewhere: () => elsewhere })
+    await x.poll()
+    expect(JSON.parse(fs.readFileSync(statePath, 'utf8')).pending).toBe(3)
+    elsewhere = false
+    await x.poll()
+    expect(JSON.parse(fs.readFileSync(statePath, 'utf8')).pending).toBe(0)
+  })
   it('tells about a failing file only once its third try has failed, not while that try runs', async () => {
     const w = world(); const { x, notices } = watcher(w)
     w.queue = [q({ name: 'stuck.bin', id: 7, tries: FAILING_TRIES, uploading: true, expiry: -2 })]

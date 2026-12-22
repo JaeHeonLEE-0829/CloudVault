@@ -146,17 +146,20 @@ export default function PickerWindow() {
     setNewName('')
   })
 
+  const clearMkdirError = mkdir.clearError
   // Esc is [취소]; inside the new-folder box it only closes that box.
   useEffect(() => {
     const onKey = (e: globalThis.KeyboardEvent): void => {
       if (e.key !== 'Escape' || e.defaultPrevented) return
       if (confirm.busy) return
-      if (creating) setCreating(false)
-      else void cancel.run()
+      if (creating) {
+        setCreating(false)
+        clearMkdirError()
+      } else void cancel.run()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [creating, cancel, confirm.busy])
+  }, [creating, cancel, confirm.busy, clearMkdirError])
 
   // Nothing is left to upload (all of it was on X:, or whole drives): only why, and [닫기] (spec 4). Needs no rclone,
   // so it shows while the app is still starting too.

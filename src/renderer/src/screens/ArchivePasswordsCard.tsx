@@ -56,7 +56,7 @@ export function ArchivePasswordsCard({ active }: { active: boolean }) {
           {s.items.map((p) => (
             <li key={p.id} className="row saved-password">
               <span className="saved-password-text">{savedLine(p)}</span>
-              <Button small aria-label={`‘${p.label}’ ${SAVED_REMOVE}`} onClick={() => setRemoving(p)}>
+              <Button small aria-label={`‘${p.label}’ ${SAVED_REMOVE}`} onClick={() => (remove.clearError(), setRemoving(p))}>
                 {SAVED_REMOVE}
               </Button>
             </li>

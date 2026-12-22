@@ -976,6 +976,8 @@ describe('lite copy card texts', () => {
     expect(
       liteBatchStatusLine({ ...base, phase: 'cancelled', total: 5, handled: 2, done: 1, skipped: 1, skippedExisting: 1 })
     ).toContain('(완료 1 · 건너뜀 1 (이미 있음 1) · 실패 0)')
+    // stopped while still looking for videos: nothing was being converted
+    expect(liteBatchStatusLine({ ...base, phase: 'cancelled' })).toBe('중지했습니다. 영상을 찾는 중이어서 변환은 시작하지 않았습니다.')
     expect(liteBatchStatusLine({ ...base, phase: 'failed', error: 'rclone 이 없습니다.' })).toBe('시작하지 못했습니다: rclone 이 없습니다.')
     expect(liteBatchStatusLine(base)).toBe('')
   })

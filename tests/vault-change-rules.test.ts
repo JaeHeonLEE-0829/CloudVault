@@ -382,6 +382,25 @@ describe('pendingIndex / overlapsAny', () => {
     expect(hits).toBe(1000)
   })
 
+  it('many items against long X: and transfer lists compare no pairs: each list is read once', () => {
+    const paths = Array.from({ length: 3000 }, (_, i) => `올리는 중/파일 ${i}.jpg`)
+    let reads = 0
+    const counted = (): string[] =>
+      Object.assign([...paths], {
+        [Symbol.iterator](this: string[]) {
+          reads++
+          return Array.prototype.values.call(this) as ArrayIterator<string>
+        }
+      })
+    const ctx: ChangeContext = { ...free, batches: [batch({ sources: ['C:\\pc\\b.txt'], target: '전송' })], xdrive: xd({ queued: counted(), copying: counted() }) }
+    const items = Array.from({ length: 3000 }, (_, i) => ({ path: `앨범/${i}.jpg` }))
+    expect(manyDeleteProblems([...items, { path: '전송/B.txt' }, { path: paths[7] }], ctx)).toEqual([
+      { name: 'B.txt', reason: DELETE_REFUSAL.transfer },
+      { name: '파일 7.jpg', reason: DELETE_REFUSAL.xdrive('X:') }
+    ])
+    expect(reads).toBe(2)
+  })
+
   it('manyDeleteProblems and changeRefusal give the same answers through the index', () => {
     const ctx: ChangeContext = { ...free, pendingDeletes: [{ path: 'a/b' }, { path: 'Z' }] }
     const items = ['a', 'a/b/c', 'a/c', 'z/q', 'q'].map((path) => ({ path }))

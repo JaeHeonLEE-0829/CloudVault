@@ -116,6 +116,16 @@ function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
+/** `work`, or DriveStopped as soon as the signal aborts (the work goes on for the others that wait for it). */
+function untilAborted<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => reject(new DriveStopped())
+    signal.addEventListener('abort', onAbort, { once: true })
+    void work.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort))
+  })
+}
+
 /** What one request came to: Google's answer, or why there is none. */
 type Outcome = { status: number; body: unknown; retryAfterMs?: number } | { failed: 'network' | 'timeout' }
 
@@ -298,7 +308,7 @@ export class DriveApi {
     let newTokenTried = false
     for (let attempt = 0; ; ) {
       if (signal?.aborted) throw new DriveStopped()
-      const token = await this.accessToken()
+      const token = await untilAborted(this.accessToken(), signal)
       if (signal?.aborted) throw new DriveStopped()
       let r: Outcome
       try {

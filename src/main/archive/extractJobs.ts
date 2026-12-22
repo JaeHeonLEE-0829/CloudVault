@@ -782,14 +782,17 @@ export class ExtractJobs {
   private async releaseTemp(j: StoredJob): Promise<void> {
     if (this.finishing.has(j.id)) return
     if ((j.batches ?? []).some((id) => needsTemp(this.d.queue.batch(id)))) return
+    const out = uploadOutcome(j.batches ?? [], (id) => this.d.queue.batch(id), j.seen ?? {})
     this.finishing.add(j.id)
     try {
       await this.settle()
       await this.removeDir(this.tmpOf(j.id))
+      if (j.summary === SUMMARY.upload.failed) j.summary = out.kind === 'done' && !out.short && !j.incomplete ? SUMMARY.upload.retried : SUMMARY.upload.left
       delete j.tempKept
       delete j.reserved
       if (j.hidden) this.jobs = this.jobs.filter((x) => x !== j)
       this.save()
+      this.tellNow()
     } finally {
       this.finishing.delete(j.id)
     }

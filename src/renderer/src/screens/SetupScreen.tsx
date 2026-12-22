@@ -339,7 +339,10 @@ function VaultStep({
               <ErrorText>{reset.error}</ErrorText>
             </>
           ) : (
-            <p className="muted">보관함에 이미 파일이 있거나 이전이 진행 중이어서 비밀번호는 더 이상 바꿀 수 없습니다.</p>
+            <p className="muted">
+              지금은 비밀번호를 바꿀 수 없습니다. 보관함에 이미 파일이 있거나, 이전·전송이 진행 중이거나, 비어 있는지 확인하지
+              못했습니다.
+            </p>
           )}
         </>
       ) : !driveReady ? (
@@ -497,7 +500,7 @@ function SystemInfo({ status, goMega }: { status: SetupStatus; goMega: () => voi
               <>
                 <Badge tone="warn">설치 안 됨</Badge>
                 <span className="fact-sub">
-                  보관함을 내 PC의 드라이브(예: V:)처럼 연결하는 기능에만 필요한 프로그램입니다. 설치하지 않아도 이전, 검증,
+                  보관함을 내 PC의 드라이브(예: X:)처럼 연결하는 기능에만 필요한 프로그램입니다. 설치하지 않아도 이전, 검증,
                   올리기·내려받기는 그대로 쓸 수 있습니다.
                 </span>
               </>

@@ -246,7 +246,14 @@ export function Modal({
         e.preventDefault()
         onClose()
       }}
-      onClose={onClose}
+      onClose={() => {
+        onClose()
+        // A second Escape closes the dialog past onCancel. The parent kept it (busy): shown again, or it could never be reached.
+        requestAnimationFrame(() => {
+          const d = ref.current
+          if (d?.isConnected && !d.open) d.showModal()
+        })
+      }}
     >
       <h2 id={titleId}>{title}</h2>
       {children}

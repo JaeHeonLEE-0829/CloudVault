@@ -1,4 +1,5 @@
 import { spawn as nodeSpawn, spawnSync } from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
@@ -373,6 +374,91 @@ describe('uploadStream', () => {
       await fake.close()
     }
   })
+
+  it('limits only the wait for rclone answer, not the encoding, and asks for streaming whatever the size', async () => {
+    const { Readable } = await import('node:stream')
+    let query = new URLSearchParams()
+    let answers = true
+    const server = http.createServer((req, res) => {
+      query = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams
+      req.resume()
+      req.on('end', () => {
+        if (answers) res.end('{}')
+      })
+    })
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+    const slow = (): Promise<{ bytes: number }> =>
+      uploadStream({
+        base: { url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, auth: 'x' },
+        fs: 'gcrypt:',
+        remoteDir: '',
+        fileName: 'a.mp4',
+        mime: 'video/mp4',
+        source: Readable.from(
+          (async function* () {
+            for (let i = 0; i < 4; i++) {
+              await new Promise((r) => setTimeout(r, 100))
+              yield Buffer.from('x')
+            }
+          })()
+        ),
+        signal: new AbortController().signal,
+        beforeFinish: async () => null,
+        timeoutMs: 200
+      })
+    try {
+      expect(await slow()).toEqual({ bytes: 4 })
+      // rclone would otherwise store a part that was cut off below 100 KiB as a whole file
+      expect(JSON.parse(query.get('_config') ?? '{}')).toEqual({ StreamingUploadCutoff: '0' })
+      answers = false
+      await expect(slow()).rejects.toThrow('no-answer')
+    } finally {
+      server.closeAllConnections()
+      await new Promise<void>((r) => server.close(() => r()))
+    }
+  })
+})
+
+describe('LiteCopyService with a stand-in ffmpeg', () => {
+  it('a video no encoder can convert does not give the encoders up for the next video', async () => {
+    const files = new Map<string, Buffer>([
+      ['깨진.mp4', Buffer.from('broken')],
+      ['정상.mp4', Buffer.from('fine')]
+    ])
+    const fake = await makeFakeRc({ serveFs: 'gcrypt', files })
+    const { PassThrough } = await import('node:stream')
+    const used: string[] = []
+    const ended = (code: number, out = ''): never => {
+      const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), exitCode: code, kill: () => true })
+      child.stdout.on('end', () => child.emit('close', code))
+      child.stdout.end(out)
+      return child as never
+    }
+    const spawn: SpawnLike = (_cmd, args) => {
+      if (args.includes('-encoders')) return ended(0, ' V....D h264_nvenc x\n V....D libx264 x\n')
+      if (args.includes('lavfi')) return ended(0)
+      used.push(args[args.indexOf('-c:v') + 1])
+      return used.length <= 2 ? ended(1) : ended(0, 'copy')
+    }
+    const service = new LiteCopyService({
+      rc: ((p: string, params: Record<string, unknown>) => fake.stat(String(params.fs), String(params.remote))) as never,
+      vaultRemote: 'gcrypt',
+      rcBase: () => ({ url: fake.url, auth: fake.auth }),
+      ffmpeg: 'ffmpeg',
+      verify: false,
+      spawn
+    })
+    try {
+      await expect(service.start({ path: '깨진.mp4', quality: '480p' })).rejects.toThrow('만들지 못했습니다')
+      expect(fake.uploads).toHaveLength(0)
+      expect(await service.unavailable()).toBeNull()
+      expect((await service.start({ path: '정상.mp4', quality: '480p' })).bytes).toBe(4)
+      expect(used).toEqual(['h264_nvenc', 'libx264', 'h264_nvenc'])
+    } finally {
+      service.close()
+      await fake.close()
+    }
+  }, 30_000)
 })
 
 describe('LiteInputProxy', () => {

@@ -1687,6 +1687,11 @@ export class ThumbnailService {
           this.finish(r.job, null, 'none', Date.now() - r.startedAt)
           break
         }
+        // A read cut off once (or a slow run) says nothing about such a file either: tried again, never read whole by Windows.
+        if (res.kind === 'error' && this.deps.video?.ready() && (ffmpegImage(r.job.name) || thumbKind(r.job.name) === 'audio')) {
+          this.refused(r, false, false)
+          break
+        }
         // No frame could be taken (or ffmpeg would not run): the Windows way, which may know this one. A file ffmpeg
         // found no frame in is not tried by ffmpeg again this session.
         this.windowsWay(r, res.kind === 'noframe')

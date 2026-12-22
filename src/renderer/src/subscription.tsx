@@ -22,6 +22,9 @@ const RESUME_HINT =
   '‘이 PC에 저장’을 다시 누르고 같은 폴더를 고르면, 이미 받은 파일은 건너뛰고 멈춘 곳부터 이어서 진행합니다.'
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000
 
+// Google's rule as the card below states it; every warning says the same.
+const OVER_QUOTA_RULE = '용량을 넘긴 동안에는 새 파일을 올릴 수 없고, 그 상태가 2년 이어지면 Google이 파일을 지울 수 있습니다.'
+
 type WarningCopy = { tone: Tone; title: string; detail: string }
 
 function warningCopy(sub: SubscriptionState): WarningCopy | null {
@@ -37,13 +40,13 @@ function warningCopy(sub: SubscriptionState): WarningCopy | null {
             : days <= 0
               ? 'Google 저장 용량 구독이 오늘 끝납니다'
               : `Google 저장 용량 구독이 ${formatCount(days)}일 뒤 끝납니다`,
-        detail: `${day ? `종료일: ${day}. ` : ''}구독이 끝나면 Google이 보관함의 파일을 지울 수 있습니다.`
+        detail: `${day ? `종료일: ${day}. ` : ''}구독이 끝나면 저장 용량이 줄어듭니다. ${OVER_QUOTA_RULE}`
       }
     case 'ended':
       return {
         tone: 'danger',
         title: 'Google 저장 용량 구독 종료일이 지났습니다',
-        detail: `${day ? `종료일: ${day}${days !== undefined && days < 0 ? ` (${formatCount(-days)}일 지남)` : ''}. ` : ''}보관함의 파일이 언제든 지워질 수 있습니다.`
+        detail: `${day ? `종료일: ${day}${days !== undefined && days < 0 ? ` (${formatCount(-days)}일 지남)` : ''}. ` : ''}${OVER_QUOTA_RULE}`
       }
     case 'quota-shrunk':
       return {
@@ -53,7 +56,7 @@ function warningCopy(sub: SubscriptionState): WarningCopy | null {
           sub.previousTotal !== undefined && sub.total !== undefined
             ? `전체 용량: ${formatBytes(sub.previousTotal)} → ${formatBytes(sub.total)}. `
             : ''
-        }구독이 끝났거나 요금제가 바뀐 것으로 보입니다. 용량을 넘는 파일은 Google이 지울 수 있습니다.`
+        }구독이 끝났거나 요금제가 바뀐 것으로 보입니다. ${OVER_QUOTA_RULE}`
       }
     case 'over-quota':
       return {
@@ -63,7 +66,7 @@ function warningCopy(sub: SubscriptionState): WarningCopy | null {
           sub.used !== undefined && sub.total !== undefined
             ? `사용 중 ${formatBytes(sub.used)} / 허용된 용량 ${formatBytes(sub.total)}. `
             : ''
-        }이 상태가 이어지면 Google이 파일을 지울 수 있습니다.`
+        }${OVER_QUOTA_RULE}`
       }
     default:
       return null
@@ -392,7 +395,7 @@ export function SubscriptionCard({ sub, backup }: { sub: Live<SubscriptionState>
         {badge && <Badge tone={badge.tone}>{badge.text}</Badge>}
       </div>
       <p className="muted">
-        앱이 3시간마다 Google Drive의 총 용량을 확인합니다. 구독이 끝나 용량이 줄어들면 바로 알려 드리고, 보관함 전체를 이
+        앱이 3시간마다 Google Drive의 총 용량을 확인합니다. 구독이 끝나 용량이 줄어든 것을 확인하면 알려 드리고, 보관함 전체를 이
         PC에 내려받을지 계속 묻습니다. 따로 입력할 것은 없습니다.
       </p>
       <p className="muted small">
@@ -426,7 +429,8 @@ export function SubscriptionCard({ sub, backup }: { sub: Live<SubscriptionState>
               )}
               <EndDateForm sub={sub} label={s.endsOn ? '종료일 바꾸기' : '구독 종료일'} allowClear requireChange />
               <p className="muted small">
-                종료일을 적어 두면 끝나기 일주일 전부터 미리 알려 드립니다. Google이 종료일을 앱에 알려 주지 않아 자동으로
+                종료일을 적어 두면 끝나기 일주일 전부터 미리 알려 드리고, 이를 위해 Windows에 로그인할 때 앱이 트레이에서 함께
+                시작합니다. Google이 종료일을 앱에 알려 주지 않아 자동으로
                 가져올 수는 없습니다. 적어 두었다면 구독을 연장할 때 이 날짜도 고쳐 주세요.
               </p>
             </>

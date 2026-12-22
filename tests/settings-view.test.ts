@@ -57,7 +57,7 @@ describe('settings choices', () => {
   })
 
   it('names the pixel sizes the design gives', () => {
-    expect(SETTINGS_LEAD).toBe('드라이브 연결과 화면, 보관함, 내려받기, 전송을 내 손에 맞게 바꿉니다. 바꾸면 바로 적용됩니다.')
+    expect(SETTINGS_LEAD).toBe('드라이브 연결과 화면, 보관함, 내려받기, 전송을 내 손에 맞게 바꿉니다. 대부분 바꾸는 즉시 적용됩니다.')
   })
 })
 
@@ -101,7 +101,7 @@ describe('the thumbnail store line', () => {
   it('has the button and the help of the design, which says the pictures are not encrypted', () => {
     expect(THUMB_CLEAR_BUTTON).toBe('썸네일 비우기')
     expect(THUMB_HELP).toBe(
-      '한 번 본 그림의 작은 미리보기를 이 PC 에 저장해 다음에는 바로 보여 줍니다. 암호화되지 않은 채로 저장됩니다.'
+      '사진·동영상·음악의 작은 미리보기를 이 PC 에 저장해 다음에는 바로 보여 줍니다. 암호화되지 않은 채로 저장됩니다.'
     )
   })
 })

@@ -105,3 +105,13 @@
 - **도우미**: `spawnInstaller()` 가 PATH 대신 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` 절대 경로를 먼저 쓰고(`psExecutableOf`), 자식에 `error` 리스너를 붙이고, `child.pid` 가 있을 때만 true 를 돌려준다(실패를 감추고 '넘김'을 기록하지 않게).
 - **한 번은 수동 설치**: v13.23 은 이 버그를 안고 이미 배포됐으므로, PC 에 v13.23 이 깔린 상태에서는 인앱 업데이트가 또 실패할 수 있다. GitHub Releases 의 `CloudVault.Setup.13.25.0.exe` 를 한 번 수동 실행(덮어설치, `deleteAppDataOnUninstall: false` 라 데이터 유지)하면 그 뒤(v13.25 → … )부터 인앱 재시작 업데이트가 동작한다.
 - **검증**: `tests/shutdown.test.ts` (failureText, runStep 격리·시간 초과·늦은 거부, runSteps 뒤 최종 동작 도달, psExecutableOf, index.ts 소스 계약: 모든 정리 단계 등록·`await runSteps` 하나·spawnInstaller/app.exit 격리·handle failureText). `tsc`, `electron-vite build`, 관련 update 테스트.
+
+## 전수 점검 (v13.26, 2026-12-22)
+- **경량 사본**: 10분 넘는 변환이 항상 실패하던 것(응답 제한이 업로드 시작부터 흐름)과, 100 KiB 전에 끊긴 변환이 깨진 사본으로 남던 것을 고쳤다. rclone `uploadfile`은 작은 스트림을 온전한 파일로 저장하므로 `_config={"StreamingUploadCutoff":"0"}`을 함께 보낸다(rclone 1.76에서 확인). 인코더는 같은 영상을 다른 인코더가 성공했을 때만 제외한다.
+- **업데이트**: 60초 동안 데이터가 없으면 오류로 바꿔 다시 시도할 수 있다. 설치가 실패해도 앱을 다시 띄운다. 도우미는 **설치되어 있던 옛 버전**의 것이 돌므로 이 고침은 v13.26 다음 업데이트부터 적용된다.
+- **안 올라간 파일 기록**: 고른 캐시 드라이브가 없어 기본 캐시로 켰을 때 빈 큐를 보고 0으로 덮지 않는다(`XDriveDeps.cacheElsewhere`).
+- **종료 확인 창**: 보관함 안 옮기기와 경량 사본 작업도 알린다(`busy.ts`의 `moving`, `lite`). 새 장기 작업을 만들면 `Work`에 넣을 것.
+- **삭제·옮기기 검사**: 항목×대기 목록을 비교하던 것을 `indexOnce`(목록마다 색인 한 번)로 바꿨다. 전달하는 배열을 만든 뒤에 고치면 색인이 낡으니 새 배열로 넘길 것.
+- **MEGA 이전**: 이름 조회 실패 같은 네트워크 오류는 로그인 만료로 보지 않고 시도 횟수에도 넣지 않는다.
+- **남겨 둔 것**: rclone 시작 20초 초과 때의 정책, [경량 사본 정리]의 확인 창, 압축을 여러 개 고를 때 합계 크기로 빈 공간을 보는 규칙, 캐시가 대체된 동안의 [목록 지우기].
+- **시험**: PC가 바쁘면 rclone 시험이 5초 제한을 넘긴다. `npx vitest run --testTimeout 60000`으로 돌릴 것.

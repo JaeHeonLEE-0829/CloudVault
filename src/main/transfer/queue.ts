@@ -947,7 +947,7 @@ export class TransferQueue extends EventEmitter {
       const lost = (this.lostRuns.get(batch.id) ?? 0) + 1
       if (lost < MAX_LOST_RUNS) {
         this.lostRuns.set(batch.id, lost)
-        this.log(`전송 묶음 ‘${batch.name}’: rclone 이 다시 시작되어 이어서 보냅니다 (${lost}번째)`)
+        this.log(`전송 묶음: rclone 이 다시 시작되어 이어서 보냅니다 (${lost}번째)`)
         // The next run sends what this one did not.
         return this.requeue(batch)
       }

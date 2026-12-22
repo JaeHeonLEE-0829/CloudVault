@@ -111,6 +111,8 @@ export function FolderTreeView(p: {
             aria-label={open ? `${name} 접기` : `${name} 펼치기`}
             onClick={(e) => {
               e.stopPropagation()
+              // The chosen folder would go out of sight (and the keys with it): the one that hides it is chosen instead.
+              if (open && selected.startsWith(`${path}/`)) onPick(path)
               tree.toggle(path)
             }}
           >

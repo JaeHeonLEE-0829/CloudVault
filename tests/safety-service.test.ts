@@ -290,6 +290,17 @@ describe('the start', () => {
     expect(s.state().move).toBeNull()
   })
 
+  it('a held piece of work or a cut-off move that was dealt with leaves the last check too', () => {
+    const { s } = service(profile())
+    s.early()
+    const line = (id: string): object => ({ id, verdict: 'warn', text: id })
+    ;(s as any).check = { at: 1, withDrive: false, worst: 'warn', lines: [{ id: 'rclone', verdict: 'ok', text: '' }, line('held:transfers'), line('move')] }
+    s.release('transfers')
+    expect(s.state().check).toMatchObject({ worst: 'warn', lines: [{ id: 'rclone' }, { id: 'move' }] })
+    s.moveSettled()
+    expect(s.state().check).toMatchObject({ worst: 'ok', lines: [{ id: 'rclone' }] })
+  })
+
   it('an unexpected error is counted each time and told once', () => {
     const dir = profile()
     const { s, toasts } = service(dir)

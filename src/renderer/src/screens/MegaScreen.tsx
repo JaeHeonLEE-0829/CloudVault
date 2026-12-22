@@ -2,17 +2,34 @@ import { useState } from 'react'
 import type { SetupStatus } from '../../../shared/types'
 import { call } from '../api'
 import { useAction } from '../useAction'
-import { Button, ErrorText, Loading, Screen, cx } from '../ui'
+import { Button, ErrorText, Loading, Notice, Screen, cx } from '../ui'
 
 type Props = {
   status: SetupStatus | null
+  /** Why the status could not be read, if it could not. */
+  error: string | null
+  loading: boolean
   reload: () => Promise<SetupStatus | null>
 }
 
-export default function MegaScreen({ status, reload }: Props) {
+export default function MegaScreen({ status, error, loading, reload }: Props) {
   return (
     <Screen title="MEGA 로그인" lead="옮겨 올 자료가 있는 MEGA 계정입니다. 이 앱은 MEGA에서 파일을 읽기만 합니다.">
-      {status ? <MegaLogin done={status.hasSource} reload={reload} /> : <Loading>설정 상태를 확인하는 중…</Loading>}
+      {!status && error && (
+        <Notice
+          tone="danger"
+          title="현재 설정 상태를 불러오지 못했습니다."
+          action={
+            <Button small busy={loading} onClick={() => void reload()}>
+              다시 시도
+            </Button>
+          }
+        >
+          <p>{error}</p>
+        </Notice>
+      )}
+      {!status && !error && <Loading>설정 상태를 확인하는 중…</Loading>}
+      {status && <MegaLogin done={status.hasSource} reload={reload} />}
     </Screen>
   )
 }

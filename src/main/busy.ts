@@ -19,6 +19,10 @@ export type Work = {
   extracting?: number
   /** v13.9 review M4: a change or clear of the playback cache (quitting waits for it, 1 minute at most). */
   cacheAction?: boolean
+  /** Moving, renaming or merging inside the vault. */
+  moving?: boolean
+  /** Lightweight copies being made or cleaned up (paused ones too: their queue is lost). */
+  lite?: boolean
 }
 
 export function isBusy(w: Work): boolean {
@@ -32,7 +36,9 @@ export function isBusy(w: Work): boolean {
     w.restoring ||
     w.pendingDeletes > 0 ||
     (w.extracting ?? 0) > 0 ||
-    w.cacheAction === true
+    w.cacheAction === true ||
+    w.moving === true ||
+    w.lite === true
   )
 }
 
@@ -57,6 +63,8 @@ export function quitLines(w: Work, letter: string): string[] {
     lines.push(`압축 풀기 ${w.extracting}개가 끝나지 않았습니다. 멈추며, 다음에 다시 풀어야 합니다 (압축 파일은 그대로입니다).`)
   }
   if (w.cacheAction === true) lines.push('재생 캐시를 바꾸거나 비우는 중입니다. 안전한 곳에서 멈춘 뒤 끕니다 (1분까지 기다립니다).')
+  if (w.moving === true) lines.push('보관함 안에서 항목을 옮기거나 이름을 바꾸는 중입니다. 일부만 옮겨진 채로 멈출 수 있습니다.')
+  if (w.lite === true) lines.push('경량 사본을 만들거나 정리하는 중입니다. 끝낸 것은 그대로 두고 멈추며, 남은 것은 다시 시작해야 합니다.')
   return lines
 }
 

@@ -147,7 +147,7 @@ export function diagnosticsText(d: DiagnosticsInput): string {
   out.push(...settingsLines(d.settings))
 
   section('기록 파일')
-  for (const f of d.files) out.push(`${stateFile(f.name)?.label ?? f.name} (${f.name}): ${{ ok: '읽음', missing: '없음', unreadable: '열지 못함', bad: '깨짐' }[f.state]}, ${f.bytes}바이트`)
+  for (const f of d.files) out.push(`${stateFile(f.name)?.label ?? f.name} (${f.name}): ${{ ok: '읽음', missing: '없음', unreadable: '열지 못함', bad: '깨짐', other: '다른 판의 형식' }[f.state]}, ${f.bytes}바이트`)
 
   section('개수')
   for (const [k, v] of d.counts) out.push(`${k}: ${v}`)

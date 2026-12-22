@@ -11,7 +11,12 @@ import { connectionNote, connectionText, toggleLabel, toggleShort, winfspMissing
  * to a line until it is clicked; null when there is none) and `dialog` (the question before a disconnect that would
  * delay or lose something).
  */
-export function useConnection({ winfspInstalled, active }: { winfspInstalled: boolean; active: boolean }): {
+export function useConnection({ winfspInstalled, active, driveMounted }: {
+  winfspInstalled: boolean
+  active: boolean
+  /** What the drive watcher last said: a change of it (connected late at start, rclone back) reads the state again. */
+  driveMounted: boolean | undefined
+}): {
   line: ReactNode
   problem: ReactNode
   dialog: ReactNode
@@ -27,7 +32,7 @@ export function useConnection({ winfspInstalled, active }: { winfspInstalled: bo
   // connected at start-up or disconnected from outside this window.
   useEffect(() => {
     if (active) void loadRun()
-  }, [active, loadRun])
+  }, [active, loadRun, driveMounted])
 
   const toggle = useAction(async () => {
     if (!mount) return
@@ -37,8 +42,10 @@ export function useConnection({ winfspInstalled, active }: { winfspInstalled: bo
     }
     // The main process counts afresh what is still waiting to be uploaded or being copied in.
     const check = await call('vault:unmountCheck')
-    if (check.warning) setWarning(check.warning)
-    else setMount(await call('vault:unmount'))
+    if (check.warning) {
+      unmountAnyway.clearError()
+      setWarning(check.warning)
+    } else setMount(await call('vault:unmount'))
   })
   const unmountAnyway = useAction(async () => {
     setMount(await call('vault:unmount'))

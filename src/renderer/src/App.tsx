@@ -336,7 +336,7 @@ export default function App() {
         )}
         {visited.has('mega') && (
           <div className="pane" hidden={screen !== 'mega'}>
-            <MegaScreen status={status} reload={reloadStatus} />
+            <MegaScreen status={status} loading={statusLoading} error={statusError} reload={reloadStatus} />
           </div>
         )}
         {visited.has('migration') && (

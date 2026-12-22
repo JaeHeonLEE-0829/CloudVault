@@ -256,7 +256,7 @@ describe('the lines of a folder', () => {
     expect(byId(rows, 'inside')?.note).toBe('색인 기준 · 2026-12-09 08:05 (색인을 다시 만드는 중)')
     expect(indexBasis({ state: 'none' })).toBeNull()
     expect(indexBasis({ state: 'building', count: 0, has: null })).toBeNull()
-    expect(indexBasis({ state: 'failed', reason: '', has: { count: 1, builtAt: at } })).toContain('2026-12-09 08:05')
+    expect(indexBasis({ state: 'failed', reason: '', has: { count: 1, builtAt: at } })).toBe('색인 기준 · 2026-12-09 08:05 (색인을 다시 만들지 못했습니다)')
   })
 
   it('a folder the index does not hold yet is not shown as empty', () => {

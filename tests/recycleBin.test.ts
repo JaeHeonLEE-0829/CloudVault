@@ -352,6 +352,25 @@ describe('delete for good', () => {
     expect(w.drive.files.has(a)).toBe(true)
   })
 
+  it('a stop while what is under a restored folder is looked at asks Drive for no further item', async () => {
+    let stopping: Promise<void> | undefined
+    const w = world()
+    const tree = w.folder('T', 'tree', PHOTOS)
+    const files: string[] = []
+    for (let i = 0; i < 30; i++) files.push(w.file(`N${i}`, `n${i}.txt`, tree))
+    for (const id of [...files, tree]) w.drive.trash(id)
+    // The first of them that is settled asks for the stop.
+    w.bin.on('update', (e: { running: BinRunning | null }) => {
+      if (e.running && e.running.done >= 1 && !stopping) stopping = w.bin.stop()
+    })
+    const r = await w.bin.restore([tree])
+    await stopping
+    const line = r.restored[0]
+    expect(line.came).toBeGreaterThan(0)
+    expect(line.came).toBeLessThan(6)
+    expect(line.came + line.left).toBe(30)
+  })
+
   it('review S2 and item 12: after a restore beside them, each of two trashed folders of one name can still be deleted, the live third stays', async () => {
     const w = world()
     const d = doubled(w)

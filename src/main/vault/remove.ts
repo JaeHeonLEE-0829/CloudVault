@@ -85,6 +85,14 @@ export function overlapsAny(index: PendingIndex, path: string): boolean {
   return index.ancestors.has(prefix) // an indexed path lies inside it
 }
 
+const indexes = new WeakMap<object, PendingIndex>()
+/** pendingIndex of a snapshot's paths, made once per `key`: thousands of paths checked against one long list (a merge, a big delete) must not compare every pair. */
+export function indexOnce(key: object, paths: () => Iterable<string>): PendingIndex {
+  let index = indexes.get(key)
+  if (index === undefined) indexes.set(key, (index = pendingIndex(paths())))
+  return index
+}
+
 export type DeleteContext = {
   migrationBusy: boolean
   verifyRunning: boolean
@@ -124,11 +132,12 @@ export function refusalReason(path: string, ctx: DeleteContext): RefusalReason |
   if (!isVaultPath(path)) return 'badPath'
   if (ctx.migrationBusy || ctx.verifyRunning) return 'busy'
   if (ctx.transfersUnknown) return 'transfersUnknown'
-  if (unfinishedVaultPaths(ctx.batches).some((p) => overlaps(path, p))) return 'transfer'
+  if (overlapsAny(indexOnce(ctx, () => unfinishedVaultPaths(ctx.batches)), path)) return 'transfer'
   if (ctx.restoring != null && overlaps(path, ctx.restoring)) return 'restoring'
   if (ctx.xdrive.mounted) {
-    if (ctx.xdrive.queued.some((p) => overlaps(path, p))) return 'xdrive'
-    if (ctx.xdrive.copying.some((p) => overlaps(path, p))) return 'copying'
+    const { queued, copying } = ctx.xdrive
+    if (overlapsAny(indexOnce(queued, () => queued), path)) return 'xdrive'
+    if (overlapsAny(indexOnce(copying, () => copying), path)) return 'copying'
   } else if (ctx.xdrive.leftover > 0) {
     return 'leftover'
   }

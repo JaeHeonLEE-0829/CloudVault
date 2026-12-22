@@ -77,6 +77,15 @@ describe('evaluate', () => {
     })
   })
 
+  it('ends the shrink warning once the quota is back, not on a smaller growth', () => {
+    const s: Settings = { ...base, lastKnownTotal: 3 * TB, quotaShrunkFrom: 5 * TB }
+    expect(recordQuota(s, { total: 4 * TB, used: 1 })).toBe(true)
+    expect(s.quotaShrunkFrom).toBe(5 * TB)
+    expect(recordQuota(s, usage)).toBe(true)
+    expect(s.quotaShrunkFrom).toBeUndefined()
+    expect(evaluate(s, usage, at('2027-01-01')).warning).toBe('none')
+  })
+
   it('does not flag growth or an unchanged quota', () => {
     const s = { ...base, lastKnownTotal: 5 * TB }
     expect(recordQuota(s, usage)).toBe(false)

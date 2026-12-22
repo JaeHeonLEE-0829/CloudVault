@@ -20,13 +20,13 @@ export function xdriveNoticeText(n: XDriveNotice, letter: string): { title: stri
       return { title, body: `${what} 올리지 못하고 있습니다 (${n.tries}번 시도). 계속 다시 시도합니다.` }
     }
     case 'out-of-space':
-      return { title, body: '임시 보관 공간(C:)이 부족해 올리기가 멈췄습니다' }
+      return { title, body: '임시 보관 공간이 부족해 올리기가 멈췄습니다' }
     case 'interrupted':
       return {
         title,
         body:
           `복사가 끊긴 파일 ${n.count}개는 올리지 않았습니다. 다시 넣어 주세요. ` +
-          '따로 옮겨 둔 파일은 [목록 지우기] 를 누를 때까지 C: 공간을 차지합니다.'
+          '따로 옮겨 둔 파일은 [목록 지우기] 를 누를 때까지 디스크 공간을 차지합니다.'
       }
   }
 }

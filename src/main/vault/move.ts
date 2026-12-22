@@ -568,6 +568,8 @@ async function moveWithChoice(
   const picked: Item[] = items.map((i) => ({ path: i.path, name: lastName(i.path), isDir: i.isDir === true }))
   const pool = poolOf(o.pool)
   const ctxNow = (): ChangeContext => o.liveCtx?.() ?? o.ctx
+  // The dry walk checks against one snapshot (the move itself asks again): a new one, indexed anew, for each of thousands of children would hold up the app.
+  const dryCtx = ctxNow()
   const below = (p: string): string => (from === '' ? p : p.slice(from.length + 1))
   const walkOf = (dry: boolean): Walk => ({
     dry,
@@ -662,7 +664,7 @@ async function moveWithChoice(
    * what is there counts as taken, and the item is placed again (another number, or a merge).
    */
   const send = async (w: Walk, item: Item, to: string, taken: Taken, renamed: boolean, source: string, tries: number): Promise<void> => {
-    const ctx = ctxNow()
+    const ctx = w.dry ? dryCtx : ctxNow()
     const refused = changeRefusal(item.path, ctx, 'move') ?? changeRefusal(to, ctx, 'move')
     if (refused !== null) return halt(w, item.path, refused)
     taken.set(pairKey(lastName(to)), { name: lastName(to), isDir: item.isDir })
@@ -760,7 +762,7 @@ async function moveWithChoice(
 
   /** Merges folder S into folder T: every child of S placed into T, then S removed when it is empty. */
   const merge = async (w: Walk, S: string, T: string, source: string): Promise<void> => {
-    const ctx = ctxNow()
+    const ctx = w.dry ? dryCtx : ctxNow()
     const refused = changeRefusal(S, ctx, 'move') ?? placeRefusal(T, ctx, 'move')
     if (refused !== null) return halt(w, S, refused)
     const children = await listing(w, S, 'source', S)

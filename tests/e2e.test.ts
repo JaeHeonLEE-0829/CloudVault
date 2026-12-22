@@ -473,6 +473,26 @@ describe('verification', () => {
     expect(v.state.results[2].source).toEqual({ count: 4, bytes: 4000 + 300_000 + 7 + 16 })
   }, 90000)
 
+  it('says in words how the two sides differ, keeps the result when it can not be saved, and calls a stop a stop', async () => {
+    const sizes = [{ count: 5, bytes: 1500 }, { count: 2, bytes: 1500 }]
+    let jobid = 0
+    let hang = false
+    const rc = (async (p: string, params: { jobid?: number }) => {
+      if (p === 'operations/size') return { jobid: jobid++ }
+      return p === 'job/status' ? { finished: !hang, success: true, error: '', output: sizes[params.jobid ?? 0] } : {}
+    }) as typeof daemon.rc
+    const reportPath = path.join(tmp, 'reports-folder')
+    mkdirSync(reportPath)
+    const v = new Verifier({ rc: () => rc, sourceRemote: 'src', destRemote: 'gcrypt', reportPath, pollMs: 1 })
+    v.run('size', '')
+    const st = await v.wait()
+    expect(st.results[0].summary).toBe('일치하지 않습니다. 보관함이 MEGA보다 파일 수 3개 적음, 용량 같음.')
+    expect(st.error).toContain('저장하지 못했습니다')
+    hang = true
+    v.run('size', '')
+    expect((await v.stop()).error).toBe('검증을 중지했습니다.')
+  })
+
   it('reports a file that is missing from the vault', async () => {
     const victim = walk(dstDir)
       .map((f) => path.join(dstDir, f))

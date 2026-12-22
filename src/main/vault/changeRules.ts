@@ -2,7 +2,7 @@
 // for it (pure). Built on delete's rules (remove.ts); names are compared by the pairing rule (pairKey).
 import { numbered, pairKey } from '../transfer/names'
 import { isVaultPath } from '../transfer/paths'
-import { DELETE_REFUSAL, overlapsAny, pendingIndex, refusal, refusalReason, refusalText, type DeleteContext, type PendingIndex } from './remove'
+import { DELETE_REFUSAL, indexOnce, overlapsAny, pendingIndex, refusal, refusalReason, refusalText, type DeleteContext, type PendingIndex } from './remove'
 import { ALREADY_PENDING } from './pendingDeletes'
 import type { MoveClash, VaultItem } from '../../shared/types'
 
@@ -50,14 +50,14 @@ function insideAny(index: PendingIndex, inner: string): boolean {
   return false
 }
 
-/** Why `path` may not be renamed or moved now, or null: delete's reasons in their order, then a pending delete. `pending`: the index of ctx.pendingDeletes when the caller checks many paths. */
-export function changeRefusal(path: string, ctx: ChangeContext, verb: 'rename' | 'move', pending?: PendingIndex): string | null {
+/** Why `path` may not be renamed or moved now, or null: delete's reasons in their order, then a pending delete. */
+export function changeRefusal(path: string, ctx: ChangeContext, verb: 'rename' | 'move'): string | null {
   const reason = refusalReason(path, ctx)
   if (reason !== null) {
     const text = refusalText(reason, ctx.xdrive.letter)
     return verb === 'rename' ? text.replace('지울', '바꿀').replace('지워', '바꿔') : text.replace('지울', '옮길').replace('지워', '옮겨')
   }
-  if (overlapsAny(pending ?? pendingIndex(ctx.pendingDeletes.map((d) => d.path)), path)) {
+  if (overlapsAny(indexOnce(ctx.pendingDeletes, () => ctx.pendingDeletes.map((d) => d.path)), path)) {
     return `삭제 예정이거나 지우는 중인 항목과 겹칩니다. 끝난 뒤에 ${verb === 'rename' ? '바꿔' : '옮겨'} 주세요.`
   }
   return null
@@ -86,10 +86,12 @@ export function vaultItemsOf(raw: unknown): VaultItem[] {
   }
   if (!Array.isArray(raw) || raw.length === 0) return bad()
   const items: VaultItem[] = []
+  const seen = new Set<string>()
   for (const r of raw as unknown[]) {
     const o = typeof r === 'object' && r !== null ? (r as { path?: unknown; isDir?: unknown }) : null
     if (!o || typeof o.path !== 'string' || o.path === '' || !isVaultPath(o.path)) return bad()
-    if (items.some((i) => i.path === o.path)) continue
+    if (seen.has(o.path)) continue
+    seen.add(o.path)
     items.push({ path: o.path, isDir: o.isDir === true })
   }
   const folder = parentOf(items[0].path)
@@ -125,13 +127,12 @@ export function moveProblems(o: {
     if (!taken.has(key)) taken.set(key, e.name)
   }
   const targetPieces = o.target.split('/')
-  const pending = pendingIndex(o.ctx.pendingDeletes.map((d) => d.path))
   for (const item of o.items) {
     const name = lastName(item.path)
     const refuse = (reason: string): void => {
       problems.push({ name, reason })
     }
-    const reason = changeRefusal(item.path, o.ctx, 'move', pending)
+    const reason = changeRefusal(item.path, o.ctx, 'move')
     if (reason !== null) {
       refuse(reason)
       continue

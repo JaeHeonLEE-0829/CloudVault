@@ -438,7 +438,7 @@ export default function VaultScreen({
 }: Props) {
   const { listFont } = useUiPrefs()
   // The favourites of this PC (v13 A6): the screen shows them as a place of its own, beside the folders.
-  const favorites = useFavorites()
+  const { favorites, error: favError } = useFavorites()
   // Where the browser is, with the places before and after it; the bin starts at the folder and sends it back to
   // a folder of its own.
   const [history, setHistory] = useState<History>(() => startHistory(''))
@@ -648,6 +648,7 @@ export default function VaultScreen({
           transfers={transfers}
           xdrive={xdrive}
           favorites={favorites}
+          favError={favError}
           askedFolderRef={askedFolderRef}
           goneNoteRef={goneNoteRef}
           keepOf={keepOf}
@@ -778,6 +779,8 @@ type BrowserProps = {
   transfers: TransferState | null
   xdrive: XDriveState | null
   favorites: Favorites
+  /** Why the favourites could not be read, if they could not. */
+  favError: string | null
 }
 
 /** The way to the place of the favourites on display; each folder of it takes rows dragged inside the favourites. */
@@ -818,6 +821,7 @@ function Browser({
   transfers,
   xdrive,
   favorites,
+  favError,
   askedFolderRef,
   goneNoteRef,
   keepOf,
@@ -856,7 +860,7 @@ function Browser({
   const reading = useRef<{ id: number; auto: boolean } | null>(null)
   const dragDepth = useRef(0)
   // The drive-letter connection: its line sits at the right end of the command row.
-  const connection = useConnection({ winfspInstalled, active })
+  const connection = useConnection({ winfspInstalled, active, driveMounted: xdrive?.mounted })
 
   const [pending, setPending] = useState<Pending>({ list: [], at: 0 })
   // The file whose delete is being looked at (`vault:deleteInfo`) before it is scheduled.
@@ -892,6 +896,8 @@ function Browser({
   // Why a file did not open, and what a partial move left behind; both go with the next open, move or folder change.
   const [openError, setOpenError] = useState<string | null>(null)
   const [moveNote, setMoveNote] = useState<string | null>(null)
+  // What a direct lightweight copy (or its removal) is doing or has done: news, not an error.
+  const [liteNote, setLiteNote] = useState<string | null>(null)
   // v13.24: the lightweight copy batch (the same 'lite:batch' state the settings card shows), so a batch started from
   // the right-click menu says how far it is here and can be paused or stopped without leaving the vault.
   const lite = useLive('lite:batch', getLiteBatch)
@@ -993,6 +999,7 @@ function Browser({
     setRenaming(null)
     setMoving(null)
     setOpenError(null)
+    setLiteNote(null)
     setMoveNote(goneNoteRef.current ? FOLDER_GONE_NOTE : null)
     // v13.10 (sandbox pass 3, T5): the same commit may also close a search (a gone search folder left for the one
     // above): the effect of a closed search below must not take this line away again.
@@ -1910,15 +1917,15 @@ function Browser({
         // the same shared LiteBatchRunner as Settings — only the picked videos, scanning the picked folders.
         if (items.length === 1 && isLiteSourceName(one.name, one.isDir)) {
           setOpenError(null)
-          setMoveNote(`${q} 경량 사본을 만드는 중… (영상에 따라 몇 분 걸릴 수 있습니다)`)
+          setLiteNote(`${q} 경량 사본을 만드는 중… (영상에 따라 몇 분 걸릴 수 있습니다)`)
           void call('vault:liteCopy', { path: one.path, quality: q }).then(
             (r) => {
               if (alive.current)
-                setMoveNote(`${q} 경량 사본을 만들었습니다 (${Math.max(1, Math.round((r.bytes / 1048576) * 10) / 10)} MB)`)
+                setLiteNote(`${q} 경량 사본을 만들었습니다 (${Math.max(1, Math.round((r.bytes / 1048576) * 10) / 10)} MB)`)
             },
             (e) => {
               if (alive.current) {
-                setMoveNote(null)
+                setLiteNote(null)
                 setOpenError(errorMessage(e))
               }
             }
@@ -1930,6 +1937,7 @@ function Browser({
         if (paths.length === 0 && folders.length === 0) break
         setOpenError(null)
         setMoveNote(null)
+        setLiteNote(null)
         void call('lite:batchStart', {
           quality: q,
           ...(paths.length > 0 ? { paths } : {}),
@@ -1956,26 +1964,23 @@ function Browser({
         const paths = items.filter((i) => isLiteSourceName(i.name, i.isDir)).map((i) => i.path)
         if (paths.length > 0) {
           setOpenError(null)
-          setMoveNote('경량 사본을 지우는 중…')
+          setLiteNote('경량 사본을 지우는 중…')
           void call('vault:liteDelete', { paths }).then(
             (r) => {
               if (!alive.current) return
               if (r.deleted > 0) {
-                setMoveNote(
-                  r.failed > 0
-                    ? `경량 사본 ${r.deleted}개를 지웠습니다. ${r.failed}개는 지우지 못했습니다`
-                    : `경량 사본 ${r.deleted}개를 지웠습니다`
-                )
+                setLiteNote(`경량 사본 ${r.deleted}개를 지웠습니다`)
+                if (r.failed > 0) setOpenError(`경량 사본 ${r.failed}개는 지우지 못했습니다`)
               } else if (r.failed > 0) {
-                setMoveNote(null)
+                setLiteNote(null)
                 setOpenError('경량 사본을 지우지 못했습니다. 잠시 뒤 다시 시도해 주세요.')
               } else {
-                setMoveNote('지울 경량 사본이 없습니다')
+                setLiteNote('지울 경량 사본이 없습니다')
               }
             },
             (e) => {
               if (alive.current) {
-                setMoveNote(null)
+                setLiteNote(null)
                 setOpenError(errorMessage(e))
               }
             }
@@ -2098,6 +2103,11 @@ function Browser({
 
   const onBodyContext = (e: MouseEvent): void => {
     e.preventDefault()
+    // The menu key (Shift+F10) with rows picked: the focus is on the list, so the event comes here, not to the row.
+    if (e.button !== 2 && picked.length > 0) {
+      onRowContext(e, picked.find((p) => p.path === current.current?.path) ?? picked[0])
+      return
+    }
     menuCheckSeq.current++
     menuOver.current = null
     if (folderView && listing.status !== 'loaded') return
@@ -2973,7 +2983,7 @@ function Browser({
               {!picking && <Icon name="upload" />}
               올리기 ▾
             </Button>
-            <CommandButton icon="newFolder" label="새 폴더" className="cmd-new" disabled={creating} onClick={() => act('newFolder', [])} />
+            <CommandButton icon="newFolder" label="새 폴더" className="cmd-new" disabled={creating && !fav} onClick={() => act('newFolder', [])} />
           </div>
           <BarSep />
           <div className="vgroup vgroup-picked">
@@ -3034,6 +3044,8 @@ function Browser({
               busy={listing.status === 'loading'}
               onClick={() => {
                 setVaultStamp((n) => n + 1)
+                // The search (and one that failed) is asked again too, not only the folder behind it.
+                setAgain((n) => n + 1)
                 void load(path)
               }}
             />
@@ -3067,8 +3079,10 @@ function Browser({
               parent={path}
               onClose={() => setCreating(false)}
               onMade={(made) => {
-                setCreating(false)
                 const folder = path
+                // The user went to another folder meanwhile: this one's list must not take the place of that one's.
+                if (shown.current.path !== folder) return
+                setCreating(false)
                 void load(folder, true).then(() => {
                   if (alive.current && shown.current.path === folder) {
                     current.current = { path: made, index: 0 }
@@ -3132,7 +3146,8 @@ function Browser({
                 onRangeChange={onRange}
               />
             )}
-            {fav && listed.length === 0 && <Empty>{favFolder === null ? FAV_EMPTY : FAV_FOLDER_EMPTY}</Empty>}
+            {fav && favError !== null && <ErrorText>{favError}</ErrorText>}
+            {fav && favError === null && listed.length === 0 && <Empty>{favFolder === null ? FAV_EMPTY : FAV_FOLDER_EMPTY}</Empty>}
             {fav && listed.length > 0 && iconView && (
               <BrowserGrid
                 entries={listed}
@@ -3236,6 +3251,11 @@ function Browser({
               </p>
             )}
             {moveNote !== null && <ErrorText>{moveNote}</ErrorText>}
+            {liteNote !== null && (
+              <p className="msg" role="status">
+                {liteNote}
+              </p>
+            )}
 
             {/* v13.24: the lightweight copy batch (started here or in Settings): progress, pause/stop and the result. */}
             {lite.state !== null && (
@@ -3351,6 +3371,8 @@ function Browser({
             setRenaming(null)
             setAgain((n) => n + 1)
             const folder = path
+            // As above: another folder may be on display by now.
+            if (shown.current.path !== folder) return
             void load(folder, true).then(() => {
               if (alive.current && shown.current.path === folder) {
                 current.current = { path: made, index: 0 }
@@ -3368,7 +3390,7 @@ function Browser({
             setMoving(null)
             dismissMoved()
             setAgain((n) => n + 1)
-            void load(path, true).then(() => {
+            void load(shown.current.path, true).then(() => {
               if (!alive.current) return
               setSelection(NO_SELECTION)
               // v13.1: after a move with a choice the status line says what was done (a stop: the note under the list).

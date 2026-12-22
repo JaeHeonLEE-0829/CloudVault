@@ -1031,7 +1031,9 @@ function work(): Work {
     // v13.7: archive jobs before their upload (an uploading one's batches are counted above).
     extracting: extractJobs?.working() ?? 0,
     // v13.9 review M4: quitting asks first, and waits for it.
-    cacheAction: cacheActing
+    cacheAction: cacheActing,
+    moving: vaultChanging,
+    lite: liteRunLock.busy
   }
 }
 
@@ -1513,6 +1515,7 @@ const pictureSizes = new Map<string, { width: number; height: number } | null>()
 // A file that is there but does not read as this build's favourites is never taken for an empty one and never saved
 // over (review S1, jsonStore.ts): changes are refused with FAV_BLOCKED until it reads again.
 const FAV_SAVE_FAILED = '즐겨찾기를 저장하지 못했습니다.'
+const FAV_UNREADABLE = '저장된 즐겨찾기 파일을 읽지 못해 보여 줄 수 없습니다. 파일은 그대로 두었습니다. 앱을 다시 시작해도 같으면 ‘문제 해결’의 백업에서 되돌려 보세요.'
 const FAV_BLOCKED =
   '저장된 즐겨찾기 파일을 읽을 수 없어 즐겨찾기를 바꾸지 않았습니다. 파일은 그대로 두었습니다. 앱을 다시 시작해도 같으면 문의해 주세요.'
 let favoritesStore: JsonStore<Favorites> | undefined
@@ -2032,6 +2035,7 @@ function registerIpc(): void {
         !!dump[settings.vaultRemote] &&
         !!dump[settings.driveRemote] &&
         !migrationBusy() &&
+        !transferActive() &&
         (await setup.vaultIsEmpty(daemon.rc, settings).catch(() => false)),
       recoveryKitSaved: settings.recoveryKitSaved,
       winfspInstalled: setup.winfspInstalled(),
@@ -2039,7 +2043,11 @@ function registerIpc(): void {
       ...(await drive)
     }
   })
-  handle('setup:createMega', (a) => setup.createMega(daemon.rc, settings, a))
+  handle('setup:createMega', (a) => {
+    // The sign-in replaces the MEGA entry: a running migration would lose it at every file.
+    if (migrationBusy()) throw new Error('이전을 일시정지한 뒤 다시 시도하세요.')
+    return setup.createMega(daemon.rc, settings, a)
+  })
   handle('setup:createDrive', async (a) => {
     if (migrationBusy()) throw new Error('이전을 일시정지한 뒤 다시 시도하세요.')
     let client = a ?? {}
@@ -2077,6 +2085,8 @@ function registerIpc(): void {
   })
   handle('setup:resetVault', async () => {
     if (migrationBusy()) throw new Error('이전이 진행 중일 때는 보관함을 다시 만들 수 없습니다.')
+    // The vault still looks empty while the first files are on their way: they would arrive under the old passwords.
+    if (transferActive()) throw new Error('끝나지 않은 전송이나 압축 풀기가 있어 보관함을 다시 만들 수 없습니다. 끝나기를 기다리거나 취소한 뒤 다시 시도하세요.')
     if (await vault.isMounted(daemon.rc, settings.mountPoint)) await vault.unmount(daemon.rc, settings.mountPoint)
     // A later rclone restart must not connect X: over the vault being reset.
     driveWanted = false
@@ -2116,6 +2126,10 @@ function registerIpc(): void {
       filters: [{ name: '텍스트', extensions: ['txt'] }]
     })
     if (r.canceled || !r.filePath) return { saved: false }
+    // Inside the vault the kit could only be opened with the very passwords it holds.
+    if (insideMount(r.filePath, settings.mountPoint)) {
+      throw new Error(`복구 키트는 ${driveLetter(settings.mountPoint)} 드라이브(보관함 안)에 저장할 수 없습니다. 비밀번호를 잃으면 키트도 열 수 없습니다. 다른 곳을 골라 주세요.`)
+    }
     writeFileSync(r.filePath, '﻿' + text, 'utf8')
     settings.recoveryKitSaved = true
     saveSettings({ byUser: true })
@@ -2208,7 +2222,7 @@ function registerIpc(): void {
   handle('fast:set', async (a) => {
     if (a.capGb !== undefined) {
       if (!Number.isFinite(a.capGb) || a.capGb < 2 || a.capGb > 4000) {
-        throw new Error('용량 제한은 2GB 이상으로 정해 주세요.')
+        throw new Error('용량 제한은 2GB 이상 4000GB 이하로 정해 주세요.')
       }
       settings.stagingCapGb = Math.round(a.capGb)
     }
@@ -2235,6 +2249,7 @@ function registerIpc(): void {
       properties: ['openDirectory', 'createDirectory']
     })
     if (!r.canceled && r.filePaths[0]) {
+      if (insideMount(r.filePaths[0], settings.mountPoint)) throw new Error(INSIDE_MOUNT(driveLetter(settings.mountPoint)))
       settings.stagingDir = r.filePaths[0]
       saveSettings({ byUser: true })
     }
@@ -2248,6 +2263,7 @@ function registerIpc(): void {
       properties: ['openDirectory', 'createDirectory']
     })
     if (!r.canceled && r.filePaths[0]) {
+      if (insideMount(r.filePaths[0], settings.mountPoint)) throw new Error(INSIDE_MOUNT(driveLetter(settings.mountPoint)))
       settings.stagingBigDir = r.filePaths[0]
       saveSettings({ byUser: true })
     }
@@ -2841,15 +2857,20 @@ function registerIpc(): void {
   handle('backup:start', async () => {
     const r = await dialog.showOpenDialog(win!, {
       title: '보관함 자료를 내려받을 폴더 선택',
-      defaultPath: settings.lastBackupDir,
+      // A run that was cut short is continued in its own folder.
+      defaultPath: backup.state.dest ?? settings.lastBackupDir,
       properties: ['openDirectory', 'createDirectory']
     })
     if (r.canceled || !r.filePaths[0]) return backup.state
     const dest = r.filePaths[0]
-    // Only meaningful for a fresh folder: a resumed backup already holds part of the data.
-    if (readdirSync(dest).length === 0) LocalBackup.checkSpace(dest, lastUsage?.used)
-    settings.lastBackupDir = dest
-    saveSettings()
+    // Onto the vault's own drive the copy would be uploaded into the vault again.
+    if (insideMount(dest, settings.mountPoint)) throw new Error(INSIDE_MOUNT(driveLetter(settings.mountPoint)))
+    // Only meaningful for a fresh folder: a resumed backup already holds part of the data. The vault's own size when the
+    // index is complete: the account's usage counts Gmail and Photos too and would refuse a disk that is large enough.
+    if (readdirSync(dest).length === 0) {
+      const known = indexService.status().state === 'ready' ? indexService.properties(['']).totals?.bytes : undefined
+      LocalBackup.checkSpace(dest, known ?? lastUsage?.used)
+    }
     return backup.start(dest)
   })
   handle('backup:stop', () => backup.stop())
@@ -3003,7 +3024,12 @@ function registerIpc(): void {
     const paths = a.paths.filter((p): p is string => isVaultPath(p) && p !== '').slice(0, 200)
     return indexService.previews(paths, FOLDER_PREVIEW_MAX)
   })
-  handle('favorites:get', () => favorites())
+  handle('favorites:get', () => {
+    const f = favorites()
+    // A file that does not read is not an empty list: the screen says so instead of 비어 있습니다.
+    if (favStore().blockedBy() !== null) throw new Error(FAV_UNREADABLE)
+    return f
+  })
   handle('favorites:add', (a) => {
     const items = (Array.isArray(a?.items) ? a.items : [])
       .filter((i) => !!i && isVaultPath(i.path) && i.path !== '')
@@ -3047,7 +3073,7 @@ function registerIpc(): void {
   handle('vault:wantThumbnails', (a) => {
     if (!thumbs || !isVaultPath(a?.folder) || !Array.isArray(a.items)) return []
     const items: ThumbItem[] = []
-    for (const it of a.items.slice(0, 200)) {
+    for (const it of a.items.slice(0, 4000)) {
       if (thumbItemOk(it)) items.push({ path: it.path, size: it.size, modTime: it.modTime })
     }
     // A tile size outside the allowed set is refused like a bad item.
@@ -3727,7 +3753,10 @@ function registerSafetyIpc(): void {
   })
   handle('safety:reconnectDrive', async () => {
     refuseWhileBusy('reconnect-drive')
-    if (await vault.isMounted(daemon.rc, settings.mountPoint)) {
+    // rclone that hangs answers nothing: the button must not wait for ever.
+    const mounted = await Promise.race([vault.isMounted(daemon.rc, settings.mountPoint), sleep(5000).then(() => null)])
+    if (mounted === null) throw new Error('rclone 이 응답하지 않습니다. [rclone 다시 시작]을 눌러 주세요.')
+    if (mounted) {
       // As vault:unmount does: the watcher's count is taken first, and nothing of the thumbnails reads through it.
       await lookAtDriveNow()
       thumbs?.dropAll()
@@ -3751,7 +3780,13 @@ function registerSafetyIpc(): void {
     warm.reset()
     // The drive goes away with rclone: let go of it cleanly first (nothing is being written to it: the rule above).
     await atMost(daemon.rc('mount/unmountall'), SHUTDOWN_STEP_MS)
-    await daemon.restart()
+    try {
+      await daemon.restart()
+    } catch (e) {
+      // Nothing else brings it back after a failed start: the button would refuse for the rest of the run.
+      if (!quitting && !daemon.running) recoverRclone()
+      throw e
+    }
     rcloneCameBack()
   })
   handle('safety:rebuildIndex', () => {
@@ -3884,10 +3919,13 @@ async function gatherFacts(withDrive: boolean): Promise<CheckFacts> {
     ? healChoices(files, (name) => {
         const g = s.backups.newestGood(name)
         return g ? { id: g.id, at: g.at } : null
-      })
+      }).map((h) => (s.findings.heal.some((x) => x.name === h.name && x.repeat) ? { ...h, repeat: true as const } : h))
     : s.findings.heal
   // null when rclone could not be asked: the letter is then not called taken (review N3).
-  const mounted: boolean | null = await vault.isMounted(daemon.rc, settings.mountPoint).catch(() => null)
+  const mounted: boolean | null = await Promise.race([
+    vault.isMounted(daemon.rc, settings.mountPoint).catch(() => null),
+    sleep(5000).then(() => null)
+  ])
   return {
     rclone: { version },
     conf: { known: s.confPath !== null, present: confText !== null, remotes: confText ? confRemotes(confText) : [] },
@@ -5004,6 +5042,7 @@ async function boot(): Promise<void> {
     mountPoint: () => settings.mountPoint,
     statePath: path.join(userData(), 'xdrive.json'),
     copying: copyingLooker(),
+    cacheElsewhere: () => cacheFellBack,
     log: appLog,
     notify: (n) => toast(() => xdriveNoticeText(n, driveLetter(settings.mountPoint)), 'transfer-window')
   })
@@ -5025,10 +5064,16 @@ async function boot(): Promise<void> {
           const oldest = xdriveTold.values().next()
           if (!oldest.done) xdriveTold.delete(oldest.value)
         }
-        vaultChanged({
-          kind: 'add',
-          entry: { name: lastPiece(f.path), path: f.path, isDir: false, size: f.size, modTime: new Date(f.at).toISOString() }
-        })
+        // The file's own modified time, as the vault keeps it: the time of the upload would never match its thumbnail.
+        void stat(path.join(`${driveLetter(settings.mountPoint)}\\`, ...f.path.split('/')))
+          .then((st) => st.mtimeMs, () => f.at)
+          .then((at) => {
+            vaultChanged({
+              kind: 'add',
+              entry: { name: lastPiece(f.path), path: f.path, isDir: false, size: f.size, modTime: new Date(at).toISOString() }
+            })
+          })
+          .catch(() => undefined)
         // T4: its thumbnail through the drive while rclone still holds the file (the file's own modified time is read there).
         uploadMaker?.fromDrive({ path: f.path })
       }
@@ -5255,7 +5300,9 @@ async function boot(): Promise<void> {
     rc: () => daemon.rc,
     vaultRemote: settings.vaultRemote,
     protectedRemotes: protectedNow,
-    onFinished: () => {
+    onFinished: (dest) => {
+      // Only a finished copy: the screen shows this folder beside the time of the last one.
+      settings.lastBackupDir = dest
       settings.lastBackupAt = Date.now()
       saveSettings()
       send('sub:update', subState())

@@ -22,10 +22,10 @@ export default function DriveSettings({ winfspInstalled, active }: { winfspInsta
   return (
     <section className="card">
       <h2>연결</h2>
-      <Notice tone="info" title="이 파일들은 이 앱으로만 볼 수 있습니다">
+      <Notice tone="info" title="이 파일들은 CloudVault로만 볼 수 있습니다">
         <p>
-          보관함의 파일은 암호화되어 있어서 Google Drive 웹사이트나 휴대폰 앱에서는 이름도 내용도 알아볼 수 없습니다.
-          파일을 보거나 꺼내려면 이 앱을 사용하세요.
+          보관함의 파일은 암호화되어 있어서 Google Drive 웹사이트나 휴대폰의 Google Drive 앱에서는 이름도 내용도 알아볼 수
+          없습니다. 파일을 보거나 꺼내려면 CloudVault(이 앱이나 iOS 앱)를 사용하세요.
         </p>
       </Notice>
 
@@ -64,6 +64,7 @@ export default function DriveSettings({ winfspInstalled, active }: { winfspInsta
             <span>앱을 켤 때 자동으로 연결</span>
             {setAuto.busy && <Spinner />}
           </label>
+          <p className="muted small">켜 두면 Windows에 로그인할 때 앱도 트레이에서 함께 시작합니다.</p>
           <ErrorText>{setAuto.error}</ErrorText>
         </>
       )}
