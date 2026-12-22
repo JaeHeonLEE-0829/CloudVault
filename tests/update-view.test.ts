@@ -83,7 +83,9 @@ describe('update card', () => {
     expect(updateLine(state({ phase: 'ready', latest: release('13.20.0') }))).toContain('앱을 끄면 설치')
     expect(updateLine(state({ phase: 'installing' }))).toContain('설치하는 중')
     expect(updateLine(state({ phase: 'auth' }))).toContain('토큰')
-    expect(updateLine(state({ phase: 'error' }))).toContain('문제')
+    expect(updateLine(state({ phase: 'error' }))).toContain('확인에 문제')
+    // The check went well: what failed is getting the new version.
+    expect(updateLine(state({ phase: 'error', latest: release('13.20.0') }))).toBe('새 버전(v13.20.0)을 준비하지 못했습니다.')
   })
 
   it('picks the button: 확인 / 지금 업데이트 / 지금 다시 시작해 업데이트 / 없음', () => {

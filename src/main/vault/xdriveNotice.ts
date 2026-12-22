@@ -50,6 +50,21 @@ export function unmountWarning(o: { pending: number; writing: number }, letter: 
   return lines.length ? lines.join('\n') : null
 }
 
+/**
+ * The question before [목록 지우기] while the chosen cache place can not be used: the files set aside there (`folder`)
+ * can not be deleted now, and the list is the only thing that names them.
+ */
+export function clearElsewhereQuestion(folder: string): { message: string; detail: string } {
+  return {
+    message: '고른 재생 캐시 위치를 지금 쓸 수 없습니다. 그래도 목록을 지울까요?',
+    detail:
+      '지금 지우면 어떤 파일을 다시 넣어야 하는지 이 목록으로 확인할 수 없습니다. ' +
+      `고른 위치에 따로 옮겨 둔 파일은 지워지지 않고 다음 폴더에 남아 공간을 차지합니다.\n${folder}\n\n` +
+      '이번에 기본 위치에 따로 옮겨 둔 파일이 있으면 지금 함께 지웁니다.\n\n' +
+      '드라이브를 다시 연결하고 앱을 다시 켠 뒤 지우면 고른 위치의 파일까지 함께 정리됩니다.'
+  }
+}
+
 /** Why the app did not connect the drive: its look at the drive's cache, or setting the cut-off copies aside, failed. */
 export const CONNECT_REFUSED = {
   cacheUnread: (letter: string, why: string): string => `${letter} 임시 보관을 확인하지 못해 연결하지 않았습니다: ${why}`,

@@ -7,6 +7,8 @@
 // 붙여 주는 SHA-256 다이제스트(digest: "sha256:…")로 내려받은 설치 파일을 확인한다. latest.yml 은 쓰지 않는다
 // (릴리즈는 로컬 빌드로 손수 올리므로 메타파일이 없고, 있다 해도 GitHub API 가 같은 정보를 준다).
 
+import { formatBytes } from './formatBytes'
+
 export const UPDATE_REPO = { owner: 'JaeHeonLEE-0829', name: 'CloudVault' } as const
 export const UPDATE_API_LATEST = `https://api.github.com/repos/${UPDATE_REPO.owner}/${UPDATE_REPO.name}/releases/latest`
 /** 앱을 켠 뒤 첫 확인까지 기다리는 시간과, 그 뒤 주기. */
@@ -190,15 +192,25 @@ export const UPDATE_TEXT = {
   badAnswer: 'GitHub 응답을 읽지 못했습니다. 잠시 뒤에 다시 확인해 주세요.',
   noAsset: (tag: string): string => `최신 릴리즈(${tag})에 설치 파일(.exe)이 없습니다.`,
   network: 'GitHub에 연결하지 못했습니다. 인터넷 연결을 확인하고 다시 시도해 주세요.',
-  sizeMismatch: '내려받은 파일의 크기가 릴리즈와 맞지 않습니다. 다시 시도해 주세요.',
-  hashMismatch: '내려받은 설치 파일의 확인 값(해시)이 맞지 않습니다. 다시 시도해 주세요.',
-  downloadFailed: '업데이트를 내려받지 못했습니다.',
-  notReady: '받아 둔 설치 파일이 없습니다.',
+  sizeMismatch: '내려받은 설치 파일의 크기가 릴리즈와 맞지 않아 지웠습니다. 다시 시도해 주세요.',
+  hashMismatch:
+    '내려받은 설치 파일의 확인 값(해시)이 릴리즈와 맞지 않아 설치하지 않고 지웠습니다. 다시 시도해 주세요. 계속되면 백신이나 프록시가 파일을 바꾸는지 확인해 주세요.',
+  disconnected: '내려받는 중에 GitHub와의 연결이 끊겼습니다. 인터넷 연결을 확인하고 다시 시도해 주세요.',
+  stalled: '1분 동안 GitHub에서 아무것도 오지 않아 내려받기를 멈췄습니다. 인터넷 연결을 확인하고 다시 시도해 주세요.',
+  noSpace: (bytes: number): string =>
+    `디스크 공간이 부족해 설치 파일을 저장하지 못했습니다${bytes > 0 ? `(${formatBytes(bytes)} 필요)` : ''}. 공간을 비운 뒤 다시 시도해 주세요.`,
+  saveFailed: '설치 파일을 이 PC에 저장하지 못했습니다. 백신이나 다른 프로그램이 막고 있는지 확인하고 다시 시도해 주세요.',
+  assetGone: '최신 릴리즈의 설치 파일을 찾지 못했습니다. 다시 시도하면 최신 릴리즈부터 다시 확인합니다.',
+  notReady: '받아 둔 설치 파일이 없습니다. 다시 내려받아 주세요.',
   packagedOnly: '설치본에서만 업데이트를 설치할 수 있습니다.'
 } as const
 
 /** GitHub API 가 실패한 응답 상태 → 화면이 보일 곳(토큰이 필요한지, 그냥 오류인지)과 문장. */
-export function describeHttpFailure(status: number, hasToken: boolean): { phase: 'auth' | 'error'; message: string } {
+export function describeHttpFailure(
+  status: number,
+  hasToken: boolean,
+  what: 'check' | 'download' = 'check'
+): { phase: 'auth' | 'error'; message: string } {
   if (status === 401) return { phase: 'auth', message: 'GitHub 토큰이 올바르지 않거나 기간이 끝났습니다. 설정에서 토큰을 다시 저장해 주세요.' }
   if (status === 404) {
     return hasToken
@@ -210,6 +222,9 @@ export function describeHttpFailure(status: number, hasToken: boolean): { phase:
   }
   if (status === 403) {
     return { phase: 'error', message: 'GitHub가 요청을 거부했습니다(403). 요청 한도일 수 있으니 잠시 뒤에 다시 확인해 주세요.' }
+  }
+  if (what === 'download') {
+    return { phase: 'error', message: `GitHub에서 설치 파일을 내려받지 못했습니다(HTTP ${status}). 잠시 뒤에 다시 시도해 주세요.` }
   }
   return { phase: 'error', message: `GitHub에서 최신 릴리즈를 확인하지 못했습니다(HTTP ${status}). 잠시 뒤에 다시 확인해 주세요.` }
 }

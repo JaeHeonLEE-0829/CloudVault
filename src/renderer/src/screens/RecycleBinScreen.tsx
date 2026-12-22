@@ -12,8 +12,8 @@ import { useUiPrefs } from '../uiPrefs'
 import { errorMessage } from '../useAction'
 import { Button, Empty, ErrorText, Loading, Modal, Spinner, VirtualList, cx } from '../ui'
 import { EntryIcon } from './EntryArt'
-import { rowHeightFor } from './browserView'
-import { NO_SELECTION, clickSelect, contextSelect, keepListed, selectAll, type Selection } from './selection'
+import { listScrollTarget, rowHeightFor, scrollToShow } from './browserView'
+import { NO_SELECTION, clickSelect, contextSelect, keepListed, nextSelection, selectAll, type CurrentItem, type Selection } from './selection'
 import { BarSep, CommandButton } from './VaultBars'
 import {
   BIN_COLUMNS,
@@ -48,12 +48,16 @@ import {
 type Listing = { status: 'loading'; scanned: number } | { status: 'error'; message: string } | { status: 'loaded'; lines: BinLine[] }
 type Ask = { kind: 'restore' | 'purge' | 'empty'; ids: string[]; dialog: BinDialog }
 
+const binRowId = (id: string): string => `bin-${id}`
+
 export const BIN_BACK = '보관함으로 돌아가기'
 
 export default function RecycleBinScreen({ active, onClose }: { active: boolean; onClose: () => void }) {
   const [listing, setListing] = useState<Listing>({ status: 'loading', scanned: 0 })
   const [sort, setSort] = useState<BinSort>(BIN_DEFAULT_SORT)
   const [sel, setSel] = useState<Selection>(NO_SELECTION)
+  /** The line the arrow keys go on from. */
+  const [current, setCurrent] = useState<CurrentItem | null>(null)
   const [running, setRunning] = useState<BinRunning | null>(null)
   // Between a command being sent and its answer: the main process tells `running` a moment later.
   const [sending, setSending] = useState(false)
@@ -64,6 +68,7 @@ export default function RecycleBinScreen({ active, onClose }: { active: boolean;
   /** A command of this very screen is under way: its answer updates the list. */
   const own = useRef(false)
   const menuOpen = useRef(false)
+  const listBox = useRef<HTMLDivElement>(null)
   const letter = useDriveLetter(active)
   const rowHeight = rowHeightFor(LIST_FONT_PX[useUiPrefs().listFont] as 13 | 14 | 16)
 
@@ -71,6 +76,7 @@ export default function RecycleBinScreen({ active, onClose }: { active: boolean;
     const mine = ++reading.current
     setListing({ status: 'loading', scanned: 0 })
     setSel(NO_SELECTION)
+    setCurrent(null)
     call('bin:list').then(
       (l) => {
         if (alive.current && reading.current === mine) setListing({ status: 'loaded', lines: l.lines })
@@ -132,7 +138,7 @@ export default function RecycleBinScreen({ active, onClose }: { active: boolean;
     setSending(true)
     own.current = true
     // The pressed button is disabled now: the keys go on working on the list.
-    frame.current?.focus({ preventScroll: true })
+    listBox.current?.focus({ preventScroll: true })
     try {
       if (kind === 'restore') {
         const r = await call('bin:restore', { ids })
@@ -159,7 +165,7 @@ export default function RecycleBinScreen({ active, onClose }: { active: boolean;
       if (now.refresh) {
         setNotice(null)
         load()
-        frame.current?.focus({ preventScroll: true })
+        listBox.current?.focus({ preventScroll: true })
       }
     } else if (id === 'restore' && now.restore) {
       const ids = items.map((l) => l.id)
@@ -176,6 +182,7 @@ export default function RecycleBinScreen({ active, onClose }: { active: boolean;
 
   const onRowClick = (ev: MouseEvent, l: BinLine): void => {
     ev.stopPropagation()
+    setCurrent({ path: l.id, index: order.indexOf(l.id) })
     setSel((s) => clickSelect(s, order, l.id, { ctrl: ev.ctrlKey || ev.metaKey, shift: ev.shiftKey }))
   }
 
@@ -185,6 +192,7 @@ export default function RecycleBinScreen({ active, onClose }: { active: boolean;
     if (menuOpen.current) return
     const next = l === null ? sel : contextSelect(sel, l.id)
     setSel(next)
+    if (l !== null) setCurrent({ path: l.id, index: order.indexOf(l.id) })
     const over = sorted.filter((x) => next.picked.has(x.id))
     menuOpen.current = true
     try {
@@ -197,8 +205,34 @@ export default function RecycleBinScreen({ active, onClose }: { active: boolean;
     }
   }
 
+  /** The arrow, Home / End and page keys move the selection, Space scrolls: the rules of the vault's list. */
+  const moveByKey = (ev: KeyboardEvent): boolean => {
+    // Keys of a button (the bar, a column's heading) are its own.
+    if (ev.target instanceof HTMLButtonElement) return false
+    const scroller = listBox.current?.querySelector<HTMLElement>('.vlist')
+    if (!scroller) return false
+    const { key, shiftKey, ctrlKey, altKey, metaKey } = ev
+    if (ctrlKey || altKey || metaKey) return false
+    const viewHeight = scroller.clientHeight
+    const moved = nextSelection({ key, shiftKey, sel, current, order, columns: 1, pageItems: Math.max(1, Math.floor(viewHeight / rowHeight)) })
+    if (moved !== null) {
+      setCurrent(moved.current)
+      setSel(moved.sel)
+      scroller.scrollTop = scrollToShow(scroller.scrollTop, viewHeight, moved.to * rowHeight, rowHeight)
+      return true
+    }
+    const to = listScrollTarget({ key, shiftKey, scrollTop: scroller.scrollTop, viewHeight, contentHeight: scroller.scrollHeight, rowHeight })
+    if (to === null) return false
+    scroller.scrollTop = to
+    return true
+  }
+
   const onKeyDown = (ev: KeyboardEvent): void => {
     if (ask !== null || !active) return
+    if (moveByKey(ev)) {
+      ev.preventDefault()
+      return
+    }
     if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'a') {
       ev.preventDefault()
       setSel((s) => selectAll(s, order))
@@ -218,14 +252,17 @@ export default function RecycleBinScreen({ active, onClose }: { active: boolean;
   const sortBy = (column: BinColumn): void =>
     setSort((s) => (s.column === column ? { column, dir: s.dir === 'asc' ? 'desc' : 'asc' } : { column, dir: column === 'deletedAt' || column === 'size' ? 'desc' : 'asc' }))
 
-  const renderRow = (l: BinLine) => {
+  const renderRow = (l: BinLine, index: number) => {
     const cells = binCells(l)
     const on = sel.picked.has(l.id)
     return (
       <div
         className={cx('browser-row is-bin', on && 'is-selected')}
-        role="row"
+        id={binRowId(l.id)}
+        role="option"
         aria-selected={on}
+        aria-posinset={index + 1}
+        aria-setsize={sorted.length}
         onClick={(ev) => onRowClick(ev, l)}
         onContextMenu={(ev) => void openMenu(ev, l)}
       >
@@ -246,15 +283,14 @@ export default function RecycleBinScreen({ active, onClose }: { active: boolean;
   }
 
   const shownRun = running
-  const frame = useRef<HTMLElement>(null)
-  // The keys (Delete, F5, Ctrl+A) work at once.
+  // The keys (the arrows, Delete, F5, Ctrl+A) work at once.
   useEffect(() => {
-    if (active) frame.current?.focus()
+    if (active) listBox.current?.focus()
   }, [active])
 
   return (
     <>
-      <section ref={frame} className="vault is-bin" aria-label={BIN_TITLE} tabIndex={-1} onKeyDown={onKeyDown}>
+      <section className="vault is-bin" aria-label={BIN_TITLE} tabIndex={-1} onKeyDown={onKeyDown}>
         {/* One row: the way back to the folders, what this is, and the four commands. */}
         <div className="vbar bin-bar">
           <Button onClick={onClose}>
@@ -307,7 +343,17 @@ export default function RecycleBinScreen({ active, onClose }: { active: boolean;
             })}
           </div>
 
-          <div className="browser-body" onClick={() => setSel(NO_SELECTION)} onContextMenu={(ev) => void openMenu(ev, null)}>
+          <div
+            ref={listBox}
+            className="browser-body"
+            tabIndex={0}
+            role="listbox"
+            aria-label={BIN_TITLE}
+            aria-multiselectable="true"
+            aria-activedescendant={current !== null && order.includes(current.path) ? binRowId(current.path) : undefined}
+            onClick={() => setSel(NO_SELECTION)}
+            onContextMenu={(ev) => void openMenu(ev, null)}
+          >
             {listing.status === 'loading' && <Loading>{binLoadingText(listing.scanned)}</Loading>}
             {listing.status === 'error' && (
               <div className="state-block">
@@ -331,7 +377,7 @@ export default function RecycleBinScreen({ active, onClose }: { active: boolean;
       </section>
 
       {active && ask && (
-        <Modal title={ask.dialog.title} returnFocus={() => frame.current} onClose={() => setAsk(null)}>
+        <Modal title={ask.dialog.title} returnFocus={() => listBox.current} onClose={() => setAsk(null)}>
           <p>{ask.dialog.body}</p>
           {ask.dialog.notes.map((note) => (
             <p key={note}>{note}</p>

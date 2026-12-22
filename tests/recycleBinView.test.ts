@@ -2,6 +2,7 @@
 import { describe, expect, it } from 'vitest'
 import { withEul } from '../src/shared/josa'
 import type { BinLine } from '../src/shared/recycleBin'
+import { NO_SELECTION, nextSelection } from '../src/renderer/src/screens/selection'
 import {
   BIN_COLUMNS,
   BIN_DEFAULT_SORT,
@@ -82,6 +83,21 @@ describe('buttons', () => {
     expect(binKeyAction('Delete', { lines: 3, selected: 1, loading: false, running: true })).toBeNull()
     expect(binKeyAction('F5', { lines: 3, selected: 0, loading: false, running: false })).toBe('refresh')
     expect(binKeyAction('a', { lines: 3, selected: 1, loading: false, running: false })).toBeNull()
+  })
+})
+
+describe('keys', () => {
+  it('the arrows pick one line at a time in the order shown, and Shift extends', () => {
+    const order = binSorted([line({ id: 'b' }), line({ id: 'c' }), line({ id: 'a' })], { column: 'name', dir: 'asc' }).map((l) => l.id)
+    const press = (key: string, from: ReturnType<typeof nextSelection>, shiftKey = false) =>
+      nextSelection({ key, shiftKey, sel: from?.sel ?? NO_SELECTION, current: from?.current ?? null, order, columns: 1, pageItems: 10 })
+    const first = press('ArrowDown', null)
+    expect([...first!.sel.picked]).toEqual(['a'])
+    const second = press('ArrowDown', first)
+    expect([...second!.sel.picked]).toEqual(['b'])
+    expect(binButtons({ lines: 3, selected: second!.sel.picked.size, loading: false, running: false })).toMatchObject({ restore: true, purge: true })
+    expect([...press('End', second, true)!.sel.picked]).toEqual(['b', 'c'])
+    expect(press('Enter', second)).toBeNull()
   })
 })
 

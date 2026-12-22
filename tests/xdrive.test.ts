@@ -180,6 +180,12 @@ describe('XDriveWatcher edges', () => {
     const x = new XDriveWatcher({ rc: () => fakeRc(w), vaultRemote: 'gcrypt', mountPoint: () => 'X:', statePath, cacheElsewhere: () => elsewhere })
     await x.poll()
     expect(JSON.parse(fs.readFileSync(statePath, 'utf8')).pending).toBe(3)
+    // Neither the end of the run nor the drive going away writes the empty queue over it.
+    x.stop()
+    expect(JSON.parse(fs.readFileSync(statePath, 'utf8')).pending).toBe(3)
+    w.vfses = []; await x.poll()
+    expect([JSON.parse(fs.readFileSync(statePath, 'utf8')).pending, x.state.leftover]).toEqual([3, 3])
+    w.vfses = ['gcrypt:']; await x.poll()
     elsewhere = false
     await x.poll()
     expect(JSON.parse(fs.readFileSync(statePath, 'utf8')).pending).toBe(0)

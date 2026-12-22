@@ -99,6 +99,12 @@ const STOPPED: ItemResult = {
   stopped: true
 }
 
+/** Bytes of the files that went all the way: the part of a file under way is sent again when the copy is stopped. */
+function wholeBytes(s: TransferStats): number {
+  const partial = s.transferring.reduce((n, t) => n + (Math.max(0, t.size) * t.percentage) / 100, 0)
+  return Math.max(0, Math.round(s.bytes - partial))
+}
+
 /** Progress of two transfers running side by side, shown as one. */
 function combineStats(a?: TransferStats, b?: TransferStats): TransferStats | undefined {
   if (!a || !b) return a ?? b
@@ -195,7 +201,9 @@ export class MigrationQueue extends EventEmitter {
         src: i.src,
         rootFilesOnly,
         status: 'pending',
-        attempts: 0
+        attempts: 0,
+        ...(prev?.bytes !== undefined ? { bytes: prev.bytes } : {}),
+        ...(prev?.movedBefore !== undefined ? { movedBefore: prev.movedBefore } : {})
       } satisfies MigrationItem
     })
     this.state.phase = 'idle'
@@ -287,6 +295,9 @@ export class MigrationQueue extends EventEmitter {
       if (!item) return this.finish('finished')
 
       item.status = 'running'
+      // Each run counts only what it moves itself; what the runs before it moved is kept apart, added once.
+      item.movedBefore = (item.movedBefore ?? 0) + (item.bytes ?? 0)
+      item.bytes = 0
       this.state.phase = 'running'
       this.state.currentId = item.id
       this.emitUpdate()
@@ -379,7 +390,7 @@ export class MigrationQueue extends EventEmitter {
       () => this.pauseRequested,
       (s) => {
         this.state.stats = s
-        item.bytes = base + s.bytes
+        item.bytes = base + wholeBytes(s)
         this.emitUpdate(false)
       }
     )
@@ -404,11 +415,11 @@ export class MigrationQueue extends EventEmitter {
     let bigStats: TransferStats | undefined
     const publish = (): void => {
       this.state.stats = combineStats(combineStats(smallStats, fastStats), bigStats)
-      if (this.state.stats) item.bytes = this.state.stats.bytes
+      if (this.state.stats) item.bytes = wholeBytes(this.state.stats)
       this.emitUpdate(false)
     }
     // A lane that has ended keeps counting with what it moved, but no longer with a speed of its own.
-    const ended = (s?: TransferStats): TransferStats | undefined => s && { ...s, speed: 0, eta: null, transferring: [] }
+    const ended = (s?: TransferStats): TransferStats | undefined => s && { ...s, bytes: wholeBytes(s), speed: 0, eta: null, transferring: [] }
 
     /** An ordinary copy limited to some files, side by side with the others. */
     const copyLane = async (

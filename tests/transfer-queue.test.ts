@@ -315,7 +315,8 @@ function startedSlowly(
 
 /**
  * Holds a file open without sharing, as another program can, until the returned function is called. Node can not
- * open a file that way: a PowerShell child process holds it.
+ * open a file that way: a PowerShell child process holds it (for writing too: a holder that only reads did not keep
+ * Node or rclone from reading the file on this Windows).
  */
 async function lockFile(file: string): Promise<() => Promise<void>> {
   const holder = spawn(
@@ -324,7 +325,7 @@ async function lockFile(file: string): Promise<() => Promise<void>> {
       '-NoProfile',
       '-NonInteractive',
       '-Command',
-      "$f = [IO.File]::Open($env:LOCK_PATH, 'Open', 'Read', 'None'); [Console]::Out.WriteLine('locked'); [Console]::Out.Flush(); [void][Console]::In.ReadLine()"
+      "$f = [IO.File]::Open($env:LOCK_PATH, 'Open', 'ReadWrite', 'None'); [Console]::Out.WriteLine('locked'); [Console]::Out.Flush(); [void][Console]::In.ReadLine()"
     ],
     { env: { ...process.env, LOCK_PATH: file }, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true }
   )

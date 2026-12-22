@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { CONNECT_REFUSED, driveTakenText, driveTitle, unmountWarning, wakeNotice, xdriveNoticeText } from '../src/main/vault/xdriveNotice'
+import { CONNECT_REFUSED, clearElsewhereQuestion, driveTakenText, driveTitle, unmountWarning, wakeNotice, xdriveNoticeText } from '../src/main/vault/xdriveNotice'
 import type { XDriveNotice } from '../src/main/vault/xdrive'
 import { forget } from '../src/main/vault/mount'
 import type { RcCaller } from '../src/main/rclone/client'
@@ -34,6 +34,13 @@ describe('what the X: drive tells the user', () => {
       { kind: 'interrupted', count: 1 }
     ]
     for (const n of notices) expect(xdriveNoticeText(n, 'Y:').title).toBe('Y: 드라이브')
+  })
+
+  it('says what clearing the list leaves behind while the chosen cache place can not be used', () => {
+    const q = clearElsewhereQuestion('E:\\cache\\cloudvault-interrupted')
+    expect(q.message).toContain('그래도 목록을 지울까요?')
+    expect(q.detail).toContain('지워지지 않고 다음 폴더에 남아 공간을 차지합니다.\nE:\\cache\\cloudvault-interrupted\n')
+    expect(q.detail).toContain('기본 위치에 따로 옮겨 둔 파일이 있으면 지금 함께 지웁니다')
   })
 
   it('asks before disconnecting only when something would be delayed or lost', () => {

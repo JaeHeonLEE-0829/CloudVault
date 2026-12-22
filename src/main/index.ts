@@ -32,7 +32,7 @@ import { appendBounded, crashEntry, errorLine, isWindowGone, type CrashKind } fr
 import { guardWindow, type WindowKind } from './safety/windowGuard'
 import { CRITICAL_BYTES, DiskGuard, driveOf, noRoomText } from './safety/diskGuard'
 import { ExtractJobs, planJobs, type FolderEntry, type PlannedArchive } from './archive/extractJobs'
-import { roomText } from './archive/archiveRules'
+import { receiveRoomText } from './archive/archiveRules'
 import { SevenZip, sevenZipDir } from './archive/sevenZip'
 import { checkPassword, PASSWORDS_FILE, PasswordStore } from './archive/passwords'
 import { receiveVolumes } from './archive/receive'
@@ -132,7 +132,7 @@ import { ThumbStore } from './vault/thumbStore'
 import { createServeFetcher, readThumbSource } from './vault/thumbFetch'
 import { LITE_CLEAN_TEXT, LITE_TEXT, LiteCopyService, linkedCompanionPaths, moveCompanionsAfterMove, removeCompanionsAfterDelete, removeLinkedCompanions, staleCompanionNames, type CompanionOps, type LiteFolderEntry } from './vault/liteCopy'
 import { LiteBatchRunner, LiteCleanupRunner, LiteRunLock, listVaultForLite, LITE_BATCH_CONCURRENCY } from './vault/liteBatch'
-import { IDLE_LITE_BATCH, IDLE_LITE_CLEANUP, shownInVault, type LiteBatchScope, type LiteQuality } from '../shared/liteCopy'
+import { IDLE_LITE_BATCH, IDLE_LITE_CLEANUP, shownInVault, planLiteCleanup, type LiteBatchScope, type LiteQuality } from '../shared/liteCopy'
 import { RangeSession, VideoProxy, createVideoMaker, ffmpegPath, type VideoMaker } from './vault/videoThumb'
 import { createThumbDecoder, createThumbWorkers } from './thumbWorkers'
 import { extensionOf, motionKind, xPathOf } from '../shared/vaultNames'
@@ -176,7 +176,7 @@ import { freshNonce, liveItem, trashSource, trashStatus, type RestoreContext } f
 import { DriveApi } from './drive/api'
 import { BinError, RecycleBin, binScreenError } from './vault/recycleBin'
 import { binCreds, binRefusal, binVault } from './vault/recycleBinSource'
-import { CONNECT_REFUSED, driveLetter, driveTakenText, driveTitle, unmountWarning, wakeNotice, xdriveNoticeText } from './vault/xdriveNotice'
+import { CONNECT_REFUSED, clearElsewhereQuestion, driveLetter, driveTakenText, driveTitle, unmountWarning, wakeNotice, xdriveNoticeText } from './vault/xdriveNotice'
 import { stageFs } from './stagefs'
 import { isBusy, quitLines, shouldAutoShow, type Work } from './busy'
 import { placeTransferWindow, TRANSFER_WINDOW, type Bounds } from './transferWindow'
@@ -1207,12 +1207,12 @@ async function listVaultFolder(folder: string): Promise<FolderEntry[]> {
 const freeBytesOf = (dir: string): number | null => (diskGuard ? diskGuard.freeOf(dir) : (freeOn(dir) ?? null))
 
 /**
- * Why archives of `folder` (their volumes `paths`, `bytes` together) can not be extracted now: safe mode, the vault not
- * reachable as far as the app knows (no connection, the sign-in ran out), a move or another change of that folder (a
+ * Why `archives` of `folder` can not be extracted now: safe mode, the vault not reachable
+ * as far as the app knows (no connection, the sign-in ran out), a move or another change of that folder (a
  * pending delete, a restore, a transfer or an X: upload of the archive), the transfer list unreadable, the jobs file
  * unreadable, too little room for the archive, a changed tool. null: it may start.
  */
-async function extractRefusal(folder: string, paths: readonly string[], bytes: number): Promise<string | null> {
+async function extractRefusal(folder: string, archives: readonly PlannedArchive[]): Promise<string | null> {
   if (quitting) return QUITTING
   if (!booted || !extractJobs || !sevenZip) return PREPARING
   if (safety?.safeMode.on) return EXTRACT_REFUSAL.safeMode
@@ -1224,7 +1224,7 @@ async function extractRefusal(folder: string, paths: readonly string[], bytes: n
   const ctx = changeContext()
   const place = placeRefusal(folder, ctx, 'mkdir')
   if (place !== null) return place.replace('만들어', '풀어')
-  for (const p of paths) {
+  for (const p of archives.flatMap((x) => x.volumes.map((v) => v.path))) {
     const reason = refusalReason(p, ctx)
     // A migration or a check that runs, and files X: left from a previous run, do not touch this archive.
     if (reason !== null && reason !== 'busy' && reason !== 'leftover') return refusalText(reason, ctx.xdrive.letter).replace('지울', '풀').replace('지워', '풀어')
@@ -1232,7 +1232,7 @@ async function extractRefusal(folder: string, paths: readonly string[], bytes: n
   }
   const jobsWhy = extractJobs.refusal()
   if (jobsWhy) return jobsWhy
-  const room = roomText({ need: bytes, margin: CRITICAL_BYTES, free: freeBytesOf(userData()), drive: driveOf(userData()), verb: '받지' })
+  const room = receiveRoomText(archives, { margin: CRITICAL_BYTES, free: freeBytesOf(userData()), drive: driveOf(userData()) })
   if (room) return room
   try {
     await sevenZip.verify()
@@ -1410,11 +1410,7 @@ function registerArchiveIpc(): void {
       archives: planned.map((p) => ({ path: p.path, name: p.name, volumes: p.volumes.length, bytes: p.bytes })),
       bytes,
       temp: { drive: driveOf(userData()), free: freeBytesOf(userData()) },
-      refusal: await extractRefusal(
-        folder,
-        planned.flatMap((p) => p.volumes.map((v) => v.path)),
-        bytes
-      ),
+      refusal: await extractRefusal(folder, planned),
       canSave: archivePasswords?.canSave() ?? false
     }
   })
@@ -1430,12 +1426,7 @@ function registerArchiveIpc(): void {
       if (bad !== null) throw new Error(bad)
       wrapName = String(a?.wrapName).trim()
     }
-    const bytes = planned.reduce((n, p) => n + p.bytes, 0)
-    const why = await extractRefusal(
-      folder,
-      planned.flatMap((p) => p.volumes.map((v) => v.path)),
-      bytes
-    )
+    const why = await extractRefusal(folder, planned)
     if (why) throw new Error(why)
     note(`압축 ${planned.length}개`)
     return extractJobs.add(planned, {
@@ -2302,6 +2293,18 @@ function registerIpc(): void {
   })
   handle('xdrive:get', () => xdrive.state)
   handle('xdrive:clearInterrupted', async () => {
+    if (cacheFellBack && settings.playbackCacheDir) {
+      const r = await dialog.showMessageBox({
+        type: 'warning',
+        title: '복사가 끊긴 파일 목록',
+        ...clearElsewhereQuestion(quarantineDir(cacheRootOf(settings.playbackCacheDir))),
+        buttons: ['그래도 지우기', '취소'],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true
+      })
+      if (r.response !== 0) return xdrive.state
+    }
     const { cache } = driveCache ?? (await readDriveCache())
     try {
       removeQuarantine(cache)
@@ -2370,7 +2373,8 @@ function registerIpc(): void {
     if (!isVaultPath(a?.path) || a.path === '') throw new Error(BAD_VAULT_PATH)
     const quality = a?.quality === '720p' ? '720p' : a?.quality === '480p' ? '480p' : null
     if (quality === null) throw new Error('경량 사본 화질이 올바르지 않습니다.')
-    const r = await liteCopyService.start({ path: a.path, quality })
+    const service = liteCopyService
+    const r = await liteRunLock.single(() => service.start({ path: a.path, quality }))
     appLog(`경량 사본 완료: ${r.quality} ${r.bytes} bytes ${r.ms} ms`)
     await forgetFolder(parentOf(a.path)).catch(() => undefined)
     return { companionPath: r.companionPath, bytes: r.bytes }
@@ -2434,6 +2438,12 @@ function registerIpc(): void {
     const st = liteCleanup.start({ scope })
     appLog(`경량 사본 정리 시작: ${scope.kind === 'folder' ? '한 폴더' : '보관함 전체'}`)
     return st
+  })
+  handle('lite:cleanupPreview', async (a) => {
+    if (quitting) throw new Error(QUITTING)
+    if (!booted) throw new Error(PREPARING)
+    const plan = planLiteCleanup(await listVaultForLite(daemon.rc, settings.vaultRemote, liteScopeOf(a?.scope)))
+    return { count: plan.todo.length, bytes: plan.bytes, orphan: plan.orphan }
   })
   handle('lite:cleanupStop', () => liteCleanup?.stop() ?? { ...IDLE_LITE_CLEANUP, failures: [] })
   handle('lite:cleanupPause', () => liteCleanup?.pause() ?? { ...IDLE_LITE_CLEANUP, failures: [] })
@@ -5003,6 +5013,7 @@ async function boot(): Promise<void> {
     env: () => ({ ...pacerEnv, ...cacheEnvNow() }),
     // The end of the stderr of an rclone that ended before it answered (it never reached its own log).
     log: appLog,
+    onSlow: rcloneSlow,
     onExit: () => {
       // v13.4 S6: a move under way now keeps its journal (it is offered again once it has ended).
       rcloneGeneration++
@@ -5674,6 +5685,40 @@ function unexpected(kind: CrashKind, e: unknown): void {
   } catch {
     /* nothing more to do */
   }
+}
+
+/**
+ * rclone runs but has not answered for 20 s. Before the main window there is nothing on the screen yet: the user is told,
+ * and can end the app instead of waiting. The dialog goes away by itself when the wait is over. A start in the
+ * background (--hidden) stays quiet, as its window does.
+ */
+function rcloneSlow(over: AbortSignal): void {
+  appLog('rclone 이 20초 넘게 응답하지 않음 (실행 중이라 더 기다림)')
+  if (windowUp || startupDialogShown || quitting || process.argv.includes('--hidden')) return
+  void dialog
+    .showMessageBox({
+      type: 'info',
+      title: 'CloudVault',
+      message: 'CloudVault 를 시작하는 데 오래 걸리고 있습니다.',
+      detail:
+        'PC 를 켠 직후에는 rclone 이 늦게 준비될 수 있습니다. 준비되면 이 창은 저절로 닫힙니다. 2분 안에 준비되지 않으면 알려 드립니다.' +
+        (requestsLost() ? '\n지금 끄면 우클릭한 항목은 올리지 않습니다.' : ''),
+      buttons: ['계속 기다리기', '앱 끄기'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+      signal: over
+    })
+    .then(async (r) => {
+      if (r.response !== 1 || over.aborted) return
+      // As [닫기] of startupFailed: boot() starts nothing more, and its failed start opens no second dialog.
+      startupDialogShown = true
+      startAbandoned = true
+      quitting = true
+      await atMost(daemon.stop({ final: true }), 8000)
+      app.exit(0)
+    })
+    .catch((e: unknown) => appLog(`시작 안내 창 실패: ${errorLine(e)}`))
 }
 
 /**

@@ -358,9 +358,32 @@ describe('Updater: downloading', () => {
       }
     })
     await h.updater.check()
-    expect(await h.updater.download()).toMatchObject({ phase: 'error', error: UPDATE_TEXT.downloadFailed })
-    expect(await h.updater.download()).toMatchObject({ phase: 'error', error: UPDATE_TEXT.downloadFailed })
+    expect(await h.updater.download()).toMatchObject({ phase: 'error', error: UPDATE_TEXT.stalled })
+    expect(await h.updater.download()).toMatchObject({ phase: 'error', error: UPDATE_TEXT.saveFailed })
     expect(calls).toHaveLength(3)
+    // The disk's error names the file: only its code is written down.
+    expect(h.logs.join('\n')).not.toContain(path.basename(dir))
+  })
+
+  it('says why a download failed: no connection, cut off, no space, the file gone', async () => {
+    const failing = async (bin: () => UpdateFetchResponse): Promise<UpdateState> => {
+      const h = harness({ current: '13.19.0', api: () => jsonResponse(payload('13.20')), bin })
+      await h.updater.check()
+      return h.updater.download()
+    }
+    const cut = (e: Error): UpdateFetchResponse => ({
+      ...binResponse(installerBytes),
+      body: (async function* () {
+        yield installerBytes.subarray(0, 4)
+        throw e
+      })()
+    })
+    expect((await failing(() => { throw new TypeError('fetch failed') })).error).toBe(UPDATE_TEXT.network)
+    expect((await failing(() => cut(new TypeError('terminated')))).error).toBe(UPDATE_TEXT.disconnected)
+    expect((await failing(() => cut(Object.assign(new Error('write'), { code: 'ENOSPC' })))).error).toBe(UPDATE_TEXT.noSpace(installerBytes.length))
+    expect((await failing(() => jsonResponse({}, 502))).error).toContain('설치 파일을 내려받지 못했습니다(HTTP 502)')
+    // The release changed since the check: trying again starts with a check.
+    expect(await failing(() => jsonResponse({}, 404))).toMatchObject({ phase: 'error', error: UPDATE_TEXT.assetGone, latest: null })
   })
 
   it('removes the installers of older versions, and offers the download again when the ready file is gone', async () => {

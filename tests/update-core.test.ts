@@ -173,6 +173,7 @@ describe('failures, token text', () => {
     expect(describeHttpFailure(403, true).phase).toBe('error')
     expect(describeHttpFailure(500, false)).toMatchObject({ phase: 'error' })
     expect(describeHttpFailure(500, false).message).toContain('HTTP 500')
+    expect(describeHttpFailure(500, false, 'download').message).toContain('설치 파일을 내려받지 못했습니다(HTTP 500)')
   })
 
   it('checks tokens: trimmed, plain letters/digits/underscore, at most 500', () => {

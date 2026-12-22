@@ -9,6 +9,7 @@ import {
   KEPT,
   keptSummary,
   notLanded,
+  receiveRoomText,
   landedCheck,
   extractEnd,
   windowsPiece,
@@ -71,6 +72,26 @@ it('listFacts counts, finds encryption and the smallest encrypted file to try a 
     { path: '..\\x', isDir: false, size: 5, encrypted: false }
   ])
   expect(f).toEqual({ files: 4, folders: 1, bytes: 909, encrypted: true, unsafe: 1, probe: 'd\\small' })
+})
+
+it('never tries a password on an empty file: 1 in 256 wrong ones would pass its one-byte check', () => {
+  const empty: ArchiveEntry = { path: 'empty', isDir: false, size: 0, encrypted: true }
+  expect(listFacts([empty, { path: 'full', isDir: false, size: 9, encrypted: true }]).probe).toBe('full')
+  // Only empty ones: the whole archive is tried instead.
+  expect(listFacts([empty])).toMatchObject({ encrypted: true, probe: null })
+})
+
+it('receiveRoomText: each archive needs room for itself, not for all together; the ones that do not fit are named', () => {
+  const GB = 1024 ** 3
+  const room = { margin: 2 * GB, free: 10 * GB, drive: 'C:' }
+  const six = (name: string): { name: string; bytes: number } => ({ name, bytes: 6 * GB })
+  expect(receiveRoomText([six('a.zip'), six('b.zip'), six('c.zip')], room)).toBeNull()
+  expect(receiveRoomText([six('a.zip'), { name: 'big.7z', bytes: 9 * GB }], room)).toBe(
+    'C: 드라이브에 빈 공간이 부족해 받을 수 없는 압축 파일이 있습니다: ‘big.7z’ (필요 11.0GB). 남은 공간 10.0GB.'
+  )
+  expect(receiveRoomText([1, 2, 3, 4, 5].map((i) => ({ name: `${i}.zip`, bytes: 9 * GB })), room)).toContain('‘3.zip’ (필요 11.0GB) 외 2개.')
+  expect(receiveRoomText([{ name: 'big.7z', bytes: 9 * GB }], room)).toMatch(/부족해 받지 않았습니다/)
+  expect(receiveRoomText([six('a.zip')], { ...room, free: null })).toBeNull()
 })
 
 it('codepageOf, lastPercent, saysWrongPassword', () => {

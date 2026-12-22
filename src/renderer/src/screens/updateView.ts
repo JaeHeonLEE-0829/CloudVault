@@ -67,7 +67,8 @@ export function updateLine(s: UpdateState | null): string {
     case 'auth':
       return 'GitHub 토큰이 필요합니다.'
     case 'error':
-      return '업데이트 확인에 문제가 있었습니다.'
+      // 새 버전을 이미 찾았다면 실패한 것은 확인이 아니라 내려받기다(이유는 아래 오류 글).
+      return hasNewer(s) ? `새 버전(${tag})을 준비하지 못했습니다.` : '업데이트 확인에 문제가 있었습니다.'
   }
 }
 

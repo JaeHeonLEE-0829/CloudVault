@@ -30,6 +30,54 @@ beforeAll(async () => {
 
 afterAll(() => rmSync(root, { recursive: true, force: true }))
 
+/** The byte a password makes of a ZipCrypto entry's 12-byte header: 7-Zip takes the password when it is the check byte. */
+function zipCryptoCheck(password: string, header: Buffer): number {
+  const table = Array.from({ length: 256 }, (_, i) => {
+    let c = i
+    for (let k = 0; k < 8; k++) c = c & 1 ? (c >>> 1) ^ 0xedb88320 : c >>> 1
+    return c >>> 0
+  })
+  const crc = (c: number, b: number): number => ((c >>> 8) ^ table[(c ^ b) & 0xff]) >>> 0
+  let [a, b, c] = [0x12345678, 0x23456789, 0x34567890]
+  const feed = (x: number): void => {
+    a = crc(a, x)
+    b = (Math.imul((b + (a & 0xff)) >>> 0, 134775813) + 1) >>> 0
+    c = crc(c, b >>> 24)
+  }
+  for (const x of Buffer.from(password)) feed(x)
+  let plain = 0
+  for (const x of header) {
+    const t = (c | 2) & 0xffff
+    plain = x ^ ((Math.imul(t, t ^ 1) >>> 8) & 0xff)
+    feed(plain)
+  }
+  return plain
+}
+
+it('a wrong password that passes an empty ZipCrypto file is refused by the entry listFacts names', async () => {
+  const dir = path.join(root, 'empty')
+  mkdirSync(dir)
+  writeFileSync(path.join(dir, 'empty.txt'), '')
+  writeFileSync(path.join(dir, 'full.txt'), 'something to read')
+  const a = path.join(root, 'empty.zip')
+  await makeArchive(dir, a, ['empty.txt', 'full.txt'], { password: 'right' })
+  const raw = readFileSync(a)
+  // The local header of empty.txt: its data (the 12-byte header alone) follows the name.
+  let at = 0
+  while (raw.toString('latin1', at + 30, at + 30 + raw.readUInt16LE(at + 26)) !== 'empty.txt') at = raw.indexOf('PK\x03\x04', at + 4, 'latin1')
+  const data = at + 30 + raw.readUInt16LE(at + 26) + raw.readUInt16LE(at + 28)
+  const header = raw.subarray(data, data + 12)
+  const check = zipCryptoCheck('right', header)
+  const wrong = Array.from({ length: 20_000 }, (_, i) => `wrong${i}`).find((p) => zipCryptoCheck(p, header) === check) as string
+  expect((await zip7().test(a, { password: wrong, entry: 'empty.txt' }).result).kind).toBe('fits')
+  const listed = await zip7().list(a).result
+  if (listed.kind !== 'ok') throw new Error(listed.kind)
+  const { probe } = listFacts(listed.entries)
+  expect(probe).toBe('full.txt')
+  expect((await zip7().test(a, { password: wrong, entry: probe }).result).kind).toBe('wrong')
+  expect((await zip7().test(a, { password: 'right', entry: probe }).result).kind).toBe('fits')
+})
+
 it('finds the tool in resources when packaged and in build/7zip otherwise', () => {
   expect(sevenZipDir({ packaged: true, resourcesPath: 'C:\\app\\resources', appPath: 'x' })).toBe('C:\\app\\resources\\7zip')
   expect(sevenZipDir({ packaged: false, resourcesPath: 'r', appPath: 'D:\\proj' })).toBe('D:\\proj\\build\\7zip')

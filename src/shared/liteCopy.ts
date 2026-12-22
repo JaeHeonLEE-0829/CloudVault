@@ -444,7 +444,12 @@ export type LiteCleanupPlan = {
   todo: LiteCleanupItem[]
   /** How many of `todo` have no original in their folder any more (standing 'orphan'). */
   orphan: number
+  /** The size of `todo` together. */
+  bytes: number
 }
+
+/** What the question before a cleanup shows: how many copies would go, their size, and how many have no original. */
+export type LiteCleanupPreview = { count: number; bytes: number; orphan: number }
 
 /**
  * From one listing of the vault (or of one folder inside it), the lightweight copies a cleanup removes, in path
@@ -455,6 +460,7 @@ export function planLiteCleanup(entries: readonly LiteScanEntry[]): LiteCleanupP
   const byPath = new Map<string, LiteScanEntry>()
   for (const e of entries) if (!e.isDir) byPath.set(e.path, e)
   const todo: LiteCleanupItem[] = []
+  let bytes = 0
   for (const e of entries) {
     if (e.isDir) continue
     const parsed = parseCompanionName(e.name)
@@ -465,7 +471,8 @@ export function planLiteCleanup(entries: readonly LiteScanEntry[]): LiteCleanupP
     const source = src && !src.isDir && src.size > 0 ? { size: src.size, modTimeMs: src.modTimeMs } : null
     const standing = companionStanding({ name: e.name, modTimeMs: e.modTimeMs }, source)
     todo.push({ path: e.path, name: e.name, sourceName: parsed.sourceName, standing })
+    bytes += e.size
   }
   todo.sort((a, b) => a.path.localeCompare(b.path, 'ko', { numeric: true }))
-  return { todo, orphan: todo.filter((t) => t.standing === 'orphan').length }
+  return { todo, orphan: todo.filter((t) => t.standing === 'orphan').length, bytes }
 }

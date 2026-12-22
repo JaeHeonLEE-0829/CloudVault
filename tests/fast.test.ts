@@ -10,6 +10,7 @@ import { buildStageMove, ProtectedRemoteError } from '../src/main/rclone/command
 import { fitsLocal, runFast, type Downloader, type FastOptions, type FastProgress } from '../src/main/migration/fast'
 import { classifyError, isTransient, MigrationQueue, type FastRunner } from '../src/main/migration/queue'
 import type { RcCaller } from '../src/main/rclone/client'
+import { movedText, movedTotal } from '../src/renderer/src/screens/migrationView'
 
 let tmp: string
 let daemon: RcloneDaemon
@@ -962,6 +963,33 @@ describe('what the queue does with an error', () => {
     const bad = failing(Array(5).fill('corrupted on transfer'))
     await ends(bad)
     expect([bad.state.items[0].status, bad.state.items[0].attempts]).toEqual(['error', 2])
+  })
+
+  it('keeps what earlier runs moved apart from this run, without the part of a file that is sent again', async () => {
+    const runs = [
+      { error: 'corrupted on transfer', stats: { bytes: 1500, transferring: [{ name: 'x', size: 1000, percentage: 50, speed: 1 }] } },
+      { error: '', stats: { bytes: 2000 } },
+      { error: '', stats: { bytes: 0 } }
+    ]
+    let jobid = 0
+    const rc = (async (p: string) => {
+      if (p === 'sync/copy') return { jobid: ++jobid }
+      if (p === 'core/stats') return runs[jobid - 1].stats
+      if (p === 'job/status') return { finished: true, success: runs[jobid - 1].error === '', error: runs[jobid - 1].error }
+      return {}
+    }) as RcCaller
+    const q = failing([], { rc: () => rc })
+    await ends(q)
+    expect(q.state.items[0]).toMatchObject({ status: 'done', movedBefore: 1000, bytes: 2000 })
+    expect(movedText(q.state.items[0], false)).toBe('옮긴 용량 누적 2.93 KB (마지막 회차 1.95 KB)')
+    // Looking again finds nothing new: the total stays.
+    q.recheck()
+    q.start()
+    await expect.poll(() => q.state.phase, { timeout: 5000 }).toBe('finished')
+    expect(q.state.items[0]).toMatchObject({ movedBefore: 3000, bytes: 0 })
+    expect(movedTotal(q.state.items)).toBe(3000)
+    expect(movedText({ bytes: 500 }, true)).toBe('옮긴 용량 500 B')
+    expect(movedText({}, true)).toBeNull()
   })
 
   it('a full drive stops the queue and says what to do', async () => {

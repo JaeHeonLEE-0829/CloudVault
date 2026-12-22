@@ -5,7 +5,7 @@ import type { BinDeleteResult, BinListing, BinProgress, BinRestoreResult, BinRun
 import type { BackupSetView, CheckReport, HeldWork, SafetyAction, SafetyState } from './safety'
 import type { FileKind } from './fileKinds'
 import type { UpdateState } from './update'
-import type { LiteBatchScope, LiteBatchState, LiteCleanupState } from './liteCopy'
+import type { LiteBatchScope, LiteBatchState, LiteCleanupPreview, LiteCleanupState } from './liteCopy'
 
 export type RemoteInfo = { name: string; type: string }
 
@@ -72,7 +72,10 @@ export type MigrationItem = {
   status: ItemStatus
   attempts: number
   lastError?: string
+  /** Bytes of the files the running (or last) run moved. */
   bytes?: number
+  /** Bytes of the files the runs before that one moved; `bytes` is never part of it. */
+  movedBefore?: number
   finishedAt?: number
 }
 
@@ -547,6 +550,8 @@ export type ExtractJob = {
   /** receive: bytes received of `bytes`, and bytes a second (absent until known). */
   received?: number
   speed?: number
+  /** Waits for room on the temp drive: archives before this one still upload what they unpacked. */
+  waitsRoom?: true
   /** extract: 0-100, as 7-Zip tells it. */
   percent?: number
   /** Known after 'check': files in the archive, their unpacked bytes, whether any entry is encrypted. */
@@ -968,6 +973,8 @@ export type Api = {
   'lite:cleanupGet': [void, LiteCleanupState]
   /** [경량 사본 정리]: removes every lightweight copy in the scope to the Drive trash; refused while a copy batch runs. */
   'lite:cleanupStart': [{ scope: LiteBatchScope }, LiteCleanupState]
+  /** What a cleanup of the scope would remove (looks only, removes nothing): for the question before it starts. */
+  'lite:cleanupPreview': [{ scope: LiteBatchScope }, LiteCleanupPreview]
   /** v13.22 [일시정지]: stops removing after the copy under way; keeps the remaining queue and counts. */
   'lite:cleanupPause': [void, LiteCleanupState]
   /** v13.22 [계속]: continues a paused cleanup from its remaining copies. */

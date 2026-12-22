@@ -864,6 +864,32 @@ export class ExtractJobs {
 
   // ---- running one job ----
 
+  /**
+   * Why `need` bytes do not fit on the temp drive, or null once they do. While jobs before this one still upload, their
+   * extracted files take room that comes back: the job waits for it (and says so) instead of failing. The caller looks
+   * at [멈추기] afterwards.
+   */
+  private async room(j: StoredJob, halted: () => boolean, need: number, verb: '받지' | '풀지'): Promise<string | null> {
+    try {
+      for (;;) {
+        const free = this.d.disk.free(this.tmpRoot)
+        const short = roomText({ need, margin: this.d.disk.margin, free, drive: this.d.disk.drive(this.tmpRoot), verb })
+        if (short === null || halted() || !this.jobs.some((o) => o !== j && isActive(o) && o.phase === 'upload')) return short
+        if (!j.waitsRoom) {
+          j.waitsRoom = true
+          this.log('압축 풀기: 앞선 압축의 올리기가 끝나 빈 공간이 생기기를 기다림')
+          this.tellNow()
+        }
+        await new Promise((r) => setTimeout(r, this.d.diskPollMs ?? DISK_POLL_MS))
+      }
+    } finally {
+      if (j.waitsRoom) {
+        delete j.waitsRoom
+        this.tellNow()
+      }
+    }
+  }
+
   private async runJob(j: StoredJob, run: Run): Promise<void> {
     const tmp = this.tmpOf(j.id)
     const dirA = path.join(tmp, 'a')
@@ -885,7 +911,8 @@ export class ExtractJobs {
       this.tellNow()
       // 받는 중: room for the archive first (and the tool, so a changed one refuses before anything is downloaded).
       const drive = this.d.disk.drive(this.tmpRoot)
-      const short = roomText({ need: j.bytes, margin: this.d.disk.margin, free: this.d.disk.free(this.tmpRoot), drive, verb: '받지' })
+      const short = await this.room(j, halted, j.bytes, '받지')
+      if (halted()) return await this.stopped(j)
       if (short) return await this.fail(j, short)
       await this.d.sevenZip.verify()
       this.fs.mkdirSync(dirA, { recursive: true })
@@ -925,7 +952,8 @@ export class ExtractJobs {
       j.files = facts.files
       j.unpacked = facts.bytes
       j.encrypted = facts.encrypted
-      const roomOut = roomText({ need: facts.bytes, margin: this.d.disk.margin, free: this.d.disk.free(this.tmpRoot), drive, verb: '풀지' })
+      const roomOut = await this.room(j, halted, facts.bytes, '풀지')
+      if (halted()) return await this.stopped(j)
       if (roomOut) return await this.fail(j, roomOut)
 
       // 암호: only when an entry is encrypted and no password is known yet.
@@ -935,7 +963,8 @@ export class ExtractJobs {
         password = found.password
         // Review pass 2 (N6): after hours of asking, other jobs may have used the room: looked at again, same sentence.
         if (found.asked) {
-          const again = roomText({ need: facts.bytes, margin: this.d.disk.margin, free: this.d.disk.free(this.tmpRoot), drive, verb: '풀지' })
+          const again = await this.room(j, halted, facts.bytes, '풀지')
+          if (halted()) return await this.stopped(j)
           if (again) return await this.fail(j, again)
         }
       }
@@ -981,7 +1010,8 @@ export class ExtractJobs {
         if (found === null) return await this.unanswered(j, run)
         password = found.password
         if (found.asked) {
-          const again = roomText({ need: facts.bytes, margin: this.d.disk.margin, free: this.d.disk.free(this.tmpRoot), drive, verb: '풀지' })
+          const again = await this.room(j, halted, facts.bytes, '풀지')
+          if (halted()) return await this.stopped(j)
           if (again) return await this.fail(j, again)
         }
       }

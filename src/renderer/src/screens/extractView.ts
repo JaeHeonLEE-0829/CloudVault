@@ -33,7 +33,10 @@ export const EXTRACT_CANCEL = '취소'
 export const EXTRACT_MENU = '압축 풀기…'
 export const TEMP_NOTE = '받아서 풀고 다시 올립니다. 임시 공간이 압축 파일 크기와 풀린 크기만큼 필요합니다.'
 export const TRASH_NOTE = '모든 파일이 올라간 것을 확인한 뒤에만 보냅니다. 휴지통에서 되돌릴 수 있습니다.'
+export const TEMP_NOTE_MANY = '하나씩 차례로 받아서 풀고 다시 올립니다. 임시 공간은 압축마다 압축 파일 크기와 풀린 크기만큼 필요합니다.'
 export const WRAP_NOTE = '압축 안은 받아 봐야 알 수 있어 미리 정합니다.'
+export const WRAP_NOTE_MANY =
+  '맨 위가 폴더 하나인 압축은 고른 것과 상관없이 그 폴더 그대로 풉니다. 새로 만드는 폴더의 이름이 이미 있으면 번호를 붙이고, 같은 이름의 다른 파일은 덮어쓰기 전에 물어봅니다.'
 export const AFTERWARDS_LEGEND = '푼 뒤 압축 파일'
 export const WRAP_LEGEND = '압축 안 맨 위가 폴더 하나가 아닐 때'
 export const CODEPAGE_LEGEND = '파일 이름 글자 (zip)'
@@ -59,9 +62,15 @@ export const CODEPAGE_CHOICES: readonly { value: ExtractCodepage; label: string 
   { value: 'utf8', label: 'UTF-8' }
 ]
 
+/** With several archives: a folder for each, or all of them into the one folder they are in. */
+export const WRAP_CHOICES_MANY: readonly { value: ExtractWrap; label: string }[] = [
+  { value: 'archive', label: '각자 폴더에 풀기 (압축 파일마다 그 이름으로)' },
+  { value: 'none', label: '모두 같은 폴더에 풀기 (이 폴더에 바로)' }
+]
+
 /** The wrap choices the window offers: the typed name only for one archive. */
 export function wrapChoices(archives: number): readonly { value: ExtractWrap; label: string }[] {
-  return archives === 1 ? WRAP_CHOICES : WRAP_CHOICES.filter((c) => c.value !== 'typed')
+  return archives === 1 ? WRAP_CHOICES : WRAP_CHOICES_MANY
 }
 
 /**
@@ -188,7 +197,7 @@ const PHASE_TEXT: Record<ExtractJob['phase'], string> = {
  * The status piece: one text per step while it goes, and the job's own sentence (`summary`, as main wrote it) once it
  * has ended; an ended job without one says the plain word.
  */
-export function extractStatusText(j: Pick<ExtractJob, 'status' | 'phase' | 'summary'>): string {
+export function extractStatusText(j: Pick<ExtractJob, 'status' | 'phase' | 'summary' | 'waitsRoom'>): string {
   switch (j.status) {
     case 'waiting':
       return '기다리는 중'
@@ -197,7 +206,7 @@ export function extractStatusText(j: Pick<ExtractJob, 'status' | 'phase' | 'summ
     case 'stopping':
       return '멈추는 중…'
     case 'running':
-      return PHASE_TEXT[j.phase]
+      return j.waitsRoom ? '빈 공간을 기다리는 중 (앞선 압축을 올리고 나면 이어집니다)' : PHASE_TEXT[j.phase]
     case 'done':
       return j.summary || '풀었습니다'
     case 'kept':

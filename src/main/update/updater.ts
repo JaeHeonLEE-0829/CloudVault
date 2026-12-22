@@ -222,6 +222,9 @@ export class Updater {
     const target = path.join(dir, safeAssetName(asset.name))
     const part = `${target}.part`
     const stall = new AbortController()
+    // Which step a failure belongs to: before GitHub answered, while the bytes came, or on this PC's disk.
+    let receiving = false
+    let writeError: Error | null = null
     const idle = setTimeout(() => stall.abort(), this.o.stallMs ?? UPDATE_STALL_MS)
     try {
       mkdirSync(dir, { recursive: true })
@@ -245,16 +248,18 @@ export class Updater {
       const token = this.tokenNow()
       const res = await this.o.fetch(asset.apiUrl, { headers: githubHeaders(token, true), signal: stall.signal })
       if (!res.ok) {
-        const f = describeHttpFailure(res.status, token !== null)
         this.o.log(`업데이트 내려받기 실패: HTTP ${res.status}`)
+        // 방금 읽힌 릴리즈의 파일이 없다: 릴리즈가 바뀐 것이므로 '다시 시도'가 확인부터 하게 한다.
+        if (res.status === 404) return this.emit({ phase: 'error', error: UPDATE_TEXT.assetGone, latest: null, progress: null })
+        const f = describeHttpFailure(res.status, token !== null, 'download')
         return this.emit({ phase: f.phase, error: f.message, progress: null })
       }
+      receiving = true
       if (!res.body) throw new Error('empty body')
       const fromHeader = Number(res.headers.get('content-length') ?? '')
       const total = asset.size > 0 ? asset.size : Number.isFinite(fromHeader) && fromHeader > 0 ? fromHeader : 0
       const hash = createHash('sha256')
       let done = 0
-      let writeError: Error | null = null
       const out = createWriteStream(part)
       out.on('error', (e) => {
         writeError = e
@@ -293,8 +298,21 @@ export class Updater {
       } catch {
         /* nothing to remove */
       }
-      this.o.log(`업데이트 내려받기 실패: ${errorText(e)}`)
-      return this.emit({ phase: 'error', error: UPDATE_TEXT.downloadFailed, progress: null })
+      const err = e as { code?: unknown; path?: unknown; cause?: { code?: unknown } } | null
+      const code = String(err?.code ?? err?.cause?.code ?? '')
+      const why =
+        code === 'ENOSPC'
+          ? UPDATE_TEXT.noSpace(asset.size)
+          : writeError !== null || typeof err?.path === 'string'
+            ? UPDATE_TEXT.saveFailed
+            : stall.signal.aborted
+              ? UPDATE_TEXT.stalled
+              : receiving
+                ? UPDATE_TEXT.disconnected
+                : UPDATE_TEXT.network
+      // 오류 글에는 파일 경로가 들 수 있어 코드만 남긴다.
+      this.o.log(`업데이트 내려받기 실패: ${why}${code ? ` (${code})` : ''}`)
+      return this.emit({ phase: 'error', error: why, progress: null })
     } finally {
       clearTimeout(idle)
     }

@@ -7,18 +7,21 @@
 // Drive trash, originals untouched. Its state comes through 'lite:cleanup'. Main holds one lock for both, so making
 // copies and cleaning them up never run at the same time; this card disables both buttons while either runs.
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
-import type { LiteBatchState, LiteCleanupState, LiteQuality } from '../../../shared/liteCopy'
+import type { LiteBatchScope, LiteBatchState, LiteCleanupPreview, LiteCleanupState, LiteQuality } from '../../../shared/liteCopy'
 import type { DirEntry } from '../../../shared/types'
 import { call } from '../api'
 import { useAction } from '../useAction'
 import { useLive } from '../useLive'
 import { FolderTreeView } from '../FolderTreeView'
 import { useFolderTree } from '../folderTree'
-import { Button, Choice, ErrorText, Modal, OkText, ProgressBar, cx } from '../ui'
+import { Button, Choice, ErrorText, Loading, Modal, OkText, ProgressBar, cx } from '../ui'
 import {
   LITE_CARD_HELP,
   LITE_CARD_TITLE,
   LITE_CLEAN_BUTTON,
+  LITE_CLEAN_CONFIRM_LOOKING,
+  LITE_CLEAN_CONFIRM_OK,
+  LITE_CLEAN_CONFIRM_TITLE,
   LITE_CLEAN_FAILURES_TITLE,
   LITE_CLEAN_HELP,
   LITE_CLEAN_RUNNING_NOTE,
@@ -44,6 +47,7 @@ import {
   liteBatchFailureLines,
   liteBatchPercent,
   liteBatchStatusLine,
+  liteCleanConfirm,
   liteCleanupActive,
   liteCleanupCurrentLine,
   liteCleanupFailureLines,
@@ -66,6 +70,7 @@ export default function LiteCopyCard({ active }: { active: boolean }) {
   const [folder, setFolder] = useState<string | null>(null)
   const [quality, setQuality] = useState<LiteQuality>('480p')
   const [picking, setPicking] = useState(false)
+  const [cleanAsk, setCleanAsk] = useState<LiteBatchScope | null>(null)
 
   const running = liteBatchActive(s)
   const cleanRunning = liteCleanupActive(c)
@@ -80,8 +85,8 @@ export default function LiteCopyCard({ active }: { active: boolean }) {
   const pause = useAction(async () => live.set(await call('lite:batchPause')))
   const resume = useAction(async () => live.set(await call('lite:batchResume')))
   const stop = useAction(async () => live.set(await call('lite:batchStop')))
-  const startClean = useAction(async () => {
-    liveClean.set(await call('lite:cleanupStart', { scope: scope() }))
+  const startClean = useAction(async (asked: LiteBatchScope) => {
+    liveClean.set(await call('lite:cleanupStart', { scope: asked }))
   })
   const pauseClean = useAction(async () => liveClean.set(await call('lite:cleanupPause')))
   const resumeClean = useAction(async () => liveClean.set(await call('lite:cleanupResume')))
@@ -166,7 +171,7 @@ export default function LiteCopyCard({ active }: { active: boolean }) {
 
       {/* v13.21: 경량 사본 정리 — the lightweight copies in the scope go to the Drive trash (originals stay). */}
       <div className="row">
-        <Button busy={startClean.busy} disabled={anyRunning || needsFolder} onClick={() => void startClean.run()}>
+        <Button busy={startClean.busy} disabled={anyRunning || needsFolder} onClick={() => setCleanAsk(scope())}>
           {LITE_CLEAN_BUTTON}
         </Button>
         {cleanRunning && c && (c.phase === 'scanning' || c.phase === 'running') && (
@@ -216,6 +221,16 @@ export default function LiteCopyCard({ active }: { active: boolean }) {
         </div>
       )}
 
+      {active && cleanAsk !== null && (
+        <LiteCleanConfirm
+          scope={cleanAsk}
+          onOk={() => {
+            setCleanAsk(null)
+            void startClean.run(cleanAsk)
+          }}
+          onClose={() => setCleanAsk(null)}
+        />
+      )}
       {active && picking && (
         <LiteFolderPicker
           initial={folder ?? ''}
@@ -227,6 +242,36 @@ export default function LiteCopyCard({ active }: { active: boolean }) {
         />
       )}
     </section>
+  )
+}
+
+/** The question before a cleanup: it looks first (nothing is removed yet), then says what would go. */
+function LiteCleanConfirm({ scope, onOk, onClose }: { scope: LiteBatchScope; onOk: () => void; onClose: () => void }) {
+  const [preview, setPreview] = useState<LiteCleanupPreview | null>(null)
+  const look = useAction(async () => setPreview(await call('lite:cleanupPreview', { scope })))
+  const run = look.run
+  useEffect(() => {
+    void run()
+  }, [run])
+  const text = preview === null ? null : liteCleanConfirm(preview)
+  return (
+    <Modal title={LITE_CLEAN_CONFIRM_TITLE} onClose={onClose}>
+      <p className="muted small">
+        {LITE_SCOPE_LABEL}: {liteFolderLine(scope.kind === 'folder' ? scope.path : '')}
+      </p>
+      {text === null && !look.error && <Loading>{LITE_CLEAN_CONFIRM_LOOKING}</Loading>}
+      <ErrorText>{look.error}</ErrorText>
+      {text?.lines.map((line) => <p key={line}>{line}</p>)}
+      {text !== null && text.warning !== null && <p className="msg msg-warn">{text.warning}</p>}
+      <div className="row">
+        <Button variant="danger" disabled={preview === null || preview.count === 0} onClick={onOk}>
+          {LITE_CLEAN_CONFIRM_OK}
+        </Button>
+        <Button data-autofocus onClick={onClose}>
+          취소
+        </Button>
+      </div>
+    </Modal>
   )
 }
 

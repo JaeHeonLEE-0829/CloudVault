@@ -6,16 +6,16 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import { atMost } from '../src/main/rclone/client'
-import { QUIT_CALL_MS, RcloneDaemon, STDERR_KEEP, stderrForLog } from '../src/main/rclone/daemon'
+import { QUIT_CALL_MS, RcloneDaemon, STDERR_KEEP, stderrForLog, type DaemonOptions } from '../src/main/rclone/daemon'
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cv-daemon-'))
 afterAll(() => fs.rmSync(tmp, { recursive: true, force: true }))
 
 /** A daemon whose "rclone" is Node running `script` before anything else (so it never looks at rclone's arguments). */
-function fakeRclone(script: string, log: (line: string) => void): RcloneDaemon {
+function fakeRclone(script: string, log: (line: string) => void, more: DaemonOptions = {}): RcloneDaemon {
   const file = path.join(tmp, `fake-${Math.random().toString(36).slice(2)}.cjs`)
   fs.writeFileSync(file, script)
-  return new RcloneDaemon({ rclonePath: process.execPath, env: { NODE_OPTIONS: `--require "${file.replace(/\\/g, '/')}"` }, log })
+  return new RcloneDaemon({ rclonePath: process.execPath, env: { NODE_OPTIONS: `--require "${file.replace(/\\/g, '/')}"` }, log, ...more })
 }
 
 describe('stderrForLog', () => {
@@ -173,6 +173,74 @@ describe('RcloneDaemon start', () => {
     const d = fakeRclone('process.exit(2)', (l) => lines.push(l))
     await expect(d.start()).rejects.toThrow('rclone rcd 가 시작 직후 종료되었습니다.')
     expect(lines).toEqual([])
+  }, 60_000)
+})
+
+// A start is judged by the process: one that still runs is waited for, one that hangs is ended, never two at a time.
+describe('RcloneDaemon slow start', () => {
+  /** Writes its pid to `pids`, and answers every call from `afterMs` on (null: never listens). */
+  const slowScript = (pids: string, afterMs: number | null): string =>
+    [
+      `require('node:fs').appendFileSync(${JSON.stringify(pids)}, process.pid + '\\n')`,
+      "process.on('uncaughtException', () => undefined)",
+      'setInterval(() => undefined, 1000)',
+      "const addr = process.argv[process.argv.indexOf('--rc-addr') + 1]",
+      "const server = require('node:http').createServer((req, res) => {",
+      '  req.resume()',
+      "  res.setHeader('Content-Type', 'application/json')",
+      "  res.end('{}', () => req.url === '/core/quit' && process.exit(0))",
+      '})',
+      ...(afterMs === null ? [] : [`setTimeout(() => server.listen(Number(addr.split(':')[1]), '127.0.0.1'), ${afterMs})`])
+    ].join('\n')
+  const pidFile = (): string => path.join(tmp, `pids-${Math.random().toString(36).slice(2)}`)
+  const pidsOf = (file: string): number[] => fs.readFileSync(file, 'utf8').trim().split('\n').map(Number)
+  const alive = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  it('waits on for one that runs but answers late, tells it once, and a second start() joins the first', async () => {
+    const pids = pidFile()
+    const slow: AbortSignal[] = []
+    const d = fakeRclone(slowScript(pids, 3000), () => undefined, { waits: { slowMs: 200, mostMs: 50_000 }, onSlow: (over) => slow.push(over) })
+    await Promise.all([d.start(), d.start()])
+    expect(d.running).toBe(true)
+    expect(pidsOf(pids)).toHaveLength(1)
+    expect(slow).toHaveLength(1)
+    expect(slow[0].aborted).toBe(true)
+    await d.stop()
+  }, 60_000)
+
+  it('ends one that never answers, so that the next start is not beside it', async () => {
+    const pids = pidFile()
+    const d = fakeRclone(slowScript(pids, null), () => undefined, { waits: { slowMs: 100, mostMs: 1500 } })
+    await expect(d.start()).rejects.toThrow('응답하지 않아 시작을 멈췄습니다')
+    expect(d.running).toBe(false)
+    expect(pidsOf(pids).map(alive)).toEqual([false])
+    await expect(d.start()).rejects.toThrow('응답하지 않아 시작을 멈췄습니다')
+    expect(pidsOf(pids).map(alive)).toEqual([false, false])
+  }, 60_000)
+
+  it('stop() ends the wait at once, and a start() right after it launches a new one', async () => {
+    const pids = pidFile()
+    const d = fakeRclone(slowScript(pids, 3000), () => undefined, { waits: { slowMs: 50_000, mostMs: 50_000 } })
+    const first = d.start().catch((e: Error) => e.message)
+    await vi.waitFor(() => expect(fs.existsSync(pids)).toBe(true), { timeout: 20_000 })
+    const asked = Date.now()
+    await d.stop()
+    const second = d.start()
+    expect(await first).toBe('rclone rcd 가 시작 직후 종료되었습니다.')
+    expect(Date.now() - asked).toBeLessThan(4000)
+    await second
+    expect(d.running).toBe(true)
+    const all = pidsOf(pids)
+    expect(all).toHaveLength(2)
+    await vi.waitFor(() => expect(alive(all[0])).toBe(false), { timeout: 10_000 })
+    await d.stop()
   }, 60_000)
 })
 

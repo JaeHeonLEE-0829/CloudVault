@@ -106,6 +106,7 @@ const parentOfLite = (p: string): string => {
  */
 export class LiteRunLock {
   private holder: 'copy' | 'cleanup' | null = null
+  private singles = 0
 
   /** True while either kind of work runs. */
   get busy(): boolean {
@@ -126,6 +127,22 @@ export class LiteRunLock {
 
   release(task: 'copy' | 'cleanup'): void {
     if (this.holder === task) this.holder = null
+  }
+
+  /**
+   * One copy from the right-click menu, under the lock: refused with the reason while a batch or a cleanup runs. Single
+   * copies may overlap one another (LiteCopyService queues them); the last one to end, however it ended, frees the lock.
+   */
+  async single<T>(work: () => Promise<T>): Promise<T> {
+    if (this.singles === 0 && !this.tryAcquire('copy')) {
+      throw new Error(this.holder === 'cleanup' ? LITE_CLEAN_TEXT.busy : LITE_TEXT.busy)
+    }
+    this.singles++
+    try {
+      return await work()
+    } finally {
+      if (--this.singles === 0) this.release('copy')
+    }
   }
 }
 

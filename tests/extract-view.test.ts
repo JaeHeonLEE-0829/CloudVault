@@ -72,6 +72,14 @@ describe('v13.7: the window 압축 풀기', () => {
     expect(effectiveWrap('none', 2)).toBe('none')
   })
 
+  it('names the choices of several archives: a folder each, or all into one folder', () => {
+    expect(wrapChoices(2).map((c) => c.label)).toEqual(['각자 폴더에 풀기 (압축 파일마다 그 이름으로)', '모두 같은 폴더에 풀기 (이 폴더에 바로)'])
+  })
+
+  it('a job that waits for room says so instead of its step', () => {
+    expect(extractStatusText({ status: 'running', phase: 'receive', waitsRoom: true })).toContain('빈 공간을 기다리는 중')
+  })
+
   it('checks a typed folder name like a new folder name', () => {
     expect(wrapNameError('')).toBe('폴더 이름을 입력해 주세요.')
     expect(wrapNameError('   ')).toBe('폴더 이름을 입력해 주세요.')

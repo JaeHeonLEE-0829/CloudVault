@@ -341,8 +341,7 @@ export class XDriveWatcher extends EventEmitter {
 
     // Only 0 <-> positive is written while running; an empty queue on a mounted drive clears what was left.
     const pending = waiting + uploading
-    const unseen = pending === 0 && this.deps.cacheElsewhere?.() === true
-    if ((pending > 0) !== (this.saved.pending > 0) && !unseen) this.savePending(pending)
+    if ((pending > 0) !== (this.saved.pending > 0)) this.savePending(pending)
 
     this.queue = queue
     this.set({
@@ -443,6 +442,8 @@ export class XDriveWatcher extends EventEmitter {
 
   /** A count that could not be written is tried again at the next look (the comparison still differs). */
   private savePending(pending: number): void {
+    // The files left in the chosen cache place can not be seen from here: their count is never lowered meanwhile.
+    if (this.deps.cacheElsewhere?.() === true && pending <= this.saved.pending) return
     const next = { pending, at: this.now() }
     try {
       writeSaved(this.deps.statePath, { ...next, interrupted: this.interrupted })

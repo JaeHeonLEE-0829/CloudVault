@@ -1,7 +1,7 @@
 // v13.20: what the lightweight copy card (설정 › 영상 경량 사본) says. Pure, so it can be tested without a window;
 // LiteCopyCard.tsx draws it.
 import { formatBytes } from '../../../shared/formatBytes'
-import { parseCompanionName, type LiteBatchState, type LiteCleanupState, type LiteQuality } from '../../../shared/liteCopy'
+import { parseCompanionName, type LiteBatchState, type LiteCleanupPreview, type LiteCleanupState, type LiteQuality } from '../../../shared/liteCopy'
 import { middlePath } from './cacheView'
 import type { ChoiceItem } from './settingsView'
 
@@ -139,6 +139,22 @@ export const LITE_CLEAN_HELP =
   '선택한 범위의 경량 사본(480p · 720p)을 모두 찾아 Google Drive 휴지통으로 보냅니다. 원본 동영상은 그대로 둡니다.'
 export const LITE_CLEAN_RUNNING_NOTE = '지우는 동안 설정 화면을 옮겨도 작업은 계속됩니다.'
 export const LITE_CLEAN_FAILURES_TITLE = '지우지 못한 경량 사본'
+
+export const LITE_CLEAN_CONFIRM_TITLE = '경량 사본을 정리할까요?'
+export const LITE_CLEAN_CONFIRM_OK = '휴지통으로 보내기'
+export const LITE_CLEAN_CONFIRM_LOOKING = '지울 경량 사본을 찾는 중… (보관함이 크면 시간이 걸릴 수 있습니다)'
+
+/** The question before a cleanup: what goes and how much, that the originals stay, and the copies without an original. */
+export function liteCleanConfirm(p: LiteCleanupPreview): { lines: string[]; warning: string | null } {
+  if (p.count === 0) return { lines: ['정리할 경량 사본이 없습니다.'], warning: null }
+  return {
+    lines: [
+      `경량 사본 ${p.count}개(합계 ${formatBytes(p.bytes)})를 Google Drive 휴지통으로 보냅니다.`,
+      '원본 동영상은 지우지 않습니다. 휴지통으로 보낸 사본은 30일 뒤 완전히 지워집니다.'
+    ],
+    warning: p.orphan > 0 ? `이 중 ${p.orphan}개는 같은 폴더에 원본이 없습니다. 지우면 다시 만들 수 없을 수 있습니다.` : null
+  }
+}
 
 /** True while the cleanup scans, removes, pauses or stops (paused included: its queue and lock are kept). */
 export function liteCleanupActive(s: LiteCleanupState | null): boolean {

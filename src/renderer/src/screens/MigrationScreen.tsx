@@ -14,6 +14,7 @@ import { call } from '../api'
 import { formatBytes, formatCount, formatCountdown, formatDateTime, formatEta, formatSpeed, percent } from '../format'
 import { flattenTree, useFolderTree, type TreeRow } from '../folderTree'
 import { useAction } from '../useAction'
+import { movedText, movedTotal } from './migrationView'
 import {
   Badge,
   Button,
@@ -478,7 +479,7 @@ function CurrentTransfer({ stats }: { stats: TransferStats }) {
       <ProgressBar value={percent(stats.bytes, stats.totalBytes)} label="지금 옮기는 항목 진행률" />
       <dl className="stat-grid">
         <div>
-          <dt>옮긴 용량</dt>
+          <dt>이번 회차에 보낸 용량</dt>
           <dd>
             {formatBytes(stats.bytes)} / {formatBytes(stats.totalBytes)}
           </dd>
@@ -546,7 +547,10 @@ function ItemList({ items, currentId, active }: { items: MigrationItem[]; curren
     <section className="card panel">
       <div className="card-head">
         <h2>이전 목록</h2>
-        <span className="muted">{formatCount(items.length)}개 항목</span>
+        <span className="muted">
+          {formatCount(items.length)}개 항목
+          {movedTotal(items) > 0 && ` · 누적 ${formatBytes(movedTotal(items))}`}
+        </span>
       </div>
       {items.length === 0 ? (
         <Empty>아직 이전 목록이 없습니다. 왼쪽에서 폴더를 고른 뒤 ‘목록 적용’을 눌러 주세요.</Empty>
@@ -555,7 +559,8 @@ function ItemList({ items, currentId, active }: { items: MigrationItem[]; curren
           {items.map((item) => {
             const badge = STATUS_BADGE[item.status]
             const meta: string[] = []
-            if (item.bytes != null && item.bytes > 0) meta.push(`옮긴 용량 ${formatBytes(item.bytes)}`)
+            const moved = movedText(item, item.status === 'running')
+            if (moved !== null) meta.push(moved)
             if (item.finishedAt != null) meta.push(`${formatDateTime(item.finishedAt)} 완료`)
             if (item.attempts > 0 && item.status !== 'done') meta.push(`실패 ${formatCount(item.attempts)}회`)
             return (

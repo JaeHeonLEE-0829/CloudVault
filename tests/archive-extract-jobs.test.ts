@@ -1390,6 +1390,43 @@ describe('review pass 2', () => {
     expect(h.job(2).upload?.name).toBe('loose')
   })
 
+  it('waits for the room an earlier job gives back when its upload ends, says so, and goes on', async () => {
+    let free = 100 * GB
+    const h = harness({ free: () => free, margin: 2 * GB })
+    await h.jobs.start()
+    h.put('loose.7z')
+    h.put('plain.zip')
+    await h.go(['loose.7z'])
+    await uploading(h, 0)
+    free = 1 * GB
+    await h.go(['plain.zip'])
+    await until(() => h.job(1).waitsRoom === true)
+    expect([h.job(1).status, h.received.length]).toEqual(['running', 1])
+    free = 100 * GB
+    await uploading(h, 1)
+    expect(h.job(1).waitsRoom).toBeUndefined()
+  })
+
+  it('waiting for room: fails with the reason once no earlier upload is left, and [멈추기] ends it', async () => {
+    let free = 100 * GB
+    const h = harness({ free: () => free, margin: 2 * GB })
+    await h.jobs.start()
+    for (const a of ['loose.7z', 'plain.zip', 'loose.zip']) h.put(a)
+    await h.go(['loose.7z'])
+    await uploading(h, 0)
+    free = 1 * GB
+    await h.go(['plain.zip', 'loose.zip'])
+    await until(() => h.job(1).waitsRoom === true)
+    h.jobs.stop(h.job(1).id)
+    await ended(h, 1)
+    expect(h.job(1)).toMatchObject({ status: 'stopped' })
+    await until(() => h.job(2).waitsRoom === true)
+    h.queue.set(h.job(0).batches![0], { status: 'done' })
+    await ended(h, 2)
+    expect(h.job(2).summary).toMatch(/빈 공간이 부족해 받지 않았습니다/)
+    expect(h.received.length).toBe(1)
+  })
+
   it('N6: the room is looked at again when a job that asked gets its turn back (the same sentence)', async () => {
     let free = 100 * GB
     const h = harness({ free: () => free, margin: 2 * GB })

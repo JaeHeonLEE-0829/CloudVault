@@ -68,7 +68,11 @@ export function listFacts(entries: readonly ArchiveEntry[]): {
   bytes: number
   encrypted: boolean
   unsafe: number
-  /** The smallest encrypted file whose path names no wildcard (the entry a password is tried on), if any. */
+  /**
+   * The smallest encrypted file that holds something and whose path names no wildcard (the entry a password is tried
+   * on), if any. Never an empty one: a ZipCrypto entry without data has only a one-byte check, which about 1 in 256
+   * wrong passwords pass.
+   */
   probe: string | null
 } {
   let files = 0
@@ -84,7 +88,7 @@ export function listFacts(entries: readonly ArchiveEntry[]): {
     bytes += e.size
     if (e.encrypted) {
       encrypted = true
-      if (!e.isDir && !/[*?]/.test(e.path) && (probe === null || e.size < probe.size)) probe = e
+      if (!e.isDir && e.size > 0 && !/[*?]/.test(e.path) && (probe === null || e.size < probe.size)) probe = e
     }
   }
   return { files, folders, bytes, encrypted, unsafe, probe: probe?.path ?? null }
@@ -304,6 +308,23 @@ export function roomText(o: { need: number; margin: number; free: number | null;
   const need = Math.max(0, o.need) + Math.max(0, o.margin)
   if (o.free >= need) return null
   return `${o.drive} 드라이브에 빈 공간이 부족해 ${o.verb} 않았습니다 (필요 ${sizeText(need)}, 남은 공간 ${sizeText(o.free)}).`
+}
+
+/**
+ * Why `archives` of one request can not be received now, or null. They go one after another and each downloaded copy is
+ * removed before the next one starts, so each needs room for itself, not for all of them together. What it unpacks to is
+ * known only once it is here: the job looks at the room again then.
+ */
+export function receiveRoomText(
+  archives: readonly { name: string; bytes: number }[],
+  o: { margin: number; free: number | null; drive: string }
+): string | null {
+  const short = archives.filter((a) => roomText({ ...o, need: a.bytes, verb: '받지' }) !== null)
+  if (short.length === 0) return null
+  if (archives.length === 1) return roomText({ ...o, need: short[0].bytes, verb: '받지' })
+  const named = short.slice(0, 3).map((a) => `‘${a.name}’ (필요 ${sizeText(a.bytes + o.margin)})`)
+  const more = short.length > named.length ? ` 외 ${short.length - named.length}개` : ''
+  return `${o.drive} 드라이브에 빈 공간이 부족해 받을 수 없는 압축 파일이 있습니다: ${named.join(', ')}${more}. 남은 공간 ${sizeText(o.free ?? 0)}.`
 }
 
 /** Review note 8: the sentence of an extraction stopped because the temp drive fell under the disk guard's stop margin. */

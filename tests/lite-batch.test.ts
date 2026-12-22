@@ -24,6 +24,7 @@ import {
   liteBatchPercent,
   liteBatchRemaining,
   liteBatchStatusLine,
+  liteCleanConfirm,
   liteCleanupActive,
   liteCleanupCurrentLine,
   liteCleanupFailureLines,
@@ -144,6 +145,44 @@ describe('planLiteBatch', () => {
   })
 })
 
+describe('LiteRunLock.single (right-click copy)', () => {
+  it('is refused with the reason while a batch or a cleanup runs, and holds both off while it runs', async () => {
+    const lock = new LiteRunLock()
+    lock.tryAcquire('copy')
+    await expect(lock.single(async () => 1)).rejects.toThrow(LITE_TEXT.busy)
+    lock.release('copy')
+    lock.tryAcquire('cleanup')
+    await expect(lock.single(async () => 1)).rejects.toThrow(LITE_CLEAN_TEXT.busy)
+    expect(lock.by).toBe('cleanup')
+    lock.release('cleanup')
+    let end!: () => void
+    const one = lock.single(() => new Promise<void>((r) => (end = r)))
+    expect([lock.tryAcquire('copy'), lock.tryAcquire('cleanup')]).toEqual([false, false])
+    // A second single copy may overlap; one that fails or is cancelled does not free the lock under the other.
+    await expect(lock.single(() => Promise.reject(new Error(LITE_TEXT.cancelled)))).rejects.toThrow(LITE_TEXT.cancelled)
+    expect(lock.busy).toBe(true)
+    end()
+    await one
+    expect(lock.busy).toBe(false)
+    await expect(lock.single(() => Promise.reject(new Error('x')))).rejects.toThrow('x')
+    expect(lock.busy).toBe(false)
+  })
+})
+
+describe('the question before a cleanup', () => {
+  it('says how many copies go and their size, that the originals stay, and warns of copies without an original', () => {
+    const name = companionName('a.mp4', '480p', 100)
+    const plan = planLiteCleanup([file('a.mp4', 100), file(name, 1024), file(`b/${name}`, 1024)])
+    expect([plan.todo.length, plan.bytes, plan.orphan]).toEqual([2, 2048, 1])
+    const t = liteCleanConfirm({ count: 2, bytes: 2048, orphan: 1 })
+    expect(t.lines[0]).toBe('경량 사본 2개(합계 2.00 KB)를 Google Drive 휴지통으로 보냅니다.')
+    expect(t.lines[1]).toContain('원본 동영상은 지우지 않습니다')
+    expect(t.warning).toContain('1개는 같은 폴더에 원본이 없습니다')
+    expect(liteCleanConfirm({ count: 2, bytes: 2048, orphan: 0 }).warning).toBeNull()
+    expect(liteCleanConfirm({ count: 0, bytes: 0, orphan: 0 }).lines).toEqual(['정리할 경량 사본이 없습니다.'])
+  })
+})
+
 describe('planLiteCleanup (v13.21)', () => {
   it('lists every valid copy in path order with its standing (current, stale, orphan)', () => {
     const a480 = companionName('a.mp4', '480p', 1000)
@@ -188,7 +227,7 @@ describe('planLiteCleanup (v13.21)', () => {
 
   it('finds nothing in a folder of originals and other files', () => {
     const plan = planLiteCleanup([dir('가족'), file('가족/a.mp4', 100), file('가족/사진.jpg', 100)])
-    expect(plan).toEqual({ todo: [], orphan: 0 })
+    expect(plan).toEqual({ todo: [], orphan: 0, bytes: 0 })
   })
 })
 

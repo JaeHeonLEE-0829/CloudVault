@@ -17,9 +17,11 @@ import {
   EXTRACT_START,
   EXTRACT_TITLE,
   TEMP_NOTE,
+  TEMP_NOTE_MANY,
   TRASH_NOTE,
   WRAP_LEGEND,
   WRAP_NOTE,
+  WRAP_NOTE_MANY,
   archivesLine,
   buildRequest,
   effectiveWrap,
@@ -150,7 +152,7 @@ export function ExtractDialog(p: { items: readonly VaultItem[]; onStarted: () =>
                 {typedError !== null && <p className="msg msg-error">{typedError}</p>}
               </>
             )}
-            <p className="muted small">{WRAP_NOTE}</p>
+            <p className="muted small">{archives === 1 ? WRAP_NOTE : WRAP_NOTE_MANY}</p>
           </fieldset>
 
           <div className="extract-details">
@@ -172,7 +174,7 @@ export function ExtractDialog(p: { items: readonly VaultItem[]; onStarted: () =>
             )}
           </div>
 
-          <p className="muted small">{TEMP_NOTE}</p>
+          <p className="muted small">{archives === 1 ? TEMP_NOTE : TEMP_NOTE_MANY}</p>
           {state.reason !== null && check.refusal !== null && <p className="msg msg-error">{state.reason}</p>}
           <ErrorText>{start.error}</ErrorText>
           <div className="row">
