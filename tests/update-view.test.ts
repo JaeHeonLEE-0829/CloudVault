@@ -13,6 +13,7 @@ import {
   formatPercent,
   hasNewer,
   lastCheckedLine,
+  lastCommit,
   pickNotes,
   pinnedLine,
   primaryAction,
@@ -134,6 +135,13 @@ describe('update card', () => {
     expect(updateLine(state({ phase: 'ready', latest: test }))).toContain('새 버전 v13.30.5 시험판을 받았습니다')
     expect(releaseMeta(test)).toMatch(/^시험판 · 2026-12-2\d .* · /)
     expect(updateLine(state({ phase: 'up-to-date', currentVersion: '13.30.5', latest: release('13.30.0') }))).toContain('보다 새 버전')
+  })
+
+  it('names the commit a test build was made of, the newest first', () => {
+    const notes = 'v13.30 뒤에 바뀐 내용\n\n- 새 커밋\n- 옛 커밋\n'
+    expect(lastCommit({ notes, prerelease: true })).toBe('새 커밋')
+    expect(lastCommit({ notes, prerelease: false })).toBeNull()
+    expect(lastCommit({ notes: '', prerelease: true })).toBeNull()
   })
 
   it('says what a pick means, and that the app stays there', () => {

@@ -34,11 +34,16 @@ export const UPDATE_CHANNELS: readonly { value: UpdateChannel; label: string }[]
   { value: 'stable', label: '정식만' },
   { value: 'test', label: '시험판도(커밋마다)' }
 ]
+/** 고르기 창의 목록: 릴리스와 커밋마다 나오는 시험판을 따로 보인다. */
+export const UPDATE_LISTS: readonly { value: UpdateChannel; label: string }[] = [
+  { value: 'stable', label: '릴리스(정식)' },
+  { value: 'test', label: '커밋(시험판)' }
+]
 export const UPDATE_PICK_BUTTON = '다른 버전 고르기'
 export const UPDATE_FOLLOW_BUTTON = '최신 버전 따라가기'
 export const UPDATE_TOKEN_LABEL = 'GitHub 토큰'
 export const UPDATE_TOKEN_HELP =
-  'CloudVault 저장소가 비공개라 최신 릴리즈를 읽으려면 이 저장소의 읽기 권한(Contents: Read)만 가진 GitHub 토큰이 필요합니다. 토큰은 이 PC의 Windows 계정으로만 풀 수 있게 암호화해 저장하고, 화면·로그·진단 파일 어디에도 남기지 않습니다.'
+  'GitHub 토큰은 CloudVault 저장소가 비공개일 때만 필요합니다. 이 저장소의 읽기 권한(Contents: Read)만 있으면 됩니다. 토큰은 이 PC의 Windows 계정으로만 풀 수 있게 암호화해 저장하고, 화면·로그·진단 파일 어디에도 남기지 않습니다.'
 export const UPDATE_TOKEN_SAVE = '토큰 저장'
 export const UPDATE_TOKEN_CLEAR = '토큰 지우기'
 export const UPDATE_TOKEN_SAVED = '토큰이 저장되어 있습니다.'
@@ -115,6 +120,11 @@ export function pickNotes(version: string, current: string): string[] {
   if (!isNewer(version, '13.30.0')) lines[lines.length - 1] = '이 버전에 머물도록 자동 업데이트를 끕니다. 돌아오려면 옛 버전의 설정에서 자동 업데이트를 켜 주세요.'
   lines.push('설치하기 직전에 앱 상태 파일을 백업하고, 백업하지 못하면 설치하지 않습니다.')
   return lines
+}
+
+/** 시험판을 만든 커밋의 제목: 바뀐 내용의 첫 항목('- …', 새것이 먼저). */
+export function lastCommit(r: Pick<UpdateRelease, 'notes' | 'prerelease'>): string | null {
+  return r.prerelease ? (/^- (.+)$/m.exec(r.notes)?.[1].trim() ?? null) : null
 }
 
 /** 목록 한 줄의 작은 글: '시험판 · 2026-12-25 16:12 · 165 MB'. */

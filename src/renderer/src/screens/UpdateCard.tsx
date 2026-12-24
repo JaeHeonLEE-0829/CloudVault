@@ -16,6 +16,7 @@ import {
   UPDATE_CURRENT_LABEL,
   UPDATE_FOLLOW_BUTTON,
   UPDATE_LEAD,
+  UPDATE_LISTS,
   UPDATE_ON_OFF,
   UPDATE_PICK_BUTTON,
   UPDATE_STATUS_LABEL,
@@ -27,6 +28,7 @@ import {
   UPDATE_TITLE,
   formatPercent,
   lastCheckedLine,
+  lastCommit,
   pickNotes,
   pinnedLine,
   primaryAction,
@@ -44,6 +46,8 @@ const getUpdate = (): Promise<UpdateState> => call('update:get')
 function PickDialog(p: { current: string; onPicked: (s: UpdateState) => void; onClose: () => void }) {
   const [list, setList] = useState<UpdateRelease[] | null>(null)
   const [ask, setAsk] = useState<UpdateRelease | null>(null)
+  const [kind, setKind] = useState<UpdateChannel>('stable')
+  const shown = list?.filter((r) => r.prerelease === (kind === 'test'))
   const load = useAction(async () => setList(await call('update:list')))
   const loadRun = load.run
   useEffect(() => void loadRun(), [loadRun])
@@ -75,8 +79,9 @@ function PickDialog(p: { current: string; onPicked: (s: UpdateState) => void; on
     <Modal title={UPDATE_PICK_BUTTON} onClose={p.onClose}>
       {load.busy && <Loading />}
       <ErrorText>{load.error}</ErrorText>
-      {list?.length === 0 && <Empty>고를 수 있는 버전이 없습니다.</Empty>}
-      {list?.map((r) => (
+      <Choice label="버전 종류" value={kind} choices={UPDATE_LISTS} onChange={setKind} />
+      {shown?.length === 0 && <Empty>고를 수 있는 버전이 없습니다.</Empty>}
+      {shown?.map((r) => (
         <Notice
           key={r.tag}
           tone="neutral"
@@ -91,6 +96,7 @@ function PickDialog(p: { current: string; onPicked: (s: UpdateState) => void; on
             )
           }
         >
+          {lastCommit(r) && <p>{lastCommit(r)}</p>}
           <span className="muted small">{releaseMeta(r)}</span>
           {r.notes.trim() !== '' && (
             <details>
