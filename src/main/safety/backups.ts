@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { UNTICKED_FILES, type BackupFileView, type BackupInfo, type BackupReason, type BackupSetView } from '../../shared/safety'
+import { mergeHidden, parseHidden } from '../../shared/hidden'
 import { blockFor, readJson, writeFlushed, writeJsonAtomic } from './files'
 import { NOT_BACKED_UP, RCLONE_CONF, RCLONE_CONF_LABEL, STATE_FILES, confRemotes, countOf, judgeBytes, judgeConf, stateFile } from './stateFiles'
 
@@ -546,7 +547,10 @@ export function applyRestore(store: BackupStore, pending: PendingRestore, o: { p
       }
     }
     try {
-      writeFlushed(to, bytes, '.restore-tmp')
+      // Never the older list alone: what was hidden since then would show.
+      const merge = name === 'hidden.json' && now !== null && readsNow(name, now)
+      const out = merge ? Buffer.from(JSON.stringify(mergeHidden(parseHidden(JSON.parse(bytes.toString('utf8'))), parseHidden(JSON.parse(now.toString('utf8')))))) : bytes
+      writeFlushed(to, out, '.restore-tmp')
       put.push(name)
     } catch {
       failed.push(name)

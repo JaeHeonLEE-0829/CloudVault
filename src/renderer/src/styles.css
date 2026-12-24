@@ -2436,6 +2436,22 @@ input[type='checkbox'] {
   border-color: color-mix(in srgb, var(--warn-fill) 70%, var(--border));
 }
 
+/* The hidden files are laid out as the bin; its colour is not theirs. */
+.vault.is-hidden-view .vframe {
+  border-color: var(--border);
+}
+
+.hidden-lock {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  text-align: center;
+}
+
 /* One line of the list, and the column header above it: the name takes what is left; size and date are numbers set to
    the right; the last column holds the row's two icon buttons. The results have one more column (the folder holding the
    item); the bin has its own five (below): the lines of size and date stay the same. The folder's
@@ -2456,6 +2472,11 @@ input[type='checkbox'] {
 /* The bin: name, the folder it was deleted from, when, size, kind. */
 .browser-row.is-bin {
   grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) 124px 84px 88px;
+}
+
+/* The hidden files: name, the folder it is in, kind. */
+.browser-row.is-bin.is-hidden-row {
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) 88px;
 }
 
 /* A narrow list gives up the type column first (the [정렬] menu still orders by type): the results, which have one

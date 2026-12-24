@@ -108,6 +108,7 @@ describe('the views under 보관함 (v13)', async () => {
   it('lists the favourites under the vault, and says they are kept on this PC', () => {
     expect(VAULT_CHILDREN.map((c) => [c.view, c.label])).toEqual([
       ['favorites', '즐겨찾기'],
+      ['hidden', '숨김 파일'],
       ['bin', '휴지통']
     ])
     expect(VAULT_CHILDREN[0].hint).toContain('이 PC에만')
@@ -118,6 +119,8 @@ describe('the views under 보관함 (v13)', async () => {
     expect(navMarked('vault', 'files', { screen: 'vault', view: 'favorites' })).toBe(false)
     expect(navMarked('vault', 'favorites', { screen: 'vault' })).toBe(false)
     expect(navMarked('vault', 'favorites', { screen: 'vault', view: 'favorites' })).toBe(true)
+    expect(navMarked('vault', 'hidden', { screen: 'vault', view: 'hidden' })).toBe(true)
+    expect(navMarked('vault', 'hidden', { screen: 'vault' })).toBe(false)
   })
 
   it('marks no line of the vault while another screen is shown, and other screens as before', () => {

@@ -42,6 +42,8 @@ export const STATE_FILES: readonly StateFile[] = [
     valid: (r) => versionOne(r, ['folders', 'items']),
     count: (r) => arrayLength(r.items)
   },
+  // hidden.json: jsonStore.ts too. Without it everything hidden shows, so a broken one is put back at once.
+  { name: 'hidden.json', label: '숨긴 항목', heal: 'auto', valid: (r) => versionOne(r, ['items']), count: (r) => arrayLength(r.items) },
   { name: 'downloads.json', label: '받은 곳 기록', heal: 'auto', valid: (r) => versionOne(r, ['records']), count: (r) => arrayLength(r.records) },
   // deleted.json: vault/deletedLog.ts (lenient: anything that is not an object reads as empty, and is then saved over).
   { name: 'deleted.json', label: '지운 항목 기록', heal: 'auto', valid: isObject, count: (r) => arrayLength(r.items) },

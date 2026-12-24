@@ -4,6 +4,7 @@
 import { withEul } from '../../../shared/josa'
 import type { PendingDelete, TransferState, TransferStatus, XDriveState } from '../../../shared/types'
 import { formatBytes, formatCount } from '../format'
+import { hiddenInsideLine } from './hiddenView'
 
 /** What `vault:deleteInfo` answers: the count is left out when rclone could not give it in time. */
 export type DeleteInfo = { files?: number; bytes?: number; trash: boolean }
@@ -40,12 +41,14 @@ export function needsConfirm(isDir: boolean, info: DeleteInfo | null): boolean {
  * The question before a delete. `info` null: where deleted things go is not known yet, and no trash sentence is
  * shown (one shown now could flip when the answer comes). `counting`: a folder's count may still come; once it
  * can not (rclone did not give it in time, or failed), the folder line says it was not counted.
+ * `hiddenInside`: how many hidden items the folder holds (they are not on display, so the question tells of them).
  */
 export function deleteDialog(
   entry: { name: string; isDir: boolean; size: number },
   info: DeleteInfo | null,
   megaConnected: boolean,
-  counting = true
+  counting = true,
+  hiddenInside = 0
 ): { title: string; lines: string[] } {
   const { name } = entry
   const notes = info ? deleteNotes(info.trash, megaConnected) : megaConnected ? [MEGA_NOTE] : []
@@ -58,7 +61,7 @@ export function deleteDialog(
       : counting
         ? '이 폴더와 그 안의 모든 것이 지워집니다: 세는 중…'
         : '이 폴더와 그 안의 모든 것이 지워집니다 (파일이 많아 개수는 세지 못했습니다).'
-  return { title: `‘${name}’ 폴더를 지울까요?`, lines: [what, ...notes] }
+  return { title: `‘${name}’ 폴더를 지울까요?`, lines: [what, ...(hiddenInside > 0 ? [hiddenInsideLine(hiddenInside)] : []), ...notes] }
 }
 
 /** The small print under the undo lines. */
@@ -70,9 +73,13 @@ export function deleteNotes(trash: boolean, megaConnected: boolean): string[] {
 export function manyDeleteDialog(
   count: number,
   trash: boolean,
-  megaConnected: boolean
+  megaConnected: boolean,
+  hiddenInside = 0
 ): { title: string; lines: string[] } {
-  return { title: `${formatCount(count)}개 항목을 삭제할까요?`, lines: deleteNotes(trash, megaConnected) }
+  return {
+    title: `${formatCount(count)}개 항목을 삭제할까요?`,
+    lines: [...(hiddenInside > 0 ? [hiddenInsideLine(hiddenInside)] : []), ...deleteNotes(trash, megaConnected)]
+  }
 }
 
 export function undoLine(p: PendingDelete, now: number): string {

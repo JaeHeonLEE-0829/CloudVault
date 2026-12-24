@@ -81,6 +81,26 @@ export function dropGone(h: History, gone: string): History {
   return { back: h.back.filter(keep), here: h.here, forward: h.forward.filter(keep) }
 }
 
+/**
+ * Takes every place that shows a hidden folder (`hidden` tells) out of the history, so that no name of it can come
+ * back on display: on display itself, the vault's top takes its place. The favourites stay, over the vault's top.
+ */
+export function dropHidden(h: History, hidden: (path: string) => boolean): History {
+  if (![...h.back, h.here, ...h.forward].some((p) => hidden(placePath(p)))) return h
+  const clean = (places: readonly Place[]): Place[] =>
+    places
+      .filter((p) => p.kind === 'favorites' || !hidden(placePath(p)))
+      .map((p) => (p.kind === 'favorites' && hidden(p.from) ? { ...p, from: '' } : p))
+      // Two equal places left side by side would be a dead step.
+      .filter((p, i, all) => i === 0 || !samePlace(all[i - 1], p))
+  const here = clean([h.here])[0] ?? { kind: 'folder', path: '' }
+  const back = clean(h.back)
+  const forward = clean(h.forward)
+  if (back.length > 0 && samePlace(back[back.length - 1], here)) back.pop()
+  if (forward.length > 0 && samePlace(forward[0], here)) forward.shift()
+  return { back, here, forward }
+}
+
 /** Shows the favourites (their top, or one of their folders) over the folder on display. */
 export function visitFavorites(h: History, folderId: string | null): History {
   return visit(h, { kind: 'favorites', folderId, from: placePath(h.here) })

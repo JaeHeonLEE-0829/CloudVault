@@ -47,7 +47,7 @@ import { healChoices } from './safety/selfHeal'
 import type { CheckFacts } from './safety/startCheck'
 import { diagnosticsText, RCLONE_LOG_LINES } from './safety/diagnostics'
 import { vocabFrom } from './safety/mask'
-import { hideImages, hideImagesInOldLogs } from './safety/imageLog'
+import { hideImages, hideImagesInOldLogs, hideInLogs, keepOutOfLogs } from './safety/imageLog'
 import type { CheckReport, DiskLevel, DiskState, HeldWork, SafetyAction } from '../shared/safety'
 import { RcloneDaemon } from './rclone/daemon'
 import { atMost, sleep } from './rclone/client'
@@ -94,6 +94,8 @@ import {
   renameFolder,
   type Favorites
 } from '../shared/favorites'
+import { applyHiddenMove, EMPTY_HIDDEN, hideItems, insideCount, isHidden, maskDeletes, parseHidden, shownIn, unhideItems, type Hidden } from '../shared/hidden'
+import { verifyWithHello } from './hello'
 import { moveClashes, moveFailed, moveVaultFile, moveVaultItems, renameFailed, renameVaultItem, type MoveChange, type MoveDeps } from './vault/move'
 import { MoveJobs, arrivedOf, moveTimeText } from './vault/moveJobs'
 import { limiter } from './vault/limiter'
@@ -187,6 +189,9 @@ import type {
   Api,
   CacheMaxAge,
   DirEntry,
+  HiddenItem,
+  HiddenState,
+  HiddenUnlock,
   PlaybackCacheResult,
   PlaybackCacheView,
   ThumbItem,
@@ -651,6 +656,7 @@ function send<K extends keyof Events>(event: K, payload: Events[K]): void {
     event === 'vault:changed' ||
     event === 'downloads:changed' ||
     event === 'favorites:changed' ||
+    event === 'hidden:changed' ||
     event === 'safety:changed' ||
     event === 'update:changed' ||
     event === 'lite:batch' ||
@@ -1521,17 +1527,106 @@ const favStore = (): JsonStore<Favorites> =>
 function favorites(): Favorites {
   return favStore().get()
 }
-/** Saves and tells the window; the list in memory changes only when the file was written. `startAnew`: the vault is reset. */
+/** The favourites as a window gets them: without hidden items (they stay registered in the file). */
+function shownFavorites(f: Favorites): Favorites {
+  const h = hidden()
+  return { ...f, items: f.items.filter((i) => !isHidden(h, i.path)) }
+}
+/**
+ * Saves and tells the window; the list in memory changes only when the file was written. `startAnew`: the vault is
+ * reset. Returns what the window may see (shownFavorites).
+ */
 function setFavorites(next: Favorites, o: { startAnew?: boolean } = {}): Favorites {
-  if (next === favorites() && favStore().blockedBy() === null) return next
+  if (next === favorites() && favStore().blockedBy() === null) return shownFavorites(next)
   try {
     favStore().save(next, o)
   } catch (e) {
     throw e instanceof StoreBlocked ? e : new Error(FAV_SAVE_FAILED)
   }
-  send('favorites:changed', next)
-  return next
+  const shown = shownFavorites(next)
+  send('favorites:changed', shown)
+  return shown
 }
+
+// --- Hidden items: hidden.json of this profile. Nothing here changes the vault. ---
+// The same rule as for favourites: a file that does not read is left alone and changes are refused. What was hidden shows
+// meanwhile, so the user is told (a notice at start, and hidden:get throws).
+const HIDDEN_SAVE_FAILED = '숨긴 항목을 저장하지 못했습니다.'
+const HIDDEN_UNREADABLE =
+  '숨긴 항목 파일을 읽지 못해 숨긴 항목이 화면에 보일 수 있습니다. 파일은 그대로 두었습니다. 앱을 다시 시작해도 같으면 ‘문제 해결’의 백업에서 되돌려 보세요.'
+const HIDDEN_BLOCKED = '숨긴 항목 파일을 읽을 수 없어 숨기기를 바꾸지 않았습니다. 파일은 그대로 두었습니다. 앱을 다시 시작해도 같으면 ‘문제 해결’의 백업에서 되돌려 보세요.'
+const HIDDEN_NOT_FOLLOWED = '옮기거나 이름을 바꾼 숨긴 항목을 기록하지 못해, 그 항목이 화면에 보일 수 있습니다. 다시 숨겨 주세요.'
+const HIDDEN_LOCKED = '숨김 파일이 잠겨 있습니다. 본인 확인을 한 뒤 다시 시도해 주세요.'
+/** rclone's own words for a folder that is not there: the window leaves such a folder (isGoneError). */
+const FOLDER_GONE = 'directory not found'
+let hiddenStoreMade: JsonStore<Hidden> | undefined
+const hiddenStore = (): JsonStore<Hidden> =>
+  (hiddenStoreMade ??= new JsonStore<Hidden>({
+    file: path.join(userData(), 'hidden.json'),
+    read: (raw) => (versionOne(raw, ['items']) ? parseHidden(raw) : null),
+    write: (v) => v,
+    empty: EMPTY_HIDDEN,
+    blocked: HIDDEN_BLOCKED
+  }))
+let hiddenNamed: Hidden | undefined
+function hidden(): Hidden {
+  const h = hiddenStore().get()
+  if (h !== hiddenNamed) {
+    hiddenNamed = h
+    keepOutOfLogs(h.items.map((i) => lastPiece(i.path)))
+  }
+  return h
+}
+/** In memory only: every start, and every new page of the main window, begins locked. */
+let hiddenUnlocked = false
+/** How often it was locked: a lock while Windows Hello asks makes its answer too late. */
+let hiddenLocks = 0
+let helloAsking = false
+const hiddenState = (): HiddenState => ({ unlocked: hiddenUnlocked, items: hiddenUnlocked ? hidden().items : [] })
+/** Whether nothing of this path may reach a window now. */
+const lockedAway = (p: string): boolean => !hiddenUnlocked && isHidden(hidden(), p)
+
+/** The pending deletes as a window gets them (maskDeletes). */
+const shownDeletes = (): PendingDelete[] => maskDeletes(pendingDeletes.list(), lockedAway)
+/** The lock or the list changed: the pending deletes are told anew too, since their names may be shown or not now. */
+function hiddenChanged(): void {
+  send('hidden:changed', hiddenState())
+  send('vault:deletes', { pending: shownDeletes() })
+}
+
+function lockHidden(): HiddenState {
+  hiddenLocks++
+  if (hiddenUnlocked) {
+    hiddenUnlocked = false
+    hiddenChanged()
+  }
+  return hiddenState()
+}
+/** Saves and tells the window; the list in memory changes only when the file was written. */
+function setHidden(next: Hidden, o: { startAnew?: boolean } = {}): void {
+  if (next === hidden() && hiddenStore().blockedBy() === null) return
+  try {
+    hiddenStore().save(next, o)
+  } catch (e) {
+    throw e instanceof StoreBlocked ? e : new Error(HIDDEN_SAVE_FAILED)
+  }
+  hidden() // A new name is kept out of the logs first; then what they hold of it goes.
+  hideInLogs(path.dirname(logPath()))
+  hiddenChanged()
+}
+/** What else the window shows of items just hidden or shown again: its favourites, and the pictures on their folder's tile. */
+function hiddenItemsChanged(paths: readonly string[]): void {
+  send('favorites:changed', shownFavorites(favorites()))
+  send('vault:changed', { folders: [...new Set(paths.map(parentOf))].filter((p) => !lockedAway(p)) })
+}
+/** One folder's listing as a window gets it. A hidden folder while locked: as one that is not there. */
+function shownListing(dir: string, list: DirEntry[]): DirEntry[] {
+  if (lockedAway(dir)) throw new Error(FOLDER_GONE)
+  const shows = shownIn(hidden(), hiddenUnlocked, dir)
+  return list.filter((e) => shows(e.path))
+}
+/** Hidden items the search under way leaves out (search:query; the search itself is one synchronous call). */
+let searchLeavesOut: readonly HiddenItem[] = []
 
 // --- Where downloads went (v13 A3): downloads.json of this profile. ---
 // The same rule as for favourites: a file that does not read is left alone, and nothing is recorded until it reads.
@@ -1892,6 +1987,8 @@ function registerUploadIpc(): void {
       // v13 B4: at the top while 마지막으로 올린 위치 기억 is off (the remembered folder is kept).
       startFolder: pickerStartFolder(uiPrefs().rememberUploadPlace, settings.lastUploadFolder, isVaultPath)
     }
+    // This window opens from Explorer: a hidden folder never shows in it, unlocked in the main window or not.
+    if (isHidden(hidden(), view.startFolder)) view.startFolder = ''
     if (req.note !== undefined) view.note = req.note
     // A request with nothing left to upload (all of it was on the drive) only says why: the window shows its note
     // and [닫기] at once, so the settings and the Google connection are not read for it.
@@ -1945,9 +2042,10 @@ function registerUploadIpc(): void {
     const { req, picker } = waitingPicker(a?.id)
     if (!isVaultPath(a?.path)) throw new Error(BAD_VAULT_PATH)
     try {
+      if (isHidden(hidden(), a.path)) throw new Error(FOLDER_GONE)
       const entries = await vault.listFs(daemon.rc, await pickerFs(picker), a.path, true)
       picker.loginExpiredAt = undefined
-      return entries
+      return entries.filter(({ path }) => !isHidden(hidden(), path))
     } catch (e: any) {
       // Read raw for the sign-in; thrown (and so logged) without the ids it may hold.
       const why = String(e?.message ?? e)
@@ -2098,6 +2196,13 @@ function registerIpc(): void {
     } catch {
       /* told when the user next changes them */
     }
+    // So do the hidden ones.
+    lockHidden()
+    try {
+      setHidden(EMPTY_HIDDEN, { startAnew: true })
+    } catch {
+      /* told when the user next changes them */
+    }
     setDownloads([], { startAnew: true })
     // The saved kit holds the old passwords: it must be exported again.
     settings.recoveryKitSaved = false
@@ -2131,6 +2236,8 @@ function registerIpc(): void {
     // v13.10 A: the folder the search is kept inside (a vault path; '' or none: the whole vault).
     const under = a?.under
     if (under !== undefined && !isVaultPath(under)) throw new Error(BAD_VAULT_PATH)
+    // Inside a hidden folder that is open everything is found; anywhere else nothing hidden, nor counted.
+    searchLeavesOut = hiddenUnlocked && isHidden(hidden(), under ?? '') ? [] : hidden().items
     return indexService.search(String(a?.query ?? ''), under ?? '')
   })
   handle('search:status', () => indexService.status())
@@ -2149,6 +2256,10 @@ function registerIpc(): void {
   handle('fs:list', async (a) => {
     // Taken before the list is read: the index drops only what it already held at this moment (spec 7).
     const startedAt = Date.now()
+    if (a.remote === 'vault') {
+      if (!isVaultPath(a.path)) throw new Error(BAD_VAULT_PATH)
+      if (lockedAway(a.path)) throw new Error(FOLDER_GONE)
+    }
     const raw = await vault.list(daemon.rc, remoteName(a.remote), a.path, a.dirsOnly)
     // Only the vault gets the app's own changes laid over it.
     if (a.remote !== 'vault') return raw
@@ -2171,13 +2282,15 @@ function registerIpc(): void {
     // v13.5 W2: the vault screen lists the folder on display (its only use of this channel for the vault): once the user
     // has stayed, the drive reads it too (a read of another folder meanwhile replaces it).
     if (a.dirsOnly !== true) warm.shown(a.path)
+    let laid = list
     try {
       if (a.dirsOnly !== true) recent.seen(list)
-      return recent.apply(a.path, list, a.dirsOnly === true)
+      laid = recent.apply(a.path, list, a.dirsOnly === true)
     } catch (e: any) {
       appLog(`목록 덧씌우기 실패: ${String(e?.message ?? e)}`)
-      return list
     }
+    // Last: the index and the overlay above know hidden items too. Locked again while it was read: refused.
+    return shownListing(a.path, laid)
   })
 
   handle('migration:get', () => queue.state)
@@ -2453,7 +2566,7 @@ function registerIpc(): void {
     const why = refusal(a?.path, deleteContext()) ?? extractTouchRefusal([a?.path])
     if (why) throw new Error(why)
     pendingDeletes.add({ path: a.path, name: a.name, isDir: a.isDir === true }, uiPrefs().undoSeconds * 1000)
-    return pendingDeletes.list()
+    return shownDeletes()
   })
   handle('vault:newFolder', async (a) => {
     if (quitting) throw new Error(QUITTING)
@@ -2728,13 +2841,15 @@ function registerIpc(): void {
       dialog = opened
     }
     try {
+      if (lockedAway(a.path)) throw new Error(FOLDER_GONE)
       const list = await vault.listFs(daemon.rc, await dialog.top, a.path, true)
+      let laid = list
       try {
-        return recent.apply(a.path, list, true)
+        laid = recent.apply(a.path, list, true)
       } catch (e: any) {
         appLog(`목록 덧씌우기 실패: ${String(e?.message ?? e)}`)
-        return list
       }
+      return shownListing(a.path, laid)
     } catch (e: any) {
       throw new Error(listFailed(String(e?.message ?? e)))
     }
@@ -2761,12 +2876,12 @@ function registerIpc(): void {
       uiPrefs().undoSeconds * 1000
     )
     appLog(`보관함 여러 개 삭제 예정: ${items.length}개`)
-    return pendingDeletes.list()
+    return shownDeletes()
   })
   // A delete that is already being sent is not undone: the screen must not show it as taken back.
-  handle('vault:undoDelete', (a) => ({ undone: pendingDeletes.undo(a?.id), pending: pendingDeletes.list() }))
-  handle('vault:undoDeletes', (a) => ({ undone: pendingDeletes.undoMany(Array.isArray(a?.ids) ? a.ids : []), pending: pendingDeletes.list() }))
-  handle('vault:pendingDeletes', () => pendingDeletes.list())
+  handle('vault:undoDelete', (a) => ({ undone: pendingDeletes.undo(a?.id), pending: shownDeletes() }))
+  handle('vault:undoDeletes', (a) => ({ undone: pendingDeletes.undoMany(Array.isArray(a?.ids) ? a.ids : []), pending: shownDeletes() }))
+  handle('vault:pendingDeletes', () => shownDeletes())
 
   handle('trash:status', () => trashStatus(daemon.rc, settings.vaultRemote))
   handle('bin:list', () =>
@@ -3009,7 +3124,9 @@ function registerIpc(): void {
       return marksForPaths(downloads(), q.paths.filter((p): p is string => isVaultPath(p) && p !== '').slice(0, 1000))
     }
     if (!isVaultPath(q?.dir)) throw new Error(BAD_VAULT_PATH)
-    return marksForFolder(downloads(), q.dir)
+    const marks = marksForFolder(downloads(), q.dir)
+    const shows = shownIn(hidden(), hiddenUnlocked, q.dir)
+    return { ...marks, own: Object.fromEntries(Object.entries(marks.own).filter(([p]) => shows(p))) }
   })
   handle('downloads:open', async (a) => {
     if (!isVaultPath(a?.path) || a.path === '') throw new Error(BAD_VAULT_PATH)
@@ -3032,13 +3149,20 @@ function registerIpc(): void {
   handle('vault:folderPreviews', (a) => {
     if (!Array.isArray(a?.paths) || !uiPrefs().folderPreviews || !xdrive.state.mounted) return []
     const paths = a.paths.filter((p): p is string => isVaultPath(p) && p !== '').slice(0, 200)
-    return indexService.previews(paths, FOLDER_PREVIEW_MAX)
+    return paths.flatMap((p) => {
+      const shows = shownIn(hidden(), hiddenUnlocked, p)
+      // With something hidden inside, all candidates are read: the pictures beside it fill the tile.
+      const found = indexService.previews([p], insideCount(hidden(), [p]) > 0 ? Infinity : FOLDER_PREVIEW_MAX)
+      return found
+        .map((f) => ({ ...f, items: f.items.filter((i) => shows(i.path)).slice(0, FOLDER_PREVIEW_MAX) }))
+        .filter((f) => f.items.length > 0)
+    })
   })
   handle('favorites:get', () => {
     const f = favorites()
     // A file that does not read is not an empty list: the screen says so instead of 비어 있습니다.
     if (favStore().blockedBy() !== null) throw new Error(FAV_UNREADABLE)
-    return f
+    return shownFavorites(f)
   })
   handle('favorites:add', (a) => {
     const items = (Array.isArray(a?.items) ? a.items : [])
@@ -3056,7 +3180,57 @@ function registerIpc(): void {
   })
   handle('favorites:renameFolder', (a) => setFavorites(renameFolder(favorites(), String(a?.id ?? ''), String(a?.name ?? ''))))
   handle('favorites:removeFolders', (a) => setFavorites(removeFolders(favorites(), stringsOf(a?.ids))))
-  handle('favorites:info', (a) => indexService.info(stringsOf(a?.paths).slice(0, FAV_MAX_ITEMS)))
+  handle('favorites:info', (a) => indexService.info(stringsOf(a?.paths).filter((p) => !lockedAway(p)).slice(0, FAV_MAX_ITEMS)))
+  handle('hidden:get', () => {
+    const s = hiddenState()
+    // As favorites:get: a file that does not read is not an empty list.
+    if (hiddenStore().blockedBy() !== null) throw new Error(HIDDEN_UNREADABLE)
+    return s
+  })
+  handle('hidden:add', (a) => {
+    const items = (Array.isArray(a?.items) ? a.items : [])
+      .filter((i) => !!i && isVaultPath(i.path) && i.path !== '')
+      .map((i) => ({ path: i.path, isDir: i.isDir === true }))
+    const before = hidden().items.length
+    setHidden(hideItems(hidden(), items, Date.now()))
+    hiddenItemsChanged(items.map((i) => i.path))
+    return { count: hidden().items.length - before }
+  })
+  handle('hidden:remove', (a) => {
+    if (!hiddenUnlocked) throw new Error(HIDDEN_LOCKED)
+    const paths = stringsOf(a?.paths)
+    setHidden(unhideItems(hidden(), paths))
+    hiddenItemsChanged(paths)
+    return hiddenState()
+  })
+  handle('hidden:unlock', async (): Promise<HiddenUnlock> => {
+    if (hiddenStore().blockedBy() !== null) throw new Error(HIDDEN_UNREADABLE)
+    if (hiddenUnlocked) return { result: 'ok', state: hiddenState() }
+    if (helloAsking) return { result: 'busy', state: hiddenState() }
+    const w = win
+    if (!w || w.isDestroyed()) return { result: 'failed', state: hiddenState() }
+    helloAsking = true
+    const locks = hiddenLocks
+    let result: HiddenUnlock['result']
+    try {
+      result = await verifyWithHello(w.getNativeWindowHandle(), '숨긴 파일을 보려면 본인 확인이 필요합니다.')
+    } catch {
+      result = 'failed'
+    } finally {
+      helloAsking = false
+    }
+    if (w.isDestroyed()) result = 'failed'
+    // The window was put away, or the PC locked, while Windows asked: it stays locked.
+    else if (result === 'ok' && locks !== hiddenLocks) result = 'cancelled'
+    if (result === 'ok') {
+      hiddenUnlocked = true
+      hiddenChanged()
+    }
+    return { result, state: hiddenState() }
+  })
+  handle('hidden:openSetup', () => shell.openExternal('ms-settings:signinoptions'))
+  handle('hidden:lock', () => lockHidden())
+  handle('hidden:inside', (a) => insideCount(hidden(), stringsOf(a?.paths)))
   // v13.5 P2: the properties window's numbers, from the name index only.
   handle('vault:properties', (a) =>
     indexService.properties(
@@ -4017,6 +4191,12 @@ function knownNames(): string[] {
     for (const piece of p.split(/[\\/]+/)) if (piece.length >= 3) out.add(piece)
   }
   try {
+    // First: the list is cut at its end.
+    for (const i of hidden().items) pieces(i.path)
+  } catch {
+    /* nothing from it */
+  }
+  try {
     for (const i of favorites().items) pieces(i.path)
     for (const f of favorites().folders) pieces(f.name)
   } catch {
@@ -4057,6 +4237,15 @@ function knownNames(): string[] {
   return [...out].slice(0, 20_000)
 }
 
+/** rclone.log keeps its file names in the diagnostics (the user ticked it), but never a line that names a hidden item. */
+function withoutHiddenLines(text: string): string {
+  const names = hidden().items.map((i) => (lastPiece(i.path).length >= 3 ? lastPiece(i.path) : i.path))
+  return text
+    .split('\n')
+    .filter((l) => !names.some((n) => l.includes(n)))
+    .join('\n')
+}
+
 /** The diagnostics text (S4): versions, the check, settings and counts without names, the masked tails of the logs. */
 async function buildDiagnostics(withRcloneLog: boolean): Promise<string> {
   const s = safety
@@ -4085,6 +4274,7 @@ async function buildDiagnostics(withRcloneLog: boolean): Promise<string> {
   const fav = favorites()
   const counts: [string, string][] = [
     ['즐겨찾기', `폴더 ${fav.folders.length}개, 항목 ${fav.items.length}개${favStore().blockedBy() ? ' (파일을 읽지 못함)' : ''}`],
+    ['숨긴 항목', `${hidden().items.length}개${hiddenStore().blockedBy() ? ' (파일을 읽지 못함)' : ''}`],
     ['받은 곳 기록', `${downloads().length}개`],
     ['전송 목록', `${t.batches.length}개 (${byStatus(t.batches)})${t.paused ? ', 일시정지' : ''}${t.held?.length ? `, 안전 모드로 멈춘 것 ${t.held.length}개` : ''}${t.unreadable ? ', 파일을 읽지 못함' : ''}`],
     ['지운 항목 기록', `${deletedLog.recent().items.length}개`],
@@ -4130,7 +4320,7 @@ async function buildDiagnostics(withRcloneLog: boolean): Promise<string> {
     counts,
     appLog: readTail(path.join(logs, 'app.log'), 256 * 1024),
     crashLog: readTail(crashLogPath(), 256 * 1024),
-    ...(withRcloneLog ? { rcloneLog: readTail(logPath(), RCLONE_LOG_LINES * 1024) } : {}),
+    ...(withRcloneLog ? { rcloneLog: withoutHiddenLines(readTail(logPath(), RCLONE_LOG_LINES * 1024)) } : {}),
     mask: {
       vocab: appWords(),
       remotes: [...new Set([settings.sourceRemote, settings.driveRemote, settings.vaultRemote, ...confNames])],
@@ -4211,6 +4401,11 @@ function createWindow(show: boolean): void {
     e.preventDefault()
     win?.hide()
   })
+  // The hidden files lock whenever the window is put away or its page is loaded anew (closing hides it).
+  lockHidden()
+  win.on('minimize', () => void lockHidden())
+  win.on('hide', () => void lockHidden())
+  win.webContents.on('did-navigate', () => void lockHidden())
   delayShutdownWhileBusy(win)
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   zoomWindow(win)
@@ -5161,8 +5356,13 @@ async function boot(): Promise<void> {
     video: thumbVideo,
     xPath: (p) => xPathOf(settings.mountPoint, p),
     mounted: () => xdrive.state.mounted,
-    onMade: (r) => send('vault:thumbnail', r),
-    onBackground: (b) => send('vault:thumbBackground', b),
+    // Asked for before the lock and made after it: not told.
+    onMade: (r) => {
+      if (!lockedAway(r.path)) send('vault:thumbnail', r)
+    },
+    onBackground: (b) => {
+      if (!lockedAway(b.folder)) send('vault:thumbBackground', b)
+    },
     onPause: (until) => {
       send('vault:thumbPause', { until })
       if (until !== null) appLog('썸네일: Google 이 요청을 거절해 1분 동안 읽지 않음')
@@ -5182,7 +5382,9 @@ async function boot(): Promise<void> {
     stat: (p) => stat(p).then((st) => ({ size: st.size, mtime: st.mtime }), () => null),
     xPath: (p) => (xdrive.state.mounted ? xPathOf(settings.mountPoint, p) : null)
   })
-  pendingDeletes.on('update', (e) => send('vault:deletes', e))
+  pendingDeletes.on('update', (e: Events['vault:deletes']) =>
+    send('vault:deletes', { pending: maskDeletes(e.pending, lockedAway), ...(e.outcomes ? { outcomes: maskDeletes(e.outcomes, lockedAway) } : {}) })
+  )
   // Made here, before any channel is registered or any window opens: no call can come before them.
   deletedLog = new DeletedLog(path.join(userData(), 'deleted.json'))
   const driveApi = new DriveApi({ creds: () => binCreds(daemon.rc, settings.vaultRemote), log: appLog })
@@ -5239,7 +5441,8 @@ async function boot(): Promise<void> {
     vaultRemote: () => settings.vaultRemote,
     dir: path.join(userData(), 'index'),
     transfersIdle: () => unfinishedBatches() === 0 && !xdrive.active(),
-    pending: () => pendingDeletes.list(),
+    // What a search leaves out: the pending deletes, and the hidden items.
+    pending: () => [...pendingDeletes.list(), ...searchLeavesOut],
     log: appLog
   })
   indexService.on('update', (s) => {
@@ -5250,6 +5453,16 @@ async function boot(): Promise<void> {
     }
   })
   vaultChangeListeners.push((c) => indexService.changed(c))
+  // A hidden item follows the app's own move or rename. Before the favourites and the window hear of it: they would show it
+  // at its new place. A deleted one stays in the list, so that it is not shown when it is restored.
+  vaultChangeListeners.push((c) => {
+    if (c.kind !== 'move') return
+    try {
+      setHidden(applyHiddenMove(hidden(), c.from, c.to))
+    } catch {
+      safety?.notice('unexpected', HIDDEN_NOT_FOLLOWED)
+    }
+  })
   // A registered favourite follows the app's own move or rename (v13 A6).
   vaultChangeListeners.push((c) => {
     if (c.kind !== 'move') return
@@ -5264,7 +5477,7 @@ async function boot(): Promise<void> {
     if (c.kind === 'move') setDownloads(moveDownloadRecords(downloads(), c.from, c.to))
   })
   // The window drops what it kept of these folders (the pictures on a folder's tile).
-  vaultChangeListeners.push((c) => send('vault:changed', { folders: changedFolders(c) }))
+  vaultChangeListeners.push((c) => send('vault:changed', { folders: changedFolders(c).filter((p) => !lockedAway(p)) }))
   // v13.5 W2/W4: what the app changed (moves and renames forget the drive's folders inside move.ts) is read again at
   // its next visit. Not an 'add' (review M1): a file that arrived through the drive is in the drive's listing already
   // (clearing the mark made the app re-read the folder from Drive for every file Explorer copied in), and every add
@@ -5496,7 +5709,9 @@ async function boot(): Promise<void> {
   tray.on('click', showWindow)
 
   // A sleep the user chose can be neither stopped nor asked about: work goes on where it was after waking up.
+  powerMonitor.on('lock-screen', () => void lockHidden())
   powerMonitor.on('suspend', () => {
+    lockHidden()
     try {
       busyAtSuspend = isBusy(work())
     } catch {
@@ -5522,6 +5737,9 @@ async function boot(): Promise<void> {
     onChange: diskChanged
   })
   diskGuard.look()
+
+  hidden() // The names no log may hold.
+  if (hiddenStore().blockedBy() !== null) safety?.notice('unexpected', HIDDEN_UNREADABLE)
 
   // v13.4 S2: safe mode holds back what would start by itself; the window shows (it opens on the troubleshooting screen).
   const held = (what: HeldWork): boolean => safety?.held.has(what) === true

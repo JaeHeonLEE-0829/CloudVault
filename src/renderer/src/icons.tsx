@@ -37,6 +37,9 @@ export type IconName =
   | 'help'
   | 'user'
   | 'log'
+  | 'hide'
+  | 'show'
+  | 'lock'
 
 const FOLDER = 'M1.75 4.5a1 1 0 0 1 1-1h3.3l1.5 1.75h5.7a1 1 0 0 1 1 1v5.75a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1z'
 const TRAY = 'M2.5 10.25v2.25a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-2.25'
@@ -181,6 +184,25 @@ const SHAPES: Record<IconName, ReactNode> = {
   ),
   // A page with lines: the log.
   log: <path d="M4 2.25h8a1 1 0 0 1 1 1v9.5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-9.5a1 1 0 0 1 1-1zM5.75 5.5h4.5M5.75 8h4.5M5.75 10.5h2.5" />,
+  // An eye struck through: hidden; the open eye: shown again.
+  hide: (
+    <>
+      <path d="M1.75 8S4 3.75 8 3.75 14.25 8 14.25 8 12 12.25 8 12.25 1.75 8 1.75 8z" />
+      <path d="M2.75 2.75l10.5 10.5" />
+    </>
+  ),
+  show: (
+    <>
+      <path d="M1.75 8S4 3.75 8 3.75 14.25 8 14.25 8 12 12.25 8 12.25 1.75 8 1.75 8z" />
+      <circle cx="8" cy="8" r="1.75" />
+    </>
+  ),
+  lock: (
+    <>
+      <rect x="3.25" y="7" width="9.5" height="6.5" rx="1" />
+      <path d="M5.25 7V5a2.75 2.75 0 0 1 5.5 0v2M8 9.75v1.25" />
+    </>
+  ),
   // A box with a lid: an archive.
   archive: (
     <>

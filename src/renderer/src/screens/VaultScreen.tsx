@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type MutableRefObject, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MutableRefObject, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react'
 import type {
   DirEntry,
+  HiddenState,
   MenuChoice,
   MoveChoice,
   MoveClash,
@@ -195,10 +196,13 @@ import {
 import UndoToast from './UndoToast'
 import { noteClosable } from './noteView'
 import RecycleBinScreen from './RecycleBinScreen'
+import HiddenScreen from './HiddenScreen'
+import { HIDDEN_STATE_LOCKED, hidLine, underHidden } from './hiddenView'
 import { BIN_TITLE } from './recycleBinView'
 import {
   arrivalStep,
   canHome,
+  dropHidden,
   goHome,
   keepLeft,
   keptArrival,
@@ -345,6 +349,7 @@ function askedVisit(
   return { history, arrival }
 }
 
+const getHidden = (): Promise<HiddenState> => call('hidden:get')
 const getLiteBatch = (): Promise<LiteBatchState> => call('lite:batchGet')
 
 /**
@@ -443,6 +448,46 @@ export default function VaultScreen({
   // a folder of its own.
   const [history, setHistory] = useState<History>(() => startHistory(''))
   const path = placePath(history.here)
+  // The view that takes the folders' place: the bin or the hidden files (null: the folders or the favourites).
+  const [over, setOver] = useState<'bin' | 'hidden' | null>(null)
+  // The hidden files: main sends their paths only while they are unlocked.
+  const hiddenLive = useLive('hidden:changed', getHidden)
+  const setHiddenState = hiddenLive.set
+  const unlocked = hiddenLive.state?.unlocked === true
+  const hiddenPaths = useMemo(() => (hiddenLive.state?.items ?? []).map((i) => i.path), [hiddenLive.state])
+  // A hidden folder (or one inside it, or a search from there) is on display.
+  const inHidden = unlocked && over === null && history.here.kind !== 'favorites' && underHidden(path, hiddenPaths)
+  /** Takes the places inside `paths` out of the history. */
+  const forgetHidden = useCallback((paths: readonly string[]): void => setHistory((h) => dropHidden(h, (p) => underHidden(p, paths))), [])
+  // The paths known while unlocked, until the lock has taken them out of the history; whether the browser showed any.
+  const knownHidden = useRef<readonly string[]>([])
+  const wasInHidden = useRef(false)
+  // Counts the browsers: after a lock a new one takes the place of the one that showed hidden names (its list, preview,
+  // dialogs, selection and notes go with it).
+  const [browserRun, setBrowserRun] = useState(0)
+  // Before the next paint: nothing of a hidden folder is drawn once it is locked.
+  useLayoutEffect(() => {
+    if (unlocked) {
+      knownHidden.current = hiddenPaths
+      if (inHidden) wasInHidden.current = true
+      return
+    }
+    if (knownHidden.current.length > 0) forgetHidden(knownHidden.current)
+    knownHidden.current = []
+    if (wasInHidden.current) setBrowserRun((n) => n + 1)
+    wasInHidden.current = false
+  }, [unlocked, hiddenPaths, inHidden, forgetHidden])
+  // Neither the hidden files nor a hidden folder on display (also when Windows Hello answers after the user has left): locked.
+  const hiddenShown = active && (over === 'hidden' || inHidden)
+  useEffect(() => {
+    if (!unlocked || hiddenShown) return
+    setHiddenState(HIDDEN_STATE_LOCKED)
+    call('hidden:lock').then(setHiddenState, () => undefined)
+  }, [unlocked, hiddenShown, setHiddenState])
+  // Another screen took over: coming back shows the folders.
+  useEffect(() => {
+    if (!active) setOver((o) => (o === 'hidden' ? null : o))
+  }, [active])
   // v13.11: how the place on display is left (the list's scroll, the item opened from it): asked of the browser at each
   // step, kept with that place in the history. And what is selected once the place a step goes to is shown.
   const keepOf = useRef<() => PlaceKeep | null>(() => null)
@@ -477,7 +522,7 @@ export default function VaultScreen({
   useEffect(() => setChipDropped(null), [path])
   const nav = useMemo(
     () => ({
-      canBack: history.back.length > 0,
+      canBack: history.back.length > 0 || inHidden,
       canForward: history.forward.length > 0,
       canUp: history.here.kind === 'favorites' ? favParent(favorites, history.here.folderId) !== undefined : upTarget(history.here) !== null,
       canHome: canHome(history.here),
@@ -500,6 +545,15 @@ export default function VaultScreen({
       },
       // v13.11: Back and Forward show the place as it was left; Up selects the folder just left; Home is a fresh place.
       move: (m: NavMove): void => {
+        // Back or Up out of a hidden folder: the hidden files it was opened from.
+        if (inHidden && (m === 'back' || m === 'up')) {
+          const to = (m === 'back' ? goBack(history) : upStep(history)?.history)?.here
+          if (to === undefined || to.kind === 'favorites' || !underHidden(placePath(to), hiddenPaths)) {
+            forgetHidden(hiddenPaths)
+            setOver('hidden')
+            return
+          }
+        }
         if (m === 'back' || m === 'forward') {
           go((h) => (m === 'back' ? goBack(h) : goForward(h)) ?? h, (h, out) => keptArrival(out.here, armedAt(h.here, out.here)))
           return
@@ -526,7 +580,7 @@ export default function VaultScreen({
       // The folder `gone` no longer exists: it leaves the history and the place becomes the nearest folder above it.
       gone: (gone: string): void => go((h) => leaveGone(h, gone))
     }),
-    [history, favorites, chipDropped, go]
+    [history, favorites, chipDropped, go, inHidden, hiddenPaths, forgetHidden]
   )
   // A folder of the favourites that was deleted while it is on display (or is gone back to): their top takes its place.
   useEffect(() => {
@@ -537,12 +591,11 @@ export default function VaultScreen({
     setHistory((h) => (h.here.kind === 'favorites' && h.here.folderId === id ? replaceHere(h, { ...h.here, folderId: null }) : h))
   }, [history.here, favorites])
   // The side menu marks what is on display.
-  const [trashOpen, setTrashOpen] = useState(false)
-  const shownView: VaultView = trashOpen ? 'bin' : history.here.kind === 'favorites' ? 'favorites' : 'files'
+  const shownView: VaultView = over ?? (inHidden ? 'hidden' : history.here.kind === 'favorites' ? 'favorites' : 'files')
   useEffect(() => onView(shownView), [shownView, onView])
   // Whether the bin can be used (null while it is being asked).
   const [trashStatus, setTrashStatus] = useState<TrashStatus | null>(null)
-  // The side menu asked for the folders, the favourites or the bin: the bin, if open, gives way to the other two.
+  // The side menu asked for the folders, the favourites, the hidden files or the bin: a view over the folders gives way.
   // v13.8: a folder asked for before the vault status arrived waits here until the screen can show it (one value; a later
   // ask of any kind replaces or drops it, so it never overrides where the user went themself).
   const pendingFolder = useRef<string | null>(null)
@@ -557,11 +610,13 @@ export default function VaultScreen({
     pendingFolder.current = view.want === 'files' && view.folder !== undefined && status?.hasVault !== true ? view.folder : null
     pendingSelect.current = pendingFolder.current !== null ? (view.select ?? []) : []
     pendingNone.current = pendingFolder.current !== null && view.noneLanded === true
-    if (view.want === 'bin') {
-      setTrashOpen(true)
+    // Asked for anything while inside a hidden folder: the folders behind it start at the top.
+    forgetHidden(knownHidden.current)
+    if (view.want === 'bin' || view.want === 'hidden') {
+      setOver(view.want)
       return
     }
-    const keep = keepOf.current()
+    const keep = inHidden ? null : keepOf.current()
     setHistory((h) => {
       // v13.8: asked for one folder (a transfer row's 앱에서 열기): the folders view, at that folder.
       if (view.want === 'files' && view.folder !== undefined) {
@@ -576,7 +631,7 @@ export default function VaultScreen({
       if (view.want === 'favorites') return h.here.kind === 'favorites' ? h : keepLeft(h, visitFavorites(h, null), keep)
       return h.here.kind === 'favorites' ? keepLeft(h, visit(h, { kind: 'folder', path: h.here.from }), keep) : h
     })
-    setTrashOpen(false)
+    setOver(null)
     // Only a new ask does this: `view.want` changes with `view.n`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view.n])
@@ -585,7 +640,7 @@ export default function VaultScreen({
     if (!hasVault) {
       // No vault (yet, or any more): one set up again opens at its top in the ordinary view, with nothing of this one.
       setHistory(startHistory(''))
-      setTrashOpen(false)
+      setOver(null)
       setTrashStatus(null)
       return
     }
@@ -631,18 +686,22 @@ export default function VaultScreen({
   } else {
     body = (
       <>
-        {/* Hidden, not taken away, while the bin is shown: its pending deletes and notices stay. Shown again it
+        {/* Hidden, not taken away, while the bin (or the hidden files) is shown: its pending deletes and notices stay. Shown again it
             reads its folder anew: the one the bin sends it to, and the same one too (it becomes active again). */}
         <Browser
-          hidden={trashOpen}
+          key={browserRun}
+          refocus={browserRun > 0}
+          inHidden={inHidden}
+          onHid={forgetHidden}
+          hidden={over !== null}
           path={path}
           setPath={setPath}
           nav={nav}
           trashStatus={trashStatus}
-          onOpenTrash={() => setTrashOpen(true)}
+          onOpenTrash={() => setOver('bin')}
           setTransfers={setTransfers}
           goTransfers={goTransfers}
-          active={active && !trashOpen}
+          active={active && over === null}
           megaConnected={status.hasSource}
           winfspInstalled={status.winfspInstalled}
           transfers={transfers}
@@ -654,8 +713,18 @@ export default function VaultScreen({
           keepOf={keepOf}
           arrivalRef={arrivalRef}
         />
-        {trashOpen && (
-          <RecycleBinScreen active={active} onClose={() => setTrashOpen(false)} />
+        {over === 'bin' && <RecycleBinScreen active={active} onClose={() => setOver(null)} />}
+        {over === 'hidden' && (
+          <HiddenScreen
+            active={active}
+            live={hiddenLive}
+            onOpenFolder={(folder) => {
+              setOver(null)
+              // Nothing to pick there: the list takes the keyboard focus.
+              setPath(folder, { picks: [], scroll: null, say: null })
+            }}
+            onClose={() => setOver(null)}
+          />
         )}
       </>
     )
@@ -742,8 +811,14 @@ type BrowserProps = {
   /** v13.11: how the place on display is left (set here, asked by the vault screen at each step); what to select once a place is shown. */
   keepOf: MutableRefObject<() => PlaceKeep | null>
   arrivalRef: MutableRefObject<Arrival | null>
-  /** True while the bin takes its place. */
+  /** True while the bin or the hidden files take its place. */
   hidden: boolean
+  /** A new browser after a lock: it takes the keyboard focus the old one had. */
+  refocus: boolean
+  /** A hidden folder is on display: what is in it is hidden already. */
+  inHidden: boolean
+  /** Told the paths just hidden: places inside them leave the history. */
+  onHid: (paths: readonly string[]) => void
   /** The folder on display, owned by the vault screen so that the bin can send the browser to a folder. */
   path: string
   /** v13.11: `arrival` — what to select there once it is read. */
@@ -808,6 +883,9 @@ function FavCrumbs(p: {
 
 function Browser({
   hidden,
+  refocus,
+  inHidden,
+  onHid,
   path,
   setPath,
   nav,
@@ -883,7 +961,7 @@ function Browser({
   const [creating, setCreating] = useState(false)
   const [renaming, setRenaming] = useState<DirEntry | null>(null)
   const [moving, setMoving] = useState<DirEntry[] | null>(null)
-  const [manyDelete, setManyDelete] = useState<{ items: DirEntry[]; trash: boolean } | null>(null)
+  const [manyDelete, setManyDelete] = useState<{ items: DirEntry[]; trash: boolean; hiddenInside: number } | null>(null)
   const [picking, setPicking] = useState(false)
   // v13.5 P: the properties window, with the thumbnail the list held for its item.
   // v13.7: the picked archives of the window `압축 풀기`.
@@ -896,7 +974,7 @@ function Browser({
   // Why a file did not open, and what a partial move left behind; both go with the next open, move or folder change.
   const [openError, setOpenError] = useState<string | null>(null)
   const [moveNote, setMoveNote] = useState<string | null>(null)
-  // What a direct lightweight copy (or its removal) is doing or has done: news, not an error.
+  // What a direct lightweight copy (or its removal) or 숨기기 is doing or has done: news, not an error.
   const [liteNote, setLiteNote] = useState<string | null>(null)
   // v13.24: the lightweight copy batch (the same 'lite:batch' state the settings card shows), so a batch started from
   // the right-click menu says how far it is here and can be paused or stopped without leaving the vault.
@@ -934,6 +1012,11 @@ function Browser({
     return () => {
       alive.current = false
     }
+  }, [])
+  useEffect(() => {
+    if (refocus && active && document.activeElement === document.body) listBox.current?.focus({ preventScroll: true })
+    // Only as it takes the old one's place.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   // For the timers and listeners below, which outlive a render.
@@ -1733,14 +1816,38 @@ function Browser({
     setDeleteErrors([])
     setPreparing(MANY_DELETE)
     try {
-      const r = await call('vault:deleteCheck', { items: items.map((i) => ({ path: i.path, isDir: i.isDir })) })
+      const folders = items.filter((i) => i.isDir).map((i) => i.path)
+      const [r, hiddenInside] = await Promise.all([
+        call('vault:deleteCheck', { items: items.map((i) => ({ path: i.path, isDir: i.isDir })) }),
+        folders.length > 0 ? call('hidden:inside', { paths: folders }) : 0
+      ])
       if (!alive.current) return
       setTrash(r.trash)
-      setManyDelete({ items, trash: r.trash })
+      setManyDelete({ items, trash: r.trash, hiddenInside })
     } catch (e) {
       if (alive.current) addDeleteError(errorMessage(e))
     } finally {
       if (alive.current) setPreparing(null)
+    }
+  }
+
+  /** 숨기기: main keeps the choice and leaves the items out from then on; here they go from the list at once. */
+  const hide = async (items: readonly VaultItem[]): Promise<void> => {
+    setOpenError(null)
+    setMoveNote(null)
+    setLiteNote(null)
+    try {
+      const { count } = await call('hidden:add', { items: items.map((i) => ({ path: i.path, isDir: i.isDir })) })
+      if (!alive.current) return
+      onHid(items.map((i) => i.path))
+      setListing((l) => (l.status === 'loaded' ? { ...l, entries: withoutPending(l.entries, items) } : l))
+      setAnswer((a) => (a === null ? a : { ...a, result: { ...a.result, hits: withoutPending(a.result.hits, items) } }))
+      setSelection(NO_SELECTION)
+      setLiteNote(hidLine(count))
+      setAgain((n) => n + 1)
+      void load(shown.current.path, true)
+    } catch (e) {
+      if (alive.current) setOpenError(errorMessage(e))
     }
   }
 
@@ -1988,6 +2095,9 @@ function Browser({
         }
         break
       }
+      case 'hide':
+        if (items.length > 0) void hide(items)
+        break
       case 'properties':
         openProperties(items)
         break
@@ -2026,6 +2136,7 @@ function Browser({
     ),
     targets: favTargets(favorites, fav ? favPicked(over as FavRow[]).folderIds : []),
     results: searching,
+    hide: !inHidden,
     ...(liteCopies > 0 ? { liteCopies } : {}),
     ...(liteBatchActive(lite.state) ? { liteRunning: true } : {})
   })
@@ -3424,6 +3535,7 @@ function Browser({
         <ManyDeleteDialog
           items={manyDelete.items}
           trash={manyDelete.trash}
+          hiddenInside={manyDelete.hiddenInside}
           megaConnected={megaConnected}
           onScheduled={scheduled}
           onClose={() => setManyDelete(null)}

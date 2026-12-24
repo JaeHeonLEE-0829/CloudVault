@@ -40,7 +40,7 @@ import {
 const SCREENS = [...MAIN_SCREENS, ...MIGRATION_SCREENS]
 /** v13.16: one icon and one line per entry of the side menu; what each is for is its tooltip. */
 const NAV_ICON: Record<ScreenId, IconName> = { vault: 'folder', transfers: 'sort', setup: 'link', settings: 'settings', mega: 'user', migration: 'move', verify: 'check' }
-const VAULT_CHILD_ICON: Record<Exclude<VaultView, 'files'>, IconName> = { favorites: 'star', bin: 'trash' }
+const VAULT_CHILD_ICON: Record<Exclude<VaultView, 'files'>, IconName> = { favorites: 'star', hidden: 'hide', bin: 'trash' }
 const LOG_HINT = '문제가 생기면 이 기록을 확인하세요.'
 const GROUP_KEY = 'cloudvault.migrationGroupOpen'
 

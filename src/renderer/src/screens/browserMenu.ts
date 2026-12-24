@@ -4,6 +4,7 @@ import { LITE_QUALITIES, canMakeLiteCopy, isLiteSourceName } from '../../../shar
 import type { MenuChoice } from '../../../shared/types'
 import { extractMenu } from '../../../shared/archiveNames'
 import { menuLabel } from './extractView'
+import { HIDE } from './hiddenView'
 import { FAV_ADD, FAV_DELETE_FOLDER, FAV_MOVE_TO, FAV_ORIGIN, FAV_REMOVE } from './favoritesView'
 
 export type MenuAction =
@@ -33,6 +34,8 @@ export type MenuAction =
   | 'liteDelete'
   // v13.11: a search result: its folder, with it selected there.
   | 'locate'
+  // Hides the picked items on this PC (숨기기).
+  | 'hide'
 export type MenuEntry = { id: MenuAction; label: string; enabled: boolean }
 
 const entry = (id: MenuAction, label: string, enabled = true): MenuEntry => ({ id, label, enabled })
@@ -125,6 +128,8 @@ export type MenuContext = {
   liteCopies?: number
   /** v13.24: a lightweight copy batch (or cleanup) is running now: 경량 사본 만들기 is shown disabled with a note. */
   liteRunning?: boolean
+  /** The picked items can be hidden (not inside a hidden folder: they are hidden already). */
+  hide?: boolean
 }
 
 /** A chosen menu id as the action and what it names (`favAdd:<folder>`, `favMove:<folder>`). */
@@ -139,6 +144,8 @@ const targetsMenu = (action: 'favAdd' | 'favMove', label: string, targets: MenuC
   enabled: targets.length > 0,
   ...(targets.length > 0 ? { submenu: targets.map((t) => ({ id: `${action}:${t.id}`, label: t.label, enabled: true })) } : {})
 })
+
+const hideLines = (ctx: Pick<MenuContext, 'hide'>): MenuChoice[] => (ctx.hide === true ? [entry('hide', HIDE)] : [])
 
 /** The favourites lines of a menu over vault items: add (into which folder), and take out when any is registered. */
 function favLines(ctx: MenuContext): MenuChoice[] {
@@ -167,6 +174,7 @@ export function menuFor(picked: readonly { name: string; isDir: boolean; path?: 
         entry('download', '내려받기'),
         LINE,
         ...favLines(ctx),
+        ...hideLines(ctx),
         LINE,
         entry('move', '옮기기'),
         entry('delete', '삭제'),
@@ -189,6 +197,7 @@ export function menuFor(picked: readonly { name: string; isDir: boolean; path?: 
       entry('received', RECEIVED, ctx.received),
       LINE,
       ...favLines(ctx),
+      ...hideLines(ctx),
       LINE,
       rename,
       move,
@@ -221,7 +230,7 @@ export function menuFor(picked: readonly { name: string; isDir: boolean; path?: 
  */
 export function favMenuFor(
   picked: { folders: number; items: readonly { name: string; isDir: boolean }[]; missing: number } | null,
-  ctx: Pick<MenuContext, 'mounted' | 'received' | 'targets'>
+  ctx: Pick<MenuContext, 'mounted' | 'received' | 'targets' | 'hide'>
 ): MenuChoice[] {
   if (picked === null || picked.folders + picked.items.length + picked.missing === 0) return [entry('newFolder', '새 폴더'), LINE, entry('properties', PROPERTIES_HERE)]
   const total = picked.folders + picked.items.length + picked.missing
@@ -250,6 +259,7 @@ export function favMenuFor(
       LINE,
       moveTo,
       entry('favRemove', FAV_REMOVE),
+      ...hideLines(ctx),
       LINE,
       entry('properties', PROPERTIES)
     ]
@@ -259,6 +269,8 @@ export function favMenuFor(
     LINE,
     moveTo,
     entry('favRemove', FAV_REMOVE),
+    // Only vault items that are still there can be hidden, not the favourites' own folders.
+    ...(picked.folders === 0 && picked.missing === 0 ? hideLines(ctx) : []),
     LINE,
     entry('properties', PROPERTIES)
   ]

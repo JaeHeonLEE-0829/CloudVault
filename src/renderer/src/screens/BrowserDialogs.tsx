@@ -317,8 +317,14 @@ export function DeleteDialog({
   const [info, setInfo] = useState<DeleteInfo | null>(known ?? null)
   // The count may still come.
   const [counting, setCounting] = useState(!known)
+  // How many hidden items the folder holds; null until known (the question waits for it: they would go unseen).
+  const [hiddenInside, setHiddenInside] = useState<number | null>(entry.isDir ? null : 0)
   const ask = useAction(async () => {
-    const answer = await call('vault:deleteInfo', { path: entry.path, isDir: entry.isDir, count: false })
+    const [answer, inside] = await Promise.all([
+      call('vault:deleteInfo', { path: entry.path, isDir: entry.isDir, count: false }),
+      entry.isDir ? call('hidden:inside', { paths: [entry.path] }) : 0
+    ])
+    setHiddenInside(inside)
     // A count that came first already carries the same answer.
     setInfo((i) => i ?? { trash: answer.trash })
     onInfo(answer)
@@ -353,7 +359,7 @@ export function DeleteDialog({
     onClose()
   })
 
-  const { title, lines } = deleteDialog(entry, info, megaConnected, counting)
+  const { title, lines } = deleteDialog(entry, info, megaConnected, counting, hiddenInside ?? 0)
   return (
     <Modal
       title={title}
@@ -365,7 +371,7 @@ export function DeleteDialog({
       {ask.error ? <ErrorText>{ask.error}</ErrorText> : lines.map((line) => <p key={line}>{line}</p>)}
       <div className="row">
         {/* A failed trash question blocks the delete, even if the count's answer says where things go. */}
-        <Button variant="danger" busy={remove.busy} disabled={!info || !!ask.error} onClick={() => void remove.run()}>
+        <Button variant="danger" busy={remove.busy} disabled={!info || hiddenInside === null || !!ask.error} onClick={() => void remove.run()}>
           지우기
         </Button>
         <Button data-autofocus disabled={remove.busy} onClick={onClose}>
@@ -380,13 +386,15 @@ export function DeleteDialog({
 export function ManyDeleteDialog(p: {
   items: DirEntry[]
   trash: boolean
+  /** How many hidden items the picked folders hold. */
+  hiddenInside: number
   megaConnected: boolean
   onScheduled: (pending: PendingDelete[]) => void
   onClose: () => void
   /** Where the focus goes when the question closes (the list). */
   returnFocus?: () => HTMLElement | null
 }) {
-  const { title, lines } = manyDeleteDialog(p.items.length, p.trash, p.megaConnected)
+  const { title, lines } = manyDeleteDialog(p.items.length, p.trash, p.megaConnected, p.hiddenInside)
   const remove = useAction(async () => {
     p.onScheduled(await call('vault:deleteMany', { items: p.items.map((i) => ({ path: i.path, isDir: i.isDir })) }))
     p.onClose()

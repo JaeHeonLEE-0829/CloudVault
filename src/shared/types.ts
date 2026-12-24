@@ -408,6 +408,12 @@ export type XDriveState = {
 
 /** A vault item as the window names it: its vault path and whether it is a folder. */
 export type VaultItem = { path: string; isDir: boolean }
+/** An item hidden on this PC's app screens (src/shared/hidden.ts). `at`: when it was hidden (epoch ms). */
+export type HiddenItem = { path: string; isDir: boolean; at: number }
+/** While locked `items` is always empty: no hidden name reaches the window. */
+export type HiddenState = { unlocked: boolean; items: HiddenItem[] }
+/** The answer of Windows Hello, with the state after it. */
+export type HiddenUnlock = { result: 'ok' | 'cancelled' | 'failed' | 'busy' | 'not-set-up' | 'blocked'; state: HiddenState }
 /**
  * `went` (v13.6, review M-1): the picked paths, as they were asked, that went all the way, in the asked order. Since
  * files go several at once and in name order, "the first `moved` of the picked items" is no longer what went; whoever
@@ -1109,6 +1115,21 @@ export type Api = {
   'favorites:removeFolders': [{ ids: string[] }, Favorites]
   'favorites:info': [{ paths: string[] }, FavoriteInfo]
 
+  // ---- hidden items (kept on this PC only; nothing in the vault changes) ----
+  /** Throws the sentence for the screen while hidden.json does not read (what was hidden then shows). */
+  'hidden:get': [void, HiddenState]
+  /** Hides items, locked or not. `count`: how many were not hidden by themselves before. */
+  'hidden:add': [{ items: VaultItem[] }, { count: number }]
+  /** Shows items again. Refused while locked. */
+  'hidden:remove': [{ paths: string[] }, HiddenState]
+  /** Asks Windows Hello; one question at a time ('busy' meanwhile). */
+  'hidden:unlock': [void, HiddenUnlock]
+  /** Opens the sign-in options of the Windows settings, where Windows Hello is set up. */
+  'hidden:openSetup': [void, void]
+  'hidden:lock': [void, HiddenState]
+  /** How many items hidden by themselves lie inside these folders (told before a delete), locked or not. */
+  'hidden:inside': [{ paths: string[] }, number]
+
   // ---- v13.5 properties window ----
   /**
    * P2: what the name index knows of each picked vault path ('' = the top: the whole vault), and one combined count of
@@ -1238,6 +1259,8 @@ export type Events = {
   'vault:changed': { folders: string[] }
   /** To the main window. */
   'favorites:changed': Favorites
+  /** Something was hidden or shown again, or the lock changed. Only to the main window. */
+  'hidden:changed': HiddenState
   /** v13.4: the safety nets' state changed (a check ran, the disk level, a notice, a cut-off move). Only to the main window. */
   'safety:changed': SafetyState
   /** v13.20: 자동 업데이트의 상태가 바뀌었다(확인 결과, 내려받기 진행률, 준비 완료). Only to the main window. */

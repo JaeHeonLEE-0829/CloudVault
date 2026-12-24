@@ -5,7 +5,7 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { RcloneDaemon } from '../src/main/rclone/daemon'
 import { appendBounded } from '../src/main/safety/crashLog'
-import { hideImages, hideImagesInOldLogs } from '../src/main/safety/imageLog'
+import { hideImages, hideImagesInOldLogs, hideInLogs, keepOutOfLogs } from '../src/main/safety/imageLog'
 
 let dir = ''
 beforeEach(() => {
@@ -24,6 +24,25 @@ describe('hideImages', () => {
   it('leaves every other line as it is', () => {
     const text = '보관함 삭제: 문서/a.txt (파일)\r\n썸네일 12개\nC:\\x\\index.js:1:2 a.pngx'
     expect(hideImages(text)).toBe(text)
+  })
+})
+
+describe('hidden items', () => {
+  it('their names and what lies below them go, look-alikes and numbers stay', () => {
+    writeFileSync(path.join(dir, 'rclone.log'), "INFO  : Encrypted drive 'gcrypt:숨긴곳/안/a.txt': moved\nINFO  : 문서/숨긴(1).txt: Copied (new)\n")
+    keepOutOfLogs(['숨긴곳', '숨긴(1).txt', '2024', ''])
+    hideInLogs(dir)
+    expect(readFileSync(path.join(dir, 'rclone.log'), 'utf8')).toBe("INFO  : Encrypted drive 'gcrypt:<이름>': moved\nINFO  : 문서/<이름>: Copied (new)\n")
+    expect(hideImages('보관함 이름 바꿈: 숨긴곳 → 새 이름')).toBe('보관함 이름 바꿈: <이름> → 새 이름')
+    expect(hideImages('숨긴곳/깊은 곳/b c.txt: Deleted')).toBe('<이름>: Deleted')
+    expect(hideImages('안숨긴곳들 2024개, 2024-12-25')).toBe('안숨긴곳들 2024개, 2024-12-25')
+  })
+  it('stays quick with thousands of names', () => {
+    keepOutOfLogs(Array.from({ length: 5000 }, (_, i) => `시험파일-${i}.bin`))
+    const text = '2026/12/25 00:00:00 INFO  : 문서/보통 파일 이름.txt: Copied (new)\n'.repeat(2000)
+    const started = performance.now()
+    expect(hideImages(text)).toBe(text)
+    expect(performance.now() - started).toBeLessThan(3000)
   })
 })
 
