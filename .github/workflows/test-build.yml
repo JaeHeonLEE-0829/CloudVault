@@ -1,0 +1,116 @@
+name: Test build (every push to main)
+
+# Every pushed commit becomes a prerelease the app can install: tag test-13.30.N, version 13.30.N, N = the commits since
+# the last version tag. A commit that has a version tag is a release (scripts/release.mjs) and gets no test build.
+# The steps are the ones of scripts/release.mjs, whose output folder is a fixed path on the dev PC.
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - 'tests/**'
+      - '**/*.md'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: test-build
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    name: Choose the version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: plan
+        run: node scripts/trialBuild.mjs plan >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build and publish (Windows)
+    needs: plan
+    if: needs.plan.outputs.tag != ''
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - run: npm ci
+
+      - run: npm run typecheck
+
+      - name: Cache ffmpeg.exe
+        id: ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: build/ffmpeg/ffmpeg.exe
+          key: ffmpeg-${{ hashFiles('scripts/fetch-ffmpeg.mjs') }}
+
+      # BtbN deletes its daily builds after two weeks, so the pinned one is only inside our own installers now.
+      # fetch-ffmpeg.mjs checks the SHA-256 either way.
+      - name: Take ffmpeg.exe out of the latest release
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --pattern '*.exe' --output "$RUNNER_TEMP/setup.exe"
+          build/7zip/7z.exe e -y "-o$RUNNER_TEMP" "$RUNNER_TEMP/setup.exe" '$PLUGINSDIR/app-64.7z'
+          build/7zip/7z.exe e -y -obuild/ffmpeg "$RUNNER_TEMP/app-64.7z" resources/ffmpeg/ffmpeg.exe
+
+      - run: node scripts/fetch-ffmpeg.mjs
+
+      - run: node scripts/build-shell.mjs
+
+      - run: npx electron-vite build
+
+      - run: npx electron-builder --win nsis --publish never "--config.extraMetadata.version=$VERSION"
+
+      - name: Publish the prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node scripts/trialBuild.mjs notes "$RUNNER_TEMP/notes.md"
+          setup="dist/CloudVault Setup $VERSION.exe"
+          # A rerun may find the release its cancelled run left half made.
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" "$setup" --clobber
+            gh release edit "$TAG" --draft=false --prerelease
+          else
+            gh release create "$TAG" "$setup" --prerelease --target "$GITHUB_SHA" --title "CloudVault $VERSION 시험판" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+
+      - name: Keep the newest 15 test builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release list --limit 200 --json tagName,isPrerelease > "$RUNNER_TEMP/releases.json"
+          node scripts/trialBuild.mjs old < "$RUNNER_TEMP/releases.json" > "$RUNNER_TEMP/old.txt"
+          while read -r old; do
+            # Looked at once more right before it goes: a version release is never removed.
+            [[ "$old" == test-* && "$(gh release view "$old" --json isPrerelease --jq .isPrerelease < /dev/null)" == "true" ]] || continue
+            gh release delete "$old" --cleanup-tag --yes < /dev/null
+          done < "$RUNNER_TEMP/old.txt"

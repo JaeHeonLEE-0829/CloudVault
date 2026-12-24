@@ -7,8 +7,10 @@ import { closeSync, createWriteStream, mkdirSync, openSync, readSync, readdirSyn
 import path from 'node:path'
 import {
   UPDATE_API_LATEST,
+  UPDATE_API_LIST,
   UPDATE_FIRST_MS,
   UPDATE_INTERVAL_MS,
+  UPDATE_OLDEST_PICK,
   UPDATE_PROGRESS_MS,
   UPDATE_TEXT,
   compareVersions,
@@ -17,8 +19,11 @@ import {
   githubHeaders,
   isNewer,
   parseLatest,
+  parseReleases,
+  releaseName,
   safeAssetName,
   type UpdateAsset,
+  type UpdateChannel,
   type UpdateFetch,
   type UpdateRelease,
   type UpdateState
@@ -38,6 +43,12 @@ export type UpdaterDeps = {
   autoUpdate: () => boolean
   /** 주기 확인·자동 내려받기를 해도 되는가(기본 true). 개발용 실행에서는 false 로 둔다. */
   canAuto?: () => boolean
+  /** 받는 방식(기본 정식만). */
+  channel?: () => UpdateChannel
+  /** 사용자가 골라 머무는 버전, 없으면 null. */
+  pinned?: () => string | null
+  /** 고른 버전에 머물게 설정을 저장한다(자동 업데이트를 끈다). 던지면 받지 않는다. */
+  pin?: (version: string) => void
   fetch: UpdateFetch
   /** 한 줄 기록(토큰·주소 없이). */
   log: (line: string) => void
@@ -57,6 +68,12 @@ export class Updater {
   private firstTimer: NodeJS.Timeout | null = null
   private tickTimer: NodeJS.Timeout | null = null
   private lastProgressAt = -Infinity
+  /** 다른 버전을 고르거나 받는 방식을 바꾸면 는다: 그 전에 시작한 확인·내려받기의 결과는 버린다. */
+  private turn = 0
+  private abort: AbortController | null = null
+  private running: Promise<unknown> = Promise.resolve()
+  /** 마지막으로 읽은 고를 수 있는 버전들. */
+  private listed: UpdateRelease[] = []
   private readonly now: () => number
 
   constructor(private readonly o: UpdaterDeps) {
@@ -66,6 +83,9 @@ export class Updater {
       currentVersion: o.currentVersion,
       autoUpdate: o.autoUpdate(),
       hasToken: this.tokenNow() !== null,
+      channel: o.channel?.() ?? 'stable',
+      pinned: o.pinned?.() ?? null,
+      picked: false,
       latest: null,
       progress: null,
       error: null,
@@ -83,7 +103,13 @@ export class Updater {
   }
 
   state(): UpdateState {
-    return { ...this.st, autoUpdate: this.o.autoUpdate(), hasToken: this.tokenNow() !== null }
+    return {
+      ...this.st,
+      autoUpdate: this.o.autoUpdate(),
+      hasToken: this.tokenNow() !== null,
+      channel: this.o.channel?.() ?? 'stable',
+      pinned: this.o.pinned?.() ?? null
+    }
   }
 
   private emit(patch: Partial<UpdateState>): UpdateState {
@@ -119,11 +145,23 @@ export class Updater {
     this.tickTimer = null
   }
 
-  /** 자동 업데이트를 켜거나 끈다. 켜면 주기적 확인이 곧(15초 뒤) 시작된다. */
+  /** 자동 업데이트를 켜거나 끈다. 켜면 주기적 확인이 곧(15초 뒤) 시작되고, 고른 버전은 더 설치하지 않는다. */
   setAutoUpdate(on: boolean): UpdateState {
     if (on) this.start()
     else this.stopTimers()
-    return this.emit({})
+    return on && this.st.picked ? this.reset() : this.emit({})
+  }
+
+  /** 받는 방식이 바뀐 뒤: 앞 방식으로 찾거나 받아 둔 것은 버린다(사용자가 고른 버전은 그대로). */
+  channelChanged(): UpdateState {
+    return this.st.picked ? this.emit({}) : this.reset()
+  }
+
+  private reset(): UpdateState {
+    if (this.st.phase === 'installing') return this.state()
+    this.turn++
+    this.abort?.abort()
+    return this.emit({ phase: 'idle', latest: null, picked: false, progress: null, error: null })
   }
 
   /** 토큰이나 설정이 바뀐 뒤: 있다/없다를 새로 읽고, 토큰을 기다리던 상태면 처음으로 돌린다. */
@@ -148,41 +186,83 @@ export class Updater {
     const p = this.st.phase
     if (p === 'checking' || p === 'downloading' || p === 'ready' || p === 'installing') return this.state()
     this.emit({ phase: 'checking', error: null, progress: null })
+    const turn = this.turn
+    const test = this.o.channel?.() === 'test'
+    const got = await this.ask(test ? UPDATE_API_LIST : UPDATE_API_LATEST)
+    if (turn !== this.turn) return this.state()
+    if ('error' in got) return this.emit({ ...got, checkedAt: this.now() })
+    const list = test ? parseReleases(got.raw) : null
+    const latest = test ? (list?.[0] ?? null) : parseLatest(got.raw)
+    if (!latest) {
+      this.o.log('업데이트 확인 실패: 응답을 읽지 못함')
+      return this.emit({ phase: 'error', error: list ? UPDATE_TEXT.noRelease : UPDATE_TEXT.badAnswer, checkedAt: this.now() })
+    }
+    if (!latest.asset) {
+      this.o.log(`업데이트 확인: ${latest.tag} 에 설치 파일(.exe) 없음`)
+      return this.emit({ phase: 'error', error: UPDATE_TEXT.noAsset(latest.tag), latest: null, picked: false, checkedAt: this.now() })
+    }
+    const release: UpdateRelease = { ...latest, asset: latest.asset }
+    if (!isNewer(release.version, this.o.currentVersion)) {
+      this.o.log(`업데이트 확인: 최신 (지금 ${this.o.currentVersion}, 최신 ${release.tag})`)
+      return this.emit({ phase: 'up-to-date', latest: release, picked: false, error: null, progress: null, checkedAt: this.now() })
+    }
+    this.o.log(`업데이트 확인: 새 버전 ${release.tag} (지금 ${this.o.currentVersion})`)
+    this.emit({ phase: 'available', latest: release, picked: false, error: null, progress: null, checkedAt: this.now() })
+    if (this.autoOn()) void this.download()
+    return this.state()
+  }
+
+  /** GitHub API 하나를 읽는다. 실패하면 화면이 보일 상태와 문장. */
+  private async ask(url: string): Promise<{ raw: unknown } | { phase: 'auth' | 'error'; error: string }> {
     const token = this.tokenNow()
-    let raw: unknown
     try {
-      const res = await this.o.fetch(UPDATE_API_LATEST, {
+      const res = await this.o.fetch(url, {
         headers: githubHeaders(token, false),
         signal: AbortSignal.timeout(this.o.stallMs ?? UPDATE_STALL_MS)
       })
       if (!res.ok) {
         const f = describeHttpFailure(res.status, token !== null)
         this.o.log(`업데이트 확인 실패: HTTP ${res.status}`)
-        return this.emit({ phase: f.phase, error: f.message, checkedAt: this.now() })
+        return { phase: f.phase, error: f.message }
       }
-      raw = await res.json()
+      return { raw: await res.json() }
     } catch (e) {
       this.o.log(`업데이트 확인 실패: ${errorText(e)}`)
-      return this.emit({ phase: 'error', error: UPDATE_TEXT.network, checkedAt: this.now() })
+      return { phase: 'error', error: UPDATE_TEXT.network }
     }
-    const latest = parseLatest(raw)
-    if (!latest) {
-      this.o.log('업데이트 확인 실패: 응답을 읽지 못함')
-      return this.emit({ phase: 'error', error: UPDATE_TEXT.badAnswer, checkedAt: this.now() })
-    }
-    if (!latest.asset) {
-      this.o.log(`업데이트 확인: ${latest.tag} 에 설치 파일(.exe) 없음`)
-      return this.emit({ phase: 'error', error: UPDATE_TEXT.noAsset(latest.tag), latest: null, checkedAt: this.now() })
-    }
-    const release: UpdateRelease = { ...latest, asset: latest.asset }
-    if (!isNewer(release.version, this.o.currentVersion)) {
-      this.o.log(`업데이트 확인: 최신 (지금 ${this.o.currentVersion}, 최신 ${release.tag})`)
-      return this.emit({ phase: 'up-to-date', latest: release, error: null, progress: null, checkedAt: this.now() })
-    }
-    this.o.log(`업데이트 확인: 새 버전 ${release.tag} (지금 ${this.o.currentVersion})`)
-    this.emit({ phase: 'available', latest: release, error: null, progress: null, checkedAt: this.now() })
-    if (this.autoOn()) void this.download()
-    return this.state()
+  }
+
+  /** [다른 버전 고르기]의 목록: 설치 파일이 있고 스스로 돌아올 수 있는 버전만, 높은 것부터. */
+  async list(): Promise<UpdateRelease[]> {
+    const got = await this.ask(UPDATE_API_LIST)
+    if ('error' in got) throw new Error(got.error)
+    const all = parseReleases(got.raw)
+    if (!all) throw new Error(UPDATE_TEXT.badAnswer)
+    this.listed = all.filter((r) => !isNewer(UPDATE_OLDEST_PICK, r.version))
+    return this.listed
+  }
+
+  /**
+   * 목록에서 고른 버전(낮은 버전도)을 받기 시작한다. 받던 것이나 받아 둔 다른 버전은 버리고, 그 버전에 머물게
+   * 설정부터 저장한다. 고를 수 없는 버전이면 아무것도 바꾸지 않고 던진다.
+   */
+  pick(tag: unknown): Promise<UpdateState> {
+    const release = this.listed.find((r) => r.tag === tag)
+    if (!release || compareVersions(release.version, this.o.currentVersion) === 0) throw new Error(UPDATE_TEXT.badPick)
+    if (this.st.phase === 'installing') return Promise.resolve(this.state())
+    this.o.pin?.(release.version)
+    this.stopTimers()
+    this.turn++
+    this.abort?.abort()
+    this.o.log(`업데이트: 고른 버전 ${release.tag} (지금 ${this.o.currentVersion})`)
+    return this.begin(release, true)
+  }
+
+  /** 설치 직전에 부른다: 낮은 버전으로 가면 상태 파일을 백업하고, 백업하지 못하면 false(설치하지 않는다). */
+  mayInstall(backup: () => unknown): boolean {
+    if (!this.st.latest || !isNewer(this.o.currentVersion, this.st.latest.version) || backup()) return true
+    this.o.log('업데이트: 옛 버전으로 가기 전 백업을 만들지 못해 설치하지 않음')
+    return false
   }
 
   /** 받아서 확인까지 마친 설치 파일의 경로. 준비되지 않았으면 null(파일이 사라졌으면 다시 받을 수 있게 error 로 돌린다). */
@@ -214,14 +294,31 @@ export class Updater {
    */
   async download(): Promise<UpdateState> {
     const release = this.st.latest
-    if (!release || !isNewer(release.version, this.o.currentVersion)) return this.state()
+    if (!release || !(this.st.picked || isNewer(release.version, this.o.currentVersion))) return this.state()
     const p = this.st.phase
     if (p === 'downloading' || p === 'ready' || p === 'installing') return this.state()
+    return this.begin(release, this.st.picked)
+  }
+
+  private begin(release: UpdateRelease, picked: boolean): Promise<UpdateState> {
+    const turn = this.turn
+    this.lastProgressAt = -Infinity
+    this.emit({ phase: 'downloading', latest: release, picked, error: null, progress: { done: 0, total: release.asset.size } })
+    // 멈춘 앞 내려받기가 제 조각 파일을 다 치운 뒤에 시작한다.
+    const run = this.running.then(() => this.fetchInstaller(release, turn))
+    this.running = run
+    return run
+  }
+
+  private async fetchInstaller(release: UpdateRelease, turn: number): Promise<UpdateState> {
+    const dropped = (): boolean => turn !== this.turn
+    if (dropped()) return this.state()
     const asset = release.asset
     const dir = path.join(this.o.dir, 'downloads')
     const target = path.join(dir, safeAssetName(asset.name))
     const part = `${target}.part`
     const stall = new AbortController()
+    this.abort = stall
     // Which step a failure belongs to: before GitHub answered, while the bytes came, or on this PC's disk.
     let receiving = false
     let writeError: Error | null = null
@@ -243,14 +340,13 @@ export class Updater {
       }
       rmSync(target, { force: true })
       rmSync(part, { force: true })
-      this.lastProgressAt = -Infinity
-      this.emit({ phase: 'downloading', error: null, progress: { done: 0, total: asset.size } })
       const token = this.tokenNow()
       const res = await this.o.fetch(asset.apiUrl, { headers: githubHeaders(token, true), signal: stall.signal })
+      if (dropped()) throw new Error('dropped')
       if (!res.ok) {
         this.o.log(`업데이트 내려받기 실패: HTTP ${res.status}`)
         // 방금 읽힌 릴리즈의 파일이 없다: 릴리즈가 바뀐 것이므로 '다시 시도'가 확인부터 하게 한다.
-        if (res.status === 404) return this.emit({ phase: 'error', error: UPDATE_TEXT.assetGone, latest: null, progress: null })
+        if (res.status === 404) return this.emit({ phase: 'error', error: UPDATE_TEXT.assetGone, latest: null, picked: false, progress: null })
         const f = describeHttpFailure(res.status, token !== null, 'download')
         return this.emit({ phase: f.phase, error: f.message, progress: null })
       }
@@ -267,6 +363,7 @@ export class Updater {
       try {
         for await (const chunk of res.body) {
           if (writeError) throw writeError
+          if (dropped()) throw new Error('dropped')
           idle.refresh()
           const buf = Buffer.from(chunk)
           done += buf.length
@@ -279,6 +376,7 @@ export class Updater {
         await new Promise<void>((resolve) => out.end(() => resolve()))
       }
       if (writeError) throw writeError
+      if (dropped()) throw new Error('dropped')
       const sha = hash.digest('hex')
       if (asset.size > 0 && done !== asset.size) {
         this.o.log(`업데이트 내려받기 확인 실패: 크기 ${done} != ${asset.size}`)
@@ -298,6 +396,7 @@ export class Updater {
       } catch {
         /* nothing to remove */
       }
+      if (dropped()) return this.state()
       const err = e as { code?: unknown; path?: unknown; cause?: { code?: unknown } } | null
       const code = String(err?.code ?? err?.cause?.code ?? '')
       const why =
@@ -327,7 +426,7 @@ export class Updater {
 
   private ready(release: UpdateRelease): UpdateState {
     const s = this.emit({ phase: 'ready', latest: release, progress: null, error: null })
-    this.o.log(`업데이트 준비 완료: ${release.tag}`)
+    this.o.log(`업데이트 준비 완료: ${releaseName(release)}`)
     try {
       this.o.notifyReady?.(release)
     } catch {

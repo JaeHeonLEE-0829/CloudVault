@@ -4,7 +4,7 @@ import type { Favorites } from './favorites'
 import type { BinDeleteResult, BinListing, BinProgress, BinRestoreResult, BinRunning } from './recycleBin'
 import type { BackupSetView, CheckReport, HeldWork, SafetyAction, SafetyState } from './safety'
 import type { FileKind } from './fileKinds'
-import type { UpdateState } from './update'
+import type { UpdateChannel, UpdateRelease, UpdateState } from './update'
 import type { LiteBatchScope, LiteBatchState, LiteCleanupPreview, LiteCleanupState } from './liteCopy'
 
 export type RemoteInfo = { name: string; type: string }
@@ -672,6 +672,10 @@ export type Settings = {
   playbackCacheMaxAge?: CacheMaxAge
   /** v13.20: 주기적으로 GitHub 릴리즈를 확인해 새 버전을 받아 둔다. Missing = true. */
   autoUpdate?: boolean
+  /** 받는 방식: 'test' 면 커밋마다 만든 시험판도. Missing = 'stable'. */
+  updateChannel?: UpdateChannel
+  /** 사용자가 골라 머무는 버전('13.29.0'). 옛 버전의 앱도 알아듣게 autoUpdate=false 와 함께 저장한다. */
+  updatePinned?: string
   sourceRemote: string
   driveRemote: string
   vaultRemote: string
@@ -1197,6 +1201,12 @@ export type Api = {
   'update:install': [void, UpdateState]
   /** 주기적 자동 업데이트를 켜거나 끈다. */
   'update:setAuto': [{ on: boolean }, UpdateState]
+  /** 정식만 받을지, 커밋마다 만든 시험판도 받을지. 바꾸면 곧바로 다시 확인한다. */
+  'update:setChannel': [{ channel: UpdateChannel }, UpdateState]
+  /** [다른 버전 고르기]의 목록. */
+  'update:list': [void, UpdateRelease[]]
+  /** 목록의 버전 하나를 받기 시작하고 그 버전에 머문다(자동 업데이트가 꺼진다). */
+  'update:pick': [{ tag: string }, UpdateState]
   /** GitHub 토큰을 암호화해 저장한다(값은 돌아오지 않는다). */
   'update:setToken': [{ token: string }, UpdateState]
   'update:clearToken': [void, UpdateState]

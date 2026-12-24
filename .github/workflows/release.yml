@@ -1,9 +1,8 @@
 ﻿name: Release Windows installer
 
+# By hand only: scripts/release.mjs on the dev PC publishes the releases, and a second installer built here for the same
+# tag would replace the one the apps already checked by its digest.
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
@@ -45,24 +44,15 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Place the pinned ffmpeg.exe (BtbN autobuild-2026-12-11-12-45)
-        shell: pwsh
+      # BtbN deletes its daily builds after two weeks: the pinned one is only inside our own installers now.
+      - name: Take ffmpeg.exe out of the latest release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $exe = 'build/ffmpeg/ffmpeg.exe'
-          $wantExe = '493e84486fe255ab55fa7e853dc2c78390a870f34ee1586e416ca6f6f54763ea'
-          if ((Test-Path -LiteralPath $exe) -and ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLower() -eq $wantExe)) { exit 0 }
-          $url = 'https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-11-12-45/ffmpeg-n8.1.4-18-g22b33bc196-win64-lgpl-8.1.zip'
-          $wantZip = '5f7b5e9be1082a7bc39934397be915cdacbf6a218e19dbed370aed33c056277f'
-          $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg-pinned.zip'
-          $unpack = Join-Path $env:RUNNER_TEMP 'ffmpeg-unpack'
-          curl.exe -sS -L -f -o $zip $url
-          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower() -ne $wantZip) { throw 'unexpected ffmpeg zip SHA-256' }
-          New-Item -ItemType Directory -Path $unpack -Force | Out-Null
-          tar.exe -xf $zip -C $unpack
-          $found = Get-ChildItem -LiteralPath $unpack -Filter 'ffmpeg.exe' -Recurse | Select-Object -First 1
-          New-Item -ItemType Directory -Path (Split-Path -Parent $exe) -Force | Out-Null
-          Copy-Item -LiteralPath $found.FullName -Destination $exe -Force
-          if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLower() -ne $wantExe) { throw 'unexpected ffmpeg.exe SHA-256' }
+          gh release download --pattern '*.exe' --output "$RUNNER_TEMP/setup.exe"
+          build/7zip/7z.exe e -y "-o$RUNNER_TEMP" "$RUNNER_TEMP/setup.exe" '$PLUGINSDIR/app-64.7z'
+          build/7zip/7z.exe e -y -obuild/ffmpeg "$RUNNER_TEMP/app-64.7z" resources/ffmpeg/ffmpeg.exe
 
       - name: Fetch and verify ffmpeg
         run: node scripts/fetch-ffmpeg.mjs

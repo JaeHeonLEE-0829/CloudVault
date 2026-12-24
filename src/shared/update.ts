@@ -11,6 +11,10 @@ import { formatBytes } from './formatBytes'
 
 export const UPDATE_REPO = { owner: 'JaeHeonLEE-0829', name: 'CloudVault' } as const
 export const UPDATE_API_LATEST = `https://api.github.com/repos/${UPDATE_REPO.owner}/${UPDATE_REPO.name}/releases/latest`
+/** 정식과 시험판(커밋마다)이 함께 든 최근 목록: 시험판 받기와 버전 고르기가 읽는다. */
+export const UPDATE_API_LIST = `https://api.github.com/repos/${UPDATE_REPO.owner}/${UPDATE_REPO.name}/releases?per_page=50`
+/** 되돌릴 수 있는 가장 낮은 버전: 그 아래는 앱 안 업데이트가 고장 나 있어 스스로 돌아올 수 없다. */
+export const UPDATE_OLDEST_PICK = '13.28.0'
 /** 앱을 켠 뒤 첫 확인까지 기다리는 시간과, 그 뒤 주기. */
 export const UPDATE_FIRST_MS = 15 * 1000
 export const UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000
@@ -32,11 +36,16 @@ export type UpdateAsset = {
   digest: string | null
 }
 
-/** GitHub 의 최신 릴리즈에서 읽은 것. 설치 파일(.exe)이 없으면 asset 이 null. */
+/** 받는 방식: 정식만, 또는 커밋마다 만든 시험판도. */
+export type UpdateChannel = 'stable' | 'test'
+
+/** GitHub 의 릴리즈 하나에서 읽은 것. 설치 파일(.exe)이 없으면 asset 이 null. */
 export type LatestRelease = {
   tag: string
-  /** 숫자만: '13.19.0' (v 접두사·접미사는 떼어 낸다). */
+  /** 숫자만: '13.19.0' (v·test- 접두사와 접미사는 떼어 낸다). */
   version: string
+  /** 시험판인가(GitHub prerelease). */
+  prerelease: boolean
   title: string
   notes: string
   publishedAt: string
@@ -71,6 +80,11 @@ export type UpdateState = {
   currentVersion: string
   autoUpdate: boolean
   hasToken: boolean
+  channel: UpdateChannel
+  /** 사용자가 고른 뒤로 자동 업데이트를 멈추게 한 버전, 없으면 null. */
+  pinned: string | null
+  /** latest 가 새 버전이 아니라 사용자가 고른 버전인가(낮은 버전일 수 있다). */
+  picked: boolean
   latest: UpdateRelease | null
   progress: UpdateProgress | null
   error: string | null
@@ -147,17 +161,33 @@ export function parseLatest(raw: unknown): LatestRelease | null {
   const r = raw as Record<string, unknown> | null | undefined
   if (!r || typeof r !== 'object' || Array.isArray(r)) return null
   if (typeof r.tag_name !== 'string') return null
-  const version = normalizeVersion(r.tag_name)
+  const version = normalizeVersion(r.tag_name.trim().replace(/^test-/, ''))
   if (version === null) return null
   return {
     tag: r.tag_name.trim(),
     version,
+    prerelease: r.prerelease === true,
     title: typeof r.name === 'string' && r.name.trim() !== '' ? r.name.trim() : r.tag_name.trim(),
     notes: typeof r.body === 'string' ? r.body.slice(0, 4000) : '',
     publishedAt: typeof r.published_at === 'string' ? r.published_at : '',
     pageUrl: typeof r.html_url === 'string' && /^https:\/\/github\.com\//.test(r.html_url) ? r.html_url : '',
     asset: pickAsset(r.assets)
   }
+}
+
+/** GitHub `releases` 목록 → 설치 파일이 있는 것만, 높은 버전부터. 초안과 읽지 못하는 태그는 뺀다. 목록이 아니면 null. */
+export function parseReleases(raw: unknown): UpdateRelease[] | null {
+  if (!Array.isArray(raw)) return null
+  return raw
+    .filter((r) => r?.draft !== true)
+    .map(parseLatest)
+    .filter((r): r is UpdateRelease => r !== null && r.asset !== null)
+    .sort((a, b) => compareVersions(b.version, a.version) ?? 0)
+}
+
+/** 화면에 보이는 이름: 정식은 태그('v13.30'), 시험판은 'v13.30.5 시험판'. */
+export function releaseName(r: Pick<LatestRelease, 'tag' | 'version' | 'prerelease'>): string {
+  return r.prerelease ? `v${r.version} 시험판` : r.tag
 }
 
 /** GitHub API 에 보내는 머리글. 토큰이 있을 때만 Authorization 이 붙는다(없으면 공개 저장소만 읽힌다). */
@@ -200,7 +230,10 @@ export const UPDATE_TEXT = {
   noSpace: (bytes: number): string =>
     `디스크 공간이 부족해 설치 파일을 저장하지 못했습니다${bytes > 0 ? `(${formatBytes(bytes)} 필요)` : ''}. 공간을 비운 뒤 다시 시도해 주세요.`,
   saveFailed: '설치 파일을 이 PC에 저장하지 못했습니다. 백신이나 다른 프로그램이 막고 있는지 확인하고 다시 시도해 주세요.',
-  assetGone: '최신 릴리즈의 설치 파일을 찾지 못했습니다. 다시 시도하면 최신 릴리즈부터 다시 확인합니다.',
+  noRelease: 'GitHub 릴리즈 목록에 설치 파일이 있는 버전이 없습니다.',
+  assetGone: '릴리즈의 설치 파일을 찾지 못했습니다. 다시 시도하면 최신 릴리즈부터 다시 확인합니다.',
+  badPick: '고를 수 없는 버전입니다. 목록을 다시 열어 주세요.',
+  noBackup: '옛 버전으로 가기 전에 앱 상태를 백업하지 못해 설치하지 않았습니다. 디스크 공간을 확인하고 다시 시도해 주세요.',
   notReady: '받아 둔 설치 파일이 없습니다. 다시 내려받아 주세요.',
   packagedOnly: '설치본에서만 업데이트를 설치할 수 있습니다.'
 } as const

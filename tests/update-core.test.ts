@@ -16,6 +16,7 @@ import {
   isNewer,
   normalizeVersion,
   parseLatest,
+  parseReleases,
   parseVersion,
   pickAsset,
   safeAssetName
@@ -131,6 +132,24 @@ describe('GitHub release', () => {
     expect(parseLatest({ ...raw, tag_name: 'not-a-version' })).toBeNull()
     expect(parseLatest({ message: 'Not Found' })).toBeNull()
     expect(parseLatest(null)).toBeNull()
+  })
+
+  it('reads the release list: test tags, highest first; no drafts, odd tags or releases without an installer', () => {
+    const asset = { id: 7, name: 'CloudVault.Setup.exe', size: 5, url: 'https://api.github.com/a/7' }
+    const r = (tag_name: string, more: object = {}): object => ({ tag_name, assets: [asset], ...more })
+    const list = parseReleases([
+      r('v13.30'),
+      r('test-13.30.9', { prerelease: true }),
+      r('test-13.30.10', { prerelease: true }),
+      r('v13.31', { draft: true }),
+      r('test-nightly', { prerelease: true }),
+      r('xtest-13.40.1'),
+      r('v13.32', { assets: [] }),
+      null,
+      'text'
+    ])
+    expect(list?.map((x) => [x.version, x.prerelease])).toEqual([['13.30.10', true], ['13.30.9', true], ['13.30.0', false]])
+    expect(parseReleases({ message: 'Not Found' })).toBeNull()
   })
 
   it('sends the token only when there is one; download asks for octet-stream', () => {

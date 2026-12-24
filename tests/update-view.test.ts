@@ -13,9 +13,12 @@ import {
   formatPercent,
   hasNewer,
   lastCheckedLine,
+  pickNotes,
+  pinnedLine,
   primaryAction,
   primaryLabel,
   progressLine,
+  releaseMeta,
   updateBadge,
   updateLine,
   versionLine
@@ -24,6 +27,7 @@ import {
 const release = (version: string) => ({
   tag: `v${version}`,
   version,
+  prerelease: false,
   title: `CloudVault v${version}`,
   notes: '',
   publishedAt: '',
@@ -36,6 +40,9 @@ const state = (patch: Partial<UpdateState>): UpdateState => ({
   currentVersion: '13.19.0',
   autoUpdate: true,
   hasToken: false,
+  channel: 'stable',
+  pinned: null,
+  picked: false,
   latest: null,
   progress: null,
   error: null,
@@ -117,6 +124,31 @@ describe('update card', () => {
     expect(hasNewer(state({ latest: release('13.19.0') }))).toBe(false)
     expect(hasNewer(state({ currentVersion: '13.9.0', latest: release('13.10.0') }))).toBe(true)
     expect(hasNewer(null)).toBe(false)
+  })
+
+  it('a picked version, lower or not, is the thing to download and is named as picked', () => {
+    const s = state({ phase: 'error', picked: true, latest: release('13.18.0') })
+    expect(primaryAction(s)).toBe('download')
+    expect(updateLine(s)).toBe('고른 버전(v13.18.0)을 준비하지 못했습니다.')
+    const test = { ...release('13.30.5'), tag: 'test-13.30.5', prerelease: true, publishedAt: '2026-12-25T00:00:00Z' }
+    expect(updateLine(state({ phase: 'ready', latest: test }))).toContain('새 버전 v13.30.5 시험판을 받았습니다')
+    expect(releaseMeta(test)).toMatch(/^시험판 · 2026-12-2\d .* · /)
+    expect(updateLine(state({ phase: 'up-to-date', currentVersion: '13.30.5', latest: release('13.30.0') }))).toContain('보다 새 버전')
+  })
+
+  it('says what a pick means, and that the app stays there', () => {
+    expect(pickNotes('13.30.5', '13.30.0')).toHaveLength(1)
+    const old = pickNotes('13.28.0', '13.31.0').join('\n')
+    expect(old).toContain('옛 버전에는 그 뒤에 생긴 기능이 없습니다')
+    expect(old).toContain('숨긴 파일이 화면에 보입니다')
+    expect(old).toContain('옛 버전의 설정에서 자동 업데이트를 켜')
+    expect(old).toContain('백업하지 못하면 설치하지 않습니다')
+    expect(pickNotes('13.29.0', '13.31.0').join('\n')).not.toContain('숨긴 파일')
+    expect(pickNotes('13.30.5', '13.31.0').join('\n')).toContain('[최신 버전 따라가기]')
+
+    expect(pinnedLine(state({}))).toBe('')
+    expect(pinnedLine(state({ pinned: '13.19.0' }))).toContain('머무는 중')
+    expect(pinnedLine(state({ pinned: '13.18.0' }))).toContain('v13.18.0을 고른 뒤로')
   })
 
   it('has a small badge per phase and a last-checked line', () => {

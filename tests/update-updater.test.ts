@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { UpdateFetch, UpdateFetchResponse, UpdateState } from '../src/shared/update'
-import { UPDATE_API_LATEST, UPDATE_TEXT } from '../src/shared/update'
+import { UPDATE_API_LATEST, UPDATE_API_LIST, UPDATE_TEXT } from '../src/shared/update'
+import { BackupStore } from '../src/main/safety/backups'
 import { Updater, pendingInstalled, type UpdaterDeps } from '../src/main/update/updater'
 
 let dir: string
@@ -440,6 +441,141 @@ describe('Updater: settings and lifecycle', () => {
     const s = h.updater.state()
     expect(s.hasToken).toBe(true)
     expect(JSON.stringify(s)).not.toContain('ghp_new')
+  })
+})
+
+describe('Updater: test builds and picking a version', () => {
+  const testBuild = (version: string): object => ({ ...payload(version), tag_name: `test-${version}`, prerelease: true })
+  const list = (): UpdateFetchResponse =>
+    jsonResponse([payload('13.27'), payload('13.28'), payload('13.29'), payload('13.30'), testBuild('13.30.4'), testBuild('13.30.5')])
+  /** 설정을 흉내 낸다: pin 은 index.ts 처럼 자동 업데이트를 함께 끈다. */
+  const setup = (o: { current?: string; channel?: 'stable' | 'test'; auto?: boolean; bin?: UpdateFetch } = {}) => {
+    const set = { auto: o.auto ?? false, channel: o.channel ?? 'stable', pinned: null as string | null }
+    const urls: string[] = []
+    const h = harness({
+      current: o.current ?? '13.30.0',
+      extra: {
+        autoUpdate: () => set.auto,
+        channel: () => set.channel,
+        pinned: () => set.pinned,
+        pin: (v) => {
+          set.auto = false
+          set.pinned = v
+        },
+        fetch: async (url, init) => {
+          urls.push(url)
+          if (url === UPDATE_API_LIST) return list()
+          if (url === UPDATE_API_LATEST) return jsonResponse(payload('13.30'))
+          return o.bin ? o.bin(url, init) : binResponse(installerBytes)
+        }
+      }
+    })
+    return { ...h, set, urls }
+  }
+  const nameOf = (u: Updater): string => path.basename(u.installerPath() ?? '')
+
+  it('stable follows releases/latest only; test follows the highest of the list, releases included', async () => {
+    const stable = setup()
+    expect(await stable.updater.check()).toMatchObject({ phase: 'up-to-date', channel: 'stable' })
+    expect(stable.urls).toEqual([UPDATE_API_LATEST])
+    const test = setup({ channel: 'test' })
+    expect(await test.updater.check()).toMatchObject({ phase: 'available', latest: { tag: 'test-13.30.5', prerelease: true } })
+    expect(test.urls).toEqual([UPDATE_API_LIST])
+  })
+
+  it('back to stable: a test build already downloaded is not installed any more', async () => {
+    const h = setup({ channel: 'test' })
+    await h.updater.check()
+    await h.updater.download()
+    expect(h.updater.readyToInstallOnQuit()).toBe(true)
+    h.set.channel = 'stable'
+    expect(h.updater.channelChanged()).toMatchObject({ phase: 'idle', latest: null })
+    expect(h.updater.readyToInstallOnQuit()).toBe(false)
+  })
+
+  it('lists down to 13.28 and refuses what is not in it, or is the version now', async () => {
+    const h = setup()
+    expect(() => h.updater.pick('v13.29')).toThrow(UPDATE_TEXT.badPick)
+    expect((await h.updater.list()).map((r) => r.tag)).toEqual(['test-13.30.5', 'test-13.30.4', 'v13.30', 'v13.29', 'v13.28'])
+    for (const bad of ['v13.27', 'v13.30', undefined]) expect(() => h.updater.pick(bad)).toThrow(UPDATE_TEXT.badPick)
+    expect(h.set.pinned).toBeNull()
+  })
+
+  it('a picked lower version replaces a ready one, stays, and only it is installed', async () => {
+    const h = setup({ channel: 'test', auto: true })
+    await h.updater.check()
+    await untilReady(h)
+    await h.updater.list()
+    const s = await h.updater.pick('v13.29')
+    h.updater.stopTimers()
+    expect(s).toMatchObject({ phase: 'ready', picked: true, pinned: '13.29.0', autoUpdate: false })
+    expect(nameOf(h.updater)).toBe('CloudVault-Setup-v13.29.exe')
+    expect(readdirSync(path.join(dir, 'downloads'))).toEqual(['CloudVault-Setup-v13.29.exe'])
+  })
+
+  it('picking during a download drops that download; its late end changes nothing', async () => {
+    const h = setup({
+      channel: 'test',
+      bin: async (_url, init) => {
+        if (h.urls.length > 3) return binResponse(installerBytes)
+        return {
+          ...binResponse(installerBytes),
+          body: (async function* () {
+            yield installerBytes.subarray(0, 16)
+            await new Promise((_, reject) => init.signal?.addEventListener('abort', () => reject(new Error('aborted'))))
+          })()
+        }
+      }
+    })
+    await h.updater.list()
+    await h.updater.check()
+    const first = h.updater.download()
+    await new Promise((r) => setTimeout(r, 30))
+    expect((await h.updater.pick('v13.28')).phase).toBe('ready')
+    await first
+    expect(nameOf(h.updater)).toBe('CloudVault-Setup-v13.28.exe')
+    expect(h.states.some((s) => s.phase === 'error')).toBe(false)
+    expect(h.ready).toHaveLength(1)
+  })
+
+  it('following the latest again drops the picked installer', async () => {
+    const h = setup()
+    await h.updater.list()
+    await h.updater.pick('v13.29')
+    h.set.auto = true
+    h.set.pinned = null
+    expect(h.updater.setAutoUpdate(true)).toMatchObject({ phase: 'idle', picked: false, pinned: null })
+    h.updater.stopTimers()
+    expect(h.updater.readyToInstallOnQuit()).toBe(false)
+  })
+
+  it('a lower version is installed only after a backup; a newer one needs none', async () => {
+    const h = setup()
+    await h.updater.list()
+    await h.updater.pick('v13.29')
+    writeFileSync(path.join(dir, 'settings.json'), '{}')
+    const store = (free: number): BackupStore =>
+      new BackupStore({ profile: dir, rcloneConf: () => null, app: '13.30.0', build: 'x', freeBytes: () => free })
+    expect(h.updater.mayInstall(() => store(0).make('manual'))).toBe(false)
+    expect(h.updater.mayInstall(() => store(1e12).make('manual'))).toBe(true)
+    expect(store(1e12).list()).toHaveLength(1)
+    await h.updater.pick('test-13.30.5')
+    expect(h.updater.mayInstall(() => null)).toBe(true)
+  })
+
+  it('a pin that can not be saved changes nothing', async () => {
+    const h = harness({
+      current: '13.30.0',
+      extra: {
+        fetch: async () => list(),
+        pin: () => {
+          throw new Error('disk')
+        }
+      }
+    })
+    await h.updater.list()
+    expect(() => h.updater.pick('v13.29')).toThrow('disk')
+    expect(h.updater.state().phase).toBe('idle')
   })
 })
 

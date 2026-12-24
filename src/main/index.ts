@@ -27,7 +27,7 @@ import { Updater, pendingInstalled, updaterDirOf } from './update/updater'
 import { UPDATE_TOKEN_FILE, UpdateTokenStore } from './update/token'
 import { spawnInstaller } from './update/install'
 import { attemptSync, failureText, runSteps, type QuitStep, type ShutdownLog } from './shutdown'
-import { UPDATE_TEXT, type UpdateFetchResponse } from '../shared/update'
+import { UPDATE_TEXT, releaseName, type UpdateFetchResponse } from '../shared/update'
 import { appendBounded, crashEntry, errorLine, isWindowGone, type CrashKind } from './safety/crashLog'
 import { guardWindow, type WindowKind } from './safety/windowGuard'
 import { CRITICAL_BYTES, DiskGuard, driveOf, noRoomText } from './safety/diskGuard'
@@ -3879,9 +3879,25 @@ function registerUpdateIpc(): void {
   })
   handle('update:setAuto', (a) => {
     settings.autoUpdate = a?.on !== false
+    // 켜면 최신을 따라간다: 골라 둔 버전에 더 머물지 않는다.
+    if (settings.autoUpdate) delete settings.updatePinned
     saveSettings({ byUser: true })
     appLog(`업데이트: 자동 업데이트 ${settings.autoUpdate ? '켬' : '끔'}`)
     return updater!.setAutoUpdate(settings.autoUpdate)
+  })
+  handle('update:setChannel', (a) => {
+    settings.updateChannel = a?.channel === 'test' ? 'test' : 'stable'
+    saveSettings({ byUser: true })
+    appLog(`업데이트: ${settings.updateChannel === 'test' ? '시험판도 받음' : '정식만 받음'}`)
+    updater!.channelChanged()
+    void updater!.check({ manual: true })
+    return updater!.state()
+  })
+  handle('update:list', () => updater!.list())
+  handle('update:pick', (a) => {
+    // 시작만 하고 바로 답한다. 고를 수 없는 버전이면 여기서 던진다.
+    void updater!.pick(a?.tag)
+    return updater!.state()
   })
   handle('update:setToken', (a) => {
     updateTokens!.set(a?.token)
@@ -4894,6 +4910,9 @@ async function askToQuit(): Promise<void> {
   await shutdown()
 }
 
+/** 낮은 버전으로 가기 전의 백업. 새 사유를 만들면 옛 버전이 그 백업을 읽지 못하므로 'manual' 로 둔다. */
+const backupBeforeDowngrade = (): unknown => safety?.backups.make('manual')
+
 /**
  * v13.20: [지금 다시 시작해 업데이트]. 진행 중인 일이 있으면 먼저 묻고(‘그래도 끄기’와 같은 뜻: 답하지 않으면 취소),
  * 확인된 때에만 앱을 끈다 — shutdown() 이 앱이 끝난 뒤 도우미에게 설치 파일을 넘긴다. 앱을 실제로 끝내면
@@ -4927,6 +4946,10 @@ async function installUpdateAndRestart(): Promise<void> {
     appLog(`업데이트 설치 전 확인 실패: ${failureText(e)}`)
     pendingDeletes.release()
     return
+  }
+  if (!updater.mayInstall(backupBeforeDowngrade)) {
+    pendingDeletes.release()
+    throw new Error(UPDATE_TEXT.noBackup)
   }
   updateInstall = { file, relaunch: true }
   // v13.25: 어느 한 줄이 던져도 shutdown()(도우미 넘기기·앱 끝내기)까지는 반드시 간다.
@@ -5070,9 +5093,9 @@ async function shutdown(): Promise<void> {
   attemptSync(
     'update.chooseInstaller',
     () => {
-      if (installing === null && relaunchArgs === null && updater?.readyToInstallOnQuit() === true) {
+      if (installing === null && relaunchArgs === null && app.isPackaged && updater?.readyToInstallOnQuit() === true) {
         const file = updater.installerPath()
-        if (file !== null) installing = { file, relaunch: false }
+        if (file !== null && updater.mayInstall(backupBeforeDowngrade)) installing = { file, relaunch: false }
       }
     },
     log
@@ -5092,7 +5115,7 @@ async function shutdown(): Promise<void> {
           logFile: path.join(updaterDir(), 'install.log'),
           exePath: process.execPath,
           relaunch: plan.relaunch,
-          version: updater?.state().latest?.tag ?? ''
+          version: updater?.state().latest?.version ?? ''
         })
       },
       log
@@ -5686,14 +5709,22 @@ async function boot(): Promise<void> {
     autoUpdate: () => settings.autoUpdate !== false,
     // 개발용 실행(패키지 안 된 Electron)에서는 주기 확인·자동 내려받기를 하지 않는다(앱 버전이 0.1.0 이라 늘 새 판으로 보인다).
     canAuto: () => app.isPackaged,
+    channel: () => settings.updateChannel ?? 'stable',
+    pinned: () => (settings.autoUpdate === false ? (settings.updatePinned ?? null) : null),
+    pin: (version) => {
+      // 13.30 까지의 앱은 autoUpdate 만 안다: 옛 버전이 곧바로 최신으로 되돌리지 않게 함께 끈다.
+      settings.autoUpdate = false
+      settings.updatePinned = version
+      saveSettings({ byUser: true })
+    },
     fetch: (url, init) => fetch(url, init) as unknown as Promise<UpdateFetchResponse>,
     log: appLog,
     onChange: (s) => send('update:changed', s),
     notifyReady: (release) =>
       toast(
         () => ({
-          title: `CloudVault ${release.tag} 준비됨`,
-          body: '앱을 끌 때 새 버전으로 설치됩니다. 설정 > 업데이트에서 지금 다시 시작할 수 있습니다.'
+          title: `CloudVault ${releaseName(release)} 준비됨`,
+          body: '앱을 끌 때 이 버전으로 설치됩니다. 설정 > 업데이트에서 지금 다시 시작할 수 있습니다.'
         }),
         'settings'
       )
