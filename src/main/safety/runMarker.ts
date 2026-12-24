@@ -16,6 +16,8 @@ const KEEP_RUNS = 20
 export const SAFE_ARG = '--safe'
 export const SAFE_DIALOG_ARG = '--safe-dialog'
 export const NORMAL_ARG = '--normal'
+/** On the start elevation.ts makes: still elevated then (UAC is off, or Explorer is elevated too), it runs as it is. */
+export const LOWERED_ARG = '--lowered'
 
 /** `at`: when it started. `ok`: it ran 60 s or quit cleanly. `clean`: it quit cleanly. `safe`: it ran in safe mode. */
 export type RunEntry = { at: number; ok: boolean; clean: boolean; safe?: true }
@@ -75,7 +77,7 @@ export function restartArgs(mode: 'safe' | 'normal' | 'dialog' | 'plain'): strin
 }
 
 /** Switches this app owns at start: never carried into a restart (a restart the user asked for shows the window). */
-const OWN_SWITCHES = [SAFE_ARG, SAFE_DIALOG_ARG, NORMAL_ARG, '--hidden']
+const OWN_SWITCHES = [SAFE_ARG, SAFE_DIALOG_ARG, NORMAL_ARG, '--hidden', LOWERED_ARG]
 /** The right-click request's switch (shellContract UPLOAD_LIST_SWITCH): a one-time request, taken already. */
 const UPLOAD_LIST = '--upload-list'
 

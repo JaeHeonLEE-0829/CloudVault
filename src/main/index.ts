@@ -96,6 +96,7 @@ import {
 } from '../shared/favorites'
 import { applyHiddenMove, EMPTY_HIDDEN, hideItems, insideCount, isHidden, maskDeletes, parseHidden, shownIn, unhideItems, type Hidden } from '../shared/hidden'
 import { verifyWithHello } from './hello'
+import { restartLowered } from './elevation'
 import { moveClashes, moveFailed, moveVaultFile, moveVaultItems, renameFailed, renameVaultItem, type MoveChange, type MoveDeps } from './vault/move'
 import { MoveJobs, arrivedOf, moveTimeText } from './vault/moveJobs'
 import { limiter } from './vault/limiter'
@@ -5833,7 +5834,9 @@ function diskChanged(s: DiskState, before: DiskLevel): void {
 let lowDiskTold = false
 
 // A start from Explorer hands its request to the instance that runs: additionalData first, its arguments otherwise.
-if (!app.requestSingleInstanceLock(launch ? { uploadList: launch.uploadList } : undefined)) {
+if (app.isPackaged && restartLowered(process.argv)) {
+  app.exit(0)
+} else if (!app.requestSingleInstanceLock(launch ? { uploadList: launch.uploadList } : undefined)) {
   app.quit()
 } else {
   // Returns at once: the starting process waits for this answer, and a UI thread that does not give it can get this
