@@ -45,6 +45,8 @@ import {
   SEARCH_HISTORY_LABEL,
   SETTINGS_LEAD,
   THEME_CHOICES,
+  THUMBS_HELP,
+  THUMBS_LABEL,
   THUMB_CLEAR_BUTTON,
   THUMB_HELP,
   THUMB_LIMIT_CHOICES,
@@ -138,11 +140,20 @@ export default function SettingsScreen({ transfers, active, status, subscription
             onChange={(iconSize) => void save.run({ iconSize })}
           />
         </Row>
+        <Row label={THUMBS_LABEL} help={THUMBS_HELP}>
+          <Choice
+            label={THUMBS_LABEL}
+            value={prefs.thumbnails ? 'on' : 'off'}
+            choices={ON_OFF_CHOICES}
+            onChange={(v) => void save.run({ thumbnails: v === 'on' })}
+          />
+        </Row>
         <Row label={FOLDER_PREVIEW_LABEL} help={FOLDER_PREVIEW_HELP}>
           <Choice
             label={FOLDER_PREVIEW_LABEL}
             value={prefs.folderPreviews ? 'on' : 'off'}
             choices={FOLDER_PREVIEW_CHOICES}
+            disabled={!prefs.thumbnails}
             onChange={(v) => void save.run({ folderPreviews: v === 'on' })}
           />
         </Row>
@@ -152,11 +163,12 @@ export default function SettingsScreen({ transfers, active, status, subscription
               label="마우스를 올리면 미리보기"
               value={previewChoiceOf(prefs)}
               choices={PREVIEW_CHOICES}
+              disabled={!prefs.thumbnails}
               onChange={(px) => void save.run(px === 0 ? { preview: 'off' } : { preview: 'normal', previewPx: px })}
             />
             <PreviewSlider
               px={prefs.previewPx}
-              off={prefs.preview === 'off'}
+              off={prefs.preview === 'off' || !prefs.thumbnails}
               onCommit={(px) => void save.run({ previewPx: px })}
             />
           </div>

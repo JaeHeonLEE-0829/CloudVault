@@ -15,7 +15,8 @@ import {
   BIG_PREVIEW_PX,
   THUMB_STORE_GB_CHOICES,
   thumbStoreBytes,
-  uiPrefsOf
+  uiPrefsOf,
+  PREVIEWS_OFF
 } from '../src/shared/uiPrefs'
 
 it('has the documented defaults and pixel tables', () => {
@@ -31,6 +32,7 @@ it('has the documented defaults and pixel tables', () => {
     downloadDir: null,
     sortKey: 'name',
     sortDir: 'asc',
+    thumbnails: true,
     folderPreviews: true,
     perf: 'fast',
     dateOnly: 'compare',
@@ -110,6 +112,24 @@ it('completes stored prefs', () => {
 it('turns CSS px into window DIPs at a zoom', () => {
   expect(menuPoint(100, 50, 125)).toEqual({ x: 125, y: 63 })
   expect(menuPoint(10, 10, 100)).toEqual({ x: 10, y: 10 })
+})
+
+it('thumbnails: on unless turned off; off takes the hover preview with it (v13.32)', () => {
+  expect(uiPrefsOf({})).toMatchObject({ thumbnails: true })
+  expect(uiPrefsOf({ thumbnails: false }).thumbnails).toBe(false)
+  expect(mergeUiPrefs({ ...DEFAULT_UI_PREFS, thumbnails: false }, { thumbnails: 'yes' }).thumbnails).toBe(false)
+  // The preview's own choice is kept for when the thumbnails come back.
+  const off = mergeUiPrefs(DEFAULT_UI_PREFS, { preview: 'large', thumbnails: false })
+  expect(previewCssOf(off)).toBe(0)
+  expect(previewCssOf(mergeUiPrefs(off, { thumbnails: true }))).toBe(384)
+})
+
+it('PREVIEWS_OFF leaves no picture on, whatever was chosen before, and nothing else changes (v13.32)', () => {
+  const mine = mergeUiPrefs(DEFAULT_UI_PREFS, { view: 'icons', preview: 'large', previewPx: 768, zoom: 125 })
+  const off = mergeUiPrefs(mine, PREVIEWS_OFF)
+  expect(off).toEqual({ ...mine, thumbnails: false, folderPreviews: false, preview: 'off' })
+  expect(previewCssOf(off)).toBe(0)
+  expect(uiPrefsOf(JSON.parse(JSON.stringify(off)))).toEqual(off)
 })
 
 it('folderPreviews: on unless turned off; only a boolean changes it', () => {

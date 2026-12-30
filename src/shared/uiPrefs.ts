@@ -32,6 +32,11 @@ export type UiPrefs = {
   downloadDir: string | null
   sortKey: SortKey
   sortDir: SortDir
+  /**
+   * v13.32: whether the vault shows pictures of its files at all. Off: every list, tile and favourite shows its kind's
+   * icon, nothing is read or made, and the hover preview (which needs the thumbnail under the pointer) does not show.
+   */
+  thumbnails: boolean
   /** Whether a folder's tile (large-icon view) shows the first pictures inside it. */
   folderPreviews: boolean
   perf: PerfLevel
@@ -108,8 +113,12 @@ export function clampPreviewPx(v: unknown): number | null {
 /** What v13 gets to read for `px`: the nearer of its two sizes (256 / 384). */
 export const legacyPreview = (px: number): 'normal' | 'large' => (px <= 320 ? 'normal' : 'large')
 
-/** The css size of the hover preview now; 0 = off. */
-export const previewCssOf = (p: Pick<UiPrefs, 'preview' | 'previewPx'>): number => (p.preview === 'off' ? 0 : p.previewPx)
+/** The css size of the hover preview now; 0 = off (also while the thumbnails are off: it grows out of one). */
+export const previewCssOf = (p: Pick<UiPrefs, 'preview' | 'previewPx' | 'thumbnails'>): number =>
+  p.preview === 'off' || !p.thumbnails ? 0 : p.previewPx
+
+/** v13.32: no picture of a vault file anywhere (`--previews-off`, a PC others can see). */
+export const PREVIEWS_OFF: Partial<UiPrefs> = { thumbnails: false, folderPreviews: false, preview: 'off' }
 
 export const DEFAULT_UI_PREFS: UiPrefs = {
   theme: 'system',
@@ -123,6 +132,7 @@ export const DEFAULT_UI_PREFS: UiPrefs = {
   downloadDir: null,
   sortKey: 'name',
   sortDir: 'asc',
+  thumbnails: true,
   folderPreviews: true,
   perf: 'fast',
   dateOnly: 'compare',
@@ -168,6 +178,7 @@ export function mergeUiPrefs(current: UiPrefs, patch: unknown): UiPrefs {
   if (patch.downloadDir === null) next.downloadDir = null
   if (oneOf<SortKey>(SORT_KEYS, patch.sortKey)) next.sortKey = patch.sortKey
   if (oneOf<SortDir>(SORT_DIRS, patch.sortDir)) next.sortDir = patch.sortDir
+  if (typeof patch.thumbnails === 'boolean') next.thumbnails = patch.thumbnails
   if (typeof patch.folderPreviews === 'boolean') next.folderPreviews = patch.folderPreviews
   if (oneOf<PerfLevel>(PERF_LEVELS, patch.perf)) next.perf = patch.perf
   if (oneOf<DateOnlyChoice>(DATE_ONLY_CHOICES, patch.dateOnly)) next.dateOnly = patch.dateOnly

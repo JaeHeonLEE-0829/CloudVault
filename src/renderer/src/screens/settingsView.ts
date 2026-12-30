@@ -85,6 +85,9 @@ export function downloadLine(dir: string | null): string {
   return dir ? dir : '아직 고른 폴더가 없습니다'
 }
 
+/** v13.32: every picture of the vault's files, on or off. */
+export const THUMBS_LABEL = '썸네일 보기'
+export const THUMBS_HELP = '끄면 목록과 큰 아이콘 보기에 파일 종류 아이콘만 나오고, 마우스를 올려도 미리보기가 뜨지 않습니다.'
 /** 폴더 안 미리보기 (v13 A5): whether a folder's tile in the large-icon view shows the first pictures inside it. */
 export const FOLDER_PREVIEW_LABEL = '폴더 안 미리보기'
 export const FOLDER_PREVIEW_HELP = '큰 아이콘 보기에서 폴더 그림 안에 그 폴더의 처음 사진·동영상을 넷까지 보여 줍니다.'

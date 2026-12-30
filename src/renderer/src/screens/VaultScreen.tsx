@@ -1302,7 +1302,7 @@ function Browser({
   // v13.5 F1: the tiles of favourites folders show pictures taken from what they hold. Which folders are in view is told
   // from the folder lines alone (they come first, in name order, and do not depend on the index's answer), so that the
   // pictures they need can be asked of the index together with the place's own items (at most 4 per folder in view).
-  const tilesOn = fav && drawsTiles(ui.view) && ui.folderPreviews
+  const tilesOn = fav && drawsTiles(ui.view) && ui.thumbnails && ui.folderPreviews
   const [range, setRange] = useState<[number, number]>([0, 0])
   const tileFolders = useMemo(
     () => (tilesOn ? favFolderIds(sortEntries(favRows(favorites, favFolder, null).filter((r) => r.fav === 'folder'), sort).slice(range[0], range[1])) : []),
@@ -1343,7 +1343,7 @@ function Browser({
   // The results follow the view like a folder (v12.2): tiles in the large-icon view, the results list otherwise.
   const iconView = drawsTiles(ui.view)
   // Result tiles have thumbnails; the rows of the results list never do.
-  const thumbsOn = fav || wantsThumbs({ searching, tiles: iconView })
+  const thumbsOn = ui.thumbnails && (fav || wantsThumbs({ searching, tiles: iconView }))
   const mounted = xdrive?.mounted === true
   const inView = useMemo(() => listed.slice(range[0], range[1]), [listed, range])
   // The first pictures of the folders in view, for their tiles (v13 A5): large-icon view only, and only while X: is connected.
@@ -1357,7 +1357,7 @@ function Browser({
   )
   const folderPreviews = useFolderPreviews({
     visible: previewVisible,
-    enabled: iconView && ui.folderPreviews && !hidden && active && mounted,
+    enabled: iconView && ui.thumbnails && ui.folderPreviews && !hidden && active && mounted,
     resetKey: `${path}\n${reads}\n${indexStamp}`
   })
   // The tiles' pictures: of vault folders as main answered, of favourites folders as favTilePictures puts them together.
@@ -1578,7 +1578,7 @@ function Browser({
   // Never left showing: another folder, the screen going away, a key, or leaving the page.
   useEffect(() => {
     hidePreview()
-  }, [path, hidden, active, range, ui.view, hidePreview])
+  }, [path, hidden, active, range, ui.view, previewCss, hidePreview])
   useEffect(() => {
     window.addEventListener('keydown', hidePreview)
     window.addEventListener('blur', hidePreview)

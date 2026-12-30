@@ -16,6 +16,11 @@ const KEEP_RUNS = 20
 export const SAFE_ARG = '--safe'
 export const SAFE_DIALOG_ARG = '--safe-dialog'
 export const NORMAL_ARG = '--normal'
+/**
+ * v13.32: turns every picture of the vault off (thumbnails, folder pictures, the hover preview) and keeps it so: before
+ * the window of a first start, at once in the instance that runs already. PC방 세팅 starts the app with it.
+ */
+export const PREVIEWS_OFF_ARG = '--previews-off'
 /** On the start elevation.ts makes: still elevated then (UAC is off, or Explorer is elevated too), it runs as it is. */
 export const LOWERED_ARG = '--lowered'
 
@@ -77,7 +82,7 @@ export function restartArgs(mode: 'safe' | 'normal' | 'dialog' | 'plain'): strin
 }
 
 /** Switches this app owns at start: never carried into a restart (a restart the user asked for shows the window). */
-const OWN_SWITCHES = [SAFE_ARG, SAFE_DIALOG_ARG, NORMAL_ARG, '--hidden', LOWERED_ARG]
+const OWN_SWITCHES = [SAFE_ARG, SAFE_DIALOG_ARG, NORMAL_ARG, '--hidden', LOWERED_ARG, PREVIEWS_OFF_ARG]
 /** The right-click request's switch (shellContract UPLOAD_LIST_SWITCH): a one-time request, taken already. */
 const UPLOAD_LIST = '--upload-list'
 

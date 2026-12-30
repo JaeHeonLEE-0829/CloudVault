@@ -41,7 +41,7 @@ import { pairKey } from './transfer/names'
 import { pickedArchives, wrapNameProblem } from '../shared/archiveNames'
 import { migrationMoving, pauseMigrationAtQuit, refusalFor, type ActiveWork } from './safety/busyRule'
 import { needsJournal, remainingPaths } from './safety/moveJournal'
-import { HEALTHY_MS, relaunchArgv, restartArgs } from './safety/runMarker'
+import { HEALTHY_MS, PREVIEWS_OFF_ARG, relaunchArgv, restartArgs } from './safety/runMarker'
 import { RCLONE_CONF, confRemotes, scanStateFiles } from './safety/stateFiles'
 import { healChoices } from './safety/selfHeal'
 import type { CheckFacts } from './safety/startCheck'
@@ -103,7 +103,7 @@ import { limiter } from './vault/limiter'
 import { RecentChanges, type VaultChange } from './vault/recentChanges'
 import { IndexService } from './search/indexService'
 import { RECENT_FILE, RecentStore } from './search/recentStore'
-import { menuPoint, mergeUiPrefs, previewCssOf, thumbStoreBytes, uiPrefsOf, type UiPrefs } from '../shared/uiPrefs'
+import { menuPoint, mergeUiPrefs, PREVIEWS_OFF, previewCssOf, thumbStoreBytes, uiPrefsOf, type UiPrefs } from '../shared/uiPrefs'
 import { evaluate, LocalBackup, nextMorning, recordQuota, warningText, daysUntil } from './subscription'
 import { KeptRecent } from './keepRecent'
 import { STATE_UNREADABLE, TransferQueue } from './transfer/queue'
@@ -580,6 +580,21 @@ function saveSettings(o: { byUser?: boolean } = {}): void {
 function uiPrefs(): UiPrefs {
   return uiPrefsOf(settings.ui)
 }
+
+/**
+ * `--previews-off` (v13.32). At a first start this runs before any window is made; in a running instance the window
+ * gets 'ui:changed' and takes its pictures away at once. A settings file that does not read stays as it is (saveSettings).
+ */
+function turnPreviewsOff(): void {
+  settings.ui = mergeUiPrefs(uiPrefs(), PREVIEWS_OFF)
+  saveSettings()
+  thumbs?.dropAll()
+  if (windowUp) send('ui:changed', uiPrefs())
+  appLog('썸네일과 미리보기를 끔 (--previews-off)')
+}
+/** A second start asked for it before the first had read its settings. */
+let previewsOffAsked = process.argv.includes(PREVIEWS_OFF_ARG)
+let settingsRead = false
 
 /**
  * Sets the zoom of one of the app's own windows (main, transfer, upload picker) and keeps it across page loads.
@@ -3148,7 +3163,7 @@ function registerIpc(): void {
     throw new Error(DOWNLOAD_GONE)
   })
   handle('vault:folderPreviews', (a) => {
-    if (!Array.isArray(a?.paths) || !uiPrefs().folderPreviews || !xdrive.state.mounted) return []
+    if (!Array.isArray(a?.paths) || !uiPrefs().thumbnails || !uiPrefs().folderPreviews || !xdrive.state.mounted) return []
     const paths = a.paths.filter((p): p is string => isVaultPath(p) && p !== '').slice(0, 200)
     return paths.flatMap((p) => {
       const shows = shownIn(hidden(), hiddenUnlocked, p)
@@ -3255,8 +3270,10 @@ function registerIpc(): void {
     if (pictureSizes.size > PICTURE_SIZES_KEPT) pictureSizes.delete(pictureSizes.keys().next().value as string)
     return size
   })
+  // v13.32: with the thumbnails off no picture leaves the main process, whatever a window asks for (one that has not read
+  // the preferences yet asks with the defaults).
   handle('vault:wantThumbnails', (a) => {
-    if (!thumbs || !isVaultPath(a?.folder) || !Array.isArray(a.items)) return []
+    if (!thumbs || !uiPrefs().thumbnails || !isVaultPath(a?.folder) || !Array.isArray(a.items)) return []
     const items: ThumbItem[] = []
     for (const it of a.items.slice(0, 4000)) {
       if (thumbItemOk(it)) items.push({ path: it.path, size: it.size, modTime: it.modTime })
@@ -3275,14 +3292,14 @@ function registerIpc(): void {
     return thumbs.wantStored(a.folder, a.scale, items, a.tile, background)
   })
   handle('vault:largeThumbnail', (a) => {
-    if (!thumbs || !isVaultPath(a?.folder) || !thumbItemOk(a.item)) return null
+    if (!thumbs || previewCssOf(uiPrefs()) === 0 || !isVaultPath(a?.folder) || !thumbItemOk(a.item)) return null
     if (a.css !== undefined && !previewCssOk(a.css)) return null
     const group = typeof a.group === 'number' && Number.isFinite(a.group) ? a.group : undefined
     return thumbs.large(a.folder, a.scale, { path: a.item.path, size: a.item.size, modTime: a.item.modTime }, a.css, group)
   })
   // v13.3 P1: the stored picture shown at once while the sharp one comes, and the drop when the pointer left.
   handle('vault:previewStored', (a) => {
-    if (!thumbs || !thumbItemOk(a?.item)) return { url: null, sharp: true }
+    if (!thumbs || previewCssOf(uiPrefs()) === 0 || !thumbItemOk(a?.item)) return { url: null, sharp: true }
     if (a.css !== undefined && !previewCssOk(a.css)) return { url: null, sharp: true }
     return thumbs.previewStored(a.scale, { path: a.item.path, size: a.item.size, modTime: a.item.modTime }, a.css)
   })
@@ -3290,7 +3307,7 @@ function registerIpc(): void {
   handle('vault:motionUrl', async (a) => {
     dropMotion()
     const item = a?.item
-    if (!thumbs || !thumbItemOk(item)) return null
+    if (!thumbs || previewCssOf(uiPrefs()) === 0 || !thumbItemOk(item)) return null
     const kind = motionKind(lastPiece(item.path), item.size)
     if (kind === null) return null
     const seq = motionSeq
@@ -3355,6 +3372,7 @@ function registerIpc(): void {
     settings.ui = mergeUiPrefs(uiPrefs(), patch)
     saveSettings({ byUser: true })
     applyUiPrefs()
+    if (!uiPrefs().thumbnails) thumbs?.dropAll()
     // A smaller limit prunes the thumbs folder at once (v13.2).
     void thumbStore?.setLimit(thumbStoreBytes(uiPrefs().thumbStoreGB))
     const next = uiPrefs()
@@ -5208,6 +5226,8 @@ async function boot(): Promise<void> {
   settings = read.value
   settingsHeld = read.state === 'broken'
   if (settingsHeld) appLog('설정 파일을 읽지 못해 기본 설정으로 시작 (파일은 그대로 둠)')
+  settingsRead = true
+  if (previewsOffAsked) turnPreviewsOff()
   nativeTheme.themeSource = uiPrefs().theme
   // Before rclone is started (that can take a minute): a start from Explorer shows its picker window at once, at
   // '준비 중…' (spec 4).
@@ -5401,8 +5421,8 @@ async function boot(): Promise<void> {
   })
   // T4: a thumbnail of what was just uploaded; best effort, bounded, never awaited by what uploads.
   uploadMaker = new UploadMaker({
-    makeFromLocal: (item, local) => thumbs?.makeFromLocal(item, local) ?? Promise.resolve(false),
-    makeFromDrive: (item) => thumbs?.makeFromDrive(item) ?? Promise.resolve(false),
+    makeFromLocal: (item, local) => (uiPrefs().thumbnails && thumbs?.makeFromLocal(item, local)) || Promise.resolve(false),
+    makeFromDrive: (item) => (uiPrefs().thumbnails && thumbs?.makeFromDrive(item)) || Promise.resolve(false),
     stat: (p) => stat(p).then((st) => ({ size: st.size, mtime: st.mtime }), () => null),
     xPath: (p) => (xdrive.state.mounted ? xPathOf(settings.mountPoint, p) : null)
   })
@@ -5875,6 +5895,11 @@ if (app.isPackaged && restartLowered(process.argv)) {
   app.on('second-instance', (_e, argv, _cwd, data) => {
     setImmediate(() => {
       try {
+        // Before the window is shown again.
+        if (argv.includes(PREVIEWS_OFF_ARG)) {
+          if (settingsRead) turnPreviewsOff()
+          else previewsOffAsked = true
+        }
         const request = launchRequestOf(data, argv)
         if (request) receiveUploadList(request.uploadList)
         else if (booted) showWindow()
