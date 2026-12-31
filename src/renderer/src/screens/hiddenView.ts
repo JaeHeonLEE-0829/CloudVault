@@ -12,8 +12,8 @@ export const HIDDEN_UNLOCK = '잠금 풀기'
 export const HIDDEN_ASKING = 'Windows Hello 창에서 본인 확인을 해 주세요.'
 export const HIDDEN_SETUP = 'Windows 설정 열기'
 export const HIDDEN_EMPTY =
-  '보관함에서 항목을 오른쪽 클릭해 숨길 수 있습니다. 이 PC의 CloudVault 화면에서만 숨겨지고, 탐색기의 드라이브에는 그대로 보입니다.'
-export const HIDDEN_NOTE = '이 PC의 CloudVault 화면에서만 숨겨집니다. 탐색기의 드라이브에는 그대로 보입니다.'
+  '보관함에서 항목을 오른쪽 클릭해 숨길 수 있습니다. 같은 보관함을 쓰는 다른 PC의 CloudVault에서도 숨겨지고, 탐색기의 드라이브에는 그대로 보입니다.'
+export const HIDDEN_NOTE = '같은 보관함을 쓰는 다른 PC의 CloudVault에서도 숨겨집니다. 탐색기의 드라이브에는 그대로 보입니다.'
 
 export const HIDDEN_STATE_LOCKED: HiddenState = { unlocked: false, items: [] }
 

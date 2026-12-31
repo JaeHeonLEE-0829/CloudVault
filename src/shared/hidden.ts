@@ -1,5 +1,5 @@
-// Hidden items: vault files and folders the user does not want on the app's screens. Kept in hidden.json on this PC only;
-// nothing here changes the vault (the drive letter and Explorer still show them). Everything inside a hidden folder is
+// Hidden items: vault files and folders the user does not want on the app's screens. Kept in hidden.json of each PC, which
+// the PCs of a vault keep the same (hiddenSync.ts); nothing here changes the vault (the drive letter and Explorer still show them). Everything inside a hidden folder is
 // hidden with it.
 //
 // Pure rules: every change takes the state and gives a new one (the same object when nothing changed). No text holds a

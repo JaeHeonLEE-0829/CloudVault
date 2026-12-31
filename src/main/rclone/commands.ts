@@ -321,6 +321,15 @@ export function trashViewFs(o: TrashSource & { dirId: string; trashed: boolean }
   return `${g.vaultRemote},remote="${g.driveRemote},${o.trashed ? 'trashed_only,' : ''}root_folder_id=${driveId(o.dirId)}:":`
 }
 
+/** The folder beside the vault folder that holds what the PCs of a vault share (vault/hiddenSync.ts). */
+export const SYNC_FOLDER = 'cloudvault-sync'
+
+/** That folder seen through the vault's encryption: what is written there is encrypted like the vault, name and content. */
+export function syncFolderFs(o: { vaultRemote: string; driveRemote: string; nonce: string }): string {
+  const g = trashGuard({ ...o, vaultFolder: SYNC_FOLDER })
+  return `${g.vaultRemote},remote="${g.driveRemote},description=${nonceOf(o.nonce)}:${SYNC_FOLDER}":`
+}
+
 /** Asks the vault remote for the encrypted form of vault paths (read-only). The answer is `{ result: string[] }`, one per path. */
 export function buildEncode(o: { vaultRemote: string; paths: string[] }): RcCommand {
   const vaultRemote = plainRemote(o.vaultRemote, 'vault remote')

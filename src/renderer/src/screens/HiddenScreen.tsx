@@ -1,4 +1,4 @@
-// The 숨김 파일 view of the vault screen: what was hidden on this PC, shown only after Windows Hello. While it is locked
+// The 숨김 파일 view of the vault screen: what was hidden, shown only after Windows Hello. While it is locked
 // main sends no names. The rules and texts are in hiddenView.ts; when to lock again is the vault screen's business.
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react'
 import type { HiddenState, HiddenUnlock } from '../../../shared/types'

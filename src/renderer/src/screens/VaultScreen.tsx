@@ -1074,6 +1074,16 @@ function Browser({
     void load(path)
   }, [path, load])
 
+  // Hidden or shown on another PC: read again under the list on display (a screen not shown reads when it is shown again).
+  useEffect(
+    () =>
+      subscribe('hidden:elsewhere', () => {
+        setAgain((n) => n + 1)
+        if (shown.current.active) void load(shown.current.path, true)
+      }),
+    [load]
+  )
+
   // A new folder starts with nothing picked and nothing half-done.
   useEffect(() => {
     setSelection(NO_SELECTION)

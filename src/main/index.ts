@@ -95,6 +95,7 @@ import {
   type Favorites
 } from '../shared/favorites'
 import { applyHiddenMove, EMPTY_HIDDEN, hideItems, insideCount, isHidden, maskDeletes, parseHidden, shownIn, unhideItems, type Hidden } from '../shared/hidden'
+import { EMPTY_SYNC, noteHiddenChange, parseMarks, type HiddenSyncState } from '../shared/hiddenSync'
 import { verifyWithHello } from './hello'
 import { restartLowered } from './elevation'
 import { moveClashes, moveFailed, moveVaultFile, moveVaultItems, renameFailed, renameVaultItem, type MoveChange, type MoveDeps } from './vault/move'
@@ -175,6 +176,7 @@ import { restartOnExit, runCacheChange, runCacheClear, safeError } from './vault
 import { deleteInfo, deleteVaultPath, overlaps, refusal, refusalReason, refusalText, usesTrash, type DeleteContext } from './vault/remove'
 import { PendingDeletes } from './vault/pendingDeletes'
 import { DeletedLog, deletedRecord } from './vault/deletedLog'
+import { HiddenSync } from './vault/hiddenSync'
 import { freshNonce, liveItem, trashSource, trashStatus, type RestoreContext } from './vault/trash'
 import { DriveApi } from './drive/api'
 import { BinError, RecycleBin, binScreenError } from './vault/recycleBin'
@@ -673,6 +675,7 @@ function send<K extends keyof Events>(event: K, payload: Events[K]): void {
     event === 'downloads:changed' ||
     event === 'favorites:changed' ||
     event === 'hidden:changed' ||
+    event === 'hidden:elsewhere' ||
     event === 'safety:changed' ||
     event === 'update:changed' ||
     event === 'lite:batch' ||
@@ -1564,7 +1567,7 @@ function setFavorites(next: Favorites, o: { startAnew?: boolean } = {}): Favorit
   return shown
 }
 
-// --- Hidden items: hidden.json of this profile. Nothing here changes the vault. ---
+// --- Hidden items: hidden.json of this profile, shared with the user's other PCs (hiddenSync). Nothing here changes the vault. ---
 // The same rule as for favourites: a file that does not read is left alone and changes are refused. What was hidden shows
 // meanwhile, so the user is told (a notice at start, and hidden:get throws).
 const HIDDEN_SAVE_FAILED = '숨긴 항목을 저장하지 못했습니다.'
@@ -1584,6 +1587,61 @@ const hiddenStore = (): JsonStore<Hidden> =>
     empty: EMPTY_HIDDEN,
     blocked: HIDDEN_BLOCKED
   }))
+// v13.33: what was shown again and when, for the other PCs of the vault. Its loss costs little (the shared file has it too):
+// one that does not read is started anew.
+let hiddenSyncStoreMade: JsonStore<HiddenSyncState> | undefined
+const hiddenSyncStore = (): JsonStore<HiddenSyncState> =>
+  (hiddenSyncStoreMade ??= new JsonStore<HiddenSyncState>({
+    file: path.join(userData(), 'hidden-sync.json'),
+    read: (raw) => (versionOne(raw, ['shown']) ? { version: 1, synced: (raw as HiddenSyncState).synced === true, shown: parseMarks((raw as HiddenSyncState).shown) } : null),
+    write: (v) => v,
+    empty: EMPTY_SYNC,
+    blocked: HIDDEN_SAVE_FAILED
+  }))
+function saveHiddenSync(next: HiddenSyncState): void {
+  const now = hiddenSyncStore().get()
+  if (hiddenSyncStore().blockedBy() === null && now.synced === next.synced && JSON.stringify(now.shown) === JSON.stringify(next.shown)) return
+  try {
+    hiddenSyncStore().save(next, { startAnew: true })
+  } catch (e) {
+    appLog(`숨긴 목록 맞추기 기록 저장 실패: ${errorLine(e)}`)
+  }
+}
+const hiddenSync = new HiddenSync({
+  rc: () => daemon.rc,
+  place: async () => {
+    if (safety?.safeMode.on) return null
+    const dump = await setup.dumpConfig(daemon.rc)
+    const crypt = dump[settings.vaultRemote]
+    // The vault over its Drive folder, as the setup makes it: any other shape is not shared.
+    if (crypt?.type !== 'crypt' || !dump[settings.driveRemote] || !String(crypt.remote ?? '').startsWith(`${settings.driveRemote}:`)) return null
+    return { vaultRemote: settings.vaultRemote, driveRemote: settings.driveRemote }
+  },
+  protectedRemotes: () => protectedNow(),
+  get dir() {
+    return path.join(userData(), 'hidden-sync')
+  },
+  read: () => (hiddenStore().blockedBy() === null ? { hidden: hidden(), state: hiddenSyncStore().get() } : null),
+  apply: (merged, changed) => {
+    setHidden(merged.hidden, { merged: true })
+    saveHiddenSync({ version: 1, synced: true, shown: merged.shown })
+    if (changed.length === 0) return
+    hiddenItemsChanged(changed)
+    send('hidden:elsewhere', undefined)
+  },
+  log: (line) => appLog(withoutIds(line))
+})
+const HIDDEN_NOT_YET = '숨긴 목록을 아직 받지 못해 보관함을 열지 않았습니다. 인터넷 연결을 확인하고 새로 고쳐 주세요.'
+/**
+ * A profile that has never had a hidden list (a new PC) shows no name of the vault before the shared one is here: what is
+ * hidden at home would be on the screen for a moment.
+ */
+async function hiddenFirst(): Promise<void> {
+  const known = (): boolean => hiddenSyncStore().get().synced || existsSync(path.join(userData(), 'hidden.json'))
+  if (known()) return
+  const r = await hiddenSync.sync().catch(() => null)
+  if (r !== 'off' && !known()) throw new Error(HIDDEN_NOT_YET)
+}
 let hiddenNamed: Hidden | undefined
 function hidden(): Hidden {
   const h = hiddenStore().get()
@@ -1618,14 +1676,23 @@ function lockHidden(): HiddenState {
   }
   return hiddenState()
 }
-/** Saves and tells the window; the list in memory changes only when the file was written. */
-function setHidden(next: Hidden, o: { startAnew?: boolean } = {}): void {
+/**
+ * Saves and tells the window; the list in memory changes only when the file was written. `merged`: it comes from the
+ * shared list. `startAnew`: the vault is reset. Any other change is the user's own, and goes to the other PCs.
+ */
+function setHidden(next: Hidden, o: { startAnew?: boolean; merged?: boolean } = {}): void {
   if (next === hidden() && hiddenStore().blockedBy() === null) return
+  const own = o.merged !== true && o.startAnew !== true
+  const noted = own ? noteHiddenChange(hidden(), next, hiddenSyncStore().get().shown, Date.now()) : null
   try {
-    hiddenStore().save(next, o)
+    hiddenStore().save(noted?.hidden ?? next, { startAnew: o.startAnew })
   } catch (e) {
     throw e instanceof StoreBlocked ? e : new Error(HIDDEN_SAVE_FAILED)
   }
+  if (noted) {
+    saveHiddenSync({ ...hiddenSyncStore().get(), shown: noted.shown })
+    hiddenSync.soon()
+  } else if (o.startAnew) saveHiddenSync(EMPTY_SYNC)
   hidden() // A new name is kept out of the logs first; then what they hold of it goes.
   hideInLogs(path.dirname(logPath()))
   hiddenChanged()
@@ -2058,6 +2125,7 @@ function registerUploadIpc(): void {
     const { req, picker } = waitingPicker(a?.id)
     if (!isVaultPath(a?.path)) throw new Error(BAD_VAULT_PATH)
     try {
+      await hiddenFirst()
       if (isHidden(hidden(), a.path)) throw new Error(FOLDER_GONE)
       const entries = await vault.listFs(daemon.rc, await pickerFs(picker), a.path, true)
       picker.loginExpiredAt = undefined
@@ -2248,7 +2316,8 @@ function registerIpc(): void {
     return { saved: true, path: r.filePath }
   })
 
-  handle('search:query', (a) => {
+  handle('search:query', async (a) => {
+    await hiddenFirst()
     // v13.10 A: the folder the search is kept inside (a vault path; '' or none: the whole vault).
     const under = a?.under
     if (under !== undefined && !isVaultPath(under)) throw new Error(BAD_VAULT_PATH)
@@ -2274,6 +2343,7 @@ function registerIpc(): void {
     const startedAt = Date.now()
     if (a.remote === 'vault') {
       if (!isVaultPath(a.path)) throw new Error(BAD_VAULT_PATH)
+      await hiddenFirst()
       if (lockedAway(a.path)) throw new Error(FOLDER_GONE)
     }
     const raw = await vault.list(daemon.rc, remoteName(a.remote), a.path, a.dirsOnly)
@@ -2857,6 +2927,7 @@ function registerIpc(): void {
       dialog = opened
     }
     try {
+      await hiddenFirst()
       if (lockedAway(a.path)) throw new Error(FOLDER_GONE)
       const list = await vault.listFs(daemon.rc, await dialog.top, a.path, true)
       let laid = list
@@ -3241,6 +3312,7 @@ function registerIpc(): void {
     if (result === 'ok') {
       hiddenUnlocked = true
       hiddenChanged()
+      hiddenSync.soon(5_000)
     }
     return { result, state: hiddenState() }
   })
@@ -4440,6 +4512,10 @@ function createWindow(show: boolean): void {
   lockHidden()
   win.on('minimize', () => void lockHidden())
   win.on('hide', () => void lockHidden())
+  // Something may have been hidden on another PC while the user was away.
+  win.on('focus', () => {
+    if (booted) hiddenSync.soon(60_000)
+  })
   win.webContents.on('did-navigate', () => void lockHidden())
   delayShutdownWhileBusy(win)
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
@@ -5792,6 +5868,8 @@ async function boot(): Promise<void> {
 
   hidden() // The names no log may hold.
   if (hiddenStore().blockedBy() !== null) safety?.notice('unexpected', HIDDEN_UNREADABLE)
+  hiddenSync.soon()
+  setInterval(() => hiddenSync.soon(60_000), 10 * 60 * 1000)
 
   // v13.4 S2: safe mode holds back what would start by itself; the window shows (it opens on the troubleshooting screen).
   const held = (what: HeldWork): boolean => safety?.held.has(what) === true

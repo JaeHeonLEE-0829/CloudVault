@@ -1119,7 +1119,7 @@ export type Api = {
   'favorites:removeFolders': [{ ids: string[] }, Favorites]
   'favorites:info': [{ paths: string[] }, FavoriteInfo]
 
-  // ---- hidden items (kept on this PC only; nothing in the vault changes) ----
+  // ---- hidden items (shared by the PCs of a vault; nothing in the vault changes) ----
   /** Throws the sentence for the screen while hidden.json does not read (what was hidden then shows). */
   'hidden:get': [void, HiddenState]
   /** Hides items, locked or not. `count`: how many were not hidden by themselves before. */
@@ -1271,6 +1271,8 @@ export type Events = {
   'favorites:changed': Favorites
   /** Something was hidden or shown again, or the lock changed. Only to the main window. */
   'hidden:changed': HiddenState
+  /** Another PC of the vault hid or showed something: the folder on display is read again. Only to the main window. */
+  'hidden:elsewhere': void
   /** v13.4: the safety nets' state changed (a check ran, the disk level, a notice, a cut-off move). Only to the main window. */
   'safety:changed': SafetyState
   /** v13.20: 자동 업데이트의 상태가 바뀌었다(확인 결과, 내려받기 진행률, 준비 완료). Only to the main window. */

@@ -163,3 +163,12 @@
 - main 이 막는다: 꺼져 있으면 `vault:wantThumbnails`·`largeThumbnail`·`previewStored`·`motionUrl`·`folderPreviews` 가 그림을 주지 않고, 올린 파일의 썸네일도 만들지 않는다. 저장된 `thumbs` 폴더는 지우지 않는다(설정의 비우기 단추).
 - **`CloudVault.exe --previews-off`**: 셋(썸네일·폴더 안·마우스)을 모두 끄고 저장한다. 처음 켤 때는 창이 생기기 전에, 이미 켜져 있으면 그 창에 바로 적용된다. 피시방 세팅 앱이 이것으로 켠다.
 - **시험**: 별도 프로필에서 확인. 켠 상태에서 그림 6개와 마우스 미리보기가 뜨고, 두 번째 실행(`--previews-off`) 뒤 0.5초 안에 모두 사라진다. 처음부터 `--previews-off` 로 켜면 그림이 한 번도 나오지 않는다. 시험에서 창이 가려져 있으면 썸네일을 부르지 않으므로 `--disable-features=CalculateNativeWinOcclusion` 이 필요하다.
+
+## 숨긴 목록 함께 쓰기 (v13.33, 2026-12-31)
+- 같은 보관함을 쓰는 PC끼리 숨긴 목록이 저절로 맞춰진다. 규칙은 `src/shared/hiddenSync.ts`(순수 함수), 주고받기는 `src/main/vault/hiddenSync.ts`.
+- **어디에**: Google Drive의 보관함 폴더 옆 `cloudvault-sync` 폴더에 파일 하나(`hidden.json`). 보관함과 같은 열쇠로 이름과 내용이 모두 암호화된다. 보관함 폴더 밖이라 목록·검색·용량·X:에 나오지 않는다. 주소는 `gcrypt,remote="gdrive,description=<한 번 쓰는 값>:cloudvault-sync":` 꼴이다: rclone이 폴더를 기억해 다른 PC가 바꾼 것을 못 보는 일을 막으려고 세션마다(실패하면 다시) 새 값을 준다.
+- **형식**(iOS가 나중에 함께 쓸 때도 이것): `{"version":1,"items":[{"path","isDir","at"}],"shown":[{"path","at"}]}`. `path`는 보관함 맨 위 기준, `at`은 밀리초. 경로마다 나중 것이 이기고 같으면 숨김이 이긴다. 모르는 `version`은 쓰지도 덮지도 않는다. iOS 앱은 숨긴 것을 Drive ID로 기억하므로 경로로 바꾸는 일이 먼저다.
+- **안전 쪽으로**: 없거나 오래된 목록은 아무것도 다시 보이게 하지 않는다. 보이게 하는 것은 [숨김 해제]가 남긴 표시(`shown`)뿐이다. 이 PC의 표시는 프로필의 `hidden-sync.json`에 있고, `hidden.json` 형식은 그대로라 옛 버전도 읽는다.
+- **새 PC**: `hidden.json`이 없고 한 번도 맞춘 적이 없으면(`synced`가 아님) 먼저 받는다. 받지 못하면 목록·검색·폴더 고르기가 이름을 주지 않고 `HIDDEN_NOT_YET` 안내를 낸다. 피시방 세팅 앱은 `hidden-sync.json`의 `synced`를 기다린다.
+- **언제**: 켤 때, 10분마다, 창을 앞으로 꺼낼 때(1분에 한 번), 잠금 해제 5초 뒤, 여기서 바꾼 직후. 실패하면 15초·60초·5분 뒤 다시. 다른 PC에서 바꾼 것이 오면 `hidden:elsewhere`로 열려 있는 화면이 폴더를 다시 읽는다. 안전 모드에서는 쉰다.
+- **시험**: `CLOUDVAULT_RCLONE_TEST=<rclone.exe> npx vitest run tests/hidden-sync.test.ts`가 진짜 rclone으로 두 PC를 흉내 낸다. 프로필 셋을 띄운 화면 시험도 했다: 집에서 숨긴 파일이 새 PC에 한 번도 나오지 않고, 다른 PC의 변경이 화면에 반영되며, 목록이 손상되면 이름을 보이지 않다가 고쳐지면 열린다. 실제 Google Drive로는 사용자 PC에서 처음 돈다.

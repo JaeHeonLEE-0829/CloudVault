@@ -21,7 +21,7 @@ export type VaultView = 'files' | 'favorites' | 'hidden' | 'bin'
  */
 export const VAULT_CHILDREN: { view: Exclude<VaultView, 'files'>; label: string; hint: string }[] = [
   { view: 'favorites', label: '즐겨찾기', hint: '이 PC에만 저장되는 바로 가기 (보관함의 파일은 바뀌지 않습니다)' },
-  { view: 'hidden', label: '숨김 파일', hint: '이 PC의 화면에서 숨긴 것 — Windows Hello로 본인 확인을 한 뒤에 보입니다' },
+  { view: 'hidden', label: '숨김 파일', hint: '화면에서 숨긴 것 — Windows Hello로 본인 확인을 한 뒤에 보입니다' },
   { view: 'bin', label: '휴지통', hint: '보관함에서 지운 것 — 복원하거나 완전히 삭제' }
 ]
 
